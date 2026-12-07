@@ -28,6 +28,8 @@ except ImportError:  # Metadata resolution is also used by the Windows Owner UI.
     fcntl = None
 
 SUFFIXES = {".json", ".safetensors", ".model", ".txt", ".jinja", ".jinja2", ".tiktoken"}
+MIN_ASSET_BYTES = 1024
+MAX_ASSET_BYTES = 2 * 1024**4
 MAX_PACKAGE_BYTES = 2 * 1024**3
 MAX_PACKAGE_FILE_BYTES = 192 * 1024**2
 MAX_PACKAGE_FILES = 48_000
@@ -1138,6 +1140,9 @@ def cached_file_hash(path, file, check):
 
 
 def download_model(root, request, operation_id):
+    max_bytes = request.get("max_bytes")
+    if type(max_bytes) is not int or not MIN_ASSET_BYTES <= max_bytes <= MAX_ASSET_BYTES:
+        raise ValueError("Model preparation requires a valid reviewed size limit (max_bytes)")
     source = request["source"]
     if source["kind"] == "existing":
         def progress(scanned, total):
@@ -1147,7 +1152,7 @@ def download_model(root, request, operation_id):
 
         return {
             "path": source["location"],
-            "manifest": model_manifest(source["location"], max_bytes=request["max_bytes"],
+            "manifest": model_manifest(source["location"], max_bytes=max_bytes,
                                        check_cancelled=lambda: cancelled(root, operation_id, request["deadline"]),
                                        on_progress=progress),
             "owned": False,
@@ -1190,7 +1195,7 @@ def download_model(root, request, operation_id):
         files = manifest["files"]
         if (manifest["revision"] != origin["revision"] or not files
                 or manifest["bytes"] != sum(f["bytes"] for f in files)
-                or manifest["bytes"] > request["max_bytes"]
+                or manifest["bytes"] > max_bytes
                 or len({f["path"] for f in files}) != len(files)):
             raise ValueError("Model identity/size exceeds the reviewed scope")
         if not metadata.exists():
@@ -1208,7 +1213,7 @@ def download_model(root, request, operation_id):
         if "legacy_asset_id" in record and base != legacy:
             raise AssetIntegrityError("Previously verified legacy model changed")
         def inspect_model():
-            return model_manifest(base, max_bytes=request["max_bytes"],
+            return model_manifest(base, max_bytes=max_bytes,
                                   check_cancelled=lambda: cancelled(root, operation_id, request["deadline"]))
 
         def result(local, downloaded, acquisition):

@@ -10,10 +10,12 @@ from .contracts import Contract
 from .fleet_worker import (
     DEFAULT_PACKAGE_FILE_BYTES,
     DEFAULT_PACKAGE_FILES,
+    MAX_ASSET_BYTES,
     MAX_PACKAGE_BYTES,
     MAX_PACKAGE_ENTRIES,
     MAX_PACKAGE_FILE_BYTES,
     MAX_PACKAGE_FILES,
+    MIN_ASSET_BYTES,
 )
 
 
@@ -126,7 +128,7 @@ class AssetSave(Contract):
     kind: Literal["model", "image"]
     label: str = Field(min_length=2, max_length=100)
     source: AssetSource
-    max_bytes: int = Field(default=10 * 1024**3, ge=1024, le=2 * 1024**4)
+    max_bytes: int = Field(default=10 * 1024**3, ge=MIN_ASSET_BYTES, le=MAX_ASSET_BYTES)
     stack_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,80}$")
     runtime_packages: RuntimePackages | None = None
 

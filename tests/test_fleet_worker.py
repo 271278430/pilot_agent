@@ -141,6 +141,31 @@ def test_existing_model_budget_is_checked_before_hashing(tmp_path, monkeypatch):
         worker.model_manifest(directory, max_bytes=1)
 
 
+def test_model_preparation_checks_reviewed_budget_before_access_and_records_reuse(tmp_path, monkeypatch):
+    directory = model(tmp_path / "registered")
+    operation_id = uuid.uuid4().hex
+    journal = worker.journal(tmp_path, operation_id)
+    worker.atomic(journal, {"operation_id": operation_id})
+    request = {"action": "asset_prepare", "kind": "model", "deadline": time.time() + 30,
+               "source": {"kind": "existing", "location": str(directory)}}
+    with monkeypatch.context() as guard:
+        guard.setattr(worker, "model_manifest", lambda *a, **kw: pytest.fail("unreviewed model accessed"))
+        for fields in ({}, {"max_bytes": None}, {"max_bytes": True}, {"max_bytes": "1024"},
+                       {"max_bytes": 1023}, {"max_bytes": 2 * 1024**4 + 1}):
+            with pytest.raises(ValueError, match="reviewed size limit"):
+                worker.perform(tmp_path, {**request, **fields}, operation_id)
+    expected = worker.model_manifest(directory)
+    for limit in (1024, 2 * 1024**4):
+        result = worker.perform(tmp_path, {**request, "max_bytes": limit}, operation_id)
+        assert result == {"path": str(directory), "manifest": expected, "owned": False, "acquisition": "reused"}
+        assert json.loads(journal.read_text())["progress"] == {
+            "scanned_bytes": expected["bytes"], "expected_bytes": expected["bytes"],
+        }
+    (directory / "model.safetensors").write_bytes(b"x" * 1025)
+    with pytest.raises(ValueError, match="exceeds the reviewed size limit"):
+        worker.perform(tmp_path, {**request, "max_bytes": 1024}, operation_id)
+
+
 def test_large_model_hash_honors_cancellation_during_a_file(tmp_path):
     path = tmp_path / "large.safetensors"
     path.write_bytes(b"a" * (5 * 1024**2))
@@ -226,6 +251,7 @@ def test_native_detached_import_survives_submit_exit_and_rejects_replay(tmp_path
         "kind": "model",
         "asset_id": "model",
         "source": {"kind": "existing", "location": str(source)},
+        "max_bytes": 1024,
         "machine_identity": worker.identity(),
         "boot_id": worker.boot(),
         "deadline": time.time() + 30,
@@ -245,10 +271,10 @@ def test_native_detached_import_survives_submit_exit_and_rejects_replay(tmp_path
         if row["status"] not in {"submitted", "running"}:
             break
         time.sleep(0.02)
-    assert (
-        row["status"] == "completed"
-        and row["result"]["manifest"]["digest"] == worker.model_manifest(source)["digest"]
-    )
+    result = row.get("result") or {}
+    assert row["status"] == "completed", (row["status"], row.get("error_type"), result.get("acquisition"))
+    assert result["acquisition"] == "reused" and result["owned"] is False
+    assert result["manifest"]["digest"] == worker.model_manifest(source)["digest"]
     first_pid = row["pid"]
     same = worker.dispatch(root, "submit", {"operation_id": operation_id, "request": request})
     assert same["pid"] == first_pid

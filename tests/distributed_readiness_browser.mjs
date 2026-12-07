@@ -38,9 +38,14 @@ try{
  async function switchLanguage(name,modelLabel){
   step('Select language / '+name)
   await language.click()
-  await page.getByText(name,{exact:true}).last().click()
+  // The native menu is portaled outside Settings. Select the option by role,
+  // then wait for the native preference row and the Pilot tab independently.
+  await page.getByRole('menuitem',{name,exact:true}).click()
+  const selected=language.and(settings.getByRole('button',{name,exact:true,expanded:false}))
+  await selected.waitFor()
+  assert.equal((await selected.innerText()).trim(),name)
   await settings.getByRole('button',{name:modelLabel,exact:true}).waitFor()
-  assert.equal(await language.innerText(),name)
+  await page.locator(name==='中文'?'html[lang="zh-CN"]':'html[lang="en"]').waitFor({state:'attached'})
  }
  if((await language.innerText())!=='English')await switchLanguage('English','Model settings')
  await switchLanguage('中文','模型设置')
