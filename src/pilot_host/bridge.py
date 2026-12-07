@@ -2,6 +2,7 @@
 
 import contextlib
 import json
+import os
 import re
 import sys
 import time
@@ -138,6 +139,10 @@ class HostDomain:
             from pilot_core.execution_sandbox import dispatch
 
             return dispatch(self.root, operation.removeprefix("sandbox-"), args)
+        if operation in {"infra-guide", "infra-architecture"}:
+            from pilot_infra.usage_guide import settings_page
+
+            return settings_page(self.root, operation.removeprefix("infra-"), role, args.get("locale", "zh"))
         from pilot_infra.service import InfraService
 
         infra = InfraService(self.root)
@@ -146,11 +151,12 @@ class HostDomain:
                 raise ValueError("Owner required")
             from pilot_infra.build_service import BuildService
 
-            builds = BuildService(self.root).catalog()["tasks"]
+            build_active = BuildService(self.root).has_unsettled_tasks()
             from pilot_infra.network_service import NetworkService
 
             networks = NetworkService(self.root).list()
             from pilot_infra.asset_service import AssetService
+            from pilot_infra.distributed_service import DistributedService
 
             asset_active = any(
                 o["status"] in {"submitted", "running", "unknown"}
@@ -161,9 +167,18 @@ class HostDomain:
                     self.apps.get(r[0]).status == "running"
                     for r in db.execute("SELECT id FROM applications")
                 )
+            distributed = DistributedService(infra)
+            with infra.store.db() as db:
+                rehearsing = infra.store.unsettled_rehearsal_tasks(db)
             return {
                 "idle": not app_active
                 and not asset_active
+                and not rehearsing
+                and not any(
+                    task.get("status") not in {"draft", "stopped", "failed"}
+                    or task.get("restored") is not True
+                    for task in distributed.list()
+                )
                 and not any(t["status"] in {"starting", "running", "unknown"} for t in networks)
                 and not any(
                     t["state"]["status"] == "running"
@@ -171,10 +186,7 @@ class HostDomain:
                     or t["state"].get("service_candidate")
                     for t in infra.store.list()
                 )
-                and not any(
-                    t.get("active_operation") or t["status"] in {"preparing", "cleaning", "unknown"}
-                    for t in builds
-                )
+                and not build_active
             }
         if operation.startswith("infra-"):
             return infra.dispatch(operation, session_id, role, args)
@@ -564,8 +576,38 @@ class HostDomain:
         raise ValueError("Unknown domain bridge operation")
 
 
+READ_OPERATIONS = frozenset({"view", "context", "infra-routing-context"})
+
+
+def read_worker(root):
+    """Serve bounded read requests; create a fresh domain facade per frame."""
+    print(json.dumps({"type": "ready", "pid": os.getpid()}), flush=True)
+    while True:
+        raw = sys.stdin.buffer.readline(1_000_002)
+        if not raw:
+            return
+        if len(raw) > 1_000_000 or not raw.endswith(b"\n"):
+            return
+        request_id = None
+        try:
+            frame = json.loads(raw)
+            request_id = frame["id"]
+            request = frame["request"]
+            if not isinstance(request_id, str) or request.get("operation") not in READ_OPERATIONS:
+                raise ValueError("Read worker only accepts recognized read operations")
+            with contextlib.redirect_stdout(sys.stderr):
+                result = HostDomain(root).call(**request)
+            reply = {"id": request_id, "ok": True, "value": clean(result)}
+        except Exception as exc:
+            reply = {"id": request_id, "ok": False, "error": str(exc)[:1500]}
+        print(json.dumps(reply, ensure_ascii=False), flush=True)
+
+
 def main():
     # stdout is one protocol frame even if an underlying download emits logs.
+    if len(sys.argv) == 3 and sys.argv[2] == "--read-worker":
+        read_worker(sys.argv[1])
+        return
     request = json.loads(sys.stdin.read(1000000))
     try:
         with contextlib.redirect_stdout(sys.stderr):

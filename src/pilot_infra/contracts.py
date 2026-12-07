@@ -49,8 +49,8 @@ class InfraPlan(Contract):
     title: str = Field(min_length=2, max_length=80)
     goal: str = Field(min_length=5, max_length=2400)
     kind: Literal["deploy_verify", "diagnose_repair", "compare", "test"] = "deploy_verify"
-    machine_id: str = Field(default="a100-server", pattern=r"^[a-zA-Z0-9_-]{1,64}$")
-    gpu_ids: list[int] = Field(default_factory=lambda: [7], min_length=1, max_length=8)
+    machine_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
+    gpu_ids: list[int] = Field(min_length=1, max_length=8)
     model_asset: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,80}$")
     image_asset: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,80}$")
     strategy: Literal["auto", "single", "multi"] = "auto"

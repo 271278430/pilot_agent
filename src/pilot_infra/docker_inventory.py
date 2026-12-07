@@ -92,6 +92,7 @@ def inventory(request):
                         }
     ids = list(dict.fromkeys(docker(["image", "ls", "-q", "--no-trunc"]).splitlines()))
     images = []
+    images_truncated = len(ids) > 256
     for start in range(0, min(len(ids), 256), 32):
         for image in json.loads(docker(["image", "inspect", *ids[start : start + 32]])):
             images.append(
@@ -99,8 +100,11 @@ def inventory(request):
             )
     ids = docker(["ps", "-aq", "--no-trunc"]).splitlines()
     containers = []
+    candidates = set(request.get("model_paths", [])) if request.get("discover_models") else set()
     for start in range(0, min(len(ids), 512), 32):
         for container in json.loads(docker(["inspect", *ids[start : start + 32]])):
+            if request.get("discover_models") and container["State"]["Status"] == "running":
+                candidates.update(m["Source"] for m in container.get("Mounts", []) if m.get("Type") == "bind")
             expected = owned.get(container["Id"])
             ours = bool(
                 expected
@@ -123,6 +127,30 @@ def inventory(request):
                 }
             )
     storage = Path(info["DockerRootDir"])
+    machine = hashlib.sha256(Path("/etc/machine-id").read_text().strip().encode()).hexdigest()
+    models = []
+    for raw in sorted(candidates)[:256]:
+        path = Path(raw)
+        try:
+            if (not path.is_absolute() or len(path.parts) < 3 or path.resolve(strict=True) != path
+                    or path.parts[1] in {"proc", "sys", "dev", "etc", "boot"} or not path.is_dir()
+                    or not (path / "config.json").is_file() or (path / "config.json").is_symlink()):
+                continue
+            with os.scandir(path) as children:
+                names = set()
+                for i, entry in enumerate(children):
+                    if i >= 1024:
+                        break
+                    if entry.is_file(follow_symlinks=False):
+                        names.add(entry.name)
+            if (not any(n.endswith(".safetensors") for n in names)
+                    or not ("tokenizer.json" in names or any(n.endswith(".model") for n in names))):
+                continue
+            stat = path.stat()
+            token = hashlib.sha256(json.dumps([machine, str(path), stat.st_dev, stat.st_ino]).encode()).hexdigest()
+            models.append({"candidate_id":token, "path":str(path), "label":path.name[:100]})
+        except (OSError, ValueError):
+            continue
     return {
         "daemon": {
             "version": info["ServerVersion"],
@@ -133,10 +161,10 @@ def inventory(request):
         },
         "images": images,
         "containers": containers,
-        "machine_identity": hashlib.sha256(
-            Path("/etc/machine-id").read_text().strip().encode()
-        ).hexdigest(),
-        "truncated": len(ids) > 512,
+        "machine_identity": machine,
+        "model_directories": models,
+        "model_paths_truncated": len(candidates) > 256,
+        "truncated": images_truncated or len(ids) > 512,
         "management_boundary": "外部容器仅查看；Pilot容器通过所属任务停止/恢复，不开放任意Docker命令",
     }
 

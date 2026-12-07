@@ -1,55 +1,133 @@
 """Manifest-based Pilot release with external preimages and guarded cleanup.
 
-Plan is read-only. Apply backs up every changed/deleted file, stages the source,
-checks native Sessions, replaces files atomically and refreshes only our Host.
-Neither operation uploads credentials or changes model/application data.
+Plan compares a reviewed manifest. Apply backs up changed files, stages the
+same scanned bytes, checks native Sessions and refreshes the Pilot Host.
 """
 import argparse
 import hashlib
 import io
 import json
 import os
+import re
+import stat
+import subprocess
 import tarfile
+import uuid
+from contextlib import ExitStack, closing
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
+import check_publication
 from remote_project import REMOTE, ROOT, connect
 
-SOURCE_DIRS = ('src', 'harness/plugin', 'harness/runtime/plugins', 'prompts',
-               'skills', 'scripts', 'evals', 'docs', 'tests', 'tasks')
+SOURCE_DIRS = ('src', 'harness/plugin', 'harness/runtime/plugins', 'prompts', 'docker',
+               'skills', 'scripts', 'evals', 'tests', 'agent_checks', 'model_tests', 'tasks')
 SOURCE_FILES = ('pyproject.toml', 'requirements.lock', 'README.md', 'AGENTS.md',
                 'CHANGELOG.md', '.gitignore', 'harness/runtime/package.json',
                 'harness/runtime/package-lock.json', 'harness/runtime/workspaces.mjs')
-SOURCE_FILES += ('.github/workflows/ci.yml',)
-SOURCE_FILES += ('setup.cfg',)
+SOURCE_FILES += ('.github/workflows/ci.yml', 'setup.cfg', 'THIRD_PARTY_NOTICES.md',
+                 '.gitattributes', '.env.example', 'infra.env.example')
+PUBLIC_DOCS = {
+    'README.md', 'SECURITY.md', 'CAPABILITIES.md', 'CURRENT_GUIDE.md', 'DEVELOPMENT.md',
+    'DEVELOPMENT_LOG.md', 'PLAN.md', 'ARCHITECTURE.md', 'PILOT_ARCHITECTURE_MAP.md',
+    'PILOT_RESOURCES_AND_AUTHORITY.md', 'PILOT_ENGINE_SOURCE.md',
+    'assets/README.md', 'assets/architecture.svg', 'assets/preview.webp', 'assets/workflow.gif',
+    'architecture/README.md', 'architecture/system.svg', 'architecture/context.svg',
+    'architecture/collaboration.svg', 'architecture/entry.svg', 'architecture/execution.svg',
+    'architecture/tools_system.svg', 'architecture/model_access.svg', 'architecture/memory.svg',
+    'architecture/loop.svg', 'architecture/intent_routing.svg', 'architecture/governance.svg',
+}
 EXCLUDED = {'node_modules', '__pycache__', '.local', 'runs', '.git'}
 DELETE_DIRS = {'src', 'scripts', 'docs', 'tests', 'web', 'collab_web'}
 
 
 def valid_delete(name):
-    path = Path(name)
-    return (not path.is_absolute() and '..' not in path.parts
-            and bool(path.parts) and path.parts[0] in DELETE_DIRS
+    if not isinstance(name, str) or not name or not name.isprintable() or '\\' in name or ':' in name:
+        return False
+    path = PurePosixPath(name)
+    return (path.as_posix() == name and not path.is_absolute() and '..' not in path.parts
+            and len(path.parts) > 1 and path.parts[0] in DELETE_DIRS
             and not (set(path.parts) & EXCLUDED) and not path.name.endswith('.env')
-            and path.suffix not in {'.key', '.pem', '.p12'})
+            and not check_publication.check_blob(name, b''))
+
+
+def release_path(name):
+    return (name in SOURCE_FILES or name.startswith(tuple(folder + '/' for folder in SOURCE_DIRS))
+            or name.startswith('docs/') and name[5:] in PUBLIC_DOCS)
+
+
+def worktree_bytes(root, name):
+    path = root / name
+    if path.resolve(strict=True) != path or not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError('A release source is not a regular in-project file')
+    before = path.stat()
+    with path.open('rb') as stream:
+        opened = os.fstat(stream.fileno())
+        if not os.path.samestat(before, opened):
+            raise ValueError('A release source changed while opening it')
+        data = stream.read()
+        after = os.fstat(stream.fileno())
+    if (path.resolve(strict=True) != path or not os.path.samestat(after, path.lstat())
+            or len(data) != before.st_size or before.st_mtime_ns != after.st_mtime_ns
+            or opened.st_ctime_ns != after.st_ctime_ns or before.st_size != after.st_size):
+        raise ValueError('A release source changed while reading it')
+    return data
+
+
+def prepare_release(*, archive=True, cleanup=None):
+    """Freeze reviewed working-tree bytes. Only staged, portable source paths are eligible."""
+    root = ROOT.resolve()
+    try:
+        top = subprocess.check_output(['git', 'rev-parse', '--show-toplevel'], cwd=root,
+                                      stderr=subprocess.DEVNULL).decode('utf-8').rstrip('\r\n')
+        if Path(top).resolve() != root:
+            raise ValueError('A release requires the project Git root')
+        ignored = subprocess.check_output(['git', 'ls-files', '-z', '--cached', '--ignored', '--exclude-standard'],
+                                          cwd=root, stderr=subprocess.DEVNULL).split(b'\0')
+        if any(release_path(raw.decode('utf-8')) for raw in ignored if raw):
+            raise ValueError('An indexed release path is ignored by Git')
+        try:
+            markers = check_publication.publication_markers(root)
+        except Exception:
+            raise ValueError('Cannot verify the local publication policy') from None
+        manifest = {}
+        bundle = io.BytesIO() if archive else None
+        with ExitStack() as stack:
+            tar = stack.enter_context(tarfile.open(fileobj=bundle, mode='w:gz')) if archive else None
+            entries = [entry for entry in check_publication.index_entries(root) if release_path(entry[0])]
+            blobs = stack.enter_context(closing(check_publication.index_blobs(root, entries)))
+            for name, staged in blobs:
+                path = PurePosixPath(name)
+                if (not name.isprintable() or ':' in name or '\\' in name or '..' in path.parts
+                        or path.as_posix() != name or path.is_absolute() or path.name.endswith('.env')
+                        or set(path.parts) & EXCLUDED or path.suffix == '.pyc'
+                        or any(part.endswith('.egg-info') for part in path.parts)):
+                    raise ValueError('An indexed release path is protected')
+                if check_publication.public_scan_findings(name, staged, *markers):
+                    raise ValueError('Publication scan rejected indexed release content')
+                data = worktree_bytes(root, name)
+                if check_publication.public_scan_findings(name, data, *markers):
+                    raise ValueError('Publication scan rejected working-tree release content')
+                manifest[name] = hashlib.sha256(data).hexdigest()
+                if tar is not None:
+                    member = tarfile.TarInfo(name)
+                    member.size = len(data)
+                    tar.addfile(member, io.BytesIO(data))
+        if not manifest:
+            raise ValueError('No indexed release sources to publish')
+        metadata = {'sources': manifest, **(cleanup or {})}
+        manifest_bytes = json.dumps(metadata, ensure_ascii=False).encode('utf-8')
+        if check_publication.public_scan_findings('manifest.json', manifest_bytes, *markers):
+            raise ValueError('Publication scan rejected release metadata')
+        if bundle is not None:
+            bundle.seek(0)
+        return manifest, bundle
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise ValueError('The release sources could not be verified') from None
 
 
 def sources():
-    result = {}
-    paths = [ROOT / name for name in SOURCE_FILES]
-    for folder in SOURCE_DIRS:
-        for directory, children, names in os.walk(ROOT / folder):
-            children[:] = [n for n in children if n not in EXCLUDED and not n.endswith('.egg-info')]
-            paths.extend(Path(directory) / name for name in names)
-    for path in paths:
-        if (not path.is_file() or path.name == '.env' or path.name.endswith('.env')
-                or path.suffix in {'.key', '.pem', '.p12', '.pyc'}):
-            continue
-        assert not path.is_symlink(), str(path)
-        name = path.relative_to(ROOT).as_posix()
-        assert not (set(Path(name).parts) & EXCLUDED) and path.suffix != '.pyc'
-        result[name] = hashlib.sha256(path.read_bytes()).hexdigest()
-    return result
+    return prepare_release(archive=False)[0]
 
 
 REMOTE_PROGRAM = r'''
@@ -60,7 +138,7 @@ import httpx
 from pilot_apps.store import AppStore,source_hash
 from pilot_projects.store import ProjectStore
 
-root=Path('/data/pilot-owner/pilot')
+root=Path(PROJECT_ROOT)
 assert root.resolve()==root
 def target(name):
  p=root/name
@@ -150,11 +228,14 @@ if APPLY:
  stage=backup/'stage'
  stage.mkdir()
  with tarfile.open(BUNDLE) as tar:
+  remaining=set(manifest['sources'])
   for item in tar.getmembers():
-   assert item.isfile() and item.name in manifest['sources'],item.name
+   assert item.isfile() and item.name in remaining,'Unexpected or duplicate source archive member'
+   remaining.remove(item.name)
    p=stage/item.name;p.parent.mkdir(parents=True,exist_ok=True)
    p.write_bytes(tar.extractfile(item).read())
    assert digest(p)==manifest['sources'][item.name],item.name
+  assert not remaining,'Incomplete source archive'
  assert snapshot()==before,'State changed while staging release'
  # Recheck all preimages before the first mutation; atomic per-file rename.
  for name,sha in preimages.items(): assert digest(target(name))==sha,name
@@ -196,13 +277,14 @@ print(json.dumps(result))
 
 
 def remote(client, program):
-    stdin, stdout, stderr = client.exec_command('cd ' + REMOTE + ' && .venv/bin/python -', timeout=300)
+    stdin, stdout, stderr = client.exec_command('cd ' + REMOTE + ' && .venv/bin/python -E -', timeout=300)
     stdin.write(program)
     stdin.channel.shutdown_write()
-    output, error = stdout.read().decode(), stderr.read().decode()
+    output = stdout.read().decode()
+    stderr.read()
     status = stdout.channel.recv_exit_status()
     if status:
-        raise RuntimeError('Release check failed: ' + error[-2000:])
+        raise RuntimeError('Remote release check failed (exit ' + str(status) + ')')
     return json.loads(output)
 
 
@@ -211,46 +293,55 @@ def main():
     parser.add_argument('--apply', action='store_true')
     parser.add_argument('--cleanup-plan', type=Path)
     parser.add_argument('--report-dir', type=Path, help='Task-scoped release evidence under reports/')
+    parser.add_argument('--backup-dir', type=Path, help='Local rollback archive directory (default: .local/release-backups)')
     args = parser.parse_args()
-    report = (ROOT / (args.report_dir or Path('reports/pilot-cleanup-20261118'))).resolve()
-    assert report.is_relative_to((ROOT / 'reports').resolve()), 'Release reports must stay under reports/'
-    cleanup = json.loads(args.cleanup_plan.read_text()) if args.cleanup_plan else {'delete': []}
-    assert all(valid_delete(name) for name in cleanup['delete']), 'Cleanup contains protected paths'
+    stamp = datetime.now().strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:8]
+    report = (ROOT / (args.report_dir or Path('reports/releases') / stamp)).resolve()
+    if not report.is_relative_to(ROOT / 'reports'):
+        raise ValueError('Release reports must stay under reports/')
+    requested_backup = Path(os.path.abspath(ROOT / (args.backup_dir or Path('.local/release-backups'))))
+    local_backups = requested_backup.resolve()
+    if (requested_backup.is_relative_to(ROOT) or local_backups.is_relative_to(ROOT)) and not (
+        requested_backup.is_relative_to(ROOT / '.local') and local_backups.is_relative_to(ROOT / '.local')
+    ):
+        raise ValueError('In-project backups must stay under .local/')
+    raw = json.loads(args.cleanup_plan.read_text(encoding='utf-8')) if args.cleanup_plan else {'delete': []}
+    delete, modules = raw.get('delete'), raw.get('retired_modules', [])
+    if (not isinstance(delete, list) or not all(valid_delete(name) for name in delete)
+            or not isinstance(modules, list) or not all(isinstance(m, str) and re.fullmatch(
+                r'[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*', m, re.ASCII) for m in modules)):
+        raise ValueError('Cleanup contains protected paths or invalid module names')
+    cleanup = {'delete': delete, 'retired_modules': modules}
+    names, data = prepare_release(archive=args.apply, cleanup=cleanup)
+    if set(delete) & names.keys():
+        raise ValueError('Cleanup overlaps release sources')
+    manifest = {'sources': names, **cleanup}
     report.mkdir(parents=True, exist_ok=True)
-    manifest = {'sources': sources(), 'delete': cleanup['delete'],
-                'retired_modules': cleanup.get('retired_modules', [])}
-    stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
-    incoming = '/data/pilot-owner/incoming/pilot-release-' + stamp
-    backup = '/data/pilot-owner/pilot-cleanup-backups/' + stamp
+    release_parent = PurePosixPath(REMOTE).parent
+    incoming = str(release_parent / 'incoming' / ('pilot-release-' + stamp))
+    backup = str(release_parent / 'pilot-cleanup-backups' / stamp)
     client, _ = connect()
     try:
         with client.open_sftp() as sftp:
             sftp.mkdir(incoming)
-            with sftp.file(incoming + '/manifest.json', 'w') as f:
-                f.write(json.dumps(manifest))
+            with sftp.file(incoming + '/manifest.json', 'wb') as f:
+                f.write(json.dumps(manifest, ensure_ascii=False).encode('utf-8'))
             if args.apply:
-                data = io.BytesIO()
-                with tarfile.open(fileobj=data, mode='w:gz') as tar:
-                    for name in manifest['sources']:
-                        tar.add(ROOT / name, arcname=name, recursive=False)
-                data.seek(0)
                 sftp.putfo(data, incoming + '/source.tar.gz')
-        settings = {'MANIFEST': incoming + '/manifest.json', 'BUNDLE': incoming + '/source.tar.gz',
+        settings = {'PROJECT_ROOT': REMOTE, 'MANIFEST': incoming + '/manifest.json', 'BUNDLE': incoming + '/source.tar.gz',
                     'BACKUP': backup, 'APPLY': args.apply}
         result = remote(client, '\n'.join(k + '=' + repr(v) for k, v in settings.items()) + '\n' + REMOTE_PROGRAM)
         filename = 'remote-applied.json' if args.apply else 'remote-plan.json'
         (report / filename).write_text(json.dumps(result, indent=2), encoding='utf-8')
         if args.apply:
-            local_backups = ROOT.parent / 'Pilot清理备份'
             local_backups.mkdir(parents=True, exist_ok=True)
             with client.open_sftp() as sftp:
-                sftp.get(backup + '/preimages.tar.gz', str(local_backups / ('a100-preimages-' + stamp + '.tar.gz')))
+                sftp.get(backup + '/preimages.tar.gz', str(local_backups / ('preimages-' + stamp + '.tar.gz')))
             stdin, stdout, stderr = client.exec_command('cd ' + REMOTE + ' && .venv/bin/python scripts/pilot.py run --require-data-disk -- .venv/bin/python -m compileall -q src scripts && .venv/bin/python scripts/pilot.py run --require-data-disk -- .venv/bin/python -m pip install --no-index --no-deps --no-build-isolation -e . && bash scripts/harness-ui-rollout.sh', timeout=300)
             output, error = stdout.read().decode(), stderr.read().decode()
             status = stdout.channel.recv_exit_status()
             (report / 'rollout.log').write_text(output + error, encoding='utf-8')
             assert status == 0, 'Host refresh failed; inspect rollout.log and saved preimages'
-            print(output.strip())
         print(json.dumps({'changed': len(result['changed']), 'deleted': len(result['delete']),
                           'applied': args.apply, 'backup': result.get('backup'), 'report': filename}))
     finally:

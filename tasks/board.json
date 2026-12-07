@@ -1,26 +1,34 @@
 {
-  "updated_at": "2026-11-26",
+  "updated_at": "2026-12-07",
   "version": "0.11.0",
   "items": [
     {
-      "area": "server and resource management",
-      "status": "implemented"
+      "area": "agent and web",
+      "status": "Two configured GLM models passed isolated read-only conversations covering local scope notices, Pilot roles and follow-up device counts. Web diagnostics and sandbox checks expose failed or stale results. Long-session behavior still needs broader validation."
     },
     {
-      "area": "inference delivery and independent acceptance",
-      "status": "implemented with bounded recipes"
+      "area": "resources and permissions",
+      "status": "Deployment drafts match the model and image on the same registered node. Ambiguous device selection requires a choice. A retry or bound retest can retain the saved placement. Execution remains subject to per-node authority and quotas."
     },
     {
-      "area": "cross-node online PD and Ray",
-      "status": "in progress"
+      "area": "inference deployment and optimization",
+      "status": "Controlled SGLang/vLLM recipes, frozen candidates and workload-matched comparisons. Stream probes use terminal frames, retain reported usage and record aborted generations as failures."
     },
     {
-      "area": "general GPU profiling and operator optimization",
-      "status": "in progress"
+      "area": "cross-node PD",
+      "status": "The 397B prepared-container trial verified twelve fixed short responses across three runs, with request-linked rank-level transfer and decode evidence. Readiness reports identify the missing formal Host execution adapter. Production traffic and additional transports require separate acceptance."
     },
     {
-      "area": "multi-platform and long-running validation",
-      "status": "planned"
+      "area": "cross-node Ray",
+      "status": "Topology planning and diagnostics. End-to-end multi-node model serving still requires device- and request-bound acceptance."
+    },
+    {
+      "area": "operator optimization",
+      "status": "Registered profiling and numeric recipes in isolated containers, candidate freezing and independent replay. End-to-end service benefit requires a separate benchmark."
+    },
+    {
+      "area": "validation",
+      "status": "Python, Node, Agent, model settings, browser and publication checks have documented entry points. Successful default runs reclaim disposable reports. Explicit exports and failure diagnostics remain available for review."
     }
   ]
 }

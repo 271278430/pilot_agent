@@ -49,7 +49,7 @@ def prepare_infra(spec: InfraSpec, output: Path, ssh_env: Path, known_hosts: Pat
     return run
 
 
-def composition(run, model, url):
+def composition(run, model, url, protocol="openai-completions"):
     provider = "infra-control"
     budget = Budget(max_steps=60, max_tokens=180000, context_tokens=32768, output_tokens=1024, command_timeout=60, wall_timeout=3600)
     # Evaluation instruments transport failures without changing the upstream loop.
@@ -62,7 +62,7 @@ def composition(run, model, url):
         {"id": "compaction-basic", "config": {"auto": True, "thresholdRatio": 0.7, "headroomTokens": 512, "retainTokens": 512, "maxTokens": 1024, "summarizationProvider": provider, "summarizationModel": model}},
         {"insert": [
             *skill_plugins('ml'),
-            {"id": "infra-llm", "name": "@deepseek-ai/dsh-llm-pi-ai", "config": {"providers": {provider: {"apiKeyEnv": "REPOPILOT_API_KEY", "api": "openai-completions", "baseURL": url, "reasoning": "off", "compat": {"supportsDeveloperRole": False, "thinkingFormat": "zai", "supportsReasoningEffort": False}, "models": [{"id": model, "contextWindow": budget.context_tokens, "maxTokens": 1024, "reasoningEfforts": {"off": None, "low": "low"}}]}}}},
+            {"id": "infra-llm", "name": "@deepseek-ai/dsh-llm-pi-ai", "config": {"providers": {provider: {"apiKeyEnv": "REPOPILOT_API_KEY", "api": protocol, "baseURL": url, "reasoning": "off", "compat": {} if protocol == "anthropic-messages" else {"supportsDeveloperRole": False, "thinkingFormat": "zai", "supportsReasoningEffort": False}, "models": [{"id": model, "contextWindow": budget.context_tokens, "maxTokens": 1024, "reasoningEfforts": {"off": None, "low": "low"}}]}}}},
             {"id": "infra-mcp", "name": "@deepseek-ai/dsh-mcp-client", "config": {"serverName": "infra", "transport": "stdio", "command": os.sys.executable, "args": ["-m", mcp_module, str(run)], "cwd": str(PROJECT), "toolCallTimeoutMs": 45000, "startupTimeoutMs": 30000, "failOnStartupError": True, "reconnect": {"enabled": False}}},
             {"id": "infra-policy", "name": str(PROJECT / "harness/plugin/index.mjs"), "inject": ["agents", "tools", "llm", "sessionPersistence"], "config": {"allowedTools": allowed_tools('ml'), "meterPath": str(run / "meter.json"), "checkpointPath": str(run / "checkpoint.json"), "evidencePath": str(run / "checkpoint.json"), "contextPath": str(run / 'context.json'), "retainEvidence": True, "nativeTracePath": str(run / "harness-events.jsonl"), "budget": budget.model_dump()}},
         ]},
@@ -91,7 +91,7 @@ def execute_infra(run: Path, controller="rules", resume=False, cancel_event: thr
         key = "infra-rule-control" if rules else config['REPOPILOT_API_KEY']
         if not all([model, url, key]):
             raise ValueError("Configure REPOPILOT_MODEL/BASE_URL/API_KEY for the optional LLM controller")
-        patch = composition(run, model, url)
+        patch = composition(run, model, url, "openai-completions" if rules else config.get("REPOPILOT_API_PROTOCOL", "openai-completions"))
         prompt_manifest(run, 'ml')
         session_file = run / "session.json"
         session_id = read_json(session_file)["id"] if resume else "infra-" + uuid.uuid4().hex

@@ -1,8 +1,8 @@
 # Pilot 项目架构图
 
-更新：2026-11-25；与 Web「设置 → 项目架构」来自同一目录。
+更新：2026-12-07；与 Web「设置 → 项目架构」来自同一目录。
 
-Pilot检测已有服务器的环境和资源，按目标选择节点与配额，管理模型、镜像和节点数据目录，执行受限部署及独立验证。基于DeepSeek Harness的Session/Loop，主控Agent按需调用Infra/Repo软件subagent。当前支持多节点独立管理、软件/评测脚本/CPU profiling、CUDA RMSNorm及同机1P1D KV复用验证；已提供跨机PD/Ray拓扑草稿和静态预检；在线执行、Ray联合部署和GPU自动profiling仍待实现。保存方案不会自动执行。
+Pilot 通过会话理解需求，在领域服务中保存方案、候选和执行证据。单机推理、算子工作区与跨机方案分别使用自己的验收条件。
 
 系统总图与十个模块图。实线框标执行位置或外部依赖；虚线框标Session、文件或原生调用范围。颜色区分原生能力/Pilot业务程序，不表示数据可信或权限等级。
 
@@ -29,7 +29,7 @@ Pilot检测已有服务器的环境和资源，按目标选择节点与配额，
 - 控制模型API依赖：模型可在本机或外部；服务进程不属于Loop
 - 外部依赖 · HTTP MCP：本地沙箱不约束服务端；调用仍走审批
 - 容器负载 · MCP沙箱：非root / 禁网无GPU；不挂宿主控制目录
-- 容器负载 · 构建沙箱：非root / 禁网无GPU；与MCP独立配额
+- 容器负载 · 构建沙箱：非 root / 禁网 / 任务单独配额
 - 容器负载 · 推理服务：按任务批准GPU与资源；不计入MCP 0/4
 - 获准远端节点 · 严格SSH接入：节点执行器与资产独立核验；平台需对应实测
 - 远端容器负载：设备与期限绑定到任务；共享服务不接管
@@ -38,7 +38,11 @@ Pilot检测已有服务器的环境和资源，按目标选择节点与配额，
 - 执行隔离在权限模块展开：管理桥仍可信宿主程序，MCP/构建负载进容器；HTTP MCP另属外部服务边界。
 - Host框表示可信控制程序的边界，不表示整台物理服务器；同机容器和本机控制模型服务仍是独立负载/服务进程。
 - 节点颜色区分原生能力与Pilot业务程序；信任和作用域以框标题为准。GPU/构建容器不属于MCP 0/4配额。
-- 范围关卡在原生llm/stream派发处短路：无关/不明确只产生固定程序回复，主控API不被调用；辅助分类仍按真实usage计量，历史上下文不以伪造零usage替代估算。
+- 主控可在原生 llm/stream 入口本地回复问候、范围提示或澄清。业务工具按意图和权限开放。
+- 领域读取通过有限进程池复用解释器；同一step共享读取，新输入或会话释放时清理缓存，迟到的旧结果不能覆盖较新的缓存。
+- 领域桥的只读限制是操作白名单，不是操作系统沙箱；服务初始化仍可能创建目录和数据库表，变更操作走独立进程并在领域服务中复核。
+- 业务回答和必要的辅助分类可调用模型，执行前仍由领域服务复核权限。
+- 运行诊断作为旁路采集有限统计，不参与业务决策或授权；同一会话的领域读取依序执行，不同会话可并发。
 
 <a id="entry"></a>
 
@@ -90,12 +94,12 @@ Pilot检测已有服务器的环境和资源，按目标选择节点与配额，
 - 可信 Pilot Host：配置与会话控制程序
 - 控制模型服务 · 本机或外部：API请求数据边界
 
-- 模型目录最多16项；当前设置登记OpenAI兼容Chat Completions接口。保存/测试/同步前校验官方模型代码与思考兼容性，旧错误草稿仍可编辑；测试区分HTTP及白名单平台错误码，不回显返回体或自动切换Key/计费端点。配置声明图片能力不代表已实测识图质量。
+- 模型目录最多16项；供应商可选择OpenAI兼容Chat Completions或Anthropic Messages。保存/测试/同步前校验配置；测试不回显返回体或自动切换Key/计费端点。配置声明图片能力不代表已实测识图质量。
 - 会话选模不修改全局默认；专家按原生已记录请求继承模型。本次同步只更新选择该配置的会话ID/推理方式，不把其他会话切为默认。
 - 纯图片先澄清目标，图片中指令不是执行授权；不同根不继承彼此图片。音视频和图片生成无专门支持。
 - 下载路径快照与执行器/资产版本绑定；设置保存后空闲同步，既有资产不自动迁移。已登记节点目录需要在服务器与权限明确更新并重新核验。
 - 模型输出、图片与下载源码均为数据；工具审批、资源额度、沙箱及独立验收仍按各模块执行。
-- 范围关卡在原生llm/stream派发处短路：无关/不明确只产生固定程序回复，主控API不被调用；辅助分类仍按真实usage计量，历史上下文不以伪造零usage替代估算。
+- 主控可在原生 llm/stream 入口本地回复问候、范围提示或澄清。业务工具按意图和权限开放。
 
 协作模块：
 
@@ -126,7 +130,8 @@ Pilot检测已有服务器的环境和资源，按目标选择节点与配额，
 - 相关性与动作分类不是授权。人工开始、审批、配额与当前任务状态保持独立校验。
 - 分类失败闭合为澄清；不把自然语言识别宣称永远正确。
 - 模块内部的简单流程合并在同一图中，不再逐层点击；可全屏、缩放、导出查看完整关系。
-- 范围关卡在原生llm/stream派发处短路：无关/不明确只产生固定程序回复，主控API不被调用；辅助分类仍按真实usage计量，历史上下文不以伪造零usage替代估算。
+- 主控可在原生 llm/stream 入口本地回复问候、范围提示或澄清。业务工具按意图和权限开放。
+- 对带有多个主题的请求，主控只处理其中与 Pilot 或推理工程相关的部分。
 
 协作模块：
 
@@ -153,7 +158,7 @@ Pilot检测已有服务器的环境和资源，按目标选择节点与配额，
 - 业务意图模块确定当前需求范围；主控在范围内选择回复、澄清、领域工具或已准入专家。
 - Loop、turn/step和原生子会话生命周期未重写；同输入多step复用决策。
 - 模块内部的简单流程合并在同一图中，不再逐层点击；可全屏、缩放、导出查看完整关系。
-- 范围关卡在原生llm/stream派发处短路：无关/不明确只产生固定程序回复，主控API不被调用；辅助分类仍按真实usage计量，历史上下文不以伪造零usage替代估算。
+- 主控可在原生 llm/stream 入口本地回复问候、范围提示或澄清。业务工具按意图和权限开放。
 - 范围关卡先于主控API预算预留：固定流跳过API和预留，直接交由原生Loop处理回复；辅助分类API仍照常预留与结算。
 
 协作模块：
@@ -214,7 +219,9 @@ Pilot检测已有服务器的环境和资源，按目标选择节点与配额，
 - 最新业务事实优先于旧对话和压缩摘要；按需查询原始证据。
 - 模块内部的简单流程合并在同一图中，不再逐层点击；可全屏、缩放、导出查看完整关系。
 - 图片引用由原生AttachmentStore读取并投影到已选模型；计量、压缩和image/offload沿用原生，历史原图保留。
-- 范围关卡在原生llm/stream派发处短路：无关/不明确只产生固定程序回复，主控API不被调用；辅助分类仍按真实usage计量，历史上下文不以伪造零usage替代估算。
+- 主控可在原生 llm/stream 入口本地回复问候、范围提示或澄清。业务工具按意图和权限开放。
+- 领域读取通过有限进程池复用解释器；同一step共享读取，新输入或会话释放时清理缓存，迟到的旧结果不能覆盖较新的缓存。
+- 领域桥的只读限制是操作白名单，不是操作系统沙箱；服务初始化仍可能创建目录和数据库表，变更操作走独立进程并在领域服务中复核。
 
 协作模块：
 
@@ -310,7 +317,7 @@ Pilot检测已有服务器的环境和资源，按目标选择节点与配额，
 
 - 观察整机不扩大执行配额；Owner批准也不能突破登记能力和上限。
 - 模块内部的简单流程合并在同一图中，不再逐层点击；可全屏、缩放、导出查看完整关系。
-- 范围关卡在原生llm/stream派发处短路：无关/不明确只产生固定程序回复，主控API不被调用；辅助分类仍按真实usage计量，历史上下文不以伪造零usage替代估算。
+- 主控可在原生 llm/stream 入口本地回复问候、范围提示或澄清。业务工具按意图和权限开放。
 
 协作模块：
 
@@ -324,7 +331,7 @@ Pilot检测已有服务器的环境和资源，按目标选择节点与配额，
 
 [项目总览](#system) → [领域执行与独立交付](#execution)
 
-推理部署、受控诊断修复、比较/测试以及隔离CPU工作区由领域契约和确定性程序实施。
+节点执行器按审批配额启动推理或工作区容器。主控将请求、源码候选、设备和验收结果保存在同一任务记录中。
 
 ![领域执行与独立交付](architecture/execution.svg)
 
@@ -337,15 +344,16 @@ Pilot检测已有服务器的环境和资源，按目标选择节点与配额，
 - 远端容器与租约：GPU只按批准配额；不接管其他服务
 - Host · SSH隧道与独立验收：读取远端实际结果；保留服务/候选/测试身份
 - Host · 冻结候选与可信检查：源SHA与配方复核；只读提供输入
-- 容器 · 只读输入与私有构建区：输入复制到tmpfs；非root/禁网无GPU
+- 容器 · 只读输入与私有构建区：私有 tmpfs / 非 root / 禁网
 - 同一构建容器 · 有界执行：编译与加载不在Host运行
 - Host · 结果和精确身份清理：可信桥保存日志/制品SHA；原始候选再次核验
 
 - 控制模型负责决策，被测推理模型由Worker部署和测试，计量分开。
-- 登记CPU执行器不存在时不能创建工作区；图不把规划当作已启用。
+- 跨机方案可按角色查看设备、资产和运行入口。正式 PD 交付还需隔离启动及同一请求在两端的 KV、额外状态和 Decode 提交证据。
 - 模块内部的简单流程合并在同一图中，不再逐层点击；可全屏、缩放、导出查看完整关系。
 - stdio按根会话使用私有容器和原生客户端；MCP临时文件不是业务记忆。管理桥、构建与GPU容器、外部HTTP边界见权限模块。
-- 模型下载采用节点asset_root/models/ID/revision并固定操作快照；改变默认目录只影响新的准备。Docker镜像层由节点daemon管理。
+- 固定模型版本存入节点 asset_root/model-cache，内容一致的旧目录可继续复用。操作快照保存在执行根；Docker 镜像层由节点 daemon 管理。
+- MUSA PD 入口可申请单卡核验。Host 在同一事务中登记操作并预留任务共用的 GPU 锁；节点复查占用后，通过独立的非 root 禁网容器运行固定镜像和依赖。回执未知时保留租约。
 
 协作模块：
 
@@ -397,18 +405,23 @@ Pilot检测已有服务器的环境和资源，按目标选择节点与配额，
 
 代码：[src/pilot_infra/presets.py](../src/pilot_infra/presets.py)；[src/pilot_host/cli.py](../src/pilot_host/cli.py)
 
-当前领域工具：`pilot_infra_adapter_check`、`pilot_infra_asset_catalog`、`pilot_infra_asset_propose`、`pilot_infra_asset_request_prepare`、`pilot_infra_asset_status`、`pilot_infra_assets`、`pilot_infra_candidate`、`pilot_infra_compatibility_docs`、`pilot_infra_diagnose`、`pilot_infra_engine_build`、`pilot_infra_engine_request_approval`、`pilot_infra_engine_rollback`、`pilot_infra_engine_source_patch`、`pilot_infra_engine_source_prepare`、`pilot_infra_engine_source_read`、`pilot_infra_engine_source_search`、`pilot_infra_engine_source_status`、`pilot_infra_evidence`、`pilot_infra_finish`、`pilot_infra_launch`、`pilot_infra_model_metadata`、`pilot_infra_network_cleanup`、`pilot_infra_network_plan`、`pilot_infra_network_recommend`、`pilot_infra_network_status`、`pilot_infra_plan`、`pilot_infra_probe`、`pilot_infra_resource_assess`、`pilot_infra_resource_catalog`、`pilot_infra_resource_execute`、`pilot_infra_resource_observe`、`pilot_infra_resource_propose`、`pilot_infra_resource_request_approval`、`pilot_infra_resource_review`、`pilot_infra_revise`、`pilot_infra_source_read`、`pilot_infra_source_write`、`pilot_infra_stack_candidates`、`pilot_infra_stack_propose`、`pilot_infra_status`、`pilot_infra_strategy`、`pilot_infra_test`、`pilot_infra_workbench_cleanup`、`pilot_infra_workbench_freeze`、`pilot_infra_workbench_patch`、`pilot_infra_workbench_plan`、`pilot_infra_workbench_profiles`、`pilot_infra_workbench_read`、`pilot_infra_workbench_recommend`、`pilot_infra_workbench_run`、`pilot_infra_workbench_status`、`pilot_infra_workbench_write`
+当前领域工具：`pilot_infra_adapter_check`、`pilot_infra_asset_catalog`、`pilot_infra_asset_discover`、`pilot_infra_asset_propose`、`pilot_infra_asset_request_prepare`、`pilot_infra_asset_status`、`pilot_infra_assets`、`pilot_infra_candidate`、`pilot_infra_compatibility_docs`、`pilot_infra_diagnose`、`pilot_infra_distributed_inspect`、`pilot_infra_distributed_plan`、`pilot_infra_distributed_probe`、`pilot_infra_distributed_readiness`、`pilot_infra_engine_build`、`pilot_infra_engine_request_approval`、`pilot_infra_engine_rollback`、`pilot_infra_engine_source_patch`、`pilot_infra_engine_source_prepare`、`pilot_infra_engine_source_read`、`pilot_infra_engine_source_search`、`pilot_infra_engine_source_status`、`pilot_infra_evidence`、`pilot_infra_finish`、`pilot_infra_launch`、`pilot_infra_model_metadata`、`pilot_infra_network_cleanup`、`pilot_infra_network_plan`、`pilot_infra_network_recommend`、`pilot_infra_network_status`、`pilot_infra_plan`、`pilot_infra_probe`、`pilot_infra_resource_assess`、`pilot_infra_resource_catalog`、`pilot_infra_resource_execute`、`pilot_infra_resource_observe`、`pilot_infra_resource_propose`、`pilot_infra_resource_request_approval`、`pilot_infra_resource_review`、`pilot_infra_revise`、`pilot_infra_source_read`、`pilot_infra_source_write`、`pilot_infra_stack_candidates`、`pilot_infra_stack_propose`、`pilot_infra_status`、`pilot_infra_strategy`、`pilot_infra_test`、`pilot_infra_workbench_cleanup`、`pilot_infra_workbench_freeze`、`pilot_infra_workbench_patch`、`pilot_infra_workbench_plan`、`pilot_infra_workbench_profiles`、`pilot_infra_workbench_read`、`pilot_infra_workbench_recommend`、`pilot_infra_workbench_run`、`pilot_infra_workbench_status`、`pilot_infra_workbench_write`
 
 ### 业务意图识别与路由
 
 相关性 ·动作 ·工具范围
 
-- 入口先区分业务相关、无关与不确定，再区分项目帮助、咨询、观察、规划、修订、执行和控制。
-- 简单问候与w等输入规则快判；复杂输入经原生LLM辅助请求，同根归属和预算计量。
+- 入口先核对业务范围，再区分项目帮助、咨询、观察、规划、修订、执行和控制。
+- 问候和明确无关的问题由本地规则处理。需要进一步识别的业务请求可在根会话预算内分类。
 - 低置信度、缺少目标、无可核对变更请求时澄清；相关性不能授予权限或增加资源配额。
 - 原生runtime-context保存带输入摘要的决策；同输入只分类一次，恢复可复用，用户真实答案触发重新判断。
-- 有文字目标的图片输入走同一会话模型进行辅助分类；纯图片先澄清。图片中文字不属于执行授权，变更证据必须引用用户文本或实际回答。
-- 分类正确不等于响应已受限；固定业务响应关卡让非业务与不确定输入不进入主控自由生成，分类用量仍归同根预算。
+- 先核对用户对附件的要求。明确无关时返回范围提示，只有图片而未说明业务目标时先澄清。变更必须有用户文本或实际回答支持。
+- 业务问题按当前意图开放工具。分类与主模型用量计入根会话预算，实际执行仍需领域授权。
+- 图片未说明目标时先澄清。Pilot 响应耗时、推理延迟和其他业务问题可由会话模型回答。
+- 有业务线索且需要区分动作的请求可使用辅助分类。工具执行仍须校验当前角色、任务与权限。
+- 明确的简短能力咨询使用精简的功能与限制摘要，由当前模型回答；混合变更请求仍需分类和权限复核。
+- 明确询问主控和专家职责时，直接加载角色目录，由会话选定的模型回答。用户要求展开时加载完整职责说明。
+- 共享分类和会话读取为每个消费者隔离取消；无人等待时中止上游，旧结果不能覆盖新输入。
 
 代码：[harness/runtime/plugins/intent-router/index.mjs](../harness/runtime/plugins/intent-router/index.mjs)；[harness/plugin/intent.mjs](../harness/plugin/intent.mjs)；[src/pilot_infra/intent_catalog.json](../src/pilot_infra/intent_catalog.json)；[harness/runtime/plugins/workspace/index.mjs](../harness/runtime/plugins/workspace/index.mjs)
 
@@ -432,7 +445,7 @@ Pilot检测已有服务器的环境和资源，按目标选择节点与配额，
 
 代码：[src/pilot_infra/presets.py](../src/pilot_infra/presets.py)；[src/pilot_infra/service.py](../src/pilot_infra/service.py)
 
-当前领域工具：`pilot_infra_asset_catalog`、`pilot_infra_asset_status`、`pilot_infra_assets`、`pilot_infra_compatibility_docs`、`pilot_infra_diagnose`、`pilot_infra_engine_source_read`、`pilot_infra_engine_source_search`、`pilot_infra_engine_source_status`、`pilot_infra_evidence`、`pilot_infra_model_metadata`、`pilot_infra_network_recommend`、`pilot_infra_network_status`、`pilot_infra_probe`、`pilot_infra_resource_assess`、`pilot_infra_resource_catalog`、`pilot_infra_resource_observe`、`pilot_infra_resource_review`、`pilot_infra_source_read`、`pilot_infra_stack_candidates`、`pilot_infra_status`、`pilot_infra_strategy`、`pilot_infra_workbench_profiles`、`pilot_infra_workbench_read`、`pilot_infra_workbench_recommend`、`pilot_infra_workbench_status`
+当前领域工具：`pilot_infra_asset_catalog`、`pilot_infra_asset_discover`、`pilot_infra_asset_status`、`pilot_infra_assets`、`pilot_infra_compatibility_docs`、`pilot_infra_diagnose`、`pilot_infra_distributed_inspect`、`pilot_infra_distributed_probe`、`pilot_infra_distributed_readiness`、`pilot_infra_engine_source_read`、`pilot_infra_engine_source_search`、`pilot_infra_engine_source_status`、`pilot_infra_evidence`、`pilot_infra_model_metadata`、`pilot_infra_network_recommend`、`pilot_infra_network_status`、`pilot_infra_probe`、`pilot_infra_resource_assess`、`pilot_infra_resource_catalog`、`pilot_infra_resource_observe`、`pilot_infra_resource_review`、`pilot_infra_source_read`、`pilot_infra_stack_candidates`、`pilot_infra_status`、`pilot_infra_strategy`、`pilot_infra_workbench_profiles`、`pilot_infra_workbench_read`、`pilot_infra_workbench_recommend`、`pilot_infra_workbench_status`
 
 ### Repo软件subagent
 
@@ -442,7 +455,7 @@ Pilot检测已有服务器的环境和资源，按目标选择节点与配额，
 
 代码：[src/pilot_infra/presets.py](../src/pilot_infra/presets.py)；[src/pilot_infra/engine_source.py](../src/pilot_infra/engine_source.py)；[src/pilot_infra/software_templates.py](../src/pilot_infra/software_templates.py)；[src/pilot_infra/build_validation.py](../src/pilot_infra/build_validation.py)
 
-当前领域工具：`pilot_infra_adapter_check`、`pilot_infra_asset_catalog`、`pilot_infra_asset_status`、`pilot_infra_assets`、`pilot_infra_compatibility_docs`、`pilot_infra_diagnose`、`pilot_infra_engine_source_patch`、`pilot_infra_engine_source_read`、`pilot_infra_engine_source_search`、`pilot_infra_engine_source_status`、`pilot_infra_evidence`、`pilot_infra_model_metadata`、`pilot_infra_network_recommend`、`pilot_infra_network_status`、`pilot_infra_probe`、`pilot_infra_resource_assess`、`pilot_infra_resource_catalog`、`pilot_infra_resource_observe`、`pilot_infra_resource_review`、`pilot_infra_source_read`、`pilot_infra_source_write`、`pilot_infra_stack_candidates`、`pilot_infra_status`、`pilot_infra_strategy`、`pilot_infra_workbench_patch`、`pilot_infra_workbench_profiles`、`pilot_infra_workbench_read`、`pilot_infra_workbench_recommend`、`pilot_infra_workbench_status`、`pilot_infra_workbench_write`
+当前领域工具：`pilot_infra_adapter_check`、`pilot_infra_asset_catalog`、`pilot_infra_asset_discover`、`pilot_infra_asset_status`、`pilot_infra_assets`、`pilot_infra_compatibility_docs`、`pilot_infra_diagnose`、`pilot_infra_distributed_inspect`、`pilot_infra_distributed_probe`、`pilot_infra_distributed_readiness`、`pilot_infra_engine_source_patch`、`pilot_infra_engine_source_read`、`pilot_infra_engine_source_search`、`pilot_infra_engine_source_status`、`pilot_infra_evidence`、`pilot_infra_model_metadata`、`pilot_infra_network_recommend`、`pilot_infra_network_status`、`pilot_infra_probe`、`pilot_infra_resource_assess`、`pilot_infra_resource_catalog`、`pilot_infra_resource_observe`、`pilot_infra_resource_review`、`pilot_infra_source_read`、`pilot_infra_source_write`、`pilot_infra_stack_candidates`、`pilot_infra_status`、`pilot_infra_strategy`、`pilot_infra_workbench_patch`、`pilot_infra_workbench_profiles`、`pilot_infra_workbench_read`、`pilot_infra_workbench_recommend`、`pilot_infra_workbench_status`、`pilot_infra_workbench_write`
 
 ### 任务权限与配额
 
@@ -460,7 +473,7 @@ Pilot检测已有服务器的环境和资源，按目标选择节点与配额，
 - 方案保存不会执行；Owner明确开始或继续后激活原根会话。
 - 资源方案及改变的确切引擎制品按条件请求单次审批。
 - 用户可暂停、取消、调整预算或停止自有服务；推理与容器权限分别核验，撤销后仍可清理自有服务。
-- Owner在工作区与模型设置中检查目录、测试连接、保存并在空闲时同步；Agent不能改此配置。
+- Owner分别在工作区、模型设置和资源目录检查配置、测试连接、保存并在空闲时同步；Agent不能改此配置。
 
 代码：[harness/runtime/plugins/infra-domain/index.mjs](../harness/runtime/plugins/infra-domain/index.mjs)；[src/pilot_infra/resource_service.py](../src/pilot_infra/resource_service.py)；[src/pilot_infra/service.py](../src/pilot_infra/service.py)
 
@@ -468,11 +481,31 @@ Pilot检测已有服务器的环境和资源，按目标选择节点与配额，
 
 方案、候选、Job和权限
 
-- InfraPlan定义部署、诊断、比较和测试；跨机草稿使用单独的双节点契约和静态预检，尚不执行。
+- InfraPlan 管理单节点部署、诊断、比较和测试。跨机任务冻结双节点方案，经过核验的预置容器可由试跑驱动接管。
+- Pilot主控可只读汇总跨机节点、资产检查与未接入的执行阻塞；过期或身份不一致的占用不视为空闲。
+- 镜像检查在隔离容器中验证服务、路由入口和 GPU 映射。双节点预检逐项核对实际配方所需的参数，运行后再采集请求证据。
+- 草稿按节点分别返回当前准备检查和匹配镜像环境的历史单卡回执。清理后的回执用于复查参数和依赖，设备与权限在当前检查中单独判断。
+- 双机试跑控制器等待两端引擎并校验容器实际占卡，再启动路由并发送带标识的生成请求。方案关联的回执分别记录请求级 KV、Decode 提交、运行材料摘要和环境恢复。
+- 单机基线复用资产、设备核验和容器租约，直接向本机模型提交请求。方案可以引用同节点、模型和镜像的历史实测。对照服务核对两次运行的实际条件，为单项调优报告启动与推理耗时。
+- 单机对照从原运行定位已登记模型。同一 Owner 工作区按物理节点互斥核查权重，匹配启动快照的多轮共用一次读取。读取使用 SSH 用户权限，归档前复核授权并在同一事务保存各轮证据。
+- 路由容器使用固定小负载测量流式推理。领域服务把逐请求摘要与草稿和运行编号关联，对相同环境、输入、冷热状态与并发的批次计算差值。Web 展示原始样本及质量检查；性能批次独立于部署验收。
+- 比较双机传输批宽时，从原件重建两份连接器，按角色核对实际引擎树与冻结环境。工作台可按首请求、热态延迟和吞吐选出复测配方，并保留对应的原始测量。
+- 按模型内容清单查找双机方案，逐角色计算权重、每 token 的 KV 和混合状态的单槽开销。运行沙箱绑定节点执行根、实际挂载与写入限额，容器和宿主目录分别结算。
+- 推荐器从已结算的双机运行复用证据，匹配权重内容、物理节点与基础镜像。现场记录单独列出逐请求返回和进程级计时。缺少可行草稿时根据新观测生成设备组合。
+- 推理 A/B 从两个冻结候选各自最新的测试作业读取原始证据；通过请求摘要配对的负载组可比较 TTFT P95 与输出吞吐。
+- 主控可复制或读取脱敏的跨机草稿；DP/EP运行参数可生成静态配方，旧全rank规则不得用于多DP验收。
+- 资产目录及操作结果对模型仅返回白名单摘要；所有者审批仍能查看完整来源，执行器连接快照不返回给模型。
+- 节点核验绑定执行器实际目录、存储设备及身份；模型清单拒绝遍历失败和计算期变化，之后仍需防止原目录变化。混合注意力容量未知时拒绝批准。
+- SGLang静态预算包含权重和KV，按实际空闲显存、KV头复制和动态余量预检；旧容量审阅失效，其他引擎保留独立规则。
+- 镜像ID不同时，跨机预检只接受绑定各自ID的相同镜像层和Docker默认配置摘要；摘要纳入审阅，不证明设备或网络兼容。
+- 兼容栈可按顺序登记多个镜像内Python目录；准备时核验每个目录，运行沿用完全相同的路径顺序。
+- PD 草稿分别冻结 RDMA 和 SSH/TCP 配方。SSH/TCP 试跑使用已认证的现场通道；RDMA 需另外核对逐卡网卡映射、网络隔离和设备权限。
+- PD 试跑核对审阅拓扑、同一请求的逐设备 KV、额外状态与 Decode 提交。正式部署另作独立验收。
+- SGLang 的额外状态返回值可纳入传输成功判断。试跑对固定源码候选验证摘要，按 rank 记录实际返回和缺失项。
 - 服务校验revision、幂等标识、登记资产、候选身份和任务授权。
 - 业务SQLite和文件保存进度；它们不是另一份对话历史。
 
-代码：[src/pilot_infra/contracts.py](../src/pilot_infra/contracts.py)；[src/pilot_infra/distributed_contracts.py](../src/pilot_infra/distributed_contracts.py)；[src/pilot_infra/distributed_recipes.py](../src/pilot_infra/distributed_recipes.py)；[src/pilot_infra/distributed_service.py](../src/pilot_infra/distributed_service.py)；[src/pilot_infra/service.py](../src/pilot_infra/service.py)；[src/pilot_infra/store.py](../src/pilot_infra/store.py)；[src/pilot_infra/build_service.py](../src/pilot_infra/build_service.py)
+代码：[src/pilot_infra/contracts.py](../src/pilot_infra/contracts.py)；[src/pilot_infra/distributed_contracts.py](../src/pilot_infra/distributed_contracts.py)；[src/pilot_infra/distributed_recipes.py](../src/pilot_infra/distributed_recipes.py)；[src/pilot_infra/distributed_service.py](../src/pilot_infra/distributed_service.py)；[src/pilot_infra/distributed_preparation.py](../src/pilot_infra/distributed_preparation.py)；[src/pilot_infra/pd_participants.py](../src/pilot_infra/pd_participants.py)；[src/pilot_infra/distributed_recovery.py](../src/pilot_infra/distributed_recovery.py)；[src/pilot_infra/node_authority.py](../src/pilot_infra/node_authority.py)；[src/pilot_infra/resource_assessment.py](../src/pilot_infra/resource_assessment.py)；[src/pilot_infra/pd_sglang_guard.py](../src/pilot_infra/pd_sglang_guard.py)；[src/pilot_infra/pd_relay.py](../src/pilot_infra/pd_relay.py)；[src/pilot_infra/pd_bridge.py](../src/pilot_infra/pd_bridge.py)；[src/pilot_infra/pd_rehearsal.py](../src/pilot_infra/pd_rehearsal.py)；[src/pilot_infra/pd_container.py](../src/pilot_infra/pd_container.py)；[src/pilot_infra/pd_owned_run.py](../src/pilot_infra/pd_owned_run.py)；[src/pilot_infra/pd_trial.py](../src/pilot_infra/pd_trial.py)；[src/pilot_infra/pd_workload.py](../src/pilot_infra/pd_workload.py)；[src/pilot_infra/pd_batch_comparison.py](../src/pilot_infra/pd_batch_comparison.py)；[src/pilot_infra/pd_engine_inventory.py](../src/pilot_infra/pd_engine_inventory.py)；[src/pilot_infra/pd_pair_retest.py](../src/pilot_infra/pd_pair_retest.py)；[src/pilot_infra/pd_workload_timing.py](../src/pilot_infra/pd_workload_timing.py)；[src/pilot_infra/pd_model_verification.py](../src/pilot_infra/pd_model_verification.py)；[src/pilot_infra/pd_workload_probe.py](../src/pilot_infra/pd_workload_probe.py)；[src/pilot_infra/pd_sandbox.py](../src/pilot_infra/pd_sandbox.py)；[src/pilot_infra/pd_capacity.py](../src/pilot_infra/pd_capacity.py)；[src/pilot_infra/pd_cpu_affinity.py](../src/pilot_infra/pd_cpu_affinity.py)；[src/pilot_infra/pd_recommend.py](../src/pilot_infra/pd_recommend.py)；[src/pilot_infra/metrics.py](../src/pilot_infra/metrics.py)；[src/pilot_infra/pd_accept.py](../src/pilot_infra/pd_accept.py)；[src/pilot_infra/pd_lanes.py](../src/pilot_infra/pd_lanes.py)；[src/pilot_infra/pd_parallel_trace.py](../src/pilot_infra/pd_parallel_trace.py)；[src/pilot_infra/rdma_topology.py](../src/pilot_infra/rdma_topology.py)；[src/pilot_infra/service.py](../src/pilot_infra/service.py)；[src/pilot_infra/store.py](../src/pilot_infra/store.py)；[src/pilot_infra/build_service.py](../src/pilot_infra/build_service.py)
 
 ### 调用工具或提交Job
 
@@ -492,23 +525,27 @@ Pilot检测已有服务器的环境和资源，按目标选择节点与配额，
 
 - 确定性Worker执行固定OCI生命周期；新SGLang/vLLM部署必须Docker，无宿主进程兜底。
 - 引擎源码经冻结、wheel构建、确切审批后加载；推理服务是被测模型。
-- CPU工作区由主控单独执行；没有登记执行器时不提供创建入口。
+- 主控可请 Repo 专家修改源码。工作区在已登记的节点执行，按配方绑定 CPU 或获准 GPU。
 - 固定镜像SHA、模型只读、非root、资源限制、授权GPU与私有网络；清理核对任务标签及容器ID。
+- 节点启动程序按实际参数长度预检。经审阅的大附件由标准输入传送并校验内容。若容器创建前中断，按运行身份、文件清单和节点锁回收已暂存的文件。
+- 依赖 wheel 按完整内容摘要存放。Owner 可将指定 ELF 的动态库需求与目标镜像的实际库清单比对，再决定复用、重新构建或更换镜像。
+- 原生传输依赖在登记镜像内离线编译。Owner 冻结源码、节点和配额，导出校验过的制品。由最后一个引用任务回收 Pilot 准备的共享源码。双机试跑核对实际载入的库，分别验证缓冲读回和模型请求。
 - SGLang/vLLM分别校验后端选项与协议；旧vLLM镜像的NVML UUID兼容在固定镜像内实现。
 - 交付复核使用实际任务限额和源码加载验收字段；手动与Agent变更按控制模式互斥。
 - 请求取消、总时限、固定输入协议与候选比较由独立业务程序复核，原生Loop保持。
 
-代码：[src/pilot_infra/worker.py](../src/pilot_infra/worker.py)；[src/pilot_infra/engine_source.py](../src/pilot_infra/engine_source.py)；[src/pilot_infra/process_engine.py](../src/pilot_infra/process_engine.py)；[src/pilot_infra/build_worker.py](../src/pilot_infra/build_worker.py)；[src/pilot_infra/container_runtime.py](../src/pilot_infra/container_runtime.py)；[src/pilot_infra/vllm_compat.py](../src/pilot_infra/vllm_compat.py)；[src/pilot_infra/inference_http.py](../src/pilot_infra/inference_http.py)；[src/pilot_infra/benchmark.py](../src/pilot_infra/benchmark.py)
+代码：[src/pilot_infra/worker.py](../src/pilot_infra/worker.py)；[src/pilot_infra/engine_source.py](../src/pilot_infra/engine_source.py)；[src/pilot_infra/process_engine.py](../src/pilot_infra/process_engine.py)；[src/pilot_infra/build_worker.py](../src/pilot_infra/build_worker.py)；[src/pilot_infra/container_runtime.py](../src/pilot_infra/container_runtime.py)；[src/pilot_infra/native_build.py](../src/pilot_infra/native_build.py)；[src/pilot_infra/pd_transfer_probe.py](../src/pilot_infra/pd_transfer_probe.py)；[src/pilot_infra/pd_transport_benchmark.py](../src/pilot_infra/pd_transport_benchmark.py)；[src/pilot_infra/pd_state_batch_material.py](../src/pilot_infra/pd_state_batch_material.py)；[src/pilot_infra/pd_peer_data.py](../src/pilot_infra/pd_peer_data.py)；[src/pilot_infra/pd_model_peer_admission.py](../src/pilot_infra/pd_model_peer_admission.py)；[src/pilot_infra/pd_model_rank_residency.py](../src/pilot_infra/pd_model_rank_residency.py)；[src/pilot_infra/pd_node_submission.py](../src/pilot_infra/pd_node_submission.py)；[src/pilot_infra/node_argv.py](../src/pilot_infra/node_argv.py)；[src/pilot_infra/pd_staging_recovery.py](../src/pilot_infra/pd_staging_recovery.py)；[src/pilot_infra/pd_transfer_material.py](../src/pilot_infra/pd_transfer_material.py)；[src/pilot_infra/vllm_compat.py](../src/pilot_infra/vllm_compat.py)；[src/pilot_infra/inference_http.py](../src/pilot_infra/inference_http.py)；[src/pilot_infra/benchmark.py](../src/pilot_infra/benchmark.py)
 
 ### 持久结果与结算
 
 日志、指标、身份、证据SHA
 
 - Worker保存原始结果、日志、服务身份和证据摘要。
+- 双机试跑按运行和轮次保留两端配方、端点审阅、字节计数与连接关闭结果。任务页分别呈现传输基准、模型请求和资源回收。
 - 结算器只把Job引用通知原根会话；最新事实在下一步重新组装。
 - 模型不通过反复生成turn轮询Job。失败和未知操作保留。
 
-代码：[src/pilot_infra/worker.py](../src/pilot_infra/worker.py)；[src/pilot_infra/store.py](../src/pilot_infra/store.py)；[harness/runtime/plugins/infra-domain/index.mjs](../harness/runtime/plugins/infra-domain/index.mjs)
+代码：[src/pilot_infra/worker.py](../src/pilot_infra/worker.py)；[src/pilot_infra/pd_peer_report.py](../src/pilot_infra/pd_peer_report.py)；[src/pilot_infra/store.py](../src/pilot_infra/store.py)；[harness/runtime/plugins/infra-domain/index.mjs](../harness/runtime/plugins/infra-domain/index.mjs)
 
 ### 独立验收与交付
 
@@ -687,8 +724,10 @@ Task / 授权 / Job / 用量
 - context插件在agent/pre-step等待最新领域状态读取完成。
 - 按根Session和角色读取有限事件、候选与Job；只在需要时读取完整证据。
 - 动态事实刷新失败不能用陈旧摘要假装当前状态。
+- 同一step可共享读取；新输入或根会话释放清理缓存，较早完成顺序之外的响应不能覆盖较新缓存。
+- 缓存只影响交互与工具展示；资源授权、任务状态及变更条件仍由领域服务在操作时复核。
 
-代码：[harness/runtime/plugins/context/index.mjs](../harness/runtime/plugins/context/index.mjs)；[src/pilot_infra/service.py](../src/pilot_infra/service.py)
+代码：[harness/runtime/plugins/context/index.mjs](../harness/runtime/plugins/context/index.mjs)；[src/pilot_infra/service.py](../src/pilot_infra/service.py)；[harness/runtime/plugins/workspace/index.mjs](../harness/runtime/plugins/workspace/index.mjs)
 
 ### 角色工具注册与Schema
 
@@ -710,7 +749,7 @@ Task / 授权 / Job / 用量
 参数、根身份与turn控制
 
 - 原生工具参数经薄插件转为领域操作，解析根会话及角色。
-- 请求通过受限Python子进程；输出有字节上限与取消信号。
+- 只读请求复用有界Python进程并重新读取状态；写操作仍使用独立子进程，输出有字节上限并支持取消。
 - 规划、Job、finish等按真实返回调用concludeTurn。
 
 代码：[harness/runtime/plugins/workspace/index.mjs](../harness/runtime/plugins/workspace/index.mjs)
@@ -722,8 +761,13 @@ Task / 授权 / Job / 用量
 - pilot_host.bridge接收结构化JSON，派发对应领域服务。
 - 业务错误作为工具失败返回；私有诊断/凭据不拼接到模型输出。
 - Owner Web RPC与模型工具共用领域校验，入口授权不同。
+- 读取桥仅准入 view、context 和 infra-routing-context；队列有上限，请求支持超时和取消。
+- 业务只读白名单不等于操作系统级只读隔离：服务初始化仍可能创建目录和数据库表。
+- 变更请求走独立的一次性进程，领域服务复核授权；未知副作用不会自动重放。
+- 同一根会话的读取在进程池中按请求顺序执行；不同会话可并发，取消和超时不会自动重放。
+- 读取池最多等待64个请求，单个会话最多等待16个；超额请求返回错误，不自动重放。
 
-代码：[src/pilot_host/bridge.py](../src/pilot_host/bridge.py)；[src/pilot_infra/service.py](../src/pilot_infra/service.py)
+代码：[src/pilot_host/bridge.py](../src/pilot_host/bridge.py)；[src/pilot_infra/service.py](../src/pilot_infra/service.py)；[harness/runtime/plugins/workspace/index.mjs](../harness/runtime/plugins/workspace/index.mjs)；[harness/runtime/plugins/workspace/read-pool.mjs](../harness/runtime/plugins/workspace/read-pool.mjs)
 
 ### 冻结资源方案
 
@@ -752,17 +796,17 @@ Task / 授权 / Job / 用量
 - 按原生token计量估计当前请求，预留输入与输出。
 - 当前上限与累计用量按Owner设置，根/子会话共享，不自动追加。
 - 压缩模型请求也参与用量结算。
-- 主控固定范围回复不进入API预算预留；语义分类仍是独立的同根有界请求，原生step限额保持。
+- 本地问候和范围提示跳过 API 预算预留。业务回答和语义分类共享根会话预算与原生 step 限额。
 
 代码：[harness/plugin/budget.mjs](../harness/plugin/budget.mjs)；[harness/runtime/plugins/policy/index.mjs](../harness/runtime/plugins/policy/index.mjs)
 
 ### 原生流与响应关卡
 
-业务调用或固定范围提示
+业务回答与工具调用
 
 - 由原生Loop发起并记录请求；Pilot范围关卡只处理主控的原生Loop请求，不修改冻结输入。
 - 业务相关、专家与压缩请求通过原生适配器，记录真实usage；控制模型与目标推理服务分开统计。
-- 业务无关与不确定仅返回固定原生流，不调用主控API、不编造provider usage；上下文仍沿原生估算。
+- 本地范围提示通过会话事件返回，无供应商用量。业务问题由当前选定的模型处理。
 - 会话及专家模型选择沿原生Session继承；设置同步只重映射被编辑的配置，不覆盖其他会话选择。
 
 代码：[src/pilot_host/cli.py](../src/pilot_host/cli.py)；[harness/runtime/plugins/policy/index.mjs](../harness/runtime/plugins/policy/index.mjs)；[harness/runtime/plugins/intent-router/index.mjs](../harness/runtime/plugins/intent-router/index.mjs)
@@ -865,7 +909,7 @@ wheel / 离线安装 / SHA
 
 本turn结束，等待新输入
 
-- 业务相关咨询可以直接回答；非业务只收到固定范围提示，不识别、转录、解题或展开其内容。
+- 业务咨询由当前模型回答。识别出无关话题时，主控直接发送范围提示。
 - 回复结束只表示这一turn结束；业务交付必须通过finish程序验收。
 
 代码：[src/pilot_host/cli.py](../src/pilot_host/cli.py)；[src/pilot_infra/presets.py](../src/pilot_infra/presets.py)
@@ -921,12 +965,13 @@ Owner登记逻辑名、固定来源、大小上限与目标服务器；下载/�
 
 - 固定模型revision/OCI摘要，节点内下载/导入，核验内容、大小和CPU镜像环境。
 - Source和额度经Owner或原生一次审批；断连保存原operation，不自动重放未知副作用。
-- 模型下载到节点资源根/models/资产ID/revision；操作记录留在执行根/operations。外置受管资产不随执行器清理删除。
+- Worker 先核对节点镜像和固定版本缓存；需要传输时检查本次审批与节点下载授权。模型按来源与版本共享，回执区分复用、缺失、完整性失败和下载。
+- 固定 Python 依赖绑定基镜像、来源容器、包目录和清单摘要。Worker 从源容器读取指定条目，校验后只读挂载到隔离容器，执行器清理时回收材料。
 - Owner先只读核验数据盘、目录所有权、Docker与硬件身份，再准备固定Worker；创建前复核挂载设备，重复硬件身份禁止独立分配配额。
 
 代码：[src/pilot_infra/fleet_worker.py](../src/pilot_infra/fleet_worker.py)；[src/pilot_infra/asset_service.py](../src/pilot_infra/asset_service.py)
 
-当前领域工具：`pilot_infra_asset_request_prepare`、`pilot_infra_asset_status`
+当前领域工具：`pilot_infra_asset_discover`、`pilot_infra_asset_request_prepare`、`pilot_infra_asset_status`
 
 ### 节点执行器与SSH通道
 
@@ -979,7 +1024,7 @@ Host通过短期SSH转发访问节点私有桥接接口并映射到本机回环�
 
 Owner保存 /连接测试 /同步
 
-- Owner Web/CLI同一版本化desired/applied协调器；工作区根、资源根和多模型目录分别保存、空闲同步。
+- Owner Web/CLI同一版本化desired/applied协调器；工作区根、资源根与供应商/模型目录分别保存。同步前检查跨机运行和清理状态，尚未与未来启动实现原子互斥。供应商下的模型共用连接凭据。
 - 每个稳定模型配置ID映射独立原生provider/API Key/图片能力/容量；旧单模型无损迁移为apps。
 - 输入框复用原生选模，选择写入本会话；Pilot薄适配将全局默认持久化限制为设置操作，专家按原生已记录请求继承。
 - 主控本机资源默认项目resources；服务器资源路径在节点单独核验和登记，已有位置保持，Docker存储由daemon管理。
@@ -1027,8 +1072,9 @@ Owner保存 /连接测试 /同步
 - 软件与网络共用服务器登记、节点执行根和冻结身份。
 - 软件配方分开呈现脚本、编译、profiling、GPU数值/性能和同机PD调试验证；不以登记或回归数量替代业务成绩。
 - 完整候选源码分块校验后归档到Host数据目录；运行和清理先校验，清理后仍可下载，历史无归档不伪造。
+- RMSNorm按固定检查、运行器和交替计时评估CUDA/MUSA候选；MUSA资源限额绑定审阅并在执行前复核授权。PD实验观测与正式可信采集分开。
 
-代码：[harness/runtime/plugins/tool-system/index.mjs](../harness/runtime/plugins/tool-system/index.mjs)；[harness/runtime/plugins/workspace/index.mjs](../harness/runtime/plugins/workspace/index.mjs)；[src/pilot_host/bridge.py](../src/pilot_host/bridge.py)；[src/pilot_core/execution_sandbox.py](../src/pilot_core/execution_sandbox.py)；[src/pilot_infra/registered_workbench.py](../src/pilot_infra/registered_workbench.py)；[src/pilot_infra/network_service.py](../src/pilot_infra/network_service.py)；[src/pilot_infra/network_worker.py](../src/pilot_infra/network_worker.py)；[src/pilot_infra/pd_template.py](../src/pilot_infra/pd_template.py)；[src/pilot_infra/build_service.py](../src/pilot_infra/build_service.py)；[src/pilot_infra/source_archive.py](../src/pilot_infra/source_archive.py)
+代码：[harness/runtime/plugins/tool-system/index.mjs](../harness/runtime/plugins/tool-system/index.mjs)；[harness/runtime/plugins/workspace/index.mjs](../harness/runtime/plugins/workspace/index.mjs)；[src/pilot_host/bridge.py](../src/pilot_host/bridge.py)；[src/pilot_core/execution_sandbox.py](../src/pilot_core/execution_sandbox.py)；[src/pilot_infra/registered_workbench.py](../src/pilot_infra/registered_workbench.py)；[src/pilot_infra/network_service.py](../src/pilot_infra/network_service.py)；[src/pilot_infra/network_worker.py](../src/pilot_infra/network_worker.py)；[src/pilot_infra/pd_template.py](../src/pilot_infra/pd_template.py)；[src/pilot_infra/pd_evidence.py](../src/pilot_infra/pd_evidence.py)；[src/pilot_infra/pd_trace_sglang.py](../src/pilot_infra/pd_trace_sglang.py)；[src/pilot_infra/pd_participants.py](../src/pilot_infra/pd_participants.py)；[src/pilot_infra/distributed_preparation.py](../src/pilot_infra/distributed_preparation.py)；[src/pilot_infra/build_validation.py](../src/pilot_infra/build_validation.py)；[src/pilot_infra/gpu_profile_check.py](../src/pilot_infra/gpu_profile_check.py)；[src/pilot_infra/operator_trace.py](../src/pilot_infra/operator_trace.py)；[src/pilot_infra/build_service.py](../src/pilot_infra/build_service.py)；[src/pilot_infra/source_archive.py](../src/pilot_infra/source_archive.py)
 
 ### 原生图片准入与保存
 
@@ -1053,19 +1099,32 @@ Owner保存 /连接测试 /同步
 
 ### 业务响应关卡
 
-固定范围提示或业务澄清
+本地范围提示与业务澄清
 
 - 复用原生llm/stream waterfall的短路能力，按输入锚点和已判定范围返回标准流式块；不改Loop或冻结请求。
-- 业务外只提示范围，目标不明只澄清；没有主控适配器请求、工具调用、专家派发或业务状态修改。
+- 明确无关的问题仅返回一句业务范围提示，跳过回答模型、工具和专家。
 - 辅助分类、原生压缩、已授权专家及其他应用保持原路径；复杂分类照常计量，固定程序提示不编造API usage。
-- 原生Loop保存用户输入、固定回复和turn/step结束，Web与CLI读取同一会话；下一条业务输入重新准入。
+- 原生会话保留无关问题和本地回复，供 Web 与 CLI 查看。后续模型上下文跳过已识别的无关问答，新的业务输入重新判定。
+- Pilot 响应耗时属于产品咨询，具体原因需由该请求的测量记录支持。
 
 代码：[harness/runtime/plugins/intent-router/index.mjs](../harness/runtime/plugins/intent-router/index.mjs)；[harness/runtime/plugins/context/index.mjs](../harness/runtime/plugins/context/index.mjs)
+
+### 运行诊断（旁路）
+
+进程内汇总 / 无内容
+
+- 统计领域读取排队、处理、意图分类和主控模型流时间；不同阶段可能重叠。
+- 只保留最近200个成功时长样本和启动以来的结果计数；少于20个样本不显示P95。
+- 只在主控内存中保存固定阶段与数字，不记录会话内容、标识、模型名称、路径或凭据；重启即清空。
+- 仅Owner可以从设置页读取汇总；采样不授予业务权限。
+- 各阶段最近值可能来自不同请求，不组成同一次请求的耗时链。
+
+代码：[harness/runtime/plugins/workspace/diagnostics.mjs](../harness/runtime/plugins/workspace/diagnostics.mjs)；[harness/runtime/plugins/workspace/read-pool.mjs](../harness/runtime/plugins/workspace/read-pool.mjs)；[harness/runtime/plugins/intent-router/index.mjs](../harness/runtime/plugins/intent-router/index.mjs)；[harness/runtime/plugins/infra-domain/index.mjs](../harness/runtime/plugins/infra-domain/index.mjs)
 
 ## 当前边界
 
 - 控制模型负责决策，目标推理模型由Worker部署和测试；两者的用量与成绩分开。
-- 独立CPU工作区目前由主控执行；没有登记执行器时不能创建。历史应用保留兼容入口。
+- 创建软件任务需要登记执行器。算子性能结论绑定候选、设备、数值检查及计时样本。
 - 复用原生Loop、Session、子会话、历史查询与压缩；业务意图识别是同一主控的薄插件，规则快判或同模型辅助请求，不增加独立Agent或向量记忆。
 - 完整MMLU、任意GPU内核、持久跨机推理和多硬件验证仍需对应实现与实测，图不把规划当已实现。
 - MCP初始化核验不是持续连接健康；工具页只投影实际会话注册，外部MCP不能替代受控资源和容器配方。

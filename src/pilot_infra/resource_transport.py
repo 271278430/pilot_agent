@@ -1,5 +1,6 @@
 """Structured SSH chains: exact host keys, private credentials, fixed probe code."""
 
+import errno
 import io
 import json
 import shlex
@@ -14,9 +15,54 @@ from .resource_registry import ResourceVault, fingerprint
 
 
 class ConnectionFailure(Exception):
-    def __init__(self, result):
+    def __init__(self, result, *, retryable=False):
         self.result = result
+        self.retryable = retryable
         super().__init__(result["message"])
+
+
+class _SetupBudget:
+    """Share the original per-hop socket/KEX and authentication budgets across attempts."""
+
+    def __init__(self, hops):
+        self.network = 20.0 * hops  # 10 seconds for the connection and 10 for SSH negotiation.
+        self.auth = 30.0 * hops  # Paramiko's default authentication wait.
+        self.deadline = time.monotonic() + self.network + self.auth
+
+    @contextmanager
+    def wait(self, phase, limit):
+        start = time.monotonic()
+        timeout = min(limit, getattr(self, phase), self.deadline - start)
+        if timeout <= 0:
+            raise TimeoutError("SSH setup budget expired")
+        try:
+            yield timeout
+        finally:
+            setattr(self, phase, getattr(self, phase) - (time.monotonic() - start))
+
+
+def _transient_setup_error(error):
+    if isinstance(
+        error,
+        (TimeoutError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError, EOFError),
+    ):
+        return True
+    if isinstance(error, socket.gaierror):
+        return error.errno == socket.EAI_AGAIN
+    if isinstance(error, OSError):
+        return error.errno in {errno.ECONNRESET, errno.ECONNABORTED, errno.ETIMEDOUT, errno.EPIPE}
+    # Paramiko wraps socket failures while reading the banner. Protocol, algorithm
+    # and channel-policy failures are also SSHExceptions and must remain terminal.
+    if type(error) is paramiko.SSHException:
+        if str(error) == "Timeout opening channel.":
+            return True
+        cause = error.__cause__ or error.__context__
+        return (
+            str(error).startswith("Error reading SSH protocol banner")
+            and isinstance(cause, (OSError, EOFError))
+            and _transient_setup_error(cause)
+        )
+    return False
 
 
 class ResourceTransport:
@@ -35,89 +81,129 @@ class ResourceTransport:
                 }
             )
         endpoints = [*connection["jumps"], connection["target"]]
-        with ExitStack() as stack:
-            parent = None
-            for index, endpoint in enumerate(endpoints):
-                try:
+        budget = _SetupBudget(len(endpoints))
+        for attempt in range(2):
+            stack = ExitStack()
+            try:
+                transport = self._open_chain(endpoints, stack, budget)
+                break
+            except BaseException as error:
+                stack.close()
+                if isinstance(error, ConnectionFailure):
+                    error.result["connection_attempts"] = attempt + 1
+                if not (
+                    isinstance(error, ConnectionFailure)
+                    and error.retryable
+                    and attempt == 0
+                    and budget.network > 0
+                    and time.monotonic() < budget.deadline
+                ):
+                    raise
+        # Exceptions from the caller (including submitted commands) never enter the retry loop.
+        with stack:
+            yield transport
+
+    def _open_chain(self, endpoints, stack, budget):
+        parent = None
+        for index, endpoint in enumerate(endpoints):
+            phase = "transport"
+            try:
+                address = (endpoint["host"], endpoint["port"])
+                with budget.wait("network", 10) as timeout:
                     channel = (
                         parent.open_channel(
-                            "direct-tcpip",
-                            (endpoint["host"], endpoint["port"]),
-                            ("127.0.0.1", 0),
-                            timeout=10,
+                            "direct-tcpip", address, ("127.0.0.1", 0), timeout=timeout
                         )
                         if parent
-                        else socket.create_connection(
-                            (endpoint["host"], endpoint["port"]), timeout=10
-                        )
+                        else socket.create_connection(address, timeout=timeout)
                     )
-                    stack.callback(channel.close)
-                    transport = paramiko.Transport(channel)
-                    stack.callback(transport.close)
-                    transport.start_client(timeout=10)
+                stack.callback(channel.close)
+                transport = paramiko.Transport(channel)
+                stack.callback(transport.close)
+                with budget.wait("network", 10) as timeout:
+                    transport.banner_timeout = timeout
+                    transport.handshake_timeout = timeout
+                    transport.start_client(timeout=timeout)
+                    # start_client can return on timeout while its KEX worker is still running.
+                    if getattr(transport, "initial_kex_done", True) is False:
+                        cause = transport.get_exception()
+                        if cause is not None:
+                            raise cause
+                        if transport.is_active() and not transport.completion_event.is_set():
+                            raise TimeoutError("SSH key exchange did not finish")
                     current = fingerprint(transport.get_remote_server_key())
-                    if current != endpoint.get("fingerprint"):
-                        raise ConnectionFailure(
-                            {
-                                "ready": False,
-                                "stage": "host_identity",
-                                "hop": index,
-                                "fingerprint": current,
-                                "mismatch": bool(endpoint.get("fingerprint")),
-                                "message": "主机指纹未核对或已变化；未提交该跳凭据。请向管理员核对后由所有者确认。",
-                            }
-                        )
-                    if endpoint["auth"] == "password":
-                        transport.auth_password(
-                            endpoint["username"],
-                            self.vault.get(endpoint["credential_ref"], "password"),
-                        )
-                    elif endpoint["auth"] == "private_key":
-                        material = self.vault.get(endpoint["credential_ref"], "private_key")
-                        key = None
-                        for kind in (paramiko.Ed25519Key, paramiko.RSAKey, paramiko.ECDSAKey):
-                            try:
-                                key = kind.from_private_key(io.StringIO(material))
-                                break
-                            except (paramiko.SSHException, ValueError):
-                                continue
-                        if key is None:
-                            raise ValueError(
-                                "Private key format unavailable; encrypted keys need an admitted SSH agent"
-                            )
-                        transport.auth_publickey(endpoint["username"], key)
-                    else:
-                        agent = paramiko.Agent()
-                        stack.callback(agent.close)
-                        for key in agent.get_keys():
-                            try:
-                                transport.auth_publickey(endpoint["username"], key)
-                                break
-                            except paramiko.AuthenticationException:
-                                continue
-                    if not transport.is_authenticated():
-                        raise paramiko.AuthenticationException(
-                            "No admitted authentication succeeded"
-                        )
-                    parent = transport
-                except ConnectionFailure:
-                    raise
-                except (OSError, paramiko.SSHException, ValueError) as error:
-                    stage = (
-                        "authentication"
-                        if isinstance(error, (paramiko.AuthenticationException, ValueError))
-                        else "transport"
-                    )
-                    # Exception text can contain credential or remote details. Return categories only.
+                if current != endpoint.get("fingerprint"):
                     raise ConnectionFailure(
                         {
                             "ready": False,
-                            "stage": stage,
+                            "stage": "host_identity",
                             "hop": index,
-                            "message": "该访问阶段未成功：" + type(error).__name__,
+                            "fingerprint": current,
+                            "mismatch": bool(endpoint.get("fingerprint")),
+                            "message": "主机指纹未核对或已变化；未提交该跳凭据。请向管理员核对后由所有者确认。",
                         }
-                    ) from None
-            yield parent
+                    )
+                phase = "authentication"
+                with budget.wait("auth", 30) as timeout:
+                    self._authenticate(transport, endpoint, stack, time.monotonic() + timeout)
+                if time.monotonic() > budget.deadline:
+                    raise TimeoutError("SSH setup budget expired")
+                parent = transport
+            except ConnectionFailure:
+                raise
+            except Exception as error:
+                # Never include credential strings, routes or negotiation text in public failures.
+                raise ConnectionFailure(
+                    {
+                        "ready": False,
+                        "stage": phase,
+                        "hop": index,
+                        "message": "该访问阶段未成功：" + type(error).__name__,
+                    },
+                    retryable=phase == "transport" and _transient_setup_error(error),
+                ) from None
+        return parent
+
+    def _authenticate(self, transport, endpoint, stack, deadline):
+        def set_timeout():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("SSH authentication budget expired")
+            transport.auth_timeout = left
+
+        set_timeout()
+        if endpoint["auth"] == "password":
+            password = self.vault.get(endpoint["credential_ref"], "password")
+            set_timeout()
+            transport.auth_password(endpoint["username"], password)
+        elif endpoint["auth"] == "private_key":
+            material = self.vault.get(endpoint["credential_ref"], "private_key")
+            for kind in (paramiko.Ed25519Key, paramiko.RSAKey, paramiko.ECDSAKey):
+                try:
+                    key = kind.from_private_key(io.StringIO(material))
+                    break
+                except (paramiko.SSHException, ValueError):
+                    continue
+            else:
+                raise ValueError(
+                    "Private key format unavailable; encrypted keys need an admitted SSH agent"
+                )
+            set_timeout()
+            transport.auth_publickey(endpoint["username"], key)
+        elif endpoint["auth"] == "agent":
+            agent = paramiko.Agent()
+            stack.callback(agent.close)
+            for key in agent.get_keys():
+                set_timeout()
+                try:
+                    transport.auth_publickey(endpoint["username"], key)
+                    break
+                except paramiko.AuthenticationException:
+                    continue
+        else:
+            raise ValueError("Unknown registered SSH authentication method")
+        if not transport.is_authenticated():
+            raise paramiko.AuthenticationException("No admitted authentication succeeded")
 
     def observe(self, server):
         if server["connection"]["transport"] == "local":

@@ -3,7 +3,7 @@
 import inspect
 
 
-def probe_machine():
+def probe_machine(*, accelerators_only=False):
     import csv
     import hashlib
     import io
@@ -160,6 +160,9 @@ def probe_machine():
         if shutil.which("npu-smi"):
             raw["ascend"] = command(["npu-smi", "info"])
             accelerators = "ascend"
+    if accelerators_only:
+        return {"accelerator_platform": accelerators, "gpus": gpus,
+                "gpu_processes": gpu_processes, "gpu_processes_known": gpu_processes_known}
     memory = {"total_bytes": None, "available_bytes": None}
     if Path("/proc/meminfo").exists():
         values = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines())

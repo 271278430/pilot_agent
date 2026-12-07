@@ -14,7 +14,7 @@ function fixture({status='prepared',active=null,mode='review',agentStatus='idle'
     sandboxPolicy:{resolve:()=>({mode:mode==='observe'?'read-only':'review'})}}
   const code=readFileSync(new URL('../harness/runtime/plugins/infra-domain/index.mjs',import.meta.url),'utf8').replace(/^import .*$/mg,'').replaceAll('export ','')
   vm.runInNewContext(code+'\napply(ctx)',{ctx,SessionId:id=>id,crypto:globalThis.crypto,AbortController,setInterval:()=>({unref(){}}),clearInterval(){}})
-  return {calls,prompts,invoke:endpoint=>handler(endpoint,{task_id:task.id},{},{principal:{kind:'owner'}})}
+  return {calls,prompts,invoke:(endpoint,principal='owner')=>handler(endpoint,{task_id:task.id},{},{principal:{kind:principal}})}
 }
 test('Owner explicitly starts only the existing prepared native root',async()=>{
   const f=fixture(),r=await f.invoke('workbench-agent')
@@ -44,4 +44,13 @@ test('Observation-only network root rejects Owner run before any remote changes'
   const f=fixture({mode:'observe'}),r=await f.invoke('network-run')
   assert.equal(r.ok,false);assert.equal(f.prompts.length,0)
   assert.deepEqual(f.calls.map(c=>c.op),['infra-network-view'])
+})
+
+test('non-Owner Web principals cannot inspect private distributed results or start a job',async()=>{
+ const owner=fixture()
+ for(const op of ['distributed-workload-result','workbench-start','resource-executor']){
+  const response=await owner.invoke(op,'agent')
+  assert.equal(response.ok,false);assert.equal(response.error.code,'pilot/forbidden')
+ }
+ assert.equal(owner.calls.length,0);assert.equal(owner.prompts.length,0)
 })

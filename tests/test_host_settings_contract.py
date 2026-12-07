@@ -75,6 +75,47 @@ def test_preflight_accepts_history_but_refuses_active_or_unsettled_infra(tmp_pat
     assert domain.call("settings-preflight", role="owner") == {"idle": True}
 
 
+@pytest.mark.parametrize("status,restored,idle", [
+    ("draft", True, True), ("draft", False, False), ("stopped", True, True), ("failed", True, True),
+    ("starting", False, False), ("running", False, False), ("stopping", False, False),
+    ("unknown", False, False), ("failed", False, False), ("unknown", True, False),
+])
+def test_preflight_blocks_unsettled_distributed_runs(tmp_path, status, restored, idle):
+    from pilot_infra.distributed_service import DistributedService
+    from pilot_infra.service import InfraService
+
+    domain = HostDomain(tmp_path)
+    service = DistributedService(InfraService(tmp_path))
+    record = {"id": "a" * 32, "status": status, "restored": restored}
+    with service.store.db() as db:
+        db.execute("INSERT INTO pd_tasks VALUES(?,?,?)", (record["id"], "preflight-fixture", json.dumps(record)))
+    assert domain.call("settings-preflight", role="owner") == {"idle": idle}
+
+
+def test_preflight_waits_for_all_rehearsals_and_exact_lock_release(tmp_path):
+    from pilot_infra.distributed_service import DistributedService
+    from pilot_infra.service import InfraService
+
+    domain = HostDomain(tmp_path)
+    service = DistributedService(InfraService(tmp_path))
+    task = {"id": "a"*32, "status": "draft", "restored": True}
+    with service.store.db() as db:
+        db.execute("INSERT INTO pd_tasks VALUES(?,?,?)", (task["id"], "rehearsal", json.dumps(task)))
+        for run in ("b"*32, "c"*32):
+            db.execute("INSERT INTO pd_rehearsal_runs VALUES(?,?,?)",
+                       (run, task["id"], json.dumps({"container_cleanup_confirmed": False})))
+            db.execute("INSERT INTO locks VALUES(?,?)", (run+":gpu:0", "pd-rehearsal-"+run))
+    for run in ("b"*32, "c"*32):
+        assert domain.call("settings-preflight", role="owner") == {"idle": False}
+        with service.store.db() as db:
+            db.execute("UPDATE pd_rehearsal_runs SET receipt=? WHERE id=?",
+                       (json.dumps({"container_cleanup_confirmed": True}), run))
+        assert domain.call("settings-preflight", role="owner") == {"idle": False}
+        with service.store.db() as db:
+            db.execute("DELETE FROM locks WHERE task_id=?", ("pd-rehearsal-"+run,))
+    assert domain.call("settings-preflight", role="owner") == {"idle": True}
+
+
 def test_generated_native_bundle_preserves_user_layer_and_existing_profile(tmp_path):
     profile = tmp_path / "profiles/web"
     profile.mkdir(parents=True)
@@ -129,14 +170,7 @@ def test_sync_preflight_blocks_unconfirmed_build_operation_without_touching_it(t
                 ),
             ),
         )
-    # Build presentation uses the normal schema; isolate it to test the persisted status gate.
-    service.present = lambda row: row
-    original = BuildService.present
-    try:
-        BuildService.present = lambda _, row: row
-        assert domain.call("settings-preflight", role="owner") == {"idle": False}
-    finally:
-        BuildService.present = original
+    assert domain.call("settings-preflight", role="owner") == {"idle": False}
     with service.store.db() as db:
         assert (
             json.loads(db.execute("SELECT data FROM build_tasks").fetchone()[0])["active_operation"]

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -19,7 +20,7 @@ def sha(content):
 
 def save(path, value):
     temp = path.with_suffix(path.suffix + ".part")
-    temp.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+    temp.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8", newline="\n")
     temp.replace(path)
 
 
@@ -66,11 +67,102 @@ def manifest(base):
     return rows
 
 
+def _musa_pci(device, sys_root):
+    resolved = device.resolve(strict=True)
+    if not resolved.is_relative_to((sys_root / "devices").resolve(strict=True)):
+        raise ValueError("MUSA device identity escaped sysfs")
+    return resolved
+
+
+def _musa_group(device, sysdev):
+    info = device.lstat()
+    if not stat.S_ISCHR(info.st_mode):
+        raise ValueError("MUSA device node is not a character device")
+    if sysdev is not None:
+        major_minor = sysdev.read_text().strip()
+        if major_minor != f"{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}":
+            raise ValueError("MUSA device node differs from sysfs")
+    if info.st_mode & 0o006 == 0o006:
+        return None
+    if info.st_mode & 0o060 == 0o060 and info.st_gid > 0:
+        return info.st_gid
+    raise ValueError("MUSA device is not accessible to a non-root container")
+
+
+def musa_device_bindings(gpu_ids, templates, shared=(), *, sys_root=Path("/sys"), dev_root=Path("/dev"),
+                         pci_resolver=None, group_resolver=None, expected_pci=None):
+    """Bind only the requested compute nodes and their matching DRM render nodes."""
+    allowed = {"/dev/musa{index}", "/dev/mtgpu{index}", "/dev/mtgpu.{index}"}
+    controls = {"/dev/musa_ctl", "/dev/mtgpu_ctl"}
+    if (not gpu_ids or len(set(gpu_ids)) != len(gpu_ids)
+            or any(type(i) is not int or not 0 <= i <= 127 for i in gpu_ids)
+            or not templates or len(set(templates)) != len(templates) or not set(templates) <= allowed
+            or len(set(shared)) != len(shared) or not set(shared) <= controls):
+        raise ValueError("Invalid MUSA device scope")
+    pci_resolver = pci_resolver or _musa_pci
+    group_resolver = group_resolver or _musa_group
+    devices, groups, identities = [], set(), set()
+    drm_root = sys_root / "class/drm"
+
+    def add(path, sysdev):
+        group = group_resolver(path, sysdev)
+        if group is not None:
+            groups.add(group)
+        if str(path) not in devices:
+            devices.append(str(path))
+
+    for index in sorted(gpu_ids):
+        gpu_pci = None
+        for template in templates:
+            name = Path(template.format(index=index)).name
+            sysdev = sys_root / "class/misc" / name
+            pci = pci_resolver(sysdev / "device", sys_root)
+            if gpu_pci is not None and gpu_pci != pci:
+                raise ValueError("MUSA device templates refer to different GPUs")
+            gpu_pci = pci
+            add(dev_root / name, sysdev / "dev")
+        if gpu_pci in identities:
+            raise ValueError("MUSA GPU identities are not distinct")
+        if expected_pci is not None:
+            reported = str(expected_pci.get(index, '')).lower()
+            actual = Path(gpu_pci).name.lower()
+            # The management CLI may pad the PCI domain to eight digits.
+            if (not re.fullmatch(r'musa-(?:[0-9a-f]{4}|[0-9a-f]{8}):[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]', reported)
+                    or not re.fullmatch(r'[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]', actual)
+                    or actual.lstrip('0') != reported.removeprefix('musa-').lstrip('0')):
+                raise ValueError('MUSA device node differs from the reviewed PCI identity')
+        identities.add(gpu_pci)
+        renders = []
+        for entry in drm_root.glob("renderD*"):
+            if not re.fullmatch(r"renderD\d+", entry.name):
+                continue
+            try:
+                if pci_resolver(entry / "device", sys_root) == gpu_pci:
+                    renders.append(entry)
+            except (OSError, ValueError):
+                continue
+        if len(renders) != 1:
+            raise ValueError("Cannot uniquely match MUSA GPU to a DRM render device")
+        add(dev_root / "dri" / renders[0].name, renders[0] / "dev")
+    for shared_path in shared:
+        add(dev_root / Path(shared_path).name, None)
+    return {"devices": devices, "groups": sorted(groups), "visible_ids": [str(i) for i in range(len(gpu_ids))]}
+
+
+
 def container_args(root, task_id, operation_id, profile, work):
     if not re.fullmatch(r"sha256:[a-f0-9]{64}", profile["image_digest"]):
         raise ValueError("Pinned image required")
     if not re.fullmatch(r"[a-f0-9]{32}", operation_id):
         raise ValueError("Invalid operation identity")
+    default_cpu = 2 if profile.get("kind") == "pd" else 1
+    default_memory = 4 if profile.get("kind") == "pd" else 2
+    cpu = profile.get("cpu_cores", default_cpu)
+    memory = profile.get("memory_gib", default_memory)
+    if (type(cpu) is not int or type(memory) is not int
+            or (cpu, memory) not in {(1, 2), (1, 4), (2, 4)}
+            or (profile.get("kind") == "pd" and (cpu, memory) != (2, 4))):
+        raise ValueError("Invalid frozen workbench resource limits")
     uid = os.getuid() if hasattr(os, "getuid") and os.getuid() else 65534
     gid = os.getgid() if hasattr(os, "getgid") and os.getuid() else 65534
     args = [
@@ -97,11 +189,11 @@ def container_args(root, task_id, operation_id, profile, work):
         "--security-opt",
         "no-new-privileges",
         "--cpus",
-        "1",
+        str(cpu),
         "--memory",
-        "2g",
+        f"{memory}g",
         "--memory-swap",
-        "2g",
+        f"{memory}g",
         "--pids-limit",
         "128",
         "--tmpfs",
@@ -218,14 +310,16 @@ def container_args(root, task_id, operation_id, profile, work):
         elif profile.get("platform") == "musa":
             if any(type(n) is not int or not 0 <= n <= 127 for n in ids):
                 raise ValueError("MUSA软件设备范围无效")
-            for n in ids:
-                device = "/dev/mtgpu." + str(n)
-                if not Path(device).exists():
-                    raise ValueError("所选MUSA设备节点不存在")
-                args[2:2] = ["--device", device + ":" + device]
-            args[args.index("MUSA_VISIBLE_DEVICES=-1")] = "MUSA_VISIBLE_DEVICES=" + ",".join(
-                map(str, ids)
-            )
+            reviewed = profile.get('gpu_uuids')
+            if reviewed is not None and len(reviewed) != len(ids):
+                raise ValueError('Missing reviewed MUSA PCI identity')
+            expected_pci = {gpu: reviewed[index] for index, gpu in enumerate(ids)} if reviewed is not None else None
+            bindings = musa_device_bindings(ids, ["/dev/mtgpu.{index}"], expected_pci=expected_pci)
+            for group in bindings["groups"]:
+                args[2:2] = ["--group-add", str(group)]
+            for device in bindings["devices"]:
+                args[2:2] = ["--device", device + ":" + device + ":rw"]
+            args[args.index("MUSA_VISIBLE_DEVICES=-1")] = "MUSA_VISIBLE_DEVICES=" + ",".join(bindings["visible_ids"])
         else:
             raise ValueError("GPU软件平台未支持")
     if profile.get("kind") == "pd":
@@ -241,9 +335,6 @@ def container_args(root, task_id, operation_id, profile, work):
                 or sha(file.read_bytes()) != item["sha256"]
             ):
                 raise ValueError("PD冻结模型文件变化")
-        args[args.index("--memory") + 1] = "4g"
-        args[args.index("--memory-swap") + 1] = "4g"
-        args[args.index("--cpus") + 1] = "2"
         args[args.index("--pids-limit") + 1] = "256"
         args[2:2] = [
             "-v",
@@ -353,8 +444,8 @@ def perform(action, root, task_id, args):
         for name, content in args["checks"].items():
             path = safe_path(root / "checks", name)
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
-        (root / "checks/runner.py").write_text(RUNNER, encoding="utf-8")
+            path.write_text(content, encoding="utf-8", newline="\n")
+        (root / "checks/runner.py").write_text(RUNNER, encoding="utf-8", newline="\n")
         save(root / "checks/steps.json", profile["steps"])
         save(
             root / "checks/policy.json",
@@ -470,6 +561,21 @@ def perform(action, root, task_id, args):
             "candidate_id": candidate_id,
             "source_manifest": expected,
         }
+        # The admission probe is outside the candidate container. Bind its device
+        # identity to the prepared mapping before consuming the selected GPU.
+        observed = args.get('observed_devices')
+        environment = None
+        if profile.get('kind') == 'operator' and observed is not None:
+            if (not isinstance(observed, list) or any(not isinstance(row, dict) for row in observed)
+                    or [row.get('index') for row in observed] != profile.get('gpu_ids')
+                    or [row.get('uuid') for row in observed] != profile.get('gpu_uuids')):
+                result.update(status='failed', passed=False, frozen_source_unchanged=True, checks_manifest=checks,
+                              checks_unchanged=True, steps=[], error='GPU identity changed since workspace preparation')
+                save(journal / 'result.json', result)
+                return result
+            if len(observed) == 1 and observed[0].get('driver'):
+                environment = {'image_digest': profile['image_digest'], 'platform': profile['platform'],
+                               'gpu_id': observed[0]['index'], 'device': observed[0]['uuid'], 'driver': observed[0]['driver']}
         try:
             p = docker_run(
                 container_args(root, task_id, operation_id, profile, work),
@@ -492,6 +598,8 @@ def perform(action, root, task_id, args):
         result["frozen_source_unchanged"] = manifest(candidate / "source") == expected
         result["checks_manifest"] = checks
         result["checks_unchanged"] = manifest(root / "checks") == checks
+        if environment:
+            result['benchmark_environment'] = environment
         if result.get("status") in {"completed", "failed"}:
             for step in result.get("steps", []):
                 try:
@@ -501,7 +609,10 @@ def perform(action, root, task_id, args):
                 if isinstance(evidence, dict) and evidence.get("protocol") in {
                     "pilot-http-metrics-contract-v1",
                     "pilot-rmsnorm-cuda-v1",
+                    "pilot-rmsnorm-cuda-v2",
+                    "pilot-rmsnorm-musa-v1",
                     "pilot-cpu-profile-v1",
+                    "pilot-gpu-profile-v1",
                     "pilot-pd-shared-storage-v1",
                 }:
                     result["business_evidence"] = evidence

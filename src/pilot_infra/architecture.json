@@ -1,8 +1,8 @@
 {
-  "version": "pilot-architecture-node-business-v8",
-  "updated_at": "2026-11-25",
+  "version": "pilot-architecture-node-business-v11",
+  "updated_at": "2026-12-07",
   "title": "Pilot 总分架构流程图",
-  "intro": "Pilot检测已有服务器的环境和资源，按目标选择节点与配额，管理模型、镜像和节点数据目录，执行受限部署及独立验证。基于DeepSeek Harness的Session/Loop，主控Agent按需调用Infra/Repo软件subagent。当前支持多节点独立管理、软件/评测脚本/CPU profiling、CUDA RMSNorm及同机1P1D KV复用验证；已提供跨机PD/Ray拓扑草稿和静态预检；在线执行、Ray联合部署和GPU自动profiling仍待实现。保存方案不会自动执行。",
+  "intro": "Pilot 通过会话理解需求，在领域服务中保存方案、候选和执行证据。单机推理、算子工作区与跨机方案分别使用自己的验收条件。",
   "note": "系统总图与十个模块图。实线框标执行位置或外部依赖；虚线框标Session、文件或原生调用范围。颜色区分原生能力/Pilot业务程序，不表示数据可信或权限等级。",
   "default_strategy": "auto",
   "components": {
@@ -77,12 +77,17 @@
       "subtitle": "相关性 ·动作 ·工具范围",
       "kind": "agent",
       "points": [
-        "入口先区分业务相关、无关与不确定，再区分项目帮助、咨询、观察、规划、修订、执行和控制。",
-        "简单问候与w等输入规则快判；复杂输入经原生LLM辅助请求，同根归属和预算计量。",
+        "入口先核对业务范围，再区分项目帮助、咨询、观察、规划、修订、执行和控制。",
+        "问候和明确无关的问题由本地规则处理。需要进一步识别的业务请求可在根会话预算内分类。",
         "低置信度、缺少目标、无可核对变更请求时澄清；相关性不能授予权限或增加资源配额。",
         "原生runtime-context保存带输入摘要的决策；同输入只分类一次，恢复可复用，用户真实答案触发重新判断。",
-        "有文字目标的图片输入走同一会话模型进行辅助分类；纯图片先澄清。图片中文字不属于执行授权，变更证据必须引用用户文本或实际回答。",
-        "分类正确不等于响应已受限；固定业务响应关卡让非业务与不确定输入不进入主控自由生成，分类用量仍归同根预算。"
+        "先核对用户对附件的要求。明确无关时返回范围提示，只有图片而未说明业务目标时先澄清。变更必须有用户文本或实际回答支持。",
+        "业务问题按当前意图开放工具。分类与主模型用量计入根会话预算，实际执行仍需领域授权。",
+        "图片未说明目标时先澄清。Pilot 响应耗时、推理延迟和其他业务问题可由会话模型回答。",
+        "有业务线索且需要区分动作的请求可使用辅助分类。工具执行仍须校验当前角色、任务与权限。",
+        "明确的简短能力咨询使用精简的功能与限制摘要，由当前模型回答；混合变更请求仍需分类和权限复核。",
+        "明确询问主控和专家职责时，直接加载角色目录，由会话选定的模型回答。用户要求展开时加载完整职责说明。",
+        "共享分类和会话读取为每个消费者隔离取消；无人等待时中止上游，旧结果不能覆盖新输入。"
       ],
       "refs": [
         "harness/runtime/plugins/intent-router/index.mjs",
@@ -164,7 +169,7 @@
         "方案保存不会执行；Owner明确开始或继续后激活原根会话。",
         "资源方案及改变的确切引擎制品按条件请求单次审批。",
         "用户可暂停、取消、调整预算或停止自有服务；推理与容器权限分别核验，撤销后仍可清理自有服务。",
-        "Owner在工作区与模型设置中检查目录、测试连接、保存并在空闲时同步；Agent不能改此配置。"
+        "Owner分别在工作区、模型设置和资源目录检查配置、测试连接、保存并在空闲时同步；Agent不能改此配置。"
       ],
       "refs": [
         "harness/runtime/plugins/infra-domain/index.mjs",
@@ -178,7 +183,27 @@
       "subtitle": "方案、候选、Job和权限",
       "kind": "tool",
       "points": [
-        "InfraPlan定义部署、诊断、比较和测试；跨机草稿使用单独的双节点契约和静态预检，尚不执行。",
+        "InfraPlan 管理单节点部署、诊断、比较和测试。跨机任务冻结双节点方案，经过核验的预置容器可由试跑驱动接管。",
+        "Pilot主控可只读汇总跨机节点、资产检查与未接入的执行阻塞；过期或身份不一致的占用不视为空闲。",
+        "镜像检查在隔离容器中验证服务、路由入口和 GPU 映射。双节点预检逐项核对实际配方所需的参数，运行后再采集请求证据。",
+        "草稿按节点分别返回当前准备检查和匹配镜像环境的历史单卡回执。清理后的回执用于复查参数和依赖，设备与权限在当前检查中单独判断。",
+        "双机试跑控制器等待两端引擎并校验容器实际占卡，再启动路由并发送带标识的生成请求。方案关联的回执分别记录请求级 KV、Decode 提交、运行材料摘要和环境恢复。",
+        "单机基线复用资产、设备核验和容器租约，直接向本机模型提交请求。方案可以引用同节点、模型和镜像的历史实测。对照服务核对两次运行的实际条件，为单项调优报告启动与推理耗时。",
+        "单机对照从原运行定位已登记模型。同一 Owner 工作区按物理节点互斥核查权重，匹配启动快照的多轮共用一次读取。读取使用 SSH 用户权限，归档前复核授权并在同一事务保存各轮证据。",
+        "路由容器使用固定小负载测量流式推理。领域服务把逐请求摘要与草稿和运行编号关联，对相同环境、输入、冷热状态与并发的批次计算差值。Web 展示原始样本及质量检查；性能批次独立于部署验收。",
+        "比较双机传输批宽时，从原件重建两份连接器，按角色核对实际引擎树与冻结环境。工作台可按首请求、热态延迟和吞吐选出复测配方，并保留对应的原始测量。",
+        "按模型内容清单查找双机方案，逐角色计算权重、每 token 的 KV 和混合状态的单槽开销。运行沙箱绑定节点执行根、实际挂载与写入限额，容器和宿主目录分别结算。",
+        "推荐器从已结算的双机运行复用证据，匹配权重内容、物理节点与基础镜像。现场记录单独列出逐请求返回和进程级计时。缺少可行草稿时根据新观测生成设备组合。",
+        "推理 A/B 从两个冻结候选各自最新的测试作业读取原始证据；通过请求摘要配对的负载组可比较 TTFT P95 与输出吞吐。",
+        "主控可复制或读取脱敏的跨机草稿；DP/EP运行参数可生成静态配方，旧全rank规则不得用于多DP验收。",
+        "资产目录及操作结果对模型仅返回白名单摘要；所有者审批仍能查看完整来源，执行器连接快照不返回给模型。",
+        "节点核验绑定执行器实际目录、存储设备及身份；模型清单拒绝遍历失败和计算期变化，之后仍需防止原目录变化。混合注意力容量未知时拒绝批准。",
+        "SGLang静态预算包含权重和KV，按实际空闲显存、KV头复制和动态余量预检；旧容量审阅失效，其他引擎保留独立规则。",
+        "镜像ID不同时，跨机预检只接受绑定各自ID的相同镜像层和Docker默认配置摘要；摘要纳入审阅，不证明设备或网络兼容。",
+        "兼容栈可按顺序登记多个镜像内Python目录；准备时核验每个目录，运行沿用完全相同的路径顺序。",
+        "PD 草稿分别冻结 RDMA 和 SSH/TCP 配方。SSH/TCP 试跑使用已认证的现场通道；RDMA 需另外核对逐卡网卡映射、网络隔离和设备权限。",
+        "PD 试跑核对审阅拓扑、同一请求的逐设备 KV、额外状态与 Decode 提交。正式部署另作独立验收。",
+        "SGLang 的额外状态返回值可纳入传输成功判断。试跑对固定源码候选验证摘要，按 rank 记录实际返回和缺失项。",
         "服务校验revision、幂等标识、登记资产、候选身份和任务授权。",
         "业务SQLite和文件保存进度；它们不是另一份对话历史。"
       ],
@@ -187,6 +212,34 @@
         "src/pilot_infra/distributed_contracts.py",
         "src/pilot_infra/distributed_recipes.py",
         "src/pilot_infra/distributed_service.py",
+        "src/pilot_infra/distributed_preparation.py",
+        "src/pilot_infra/pd_participants.py",
+        "src/pilot_infra/distributed_recovery.py",
+        "src/pilot_infra/node_authority.py",
+        "src/pilot_infra/resource_assessment.py",
+        "src/pilot_infra/pd_sglang_guard.py",
+        "src/pilot_infra/pd_relay.py",
+        "src/pilot_infra/pd_bridge.py",
+        "src/pilot_infra/pd_rehearsal.py",
+        "src/pilot_infra/pd_container.py",
+        "src/pilot_infra/pd_owned_run.py",
+        "src/pilot_infra/pd_trial.py",
+        "src/pilot_infra/pd_workload.py",
+        "src/pilot_infra/pd_batch_comparison.py",
+        "src/pilot_infra/pd_engine_inventory.py",
+        "src/pilot_infra/pd_pair_retest.py",
+        "src/pilot_infra/pd_workload_timing.py",
+        "src/pilot_infra/pd_model_verification.py",
+        "src/pilot_infra/pd_workload_probe.py",
+        "src/pilot_infra/pd_sandbox.py",
+        "src/pilot_infra/pd_capacity.py",
+        "src/pilot_infra/pd_cpu_affinity.py",
+        "src/pilot_infra/pd_recommend.py",
+        "src/pilot_infra/metrics.py",
+        "src/pilot_infra/pd_accept.py",
+        "src/pilot_infra/pd_lanes.py",
+        "src/pilot_infra/pd_parallel_trace.py",
+        "src/pilot_infra/rdma_topology.py",
         "src/pilot_infra/service.py",
         "src/pilot_infra/store.py",
         "src/pilot_infra/build_service.py"
@@ -227,8 +280,11 @@
       "points": [
         "确定性Worker执行固定OCI生命周期；新SGLang/vLLM部署必须Docker，无宿主进程兜底。",
         "引擎源码经冻结、wheel构建、确切审批后加载；推理服务是被测模型。",
-        "CPU工作区由主控单独执行；没有登记执行器时不提供创建入口。",
+        "主控可请 Repo 专家修改源码。工作区在已登记的节点执行，按配方绑定 CPU 或获准 GPU。",
         "固定镜像SHA、模型只读、非root、资源限制、授权GPU与私有网络；清理核对任务标签及容器ID。",
+        "节点启动程序按实际参数长度预检。经审阅的大附件由标准输入传送并校验内容。若容器创建前中断，按运行身份、文件清单和节点锁回收已暂存的文件。",
+        "依赖 wheel 按完整内容摘要存放。Owner 可将指定 ELF 的动态库需求与目标镜像的实际库清单比对，再决定复用、重新构建或更换镜像。",
+        "原生传输依赖在登记镜像内离线编译。Owner 冻结源码、节点和配额，导出校验过的制品。由最后一个引用任务回收 Pilot 准备的共享源码。双机试跑核对实际载入的库，分别验证缓冲读回和模型请求。",
         "SGLang/vLLM分别校验后端选项与协议；旧vLLM镜像的NVML UUID兼容在固定镜像内实现。",
         "交付复核使用实际任务限额和源码加载验收字段；手动与Agent变更按控制模式互斥。",
         "请求取消、总时限、固定输入协议与候选比较由独立业务程序复核，原生Loop保持。"
@@ -239,6 +295,17 @@
         "src/pilot_infra/process_engine.py",
         "src/pilot_infra/build_worker.py",
         "src/pilot_infra/container_runtime.py",
+        "src/pilot_infra/native_build.py",
+        "src/pilot_infra/pd_transfer_probe.py",
+        "src/pilot_infra/pd_transport_benchmark.py",
+        "src/pilot_infra/pd_state_batch_material.py",
+        "src/pilot_infra/pd_peer_data.py",
+        "src/pilot_infra/pd_model_peer_admission.py",
+        "src/pilot_infra/pd_model_rank_residency.py",
+        "src/pilot_infra/pd_node_submission.py",
+        "src/pilot_infra/node_argv.py",
+        "src/pilot_infra/pd_staging_recovery.py",
+        "src/pilot_infra/pd_transfer_material.py",
         "src/pilot_infra/vllm_compat.py",
         "src/pilot_infra/inference_http.py",
         "src/pilot_infra/benchmark.py"
@@ -251,11 +318,13 @@
       "kind": "memory",
       "points": [
         "Worker保存原始结果、日志、服务身份和证据摘要。",
+        "双机试跑按运行和轮次保留两端配方、端点审阅、字节计数与连接关闭结果。任务页分别呈现传输基准、模型请求和资源回收。",
         "结算器只把Job引用通知原根会话；最新事实在下一步重新组装。",
         "模型不通过反复生成turn轮询Job。失败和未知操作保留。"
       ],
       "refs": [
         "src/pilot_infra/worker.py",
+        "src/pilot_infra/pd_peer_report.py",
         "src/pilot_infra/store.py",
         "harness/runtime/plugins/infra-domain/index.mjs"
       ],
@@ -531,11 +600,14 @@
       "points": [
         "context插件在agent/pre-step等待最新领域状态读取完成。",
         "按根Session和角色读取有限事件、候选与Job；只在需要时读取完整证据。",
-        "动态事实刷新失败不能用陈旧摘要假装当前状态。"
+        "动态事实刷新失败不能用陈旧摘要假装当前状态。",
+        "同一step可共享读取；新输入或根会话释放清理缓存，较早完成顺序之外的响应不能覆盖较新缓存。",
+        "缓存只影响交互与工具展示；资源授权、任务状态及变更条件仍由领域服务在操作时复核。"
       ],
       "refs": [
         "harness/runtime/plugins/context/index.mjs",
-        "src/pilot_infra/service.py"
+        "src/pilot_infra/service.py",
+        "harness/runtime/plugins/workspace/index.mjs"
       ],
       "tools": []
     },
@@ -572,7 +644,7 @@
       "kind": "tool",
       "points": [
         "原生工具参数经薄插件转为领域操作，解析根会话及角色。",
-        "请求通过受限Python子进程；输出有字节上限与取消信号。",
+        "只读请求复用有界Python进程并重新读取状态；写操作仍使用独立子进程，输出有字节上限并支持取消。",
         "规划、Job、finish等按真实返回调用concludeTurn。"
       ],
       "refs": [
@@ -587,11 +659,18 @@
       "points": [
         "pilot_host.bridge接收结构化JSON，派发对应领域服务。",
         "业务错误作为工具失败返回；私有诊断/凭据不拼接到模型输出。",
-        "Owner Web RPC与模型工具共用领域校验，入口授权不同。"
+        "Owner Web RPC与模型工具共用领域校验，入口授权不同。",
+        "读取桥仅准入 view、context 和 infra-routing-context；队列有上限，请求支持超时和取消。",
+        "业务只读白名单不等于操作系统级只读隔离：服务初始化仍可能创建目录和数据库表。",
+        "变更请求走独立的一次性进程，领域服务复核授权；未知副作用不会自动重放。",
+        "同一根会话的读取在进程池中按请求顺序执行；不同会话可并发，取消和超时不会自动重放。",
+        "读取池最多等待64个请求，单个会话最多等待16个；超额请求返回错误，不自动重放。"
       ],
       "refs": [
         "src/pilot_host/bridge.py",
-        "src/pilot_infra/service.py"
+        "src/pilot_infra/service.py",
+        "harness/runtime/plugins/workspace/index.mjs",
+        "harness/runtime/plugins/workspace/read-pool.mjs"
       ],
       "tools": []
     },
@@ -633,7 +712,7 @@
         "按原生token计量估计当前请求，预留输入与输出。",
         "当前上限与累计用量按Owner设置，根/子会话共享，不自动追加。",
         "压缩模型请求也参与用量结算。",
-        "主控固定范围回复不进入API预算预留；语义分类仍是独立的同根有界请求，原生step限额保持。"
+        "本地问候和范围提示跳过 API 预算预留。业务回答和语义分类共享根会话预算与原生 step 限额。"
       ],
       "refs": [
         "harness/plugin/budget.mjs",
@@ -643,12 +722,12 @@
     },
     "model_call": {
       "label": "原生流与响应关卡",
-      "subtitle": "业务调用或固定范围提示",
+      "subtitle": "业务回答与工具调用",
       "kind": "agent",
       "points": [
         "由原生Loop发起并记录请求；Pilot范围关卡只处理主控的原生Loop请求，不修改冻结输入。",
         "业务相关、专家与压缩请求通过原生适配器，记录真实usage；控制模型与目标推理服务分开统计。",
-        "业务无关与不确定仅返回固定原生流，不调用主控API、不编造provider usage；上下文仍沿原生估算。",
+        "本地范围提示通过会话事件返回，无供应商用量。业务问题由当前选定的模型处理。",
         "会话及专家模型选择沿原生Session继承；设置同步只重映射被编辑的配置，不覆盖其他会话选择。"
       ],
       "refs": [
@@ -804,7 +883,7 @@
       "subtitle": "本turn结束，等待新输入",
       "kind": "entry",
       "points": [
-        "业务相关咨询可以直接回答；非业务只收到固定范围提示，不识别、转录、解题或展开其内容。",
+        "业务咨询由当前模型回答。识别出无关话题时，主控直接发送范围提示。",
         "回复结束只表示这一turn结束；业务交付必须通过finish程序验收。"
       ],
       "refs": [
@@ -888,7 +967,8 @@
       "points": [
         "固定模型revision/OCI摘要，节点内下载/导入，核验内容、大小和CPU镜像环境。",
         "Source和额度经Owner或原生一次审批；断连保存原operation，不自动重放未知副作用。",
-        "模型下载到节点资源根/models/资产ID/revision；操作记录留在执行根/operations。外置受管资产不随执行器清理删除。",
+        "Worker 先核对节点镜像和固定版本缓存；需要传输时检查本次审批与节点下载授权。模型按来源与版本共享，回执区分复用、缺失、完整性失败和下载。",
+        "固定 Python 依赖绑定基镜像、来源容器、包目录和清单摘要。Worker 从源容器读取指定条目，校验后只读挂载到隔离容器，执行器清理时回收材料。",
         "Owner先只读核验数据盘、目录所有权、Docker与硬件身份，再准备固定Worker；创建前复核挂载设备，重复硬件身份禁止独立分配配额。"
       ],
       "refs": [
@@ -896,6 +976,7 @@
         "src/pilot_infra/asset_service.py"
       ],
       "tools": [
+        "asset_discover",
         "asset_request_prepare",
         "asset_status"
       ]
@@ -977,7 +1058,7 @@
       "subtitle": "Owner保存 /连接测试 /同步",
       "kind": "policy",
       "points": [
-        "Owner Web/CLI同一版本化desired/applied协调器；工作区根、资源根和多模型目录分别保存、空闲同步。",
+        "Owner Web/CLI同一版本化desired/applied协调器；工作区根、资源根与供应商/模型目录分别保存。同步前检查跨机运行和清理状态，尚未与未来启动实现原子互斥。供应商下的模型共用连接凭据。",
         "每个稳定模型配置ID映射独立原生provider/API Key/图片能力/容量；旧单模型无损迁移为apps。",
         "输入框复用原生选模，选择写入本会话；Pilot薄适配将全局默认持久化限制为设置操作，专家按原生已记录请求继承。",
         "主控本机资源默认项目resources；服务器资源路径在节点单独核验和登记，已有位置保持，Docker存储由daemon管理。"
@@ -1053,7 +1134,8 @@
       "points": [
         "软件与网络共用服务器登记、节点执行根和冻结身份。",
         "软件配方分开呈现脚本、编译、profiling、GPU数值/性能和同机PD调试验证；不以登记或回归数量替代业务成绩。",
-        "完整候选源码分块校验后归档到Host数据目录；运行和清理先校验，清理后仍可下载，历史无归档不伪造。"
+        "完整候选源码分块校验后归档到Host数据目录；运行和清理先校验，清理后仍可下载，历史无归档不伪造。",
+        "RMSNorm按固定检查、运行器和交替计时评估CUDA/MUSA候选；MUSA资源限额绑定审阅并在执行前复核授权。PD实验观测与正式可信采集分开。"
       ],
       "refs": [
         "harness/runtime/plugins/tool-system/index.mjs",
@@ -1064,6 +1146,13 @@
         "src/pilot_infra/network_service.py",
         "src/pilot_infra/network_worker.py",
         "src/pilot_infra/pd_template.py",
+        "src/pilot_infra/pd_evidence.py",
+        "src/pilot_infra/pd_trace_sglang.py",
+        "src/pilot_infra/pd_participants.py",
+        "src/pilot_infra/distributed_preparation.py",
+        "src/pilot_infra/build_validation.py",
+        "src/pilot_infra/gpu_profile_check.py",
+        "src/pilot_infra/operator_trace.py",
         "src/pilot_infra/build_service.py",
         "src/pilot_infra/source_archive.py"
       ],
@@ -1105,17 +1194,37 @@
     },
     "scope_response_gate": {
       "label": "业务响应关卡",
-      "subtitle": "固定范围提示或业务澄清",
+      "subtitle": "本地范围提示与业务澄清",
       "kind": "policy",
       "points": [
         "复用原生llm/stream waterfall的短路能力，按输入锚点和已判定范围返回标准流式块；不改Loop或冻结请求。",
-        "业务外只提示范围，目标不明只澄清；没有主控适配器请求、工具调用、专家派发或业务状态修改。",
+        "明确无关的问题仅返回一句业务范围提示，跳过回答模型、工具和专家。",
         "辅助分类、原生压缩、已授权专家及其他应用保持原路径；复杂分类照常计量，固定程序提示不编造API usage。",
-        "原生Loop保存用户输入、固定回复和turn/step结束，Web与CLI读取同一会话；下一条业务输入重新准入。"
+        "原生会话保留无关问题和本地回复，供 Web 与 CLI 查看。后续模型上下文跳过已识别的无关问答，新的业务输入重新判定。",
+        "Pilot 响应耗时属于产品咨询，具体原因需由该请求的测量记录支持。"
       ],
       "refs": [
         "harness/runtime/plugins/intent-router/index.mjs",
         "harness/runtime/plugins/context/index.mjs"
+      ],
+      "tools": []
+    },
+    "runtime_diagnostics": {
+      "label": "运行诊断（旁路）",
+      "subtitle": "进程内汇总 / 无内容",
+      "kind": "tool",
+      "points": [
+        "统计领域读取排队、处理、意图分类和主控模型流时间；不同阶段可能重叠。",
+        "只保留最近200个成功时长样本和启动以来的结果计数；少于20个样本不显示P95。",
+        "只在主控内存中保存固定阶段与数字，不记录会话内容、标识、模型名称、路径或凭据；重启即清空。",
+        "仅Owner可以从设置页读取汇总；采样不授予业务权限。",
+        "各阶段最近值可能来自不同请求，不组成同一次请求的耗时链。"
+      ],
+      "refs": [
+        "harness/runtime/plugins/workspace/diagnostics.mjs",
+        "harness/runtime/plugins/workspace/read-pool.mjs",
+        "harness/runtime/plugins/intent-router/index.mjs",
+        "harness/runtime/plugins/infra-domain/index.mjs"
       ],
       "tools": []
     }
@@ -1132,7 +1241,11 @@
         "执行隔离在权限模块展开：管理桥仍可信宿主程序，MCP/构建负载进容器；HTTP MCP另属外部服务边界。",
         "Host框表示可信控制程序的边界，不表示整台物理服务器；同机容器和本机控制模型服务仍是独立负载/服务进程。",
         "节点颜色区分原生能力与Pilot业务程序；信任和作用域以框标题为准。GPU/构建容器不属于MCP 0/4配额。",
-        "范围关卡在原生llm/stream派发处短路：无关/不明确只产生固定程序回复，主控API不被调用；辅助分类仍按真实usage计量，历史上下文不以伪造零usage替代估算。"
+        "主控可在原生 llm/stream 入口本地回复问候、范围提示或澄清。业务工具按意图和权限开放。",
+        "领域读取通过有限进程池复用解释器；同一step共享读取，新输入或会话释放时清理缓存，迟到的旧结果不能覆盖较新的缓存。",
+        "领域桥的只读限制是操作白名单，不是操作系统沙箱；服务初始化仍可能创建目录和数据库表，变更操作走独立进程并在领域服务中复核。",
+        "业务回答和必要的辅助分类可调用模型，执行前仍由领域服务复核权限。",
+        "运行诊断作为旁路采集有限统计，不参与业务决策或授权；同一会话的领域读取依序执行，不同会话可并发。"
       ],
       "links": [],
       "width": 640,
@@ -1225,7 +1338,7 @@
           {
             "id": "intent_gate",
             "label": "业务意图识别",
-            "subtitle": "相关性 / 动作范围 / 状态",
+            "subtitle": "本轮请求 / 澄清续答 / 工具准入",
             "x": 580,
             "y": 610,
             "w": 310,
@@ -1270,7 +1383,7 @@
           {
             "id": "model_client",
             "label": "模型调用 / 业务响应关卡",
-            "subtitle": "原生客户端；无关固定提示",
+            "subtitle": "当前会话选模 / 对话与工具",
             "x": 1240,
             "y": 780,
             "w": 300,
@@ -1374,7 +1487,7 @@
           {
             "id": "domain",
             "label": "可信调用适配与执行器",
-            "subtitle": "原生MCP / 领域协议 / 确切资源",
+            "subtitle": "只读池 / 独立写桥 / 执行器",
             "x": 1230,
             "y": 1320,
             "w": 320,
@@ -1500,6 +1613,20 @@
             "h": 100,
             "component": "external_mcp",
             "tone": "neutral",
+            "shape": "box",
+            "font_size": 20,
+            "subtitle_size": 14
+          },
+          {
+            "id": "runtime_diagnostics",
+            "label": "运行诊断（旁路）",
+            "subtitle": "进程内汇总 / 无内容",
+            "x": 90,
+            "y": 1010,
+            "w": 300,
+            "h": 100,
+            "component": "runtime_diagnostics",
+            "tone": "pilot",
             "shape": "box",
             "font_size": 20,
             "subtitle_size": 14
@@ -1649,7 +1776,7 @@
               ]
             ],
             "kind": "data",
-            "label": "相关业务/辅助请求",
+            "label": "对话 / 业务 / 辅助分类",
             "label_at": [
               1640,
               790
@@ -2034,7 +2161,8 @@
               "tools",
               "domain",
               "result",
-              "report"
+              "report",
+              "runtime_diagnostics"
             ]
           },
           {
@@ -2123,7 +2251,7 @@
           {
             "id": "build_boundary",
             "label": "容器负载 · 构建沙箱",
-            "subtitle": "非root / 禁网无GPU；与MCP独立配额",
+            "subtitle": "非 root / 禁网 / 任务单独配额",
             "kind": "container",
             "x": 540,
             "y": 1550,
@@ -2831,12 +2959,12 @@
       "description": "模型登记、原生会话选模与图片链路；受管下载路径同图展开。",
       "presentation": "diagram",
       "notes": [
-        "模型目录最多16项；当前设置登记OpenAI兼容Chat Completions接口。保存/测试/同步前校验官方模型代码与思考兼容性，旧错误草稿仍可编辑；测试区分HTTP及白名单平台错误码，不回显返回体或自动切换Key/计费端点。配置声明图片能力不代表已实测识图质量。",
+        "模型目录最多16项；供应商可选择OpenAI兼容Chat Completions或Anthropic Messages。保存/测试/同步前校验配置；测试不回显返回体或自动切换Key/计费端点。配置声明图片能力不代表已实测识图质量。",
         "会话选模不修改全局默认；专家按原生已记录请求继承模型。本次同步只更新选择该配置的会话ID/推理方式，不把其他会话切为默认。",
         "纯图片先澄清目标，图片中指令不是执行授权；不同根不继承彼此图片。音视频和图片生成无专门支持。",
         "下载路径快照与执行器/资产版本绑定；设置保存后空闲同步，既有资产不自动迁移。已登记节点目录需要在服务器与权限明确更新并重新核验。",
         "模型输出、图片与下载源码均为数据；工具审批、资源额度、沙箱及独立验收仍按各模块执行。",
-        "范围关卡在原生llm/stream派发处短路：无关/不明确只产生固定程序回复，主控API不被调用；辅助分类仍按真实usage计量，历史上下文不以伪造零usage替代估算。"
+        "主控可在原生 llm/stream 入口本地回复问候、范围提示或澄清。业务工具按意图和权限开放。"
       ],
       "links": [
         {
@@ -2994,7 +3122,7 @@
           {
             "id": "client",
             "label": "原生LLM / Pilot响应门",
-            "subtitle": "分类与业务派发；无关固定流",
+            "subtitle": "范围判断与业务派发",
             "x": 650,
             "y": 1060,
             "w": 320,
@@ -3339,7 +3467,8 @@
         "相关性与动作分类不是授权。人工开始、审批、配额与当前任务状态保持独立校验。",
         "分类失败闭合为澄清；不把自然语言识别宣称永远正确。",
         "模块内部的简单流程合并在同一图中，不再逐层点击；可全屏、缩放、导出查看完整关系。",
-        "范围关卡在原生llm/stream派发处短路：无关/不明确只产生固定程序回复，主控API不被调用；辅助分类仍按真实usage计量，历史上下文不以伪造零usage替代估算。"
+        "主控可在原生 llm/stream 入口本地回复问候、范围提示或澄清。业务工具按意图和权限开放。",
+        "对带有多个主题的请求，主控只处理其中与 Pilot 或推理工程相关的部分。"
       ],
       "links": [
         {
@@ -3417,8 +3546,8 @@
             "w": 300,
             "h": 100,
             "component": "intent",
-            "label": "规则快判 /语义分类",
-            "subtitle": "同模型辅助请求 ·不调用工具",
+            "label": "本地检查业务范围",
+            "subtitle": "业务意图复杂时可调用分类模型",
             "shape": "box",
             "tone": "pilot",
             "subtitle_size": 16
@@ -3443,8 +3572,8 @@
             "w": 270,
             "h": 100,
             "component": "scope_response_gate",
-            "label": "业务无关：固定提示",
-            "subtitle": "原生流式短路，不发主控API",
+            "label": "无关问题",
+            "subtitle": "本地范围提示 · 结束本轮",
             "shape": "box",
             "tone": "pilot",
             "subtitle_size": 16
@@ -4206,7 +4335,7 @@
         "业务意图模块确定当前需求范围；主控在范围内选择回复、澄清、领域工具或已准入专家。",
         "Loop、turn/step和原生子会话生命周期未重写；同输入多step复用决策。",
         "模块内部的简单流程合并在同一图中，不再逐层点击；可全屏、缩放、导出查看完整关系。",
-        "范围关卡在原生llm/stream派发处短路：无关/不明确只产生固定程序回复，主控API不被调用；辅助分类仍按真实usage计量，历史上下文不以伪造零usage替代估算。",
+        "主控可在原生 llm/stream 入口本地回复问候、范围提示或澄清。业务工具按意图和权限开放。",
         "范围关卡先于主控API预算预留：固定流跳过API和预留，直接交由原生Loop处理回复；辅助分类API仍照常预留与结算。"
       ],
       "links": [
@@ -4415,7 +4544,7 @@
             "component": "scope_response_gate",
             "subtitle_size": 16,
             "label": "业务响应关卡",
-            "subtitle": "非业务固定提示；不明固定澄清"
+            "subtitle": "无关问题本地提示，业务目标不明先澄清"
           },
           {
             "id": "s1_step_3",
@@ -6128,7 +6257,9 @@
         "最新业务事实优先于旧对话和压缩摘要；按需查询原始证据。",
         "模块内部的简单流程合并在同一图中，不再逐层点击；可全屏、缩放、导出查看完整关系。",
         "图片引用由原生AttachmentStore读取并投影到已选模型；计量、压缩和image/offload沿用原生，历史原图保留。",
-        "范围关卡在原生llm/stream派发处短路：无关/不明确只产生固定程序回复，主控API不被调用；辅助分类仍按真实usage计量，历史上下文不以伪造零usage替代估算。"
+        "主控可在原生 llm/stream 入口本地回复问候、范围提示或澄清。业务工具按意图和权限开放。",
+        "领域读取通过有限进程池复用解释器；同一step共享读取，新输入或会话释放时清理缓存，迟到的旧结果不能覆盖较新的缓存。",
+        "领域桥的只读限制是操作白名单，不是操作系统沙箱；服务初始化仍可能创建目录和数据库表，变更操作走独立进程并在领域服务中复核。"
       ],
       "links": [
         {
@@ -6240,8 +6371,9 @@
             "tone": "pilot",
             "shape": "box",
             "component": "facts_load",
-            "label": "agent/pre-step边界",
-            "subtitle_size": 16
+            "label": "模型组装 / step 前",
+            "subtitle_size": 16,
+            "subtitle": "同一步内共享读取"
           },
           {
             "id": "s1_step_1",
@@ -6252,9 +6384,9 @@
             "tone": "pilot",
             "shape": "box",
             "component": "python_bridge",
-            "target": "memory",
-            "label": "按根Session与角色读取",
-            "subtitle_size": 16
+            "label": "受限读取进程池",
+            "subtitle_size": 16,
+            "subtitle": "白名单 / 限队列 / 超时"
           },
           {
             "id": "s1_step_2",
@@ -6265,8 +6397,9 @@
             "tone": "pilot",
             "shape": "box",
             "component": "facts",
-            "label": "更新required事实文本",
-            "subtitle_size": 16
+            "label": "会话级事实缓存",
+            "subtitle_size": 16,
+            "subtitle": "防旧结果覆盖 / 新输入清理"
           },
           {
             "id": "s1_step_3",
@@ -7602,7 +7735,7 @@
           {
             "x": 770.0,
             "y": 2912,
-            "text": "服务任务与独立CPU工作区采用各自契约；业务状态不能替代原生turn/step。",
+            "text": "推理服务、算子工作区和跨机方案分别保存领域状态，通过根会话反馈结果。",
             "size": 16
           },
           {
@@ -8698,7 +8831,7 @@
       "notes": [
         "观察整机不扩大执行配额；Owner批准也不能突破登记能力和上限。",
         "模块内部的简单流程合并在同一图中，不再逐层点击；可全屏、缩放、导出查看完整关系。",
-        "范围关卡在原生llm/stream派发处短路：无关/不明确只产生固定程序回复，主控API不被调用；辅助分类仍按真实usage计量，历史上下文不以伪造零usage替代估算。"
+        "主控可在原生 llm/stream 入口本地回复问候、范围提示或澄清。业务工具按意图和权限开放。"
       ],
       "links": [
         {
@@ -9947,7 +10080,7 @@
           {
             "x": 590,
             "y": 4650,
-            "text": "Owner工作区与模型设置：保存、测试与空闲同步",
+            "text": "Owner工作区、模型与资源设置：保存、测试与空闲同步",
             "size": 23
           },
           {
@@ -10108,14 +10241,15 @@
       "id": "execution",
       "parent": "system",
       "label": "领域执行与独立交付",
-      "description": "推理部署、受控诊断修复、比较/测试以及隔离CPU工作区由领域契约和确定性程序实施。",
+      "description": "节点执行器按审批配额启动推理或工作区容器。主控将请求、源码候选、设备和验收结果保存在同一任务记录中。",
       "presentation": "diagram",
       "notes": [
         "控制模型负责决策，被测推理模型由Worker部署和测试，计量分开。",
-        "登记CPU执行器不存在时不能创建工作区；图不把规划当作已启用。",
+        "跨机方案可按角色查看设备、资产和运行入口。正式 PD 交付还需隔离启动及同一请求在两端的 KV、额外状态和 Decode 提交证据。",
         "模块内部的简单流程合并在同一图中，不再逐层点击；可全屏、缩放、导出查看完整关系。",
         "stdio按根会话使用私有容器和原生客户端；MCP临时文件不是业务记忆。管理桥、构建与GPU容器、外部HTTP边界见权限模块。",
-        "模型下载采用节点asset_root/models/ID/revision并固定操作快照；改变默认目录只影响新的准备。Docker镜像层由节点daemon管理。"
+        "固定模型版本存入节点 asset_root/model-cache，内容一致的旧目录可继续复用。操作快照保存在执行根；Docker 镜像层由节点 daemon 管理。",
+        "MUSA PD 入口可申请单卡核验。Host 在同一事务中登记操作并预留任务共用的 GPU 锁；节点复查占用后，通过独立的非 root 禁网容器运行固定镜像和依赖。回执未知时保留租约。"
       ],
       "links": [
         {
@@ -10538,7 +10672,7 @@
             "shape": "box",
             "component": "domain",
             "label": "同一InfraTask与冻结候选",
-            "subtitle": "同根权限、资源租约、预算、节点模型与镜像",
+            "subtitle": "绑定节点、模型与镜像，每次提交前复核权限与材料",
             "subtitle_size": 16
           },
           {
@@ -10629,7 +10763,7 @@
             "shape": "box",
             "component": "execution_sandbox",
             "label": "只读 /input 与 /checks",
-            "subtitle": "固定镜像 / 非root / 禁网无GPU",
+            "subtitle": "固定镜像 / 禁网 / 按配方配卡",
             "subtitle_size": 16
           },
           {
@@ -10654,8 +10788,8 @@
             "tone": "pilot",
             "shape": "box",
             "component": "execution_sandbox",
-            "label": "有界编译与实际加载",
-            "subtitle": "CPU 1核 / RAM+swap 2GiB",
+            "label": "构建 / 算子检查 / 剖析",
+            "subtitle": "固定镜像 / 已审阅资源",
             "subtitle_size": 16
           },
           {
@@ -10668,7 +10802,7 @@
             "shape": "box",
             "component": "receipt",
             "label": "结果与制品SHA返回可信桥",
-            "subtitle": "CPU通过不能代替GPU数值验收",
+            "subtitle": "候选身份 / 数值 / 设备计时",
             "subtitle_size": 16
           },
           {
@@ -11457,7 +11591,7 @@
           {
             "id": "build_container",
             "label": "容器 · 只读输入与私有构建区",
-            "subtitle": "输入复制到tmpfs；非root/禁网无GPU",
+            "subtitle": "私有 tmpfs / 非 root / 禁网",
             "kind": "container",
             "x": 440,
             "y": 5580,
@@ -11503,7 +11637,7 @@
   ],
   "boundaries": [
     "控制模型负责决策，目标推理模型由Worker部署和测试；两者的用量与成绩分开。",
-    "独立CPU工作区目前由主控执行；没有登记执行器时不能创建。历史应用保留兼容入口。",
+    "创建软件任务需要登记执行器。算子性能结论绑定候选、设备、数值检查及计时样本。",
     "复用原生Loop、Session、子会话、历史查询与压缩；业务意图识别是同一主控的薄插件，规则快判或同模型辅助请求，不增加独立Agent或向量记忆。",
     "完整MMLU、任意GPU内核、持久跨机推理和多硬件验证仍需对应实现与实测，图不把规划当已实现。",
     "MCP初始化核验不是持续连接健康；工具页只投影实际会话注册，外部MCP不能替代受控资源和容器配方。",

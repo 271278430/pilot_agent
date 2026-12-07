@@ -25,6 +25,20 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def replace_with_retry(source: Path, target: Path) -> None:
+    # A Windows reader without FILE_SHARE_DELETE can briefly block an atomic rename.
+    deadline = time.monotonic() + 1.0
+    while True:
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError as exc:
+            remaining = deadline - time.monotonic()
+            if os.name != "nt" or getattr(exc, "winerror", None) not in {5, 32, 33} or remaining <= 0:
+                raise
+            time.sleep(min(0.02, remaining))
+
+
 def atomic_json(path: Path, value: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     # Concurrent bridge requests must not share a temporary pathname.
@@ -35,19 +49,7 @@ def atomic_json(path: Path, value: object) -> None:
             f.write("\n")
             f.flush()
             os.fsync(f.fileno())
-        # On Windows a reader without FILE_SHARE_DELETE can briefly prevent a
-        # replacement. Keep the atomic operation and bound retries so actual
-        # permission failures still surface to the caller.
-        deadline = time.monotonic() + 1.0
-        while True:
-            try:
-                os.replace(temporary, path)
-                break
-            except PermissionError as exc:
-                remaining = deadline - time.monotonic()
-                if os.name != "nt" or getattr(exc, "winerror", None) not in {5, 32, 33} or remaining <= 0:
-                    raise
-                time.sleep(min(0.02, remaining))
+        replace_with_retry(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
 

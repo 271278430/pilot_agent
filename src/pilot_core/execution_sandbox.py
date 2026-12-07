@@ -10,6 +10,8 @@ import time
 import uuid
 from pathlib import Path
 
+from repopilot.storage import replace_with_retry
+
 from .docker import docker
 
 IMAGE = re.compile(r"sha256:[a-f0-9]{64}")
@@ -48,7 +50,7 @@ def atomic(path, value):
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             json.dump(value, stream, ensure_ascii=False)
-        temp.replace(path)
+        replace_with_retry(temp, path)
     finally:
         temp.unlink(missing_ok=True)
 

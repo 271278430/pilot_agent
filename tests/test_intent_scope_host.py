@@ -1,4 +1,4 @@
-"""The pinned native stream gate settles scope notices without provider or tool work."""
+"""Verify scoped replies and provider traffic through the native conversation loop."""
 
 import json
 import os
@@ -17,7 +17,7 @@ from tests.test_multimodal_host import png
 from tests.test_pilot_infra import setup
 
 
-def test_native_scope_reply_blocks_generic_image_answers_but_allows_business_help(tmp_path):
+def test_native_scope_replies_locally_and_keeps_business_followups(tmp_path):
     project = Path(__file__).resolve().parents[1]
     service = setup(tmp_path)
     home = tmp_path / ".local/harness-web"
@@ -28,21 +28,29 @@ def test_native_scope_reply_blocks_generic_image_answers_but_allows_business_hel
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     main_calls, classification_calls = [], []
+    comparison = "Explain the difference between prefill and decode in an inference deployment."
+    options = "Would you like a short explanation or a table? A for text, B for table."
+    response = ""
 
     def respond(body):
         if "PILOT_BUSINESS_INTENT_CLASSIFIER" in json.dumps(body.get("messages", [])):
             content = body["messages"][-1]["content"]
             raw = content if isinstance(content, str) else next(p["text"] for p in content if p["type"] == "text")
-            request = json.loads(raw)["request"]
+            classification = json.loads(raw)
+            request = classification["request"]
             classification_calls.append(body)
-            if request == "看不懂":
+            if request == "GPU推理部署看不懂":
                 return "invalid classification"
-            intent = "out_of_scope" if request == "这是什么" else "project_help"
-            return json.dumps({"relevance": "unrelated" if intent == "out_of_scope" else "related",
-                               "intent": intent, "confidence": 0.99, "reason": "explicit scope fixture",
+            if request == "Prepare the deployment":
+                return json.dumps({"relevance": "unclear", "intent": "clarify", "confidence": 0.99,
+                                   "reason": "missing resources", "evidence_quote": request, "missing_fields": ["node", "model"]})
+            if request == "B":
+                assert "short explanation or a table" in classification.get("previous_assistant_reply", "")
+            return json.dumps({"relevance": "related", "intent": "domain_question", "confidence": 0.99,
+                               "reason": "inference deployment question",
                                "evidence_quote": request, "missing_fields": []})
         main_calls.append(body)
-        return "Pilot主控负责理解目标，Infra专家分析环境，Repo专家处理受控源码修复。"
+        return response
 
     with ScriptedModel([], responder=respond) as model:
         patch = composition(project, {"REPOPILOT_MODEL": "scripted-vision", "REPOPILOT_BASE_URL": model.url,
@@ -93,33 +101,79 @@ def test_native_scope_reply_blocks_generic_image_answers_but_allows_business_hel
                     return rpc("session/events", {"request": {"address": {"kind": "session", "sessionId": sid},
                                                                 "maxMessages": 1000}})["records"]
 
-                image = {"type": "image", "mediaType": "image/png", "data": png(), "name": "数学题截图.png"}
-                for text, extra, expected, count in [("这是什么", [image], "Pilot 业务范围提示", 0),
-                                                     ("Pilot有哪些角色？", [], "Infra专家", 1),
-                                                     ("看不懂", [], "请说明具体的推理基础设施目标", 1),
-                                                     ("你好", [], "我是 Pilot", 1)]:
+                def turn(text, attachments=()):
                     start = len(events())
+                    content = ([{"type": "text", "text": text}] if text else []) + list(attachments)
                     rpc("session/prompt", {"request": {"sessionId": sid, "requestId": uuid.uuid4().hex, "mode": "queue",
-                                                      "content": [{"type": "text", "text": text}, *extra]}})
+                                                      "content": content}})
                     deadline = time.monotonic() + 80
                     while time.monotonic() < deadline:
-                        settled = rpc("session/wait", {"request": {"sessionId": sid, "timeoutMs": 5000}})
+                        rpc("session/wait", {"request": {"sessionId": sid, "timeoutMs": 5000}})
                         records = events()[start:]
-                        if settled.get("reason") == "idle" and any(r["event"]["type"] == "assistant/message" for r in records):
+                        if any(r["event"]["type"] == "turn/end" for r in records):
                             break
                     else:
                         raise AssertionError("Scope turn did not settle")
-                    messages = [r["event"]["data"] for r in records if r["event"]["type"] == "assistant/message"]
-                    assert expected in json.dumps(messages, ensure_ascii=False)
-                    assert len(main_calls) == count
-                    if text != "Pilot有哪些角色？":
-                        assert all("usage" not in message for message in messages), "Fixed replies must not fabricate provider context usage"
+                    messages = [r["event"]["data"]["message"] for r in records if r["event"]["type"] == "assistant/message"]
+                    assert messages, text
                     assert not any(r["event"]["type"] == "tool/call" for r in records)
                     assert any(r["event"]["type"] == "turn/end" and r["event"]["data"]["reason"]["kind"] == "completed"
                                for r in records)
-                assert len(classification_calls) == 3
-                assert any(p.get("type") == "image_url" for m in classification_calls[0]["messages"]
-                           if isinstance(m.get("content"), list) for p in m["content"])
+                    return messages[-1]
+
+                def answer(message):
+                    return ''.join(b['text'] for b in message['content'] if b['type'] == 'text')
+
+                image = {"type": "image", "mediaType": "image/png", "data": png(), "name": "物理作业.png"}
+                physics = "能告诉我一些物理知识吗"
+                image_prompt = "请讲解这张图里的物理题"
+                story = "Tell me a bedtime story."
+                for text, attachments in [(physics, []), ("继续", []), (image_prompt, [image]), (story, [])]:
+                    before = len(model.requests), len(main_calls), len(classification_calls)
+                    message = turn(text, attachments)
+                    notice = answer(message)
+                    assert ('inference' if text == story else '推理') in notice and len(notice) < 320, (text, notice)
+                    assert "usage" not in message
+                    assert (len(model.requests), len(main_calls), len(classification_calls)) == before, text
+
+                before = len(model.requests)
+                greeting = turn("你好")
+                assert "我是 Pilot" in answer(greeting) and "usage" not in greeting
+                assert len(model.requests) == before
+                meter_directory = tmp_path / 'runs/harness-policy' / sid
+                assert not meter_directory.exists(), 'Local replies opened the provider budget'
+
+                response = "Pilot主控负责理解目标，Infra专家分析环境，Repo专家处理受控源码修复。"
+                assert answer(turn("Pilot有哪些角色？")) == response
+                assert len(main_calls) == 1 and len(classification_calls) == 0
+                assert (meter_directory / 'meter.json').is_file(), 'Business model usage was not metered'
+                assert 'one short sentence per requested role' in json.dumps(main_calls[0]['messages'])
+                for text, expected in [("GPU推理部署看不懂", "意图识别暂时未完成"),
+                                       ("Prepare the deployment", "Please specify the target node, the model.")]:
+                    before = len(classification_calls)
+                    message = turn(text)
+                    assert expected in answer(message) and "usage" not in message
+                    assert len(classification_calls) == before + 1 and len(main_calls) == 1
+
+                response = options
+                assert answer(turn(comparison)) == options
+                response = "Prefill processes the prompt; decode generates each subsequent token."
+                assert answer(turn("B")) == response
+                assert comparison in json.dumps(main_calls[-1]['messages'])
+                assert options in json.dumps(main_calls[-1]['messages'])
+                assert len(main_calls) == 3
+                for question in (
+                    "请只读查看演示模型的8段和16段两轮热态计时。各自状态传输占TTFT多少、覆盖几条请求、是否已正式验收？只用两句话回答。",
+                    "只读查询已归档的双机 PD 任务 " + "a" * 32 + "。请调用 pilot_infra_distributed_inspect；告诉我最近一次成功试跑的运行编号和 HTTP 状态。",
+                ):
+                    before = len(classification_calls), len(main_calls)
+                    response = "Report query received by the selected model."
+                    assert answer(turn(question)) == response
+                    assert (len(classification_calls), len(main_calls)) == (before[0], before[1] + 1)
+                for body in model.requests:
+                    serialized = json.dumps(body['messages'], ensure_ascii=False)
+                    assert all(text not in serialized for text in [physics, image_prompt, story]), 'Off-topic history reached a provider'
+                    assert image['data'] not in serialized, 'Off-topic image reached a provider on a later business turn'
                 assert not service.store.list()
         finally:
             if os.name == "nt":

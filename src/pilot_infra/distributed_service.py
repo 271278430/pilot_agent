@@ -7,14 +7,58 @@ import time
 import uuid
 from pathlib import Path
 
-from .asset_service import AssetService
-from .distributed_contracts import DistributedPlan
-from .distributed_recipes import render_commands
+from .asset_service import AssetService, validated_runtime_fingerprint
+from .distributed_contracts import (
+    DistributedDraftCopy,
+    DistributedInspect,
+    DistributedInspection,
+    DistributedPlan,
+    DistributedReadiness,
+)
+from .distributed_preparation import (
+    cli_preparation,
+    current_observation,
+    historical_image_probe,
+    missing_help_flags,
+    prepare_node,
+    runtime_preparation,
+)
+from .distributed_recipes import render_commands, render_environment, review_material
 from .fleet_transport import worker_current
-from .node_authority import require_operation
-from .resource_assessment import check_capacity, check_gpu_occupancy
+from .node_authority import allowed_operations, current_node_check, require_operation
+from .pd_baseline_history import baseline_target, matching_baselines
+from .pd_capacity import frozen_fractions, pd_capacity_advice, role_capacity_inputs
+from .pd_participants import reviewed_device_partitions
+from .rdma_topology import mapped_paths
+from .resource_assessment import (
+    check_capacity,
+    check_gpu_occupancy,
+    gpu_occupancy_known,
+    model_requirements,
+)
 from .resource_registry import ResourceRegistry
 from .store import digest
+
+FORMAL_EXECUTOR_UNAVAILABLE = "跨机执行器尚未接入正式启动和独立验收。可在此核查试跑记录。"
+
+
+def current_review_material(raw):
+    return review_material(raw, commands=render_commands(raw), environment=render_environment(raw))
+
+
+def authority_for_node(server, node):
+    policy = server["policy"]
+    limits = node.limits.model_dump()
+    return {
+        "registered": True, "server_revision": server["revision"], "enabled": server["enabled"],
+        "mode": policy["mode"], "missing_gpu_ids": sorted(set(node.gpu_ids) - set(policy["approvable_gpu_ids"])),
+        "missing_operations": sorted({"network", "inference", "containers"} - allowed_operations(policy)),
+        "missing_port_roles": sorted(name for name, port in node.ports.items() if port not in policy.get("network_ports", [])),
+        "insufficient_limits": {
+            "max_" + name: {"required": requested, "configured": policy["max_" + name]}
+            for name, requested in limits.items() if requested > policy["max_" + name]
+        },
+    }
 
 
 class DistributedService:
@@ -28,21 +72,173 @@ class DistributedService:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS pd_tasks(id TEXT PRIMARY KEY,request_id TEXT UNIQUE,data TEXT)"
             )
+            db.execute("CREATE TABLE IF NOT EXISTS pd_trials(id TEXT PRIMARY KEY,task_id TEXT,summary TEXT)")
+            db.execute("CREATE TABLE IF NOT EXISTS pd_rehearsal_runs(id TEXT PRIMARY KEY, task_id TEXT NOT NULL, receipt TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS pd_rehearsal_bindings(id TEXT PRIMARY KEY, data TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS pd_trial_inputs(id TEXT PRIMARY KEY,input_digest TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS pd_transfer_materials(id TEXT PRIMARY KEY,task_id TEXT NOT NULL,"
+                       "sha256 TEXT NOT NULL,raw TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS pd_relay_profiles(id TEXT PRIMARY KEY,task_id TEXT NOT NULL,"
+                       "sha256 TEXT NOT NULL,raw TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS pd_peer_paths(run_id TEXT NOT NULL,challenge TEXT NOT NULL,"
+                       "task_id TEXT NOT NULL,review TEXT NOT NULL,final TEXT,PRIMARY KEY(run_id,challenge))")
+            db.execute("CREATE TABLE IF NOT EXISTS pd_peer_probe_windows(run_id TEXT NOT NULL,probe_id TEXT NOT NULL,"
+                       "point TEXT NOT NULL,task_id TEXT NOT NULL,raw TEXT NOT NULL,sha256 TEXT NOT NULL,"
+                       "PRIMARY KEY(run_id,probe_id,point))")
+            db.execute("CREATE TABLE IF NOT EXISTS pd_workloads(id TEXT PRIMARY KEY,task_id TEXT NOT NULL,"
+                       "sha256 TEXT NOT NULL,raw TEXT NOT NULL,summary TEXT NOT NULL)")
+            db.execute("CREATE INDEX IF NOT EXISTS pd_workloads_task ON pd_workloads(task_id)")
+            db.execute("CREATE INDEX IF NOT EXISTS pd_workloads_run ON pd_workloads(task_id,json_extract(raw,'$.run_id')) "
+                       "WHERE json_valid(raw)")
+            db.execute("CREATE TABLE IF NOT EXISTS pd_workload_requests(request_id TEXT PRIMARY KEY,observation_id TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS pd_runner_batches(id TEXT PRIMARY KEY,task_id TEXT NOT NULL,"
+                       "measured_digest TEXT NOT NULL,warm_ok INTEGER NOT NULL,raw TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS pd_weight_contents(sha256 TEXT PRIMARY KEY,raw TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS pd_weight_brackets(id TEXT PRIMARY KEY,task_id TEXT NOT NULL,"
+                       "content_sha256 TEXT NOT NULL,sha256 TEXT NOT NULL,raw TEXT NOT NULL)")
+
+    @property
+    def execution_blocker(self):
+        required = ("preflight", "launch", "verify", "fence_and_stop")
+        if any(not callable(getattr(self.adapter, method, None)) for method in required):
+            return FORMAL_EXECUTOR_UNAVAILABLE
+        return None
+
+    def _planning_blockers(self):
+        blockers = ["静态预检只供审阅。启动需要当前资源授权和匹配的节点执行器。",
+                    "启动前核验本次运行的端口隔离，运行后按请求检查两端证据。"]
+        if reason := self.execution_blocker:
+            blockers.insert(0, reason)
+        return blockers
+
+    def readiness(self, args):
+        """Summarize registered facts without contacting or mutating nodes.
+
+        This is intentionally weaker than a plan-specific preflight: it does
+        not establish asset compatibility, network isolation or permission to
+        stop an existing service. Stale occupancy is never reported as free.
+        """
+        request = DistributedReadiness.model_validate(args)
+        servers = ([self.registry.get(server_id) for server_id in request.server_ids]
+                   if request.server_ids else self.registry.catalog()[:50])
+        if request.model_asset is not None:
+            from .pd_recommend import recommend
+
+            return recommend(self, request, servers)
+        readiness = {item["server_id"]: item for item in self.assets.node_readiness()}
+        assets = self.assets.rows("fleet_assets")
+        executors = {item["server_id"]: item for item in self.assets.executors()}
+        nodes = []
+        for server in servers:
+            node_id = server["id"]
+            node_assets = [a for a in assets if a.get("server_id") == node_id and a.get("status") == "ready"]
+            registered = readiness.get(node_id, {})
+            executor = executors.get(node_id) or {}
+            observation = self.infra.resources.latest(node_id, required=False)
+            observation_status = "missing"
+            free = None
+            if observation:
+                try:
+                    self.infra.resources.fresh(server, observation)
+                except (KeyError, TypeError, ValueError):
+                    observation_status = "stale"
+                else:
+                    observation_status = "current"
+                    if registered.get("executor_registered") and (
+                        not executor.get("machine_identity")
+                        or (observation.get("identity") or {}).get("machine_fingerprint") != executor["machine_identity"]
+                    ):
+                        observation_status = "identity_mismatch"
+                    elif gpu_occupancy_known(observation):
+                        busy = {p["gpu_uuid"] for p in observation["gpu_processes"]}
+                        free = sorted(g["index"] for g in observation["gpus"] if g["uuid"] not in busy)
+            policy = server["policy"]
+            node_check_current = bool(
+                registered.get("executor_registered") and registered.get("node_check_current")
+                and current_node_check(server, executor, self.clock())
+            )
+            blockers = list(registered.get("reasons", []))
+            if not node_check_current and "节点目录核验缺失、过期或与执行器身份不匹配" not in blockers:
+                blockers.append("节点目录核验缺失、过期或与执行器身份不匹配")
+            image_checks = []
+            for asset in (a for a in node_assets if a.get("kind") == "image"):
+                environment = (asset.get("prepared") or {}).get("environment") or {}
+                modules, checks = environment.get("modules") or {}, environment.get("cli_checks") or {}
+                detail = (environment.get("cli_diagnostics") or {}).get("sglang_router_help") or {}
+                missing = detail.get("missing_modules")
+                missing = ([value for value in missing if isinstance(value, str)
+                            and re.fullmatch(r"[A-Za-z0-9_.]{1,80}", value)][:3]
+                           if isinstance(missing, list) else None)
+                image_checks.append({
+                    "asset_id": asset["asset_id"],
+                    "mooncake_module": modules.get("mooncake") if type(modules.get("mooncake")) is bool else None,
+                    "router_help": checks.get("sglang_router_help") if type(checks.get("sglang_router_help")) is bool else None,
+                    "router_engine": checks.get("sglang_router_engine") if type(checks.get("sglang_router_engine")) is bool else None,
+                    "server_help": checks.get("sglang_server_help") if type(checks.get("sglang_server_help")) is bool else None,
+                    "mapping_source": checks.get("sglang_rdma_map_source") if type(checks.get("sglang_rdma_map_source")) is bool else None,
+                    "mapping_import": checks.get("sglang_rdma_map_import") if type(checks.get("sglang_rdma_map_import")) is bool else None,
+                    "probe_profile": environment.get("probe_profile") if environment.get("probe_profile") in {"standard", "sglang_pd"} else None,
+                    "router_missing_modules": missing,
+                })
+            model_checks = []
+            for asset in (a for a in node_assets if a.get("kind") == "model"):
+                manifest = (asset.get("prepared") or {}).get("manifest") or {}
+                config = manifest.get("config")
+                result = model_requirements({"server_id": node_id, "path": "", "manifest": manifest}, 1024, 1)
+                model_checks.append({
+                    "asset_id": asset["asset_id"],
+                    "model_type": config.get("model_type") if isinstance(config, dict) else None,
+                    "capacity_estimate_known": result["known"],
+                    "capacity_reason": result["reason"],
+                    **({"attention_geometry": result["attention_geometry"]} if "attention_geometry" in result else {}),
+                    "sample_context_length": 1024,
+                    "sample_concurrency": 1,
+                })
+            nodes.append({
+                "server_id": node_id, "label": server["label"], "enabled": server["enabled"],
+                "permission_mode": policy["mode"], "approvable_gpu_ids": policy["approvable_gpu_ids"],
+                "executor_registered": registered.get("executor_registered", False),
+                "node_check_current": node_check_current,
+                "registered_blockers": blockers,
+                "ready_model_count": sum(a.get("kind") == "model" for a in node_assets),
+                "ready_model_checks": model_checks[:50],
+                "ready_image_count": sum(a.get("kind") == "image" for a in node_assets),
+                "ready_image_checks": image_checks[:50],
+                "observation_status": observation_status,
+                "accelerator_platform": observation.get("accelerator_platform") if observation else None,
+                "observed_free_gpu_ids": free,
+            })
+        return {
+            "nodes": nodes,
+            "ready_for_execution": False,
+            "execution_blockers": [*self._planning_blockers(), "PD 试跑需要核验本次模型的额外状态清单和各设备的传输回执。"],
+            "limitations": ["仅汇总登记与最近观测，不检查指定拓扑、模型/镜像兼容性或真实连通性。",
+                            "未知或过期的设备占用不代表空闲；不得据此停止现有服务或启动任务。"],
+        }
 
     def preflight(self, args):
         plan = DistributedPlan.model_validate(args)
         projected = self.infra.assets.read()
         nodes, issues = [], []
+        pd_commands = (render_commands(plan.model_dump()) if plan.mode == "sglang_pd"
+                       and (plan.pd_parallel is None or plan.pd_runtime is not None) else None)
+        if plan.pd_parallel is not None and plan.pd_runtime is None:
+            issues.append("PD并行配置仅记录部分需求；运行配方与逐请求参与设备验收尚未实现")
         for node in plan.nodes:
             report = {"server_id": node.server_id, "role": node.role, "issues": []}
             problems = report["issues"]
             try:
                 server = self.registry.get(node.server_id)
+                report["authority"] = authority_for_node(server, node)
                 executor = self.assets.executor(node.server_id)
                 if not re.fullmatch(r"[a-f0-9]{64}", executor.get("node_identity", "")):
                     problems.append("节点硬件身份未知，不能绑定跨机任务")
                 if not worker_current(executor):
                     problems.append("持久执行器版本已变化，需空闲时重新准备")
+                probe = executor.get("probe")
+                epoch = probe.get("executor_epoch") if isinstance(probe, dict) else None
+                if not isinstance(epoch, str) or not re.fullmatch(r"[a-f0-9]{32}", epoch):
+                    problems.append("节点执行器缺少有效运行代次，需空闲时重新准备")
                 for operation in ("network", "inference", "containers"):
                     try:
                         require_operation(server, operation)
@@ -51,20 +247,22 @@ class DistributedService:
                 if not set(node.ports.values()).issubset(server["policy"].get("network_ports", [])):
                     problems.append("所需端口未全部包含在节点授权范围")
                 limits = node.limits.model_dump()
+                sizing = role_capacity_inputs(plan, node)
+                attention_tp = sizing["attention_tp_size"]
                 mini_plan = {
                     "gpu_ids": node.gpu_ids,
                     "engine_source_profile": None,
-                    "serving": {"context_length": plan.context_length, "mem_fraction_static": 0.18},
-                    "workload": {"concurrency": [plan.max_concurrency]},
+                    "serving": {"context_length": plan.context_length, "mem_fraction_static": sizing["mem_fraction_static"]},
+                    "workload": {"concurrency": [sizing["max_running_requests"]]},
                 }
+                if plan.pd_runtime is not None:
+                    report["capacity_inputs"] = sizing
                 try:
                     self.infra.resources.within_policy(server, mini_plan, limits)
                 except ValueError as exc:
                     problems.append(str(exc))
                 check = server.get("last_node_check") or {}
-                if (check.get("ready") is not True or check.get("server_revision") != server["revision"]
-                        or not 0 <= self.clock() - check.get("received_at", 0) <= 600
-                        or check.get("node_identity") != executor.get("node_identity")):
+                if not current_node_check(server, executor, self.clock()):
                     problems.append("节点身份或目录检查过期，请重新核验")
                 if node.address not in {item.get("address") for item in check.get("network_interfaces", [])}:
                     problems.append("指定地址不在节点已核验接口中")
@@ -79,22 +277,37 @@ class DistributedService:
                         problems.append("节点地址不在所有者允许的跨机网段中")
                 except (TypeError, ValueError):
                     problems.append("节点跨机网段配置无效")
-                if plan.mode == "sglang_pd":
+                if plan.mode == "sglang_pd" and plan.pd_transport == "rdma":
                     names = {item.get("interface") for item in check.get("network_interfaces", [])
                              if item.get("address") == node.address}
-                    if (check.get("rdma_inventory_known") is not True or not any(
-                        item.get("device") == node.rdma_device and item.get("state") == "4: ACTIVE"
-                        and names.intersection(item.get("interfaces") or [])
-                        for item in check.get("rdma_hcas", [])
-                    )):
+                    devices = node.rdma_devices or [node.rdma_device]
+                    active = [item for item in check.get("rdma_hcas", []) if item.get("state") == "4: ACTIVE"]
+                    if (check.get("rdma_inventory_known") is not True
+                            or not set(devices).issubset({item.get("device") for item in active})
+                            or (len(devices) == 1 and not any(item.get("device") == devices[0]
+                                and names.intersection(item.get("interfaces") or []) for item in active))):
                         problems.append("RDMA设备不可用或与所选网络接口不匹配，请重新核验")
+                    if len(devices) > 1:
+                        problems.append("多RDMA设备与GPU的映射及两节点通信尚未独立核验")
+                    if (plan.pd_runtime and plan.pd_runtime.environment
+                            and plan.pd_runtime.environment.disaggregation_gpu_mapping):
+                        report["rdma_gpu_paths"] = mapped_paths(
+                            check.get("rdma_gpu_topology"), node.gpu_ids, devices,
+                            {item.get("device") for item in active})
+                if (plan.mode == "sglang_pd" and plan.pd_transport == "ssh_tcp"
+                        and server["connection"]["transport"] not in {"ssh", "ssh_chain", "existing_tunnel"}):
+                    problems.append("SSH/TCP方案要求两节点使用已登记的SSH接入")
                 observation = self.infra.resources.latest(node.server_id)
-                if (observation.get("schema_version") != 1 or observation.get("scope") != "whole-machine"
-                        or observation.get("identity", {}).get("machine_fingerprint") != executor.get("machine_identity")
-                        or observation.get("accelerator_platform") != executor.get("platform")):
+                identity_matches = (observation.get("schema_version") == 1 and observation.get("scope") == "whole-machine"
+                                    and executor.get("machine_identity") and executor.get("platform")
+                                    and observation.get("identity", {}).get("machine_fingerprint") == executor["machine_identity"]
+                                    and observation.get("accelerator_platform") == executor["platform"])
+                if not identity_matches:
                     problems.append("整机观测的节点身份或设备平台不匹配")
+                current = None
                 try:
                     self.infra.resources.fresh(server, observation)
+                    current = observation if identity_matches else None
                     # Distributed execution is exclusive even if the general node
                     # policy permits sharing; never start beside another workload.
                     check_gpu_occupancy(observation, node.gpu_ids)
@@ -104,6 +317,8 @@ class DistributedService:
                               and m.get("server_id") == node.server_id), None)
                 image = next((i for i in projected["images"] if i["id"] == node.image_asset
                               and i.get("server_id") == node.server_id), None)
+                if plan.mode == "sglang_pd":
+                    report["capacity_advice"] = pd_capacity_advice(plan, node, model, current)
                 if not model:
                     problems.append("目标节点没有已核验的指定模型")
                 if not image:
@@ -112,7 +327,8 @@ class DistributedService:
                     if not re.fullmatch(r"[a-f0-9]{64}", model.get("manifest_digest", "")):
                         problems.append("模型清单摘要缺失或格式无效")
                     try:
-                        check_capacity(observation, mini_plan, limits, model, executor["root"])
+                        check_capacity(observation, mini_plan, limits, model, executor["root"],
+                                       image.get("engine") if image else None, attention_tp_size=attention_tp)
                     except ValueError as exc:
                         problems.append(str(exc))
                 if image:
@@ -136,12 +352,56 @@ class DistributedService:
                             problems.append("模型量化方式不在镜像兼容栈范围")
                     if plan.mode != "sglang_pd" and not image.get("environment", {}).get("modules", {}).get("ray"):
                         problems.append("镜像尚未核验Ray模块，请重新核验资产")
+                    if (plan.mode != "sglang_pd"
+                            and image.get("environment", {}).get("cli_checks", {}).get("ray_start_help") is not True):
+                        problems.append("镜像中Ray的非root启动命令检查未通过，请核验依赖和参数")
                     if plan.mode == "sglang_ray" and not image.get("environment", {}).get("modules", {}).get("sglang_ray"):
                         problems.append("镜像尚未核验SGLang的Ray执行器")
                     if plan.mode == "sglang_pd" and not image.get("environment", {}).get("modules", {}).get("mooncake"):
                         problems.append("镜像尚未核验Mooncake传输模块")
+                    if plan.mode == "sglang_pd":
+                        environment = image.get("environment") or {}
+                        for row in runtime_preparation(environment, model):
+                            if row["status"] != "passed":
+                                findings = [name for key in ("missing_modules", "missing_libraries", "missing_distributions",
+                                            "incompatible_imports") for name in row.get(key, [])]
+                                label = "SGLang 服务运行时导入" if row["check"] == "sglang_runtime_import" else "所选模型类导入"
+                                problems.append(label + "尚未核验通过" + ("：" + ", ".join(findings) if findings else ""))
+                        cli = cli_preparation("server_cli", environment, (pd_commands or {}).get(node.role))
+                        if cli["action"] == "fix_image_dependencies":
+                            for key, description in (("missing_modules", "PD镜像缺少Python模块"),
+                                                     ("missing_libraries", "PD镜像缺少动态库"),
+                                                     ("missing_distributions", "PD镜像缺少包元数据"),
+                                                     ("incompatible_imports", "PD镜像导入不兼容")):
+                                if cli.get(key):
+                                    problems.append(description + "：" + ", ".join(cli[key]))
+                        elif cli["action"] == "verify_on_idle_gpu":
+                            problems.append("SGLang服务入口在无GPU容器中进入MUSA设备初始化，需要获批空闲GPU复测")
+                        elif cli["action"] == "align_image_flags":
+                            problems.append("镜像SGLang服务缺少方案所需参数：" + ", ".join(cli["missing_flags"]))
+                        elif cli["action"] == "verify_image_cli":
+                            problems.append("镜像中SGLang服务启动命令未通过PD完整核验，请核验依赖和参数")
                     if plan.mode == "sglang_pd" and node.role == "prefill" and not image.get("environment", {}).get("modules", {}).get("sglang_router"):
                         problems.append("镜像尚未核验SGLang PD路由器，请重新核验资产")
+                    if (plan.mode == "sglang_pd" and node.role == "prefill"
+                            and any(image.get("environment", {}).get("cli_checks", {}).get(name) is not True
+                                    for name in ("sglang_router_help", "sglang_router_engine"))):
+                        problems.append("镜像中PD路由器的非root命令检查或引擎导入未通过，请核验依赖和参数")
+                    elif plan.mode == "sglang_pd" and node.role == "prefill" and pd_commands is not None:
+                        missing = missing_help_flags(image.get("environment") or {}, "sglang_router_help", pd_commands["router"])
+                        if missing is None:
+                            problems.append("镜像缺少PD路由器参数核验结果，请重新核验资产")
+                        elif missing:
+                            problems.append("镜像PD路由器缺少方案所需参数：" + ", ".join(missing))
+                    if (plan.pd_runtime and plan.pd_runtime.environment
+                            and plan.pd_runtime.environment.disaggregation_gpu_mapping
+                            and image.get("environment", {}).get("cli_checks", {}).get("sglang_rdma_map_source") is not True):
+                        problems.append("镜像尚未核验SGLang逐GPU RDMA映射源码行为，请重新核验资产")
+                    if (plan.pd_runtime and plan.pd_runtime.environment
+                            and plan.pd_runtime.environment.disaggregation_gpu_mapping
+                            and (image.get("environment", {}).get("probe_profile") != "sglang_pd"
+                                 or image.get("environment", {}).get("cli_checks", {}).get("sglang_rdma_map_import") is not True)):
+                        problems.append("镜像尚未完成SGLang逐GPU RDMA映射的完整导入核验，请使用PD镜像核验方案")
                 report.update({
                     "server_revision": server["revision"],
                     "policy_revision": server["policy_revision"],
@@ -152,34 +412,55 @@ class DistributedService:
                     "model_path": model.get("path") if model else None,
                     "model_revision": model.get("fleet_asset_revision") if model else None,
                     "image_digest": image.get("digest") if image else None,
+                    "image_runtime_fingerprint": validated_runtime_fingerprint(
+                        image.get("runtime_fingerprint"), image.get("digest")
+                    ) if image else None,
                     "image_revision": image.get("fleet_asset_revision") if image else None,
                     "stack_digest": digest(image.get("stack_recipe", {})) if image else None,
                     "environment_digest": digest(image.get("environment", {})) if image else None,
                     "executor_digest": digest(executor),
+                    "executor_epoch": epoch,
                     "platform": image.get("platform") if image else None,
                 })
+                if plan.mode == "sglang_pd" and node.role == "prefill":
+                    # No authenticated model/engine inspector is integrated yet.
+                    # Unknown is deliberately distinct from an empty inventory.
+                    report["pd_state_manifest"] = None
             except (ValueError, KeyError, TypeError) as exc:
                 problems.append(str(exc)[:300] or type(exc).__name__)
             report["issues"] = list(dict.fromkeys(problems))
             issues.extend(f"{node.server_id}: {problem}" for problem in report["issues"])
             nodes.append(report)
         for key, label in (("node_identity", "硬件身份"), ("model_digest", "模型/分词器"),
-                           ("image_digest", "镜像"), ("environment_digest", "运行环境"),
+                           ("environment_digest", "运行环境"),
                            ("platform", "设备平台")):
             values = [node.get(key) for node in nodes]
             if all(values):
                 if (key == "node_identity" and len(set(values)) != 2) or (key != "node_identity" and len(set(values)) != 1):
                     issues.append(f"两节点{label}不符合固定拓扑要求")
+        image_ids = [node.get("image_digest") for node in nodes]
+        if all(image_ids) and len(set(image_ids)) != 1:
+            fingerprints = [node.get("image_runtime_fingerprint") for node in nodes]
+            valid = all(value is not None for value in fingerprints)
+            if not valid or len({value["runtime_sha256"] for value in fingerprints}) != 1:
+                issues.append("两节点镜像不符合固定拓扑要求")
         limitations = ["只检查已登记的观测、权限与资产；不证明实际KV传输或Ray集群可用。",
                        "当前仅校验已列出的固定端口；动态KV/通信端口及隔离仍需执行器核验。"]
+        if plan.mode == "sglang_pd" and plan.pd_transport == "ssh_tcp":
+            limitations.append("此草稿使用 SSH/TCP。试跑前需核验本次运行的专用通道与端点身份。RDMA 配方需要独立验收。")
         if plan.mode != "sglang_pd" and any(node.get("platform") == "musa" for node in nodes):
-            limitations.append("Ray声明GPU数量不等于S5000设备映射或调度已验证。")
+            limitations.append("Ray 模型推理需要核对设备映射、实际调度与请求执行。")
+        blockers = self._planning_blockers()
+        if plan.mode == "sglang_pd":
+            blockers.append("PD 试跑需要核验本次模型的额外状态清单和各设备的传输回执。")
+        if plan.pd_parallel is not None:
+            blockers.append("执行并行配方需要核验本次环境、角色分组及每个请求实际参与的设备。")
         return {"plan": plan.model_dump(), "nodes": nodes, "issues": issues,
                 "ready_for_review": not issues, "ready_for_execution": False,
-                "execution_blockers": ["远端跨机执行器与恢复尚未接入", "动态通信端口隔离及真实跨机验收尚未完成"],
+                "execution_blockers": blockers,
                 "limitations": limitations}
 
-    def create(self, args):
+    def create(self, args, session_id=None):
         plan = DistributedPlan.model_validate(args).model_dump()
         request_digest = digest(plan)
         with self.store.db() as db:
@@ -187,12 +468,19 @@ class DistributedService:
             row = db.execute("SELECT data FROM pd_tasks WHERE request_id=?", (plan["request_id"],)).fetchone()
             if row:
                 task = json.loads(row[0])
-                if task["plan_digest"] != request_digest:
+                # Older drafts predate the defaulted PD transport field. Keep
+                # their original digest while comparing normalized semantics.
+                if (task["plan_digest"] != digest(task["plan"])
+                        or DistributedPlan.model_validate(task["plan"]).model_dump() != plan):
                     raise ValueError("任务请求ID已用于不同拓扑")
+                if session_id and task.get("session_id") != session_id:
+                    raise ValueError("跨机草稿属于其他会话")
                 return task
             task = {"id": uuid.uuid4().hex, "plan": plan, "plan_digest": request_digest,
                     "server_ids": [n["server_id"] for n in plan["nodes"]], "status": "draft",
                     "restored": True, "created_at": self.clock()}
+            if session_id:
+                task["session_id"] = session_id
             db.execute("INSERT INTO pd_tasks VALUES(?,?,?)",
                        (task["id"], plan["request_id"], json.dumps(task)))
         return task
@@ -204,24 +492,250 @@ class DistributedService:
             raise ValueError("分布式任务不存在")
         return json.loads(row[0])
 
+    def probe(self, args):
+        from .distributed_probe import probe_plan
+
+        return probe_plan(self, self.get(DistributedInspect.model_validate(args).task_id))
+
+    def copy_for_agent(self, args, session_id):
+        request = DistributedDraftCopy.model_validate(args)
+        source = self.get(request.source_task_id)
+        if source.get("status") != "draft" or source.get("plan_digest") != digest(source.get("plan")):
+            raise ValueError("只能复制完整且尚未启动的跨机草稿")
+        if source.get("session_id"):
+            raise ValueError("只能从 Owner 保存的草稿创建会话方案")
+        plan = {**source["plan"], "request_id": request.request_id}
+        return self.create(plan, session_id=session_id)
+
     def list(self):
         with self.store.db() as db:
             return [json.loads(r[0]) for r in db.execute("SELECT data FROM pd_tasks ORDER BY rowid DESC")]
+
+    def inspect_for_agent(self, args, *, session_id=None):
+        """Give the agent a bounded summary without node addresses or paths."""
+        request = DistributedInspection.model_validate(args)
+        task = self.get(request.task_id)
+        if session_id is not None and task.get("session_id") not in (None, session_id):
+            raise ValueError("The distributed task belongs to another session")
+        if task.get("plan_digest") != digest(task.get("plan")):
+            return {"task_id": request.task_id, "integrity": False, "ready_for_execution": False}
+        if request.comparison:
+            from .pd_workload import details
+
+            result = details(self, {"task_id": request.task_id, **request.comparison.model_dump(exclude_none=True)})
+            return {"task_id": request.task_id, "integrity": True, "ready_for_execution": False,
+                    "report_sha256": result["sha256"],
+                    "baseline_run_id": result["baseline"]["run_id"], "run_id": result["candidate"]["run_id"],
+                    "requests_per_setting": [result[key]["requests"] for key in ("baseline", "candidate")],
+                    **{key: result[key] for key in ("comparison", "limitations", "retest", "formal_acceptance") if key in result}}
+        plan = DistributedPlan.model_validate(task["plan"])
+        if request.run_id:
+            if plan.mode != "sglang_pd":
+                raise ValueError("A historical PD inspection requires a PD plan")
+            return {"task_id": request.task_id, "selected_run_id": request.run_id, "integrity": True,
+                    "title": plan.title, "mode": plan.mode, "served_model_name": plan.served_model_name,
+                    "ready_for_execution": False, **self._archived_observations(request, task, plan)}
+        assets = {(a["server_id"], a["kind"], a["asset_id"]): a for a in self.assets.rows("fleet_assets")}
+        models, images = self.assets.projected()
+        projected = {(a["server_id"], kind, a["id"]): a for kind, group in (("model", models), ("image", images)) for a in group}
+        commands = (render_commands(task["plan"]) if plan.mode == "sglang_pd"
+                    and (plan.pd_parallel is None or plan.pd_runtime is not None) else {})
+        nodes = []
+        baseline_targets = []
+        for node in plan.nodes:
+            model = assets.get((node.server_id, "model", node.model_asset))
+            try:
+                server = self.registry.get(node.server_id)
+            except ValueError:
+                server = None
+                authority = {"registered": False}
+            else:
+                authority = authority_for_node(server, node)
+            try:
+                executor = self.assets.executor(node.server_id) if server else None
+            except ValueError:
+                executor = None
+            observation = current_observation(server, executor, self.infra.resources)
+            projection = projected.get((node.server_id, "model", node.model_asset))
+            if (not model or model.get("status") != "ready" or model.get("operation_id") or not projection
+                    or not re.fullmatch(r"[a-f0-9]{64}", str(projection.get("manifest_digest")))):
+                projection = None
+            advice = pd_capacity_advice(plan, node, projection, observation)
+            model_sha = projection.get("manifest_digest") if projection else None
+            if advice and not projection and server and model and model.get("status") == "registered":
+                historical = self.assets.historical_model_manifest(model, server)
+                if historical:
+                    operation_id, previous = historical
+                    model_sha = previous["manifest"]["digest"]
+                    advice = pd_capacity_advice(plan, node, previous, None)
+                    advice.update(basis="historical_model_estimate", operation_id=operation_id,
+                                  model_manifest_digest=previous["manifest"]["digest"])
+                    advice["next_checks"].insert(0, "verify_local_asset")
+            if plan.mode == "sglang_pd" and model_sha:
+                baseline_targets.append(baseline_target(server, node.model_asset, model_sha,
+                    assets.get((node.server_id, "image", node.image_asset)), node.gpu_ids))
+            nodes.append({"server_id": node.server_id, "role": node.role, "gpu_ids": node.gpu_ids,
+                          "authority": authority,
+                          **({"capacity_advice": advice} if advice else {}),
+                          "preparation": prepare_node(node, authority, server, executor, assets, projected,
+                                                      commands, observation, self.clock()),
+                          "historical_image_probe": historical_image_probe(
+                              self.assets, node, server, assets.get((node.server_id, "image", node.image_asset)), commands,
+                              projected.get((node.server_id, "model", node.model_asset))),
+                          "model_asset": node.model_asset, "image_asset": node.image_asset,
+                          "registered_model_label": model.get("label") if model else None,
+                          "registered_model_status": model.get("status") if model else None})
+        with self.store.db() as db:
+            baselines = matching_baselines(db, baseline_targets)
+        archived = self._archived_observations(request, task, plan)
+        return {
+            "task_id": request.task_id,
+            "title": plan.title,
+            "integrity": True,
+            "status": task["status"] if task.get("status") in {
+                "draft", "starting", "running", "stopping", "stopped", "failed", "unknown"
+            } else "unknown",
+            "mode": plan.mode,
+            "served_model_name": plan.served_model_name,
+            "pd_transport": plan.pd_transport if plan.mode == "sglang_pd" else None,
+            "nodes": nodes,
+            **archived,
+            **({"prior_single_node_baselines": baselines} if baselines else {}),
+            "pd_parallel": plan.pd_parallel.model_dump() if plan.pd_parallel else None,
+            "pd_runtime": plan.pd_runtime.model_dump() if plan.pd_runtime else None,
+            "ready_for_execution": False,
+            "formal_execution_blocker": self.execution_blocker,
+            "limitations": ["准备检查使用已登记资产和整机观测；模型标签是当前登记名称。",
+                            "试跑回执用于诊断；正式部署还需受管启动和独立请求验收。"],
+        }
+
+    def _archived_observations(self, request, task, plan):
+        from .pd_trial import followup
+        from .pd_workload import Observation, comparison_summary
+        from .pd_workload_timing import timing_summary
+
+        with self.store.db() as db:
+            db.execute("BEGIN")
+            if request.run_id:
+                params = (request.task_id, request.run_id)
+                rehearsal = db.execute("SELECT receipt FROM pd_rehearsal_runs WHERE task_id=? AND id=?", params).fetchone()
+                receipts = [json.loads(rehearsal[0])] if rehearsal else []
+                trial_rows = db.execute("SELECT summary FROM pd_trials WHERE task_id=? AND id=?", params)
+                workload_query = ("SELECT summary,id,sha256,raw FROM pd_workloads WHERE task_id=? "
+                                  "AND json_valid(raw) AND json_extract(raw,'$.run_id')=? ORDER BY "
+                                  "(json_extract(summary,'$.source')='pilot_router_channel') DESC,rowid DESC LIMIT 3")
+                if receipts:
+                    history = receipts[0]
+                    if (history.get("task_id"), history.get("run_id"), history.get("plan_digest")) != (*params, task["plan_digest"]):
+                        raise ValueError("Archived rehearsal does not match this plan and run")
+                    has_binding = db.execute("SELECT 1 FROM pd_rehearsal_bindings WHERE id=?", (request.run_id,)).fetchone()
+                    if has_binding or "binding_digest" in history or "workspace_digest" in history:
+                        from .pd_owned_run import _stored_run
+
+                        _, bindings = _stored_run(db, *params)
+                        if any(p.get("workspace", {}).get("owner_namespace") != digest(str(self.root)) for p in bindings.values()):
+                            raise ValueError("Archived rehearsal belongs to another Owner workspace")
+            else:
+                params = (request.task_id,)
+                receipts = [json.loads(row[0]) for row in db.execute(
+                    "SELECT receipt FROM pd_rehearsal_runs WHERE task_id=? ORDER BY rowid DESC LIMIT 3", params)]
+                trial_rows = db.execute("SELECT summary FROM pd_trials WHERE task_id=? ORDER BY rowid DESC LIMIT 3", params)
+                workload_query = "SELECT summary,id,sha256,raw FROM pd_workloads WHERE task_id=? ORDER BY rowid DESC LIMIT 3"
+            trials = [followup(json.loads(row[0])) for row in trial_rows]
+            if request.run_id and any((row.get("run_id"), row.get("plan_digest")) != (request.run_id, task["plan_digest"]) for row in trials):
+                raise ValueError("Archived trial does not match this plan and run")
+            workloads = []
+            for raw, observation_id, checksum, receipt in db.execute(workload_query, params):
+                item = json.loads(raw)
+                if request.run_id or item.get("run_id") and item.get("comparison"):
+                    sample = json.loads(receipt)
+                    if (digest(sample) != checksum or sample.get("observation_id") != observation_id
+                            or sample.get("task_id") != request.task_id):
+                        raise ValueError("Stored workload receipt digest or identity mismatch")
+                    if request.run_id and (sample.get("run_id") != request.run_id or item.get("run_id") != request.run_id
+                                           or sample.get("plan_digest") != task["plan_digest"] or item.get("observation_id") != observation_id):
+                        raise ValueError("Archived workload does not match this plan and run")
+                    item = comparison_summary(db, Observation.model_validate(sample), item, refresh=True)
+                if timing := timing_summary(db, request.task_id, observation_id, checksum):
+                    item["transfer_timing"] = timing
+                workloads.append(item)
+        runs = []
+        if request.run_id and not (receipts or trials or workloads):
+            raise ValueError("No archived PD run found on this task")
+        for receipt in receipts:
+            stages = receipt.get("stages") or []
+            last = stages[-1] if stages else {}
+            fractions = frozen_fractions(receipt, request.task_id, task["plan_digest"])
+            fixtures = next((s.get("cases", {}) for s in reversed(stages) if s.get("stage") == "native_transfer_fixtures_verified"), {})
+            writes = {kind: {key: row[key] for key in ("bytes", "native_status_bytes", "write_protocol", "payload_sha256",
+                                                       "destination_readback_verified") if key in row}
+                      for kind, row in fixtures.items() if kind in ("cpu", "musa") and isinstance(row, dict)
+                      and row.get("run_id") == receipt["run_id"] and row.get("memory") == kind}
+            single = {}
+            if receipt.get("execution_mode") == "single_node_baseline":
+                probe = next((s for s in reversed(stages) if s.get("stage") in {"generation_failed", "generation_observed"}), {})
+                single = {"execution_mode": "single_node_baseline", "server_id": receipt.get("server_id"),
+                          "baseline_role": receipt.get("baseline_role"), "gpu_ids": receipt.get("gpu_ids", []),
+                          "probe": {k: probe[k] for k in ("stage", "probe_id", "http_status", "output") if k in probe},
+                          "metrics": last.get("metrics"), "warmup_verified": last.get("warmup_verified")}
+            diagnostic = {}
+            if receipt.get("execution_mode") == "state_batch_diagnostic":
+                from .pd_transport_benchmark import reviewed_benchmark
+
+                diagnostic["execution_mode"] = "state_batch_diagnostic"
+                try:
+                    with self.store.db() as db:
+                        report = reviewed_benchmark(db, task, receipt["run_id"], digest(str(self.root)))
+                except (ValueError, TypeError, KeyError):
+                    report = None
+                if report:
+                    diagnostic["transport_benchmark"] = report
+            elif "peer_path_collection" in receipt:
+                from .pd_owned_run import _stored_run
+                from .pd_peer_report import path_observation
+
+                with self.store.db() as db:
+                    stored, proofs = _stored_run(db, request.task_id, receipt["run_id"])
+                    if all(p.get("workspace", {}).get("owner_namespace") == digest(str(self.root)) for p in proofs.values()):
+                        recipes = {n.role: proofs[n.server_id]["binding"]["recipe_sha256"] for n in plan.nodes}
+                        diagnostic["peer_path"] = path_observation(db, stored, recipes)
+            if receipt.get("execution_mode") == "disaggregated_pair" and receipt.get("container_cleanup_confirmed") is True:
+                materials = receipt.get("model_role_recipes")
+                diagnostic["paired_retest"] = {"max_duration_seconds": plan.duration_seconds,
+                                               "materials_retained": isinstance(materials, dict) and set(materials) == {"prefill", "decode"}}
+            runs.append({"run_id": receipt["run_id"], "stage": last.get("stage", "claimed"),
+                         **single,
+                         **diagnostic,
+                         **({"transfer_fixtures": writes} if writes else {}),
+                         **({"frozen_memory_fractions": fractions} if fractions else {}),
+                         "elapsed_s": last.get("elapsed_s"), "failed_stage": last.get("failed_stage"),
+                         **({"workspace_cleanup": receipt["workspace_cleanup"]} if receipt.get("workspace_cleanup") in
+                            {"verified_absent", "remaining", "unconfirmed"} else {}),
+                         "container_cleanup_confirmed": receipt.get("container_cleanup_confirmed") is True})
+        return {"trial_observations": trials, "workload_observations": workloads, "rehearsal_runs": runs}
+
+    def rehearsal_runs(self, task_id):
+        with self.store.db() as db:
+            return [json.loads(row[0]) for row in db.execute(
+                "SELECT receipt FROM pd_rehearsal_runs WHERE task_id=? ORDER BY rowid DESC LIMIT 8", (task_id,))]
 
     def review(self, task_id):
         task = self.get(task_id)
         if task["status"] != "draft":
             raise ValueError("只能审阅尚未启动的拓扑")
+        if task.get("plan_digest") != digest(task["plan"]):
+            raise ValueError("任务拓扑与摘要不一致，不能审阅")
         checked = self.preflight(task["plan"])
         if not checked["ready_for_review"]:
             return {"task": task, "preflight": checked, "review_digest": None}
         scope = {"plan_digest": task["plan_digest"], "nodes": checked["nodes"],
-                 "commands_digest": digest(render_commands(task["plan"]))}
+                 "commands_digest": digest(current_review_material(task["plan"]))}
         review_digest = digest(scope)
         with self.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
             current = json.loads(db.execute("SELECT data FROM pd_tasks WHERE id=?", (task_id,)).fetchone()[0])
-            if current["status"] != "draft" or current["plan_digest"] != task["plan_digest"]:
+            if (current["status"] != "draft" or current["plan_digest"] != task["plan_digest"]
+                    or digest(current["plan"]) != current["plan_digest"]):
                 raise ValueError("任务状态已变化，请重新审阅")
             current["review"] = {"digest": review_digest, "scope": scope, "created_at": self.clock()}
             db.execute("UPDATE pd_tasks SET data=? WHERE id=?", (json.dumps(current), task_id))
@@ -241,61 +755,334 @@ class DistributedService:
         return [nodes[role] for role in roles]
 
     @staticmethod
+    def reviewed_pd_state_requirements(task):
+        """Read the reviewed per-rank inventory; never infer an empty one.
+
+        This validates its shape and bindings, not the inspector's provenance.
+        The production inspector and remote adapter are not integrated yet.
+        """
+        try:
+            nodes = task["plan"]["nodes"]
+            prefill = next(node for node in nodes if node["role"] == "prefill")
+            reviewed = next(node for node in task["review"]["scope"]["nodes"]
+                            if node["server_id"] == prefill["server_id"])
+            manifest = reviewed["pd_state_manifest"]
+            model, image, identity = (reviewed.get("model_digest"), reviewed.get("image_digest"),
+                                      reviewed.get("node_identity"))
+            if (not isinstance(manifest, dict) or type(manifest.get("schema_version")) is not int
+                    or manifest["schema_version"] != 1 or manifest.get("inspection_complete") is not True
+                    or not isinstance(model, str) or not re.fullmatch(r"[a-f0-9]{64}", model)
+                    or not isinstance(image, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", image)
+                    or not isinstance(identity, str) or not re.fullmatch(r"[a-f0-9]{64}", identity)
+                    or manifest.get("model_digest") != model or manifest.get("image_digest") != image
+                    or manifest.get("node_identity") != identity):
+                return None
+            rows = manifest.get("ranks")
+            gpus = prefill["gpu_ids"]
+            if not isinstance(rows, list) or len(rows) != len(gpus):
+                return None
+            result = {}
+            for row in rows:
+                if not isinstance(row, dict):
+                    return None
+                rank, gpu, required = row.get("rank"), row.get("gpu_id"), row.get("required_types")
+                if (type(rank) is not int or not 0 <= rank < len(gpus) or rank in result
+                        or type(gpu) is not int or gpu != gpus[rank]
+                        or not isinstance(required, list) or len(required) > 16
+                        or any(not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name)
+                               for name in required)
+                        or len(set(required)) != len(required)):
+                    return None
+                result[rank] = set(required)
+            return result if set(result) == set(range(len(gpus))) else None
+        except (KeyError, TypeError, StopIteration):
+            return None
+
+    @staticmethod
+    def verified_additional_state(value, reviewed_required):
+        """Check a collector's per-request extra-state transfer accounting.
+
+        ``inspection_complete`` must come from an authenticated runtime
+        collector; this structural check cannot establish its provenance.
+        """
+        if not isinstance(value, dict) or value.get("inspection_complete") is not True:
+            return False
+        required, transfers = value.get("required_types"), value.get("transfers")
+        if (not isinstance(reviewed_required, set) or not isinstance(required, list) or len(required) > 16
+                or any(not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name)
+                       for name in required)
+                or len(set(required)) != len(required)
+                or set(required) != reviewed_required
+                or not isinstance(transfers, list) or len(transfers) > 4096):
+            return False
+        observed = set()
+        for item in transfers:
+            if (not isinstance(item, dict) or not isinstance(item.get("type"), str)
+                    or item["type"] not in required or type(item.get("bytes")) is not int
+                    or item["bytes"] <= 0 or type(item.get("return_code")) is not int
+                    or item["return_code"] != 0 or item.get("complete") is not True
+                    or item.get("skipped") is not False or item.get("fake") is not False):
+                return False
+            observed.add(item["type"])
+        return observed == set(required)
+
+    @staticmethod
     def verified_evidence(task, evidence):
+        """Check correlation of adapter observations; this is not a collector.
+
+        The production adapter is deliberately unavailable until it can obtain
+        these records from the real engine and independently verify them.
+        """
         if not isinstance(evidence, dict) or evidence.get("passed") is not True:
             return False
-        http = evidence.get("http") or {}
+        run_id = task.get("run_id")
+        review = task.get("review")
+        if not isinstance(review, dict):
+            return False
+        review_digest = review.get("digest")
+        if (not isinstance(run_id, str) or not re.fullmatch(r"[a-f0-9]{32}", run_id)
+                or not isinstance(review_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", review_digest)
+                or evidence.get("run_id") != run_id or evidence.get("review_digest") != review_digest):
+            return False
+        http = evidence.get("http")
+        if not isinstance(http, dict):
+            return False
         request_id = http.get("request_id")
-        if (http.get("status") != 200 or http.get("model") != task["plan"]["served_model_name"]
+        probe_id = task.get("acceptance_probe_id")
+        if (type(http.get("status")) is not int or http["status"] != 200
+                or http.get("model") != task["plan"]["served_model_name"]
                 or not isinstance(http.get("output"), str) or not http["output"].strip()
-                or not isinstance(request_id, str) or not request_id):
+                or not isinstance(probe_id, str) or not re.fullmatch(r"[a-f0-9]{32}", probe_id)
+                or request_id != probe_id):
+            return False
+        scope = review.get("scope")
+        if not isinstance(scope, dict):
+            return False
+        try:
+            if (digest(scope) != review_digest or scope.get("plan_digest") != task.get("plan_digest")
+                    or task.get("plan_digest") != digest(task["plan"])):
+                return False
+        except (KeyError, TypeError, ValueError, OverflowError, RecursionError):
+            return False
+        reviewed_nodes = scope.get("nodes")
+        nodes = task["plan"]["nodes"]
+        if not isinstance(reviewed_nodes, list) or len(reviewed_nodes) != len(nodes):
+            return False
+        identities = {}
+        for node in reviewed_nodes:
+            if not isinstance(node, dict):
+                return False
+            server_id, identity = node.get("server_id"), node.get("node_identity")
+            if (not isinstance(server_id, str) or server_id in identities
+                    or not isinstance(identity, str) or not re.fullmatch(r"[a-f0-9]{64}", identity)):
+                return False
+            identities[server_id] = identity
+        if set(identities) != {node["server_id"] for node in nodes} or len(set(identities.values())) != len(nodes):
             return False
         if task["plan"]["mode"] == "sglang_pd":
-            transfer = evidence.get("kv_transfer") or {}
-            nodes = {n["role"]: n["server_id"] for n in task["plan"]["nodes"]}
-            return bool(
-                transfer.get("backend") == "mooncake"
-                and transfer.get("prefill_server") == nodes["prefill"]
-                and transfer.get("decode_server") == nodes["decode"]
-                and transfer.get("request_id") == request_id
-                and type(transfer.get("bytes")) is int and transfer["bytes"] > 0
-                and transfer.get("source_evidence") and transfer.get("destination_evidence")
-            )
-        ray = evidence.get("ray") or {}
-        reviewed = {node["node_identity"] for node in task["review"]["scope"]["nodes"]}
-        return bool(
-            ray.get("node_identities") and set(ray["node_identities"]) == reviewed
-            and set(ray.get("gpu_placement_servers") or []) == set(task["server_ids"])
-            and ray.get("placement_evidence")
-        )
+            requirements = DistributedService.reviewed_pd_state_requirements(task)
+            if requirements is None:
+                return False
+            transfer = evidence.get("kv_transfer")
+            if (not isinstance(transfer, dict) or transfer.get("backend") != "mooncake"
+                    or transfer.get("request_id") != request_id
+                    or http.get("path") != "/v1/chat/completions"):
+                return False
+            by_role = {node["role"]: node for node in nodes}
+            partitions = None
+            if task["plan"].get("pd_parallel") is not None:
+                partitions = reviewed_device_partitions(task)
+                if partitions is None:
+                    return False
+            # The default router can drop rid. A collector must bind the
+            # probe marker actually forwarded to both backends to the room;
+            # an engine-generated rid is a separate identity.
+            routes = transfer.get("route_evidence")
+            if not isinstance(routes, list) or len(routes) != 2:
+                return False
+            route_rooms, roles, marker_sources = set(), set(), set()
+            selected_groups = {}
+            for record in routes:
+                if not isinstance(record, dict):
+                    return False
+                role, room, marker_source = record.get("role"), record.get("bootstrap_room"), record.get("marker_source")
+                if (not isinstance(role, str) or role not in by_role or role in roles or type(room) is not int
+                        or room <= 0 or marker_source not in ("user", "x-request-id")):
+                    return False
+                node = by_role[role]
+                if (record.get("run_id") != run_id or record.get("review_digest") != review_digest
+                        or record.get("observed_marker") != request_id or record.get("path") != http["path"]
+                        or record.get("server_id") != node["server_id"]
+                        or record.get("node_identity") != identities[node["server_id"]]):
+                    return False
+                if partitions is not None:
+                    dp = record.get("attention_dp_rank")
+                    if (type(dp) is not int or dp not in partitions[role]
+                            or record.get("room_request_markers") != [request_id]):
+                        return False
+                    selected_groups[role] = dp
+                roles.add(role)
+                route_rooms.add(room)
+                marker_sources.add(marker_source)
+            if roles != {"prefill", "decode"} or len(route_rooms) != 1 or len(marker_sources) != 1:
+                return False
+            rooms = set()
+            for role, field in (("prefill", "source_evidence"), ("decode", "destination_evidence")):
+                node = by_role[role]
+                records = transfer.get(field)
+                expected_ranks = (partitions[role][selected_groups[role]] if partitions is not None
+                                  else set(range(len(node["gpu_ids"]))))
+                if not isinstance(records, list) or len(records) != len(expected_ranks):
+                    return False
+                ranks, engine_ids = set(), set()
+                for record in records:
+                    if not isinstance(record, dict):
+                        return False
+                    rank, room = record.get("rank"), record.get("bootstrap_room")
+                    gpu_id = record.get("gpu_id")
+                    engine_id = record.get("engine_request_id")
+                    if (type(rank) is not int or rank in ranks or type(room) is not int or room <= 0
+                            or rank not in expected_ranks
+                            or type(gpu_id) is not int or gpu_id != node["gpu_ids"][rank]
+                            or not isinstance(engine_id, str) or not 1 <= len(engine_id) <= 128
+                            or not engine_id.strip() or record.get("run_id") != run_id
+                            or record.get("review_digest") != review_digest or record.get("request_id") != request_id
+                            or record.get("server_id") != node["server_id"]
+                            or record.get("node_identity") != identities[node["server_id"]]):
+                        return False
+                    if partitions is not None and (type(record.get("attention_dp_rank")) is not int
+                                                    or record["attention_dp_rank"] != selected_groups[role]):
+                        return False
+                    if role == "prefill":
+                        if (type(record.get("bytes")) is not int or record["bytes"] <= 0
+                                or type(record.get("return_code")) is not int or record["return_code"] != 0
+                                or record.get("transfer_kind") != "kv" or record.get("complete") is not True):
+                            return False
+                        # An aggregate success alone can hide a failed, skipped,
+                        # missing or fake chunk. Require an ordered, complete
+                        # accounting of the actual KV bytes for every rank.
+                        chunks = record.get("chunks")
+                        if not isinstance(chunks, list) or not 1 <= len(chunks) <= 4096:
+                            return False
+                        total = 0
+                        for index, chunk in enumerate(chunks):
+                            if (not isinstance(chunk, dict) or type(chunk.get("index")) is not int
+                                    or chunk["index"] != index or type(chunk.get("bytes")) is not int
+                                    or chunk["bytes"] < 0 or type(chunk.get("return_code")) is not int
+                                    or chunk["return_code"] != 0 or chunk.get("skipped") is not False
+                                    or chunk.get("fake") is not False
+                                    or chunk.get("final") is not (index == len(chunks) - 1)):
+                                return False
+                            total += chunk["bytes"]
+                        if total != record["bytes"]:
+                            return False
+                        if not DistributedService.verified_additional_state(record.get("additional_state"), requirements[rank]):
+                            return False
+                        if partitions is not None:
+                            aux = record.get("auxiliary_transfer")
+                            if (not isinstance(aux, dict) or type(aux.get("bytes")) is not int or aux["bytes"] <= 0
+                                    or type(aux.get("return_code")) is not int or aux["return_code"] != 0
+                                    or aux.get("complete") is not True or aux.get("fake") is not False
+                                    or aux.get("skipped") is not False):
+                                return False
+                    elif (record.get("status") != "committed" or record.get("transfer_kind") != "kv"
+                          or record.get("metadata_valid") is not True or record.get("fake") is not False
+                          or record.get("aborted") is not False):
+                        return False
+                    ranks.add(rank)
+                    engine_ids.add(engine_id)
+                    rooms.add(room)
+                if ranks != expected_ranks or len(engine_ids) != 1:
+                    return False
+            return len(rooms) == 1 and rooms == route_rooms
+
+        ray = evidence.get("ray")
+        if not isinstance(ray, dict) or not isinstance(ray.get("workers"), list):
+            return False
+        expected = {(node["server_id"], gpu) for node in nodes for gpu in node["gpu_ids"]}
+        model_digests = {node["server_id"]: node.get("model_digest") for node in reviewed_nodes}
+        if any(not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value)
+               for value in model_digests.values()):
+            return False
+        workers = ray["workers"]
+        if len(workers) != len(expected):
+            return False
+        seen, worker_ids, ray_nodes = set(), set(), {}
+        for worker in workers:
+            if not isinstance(worker, dict):
+                return False
+            server_id, gpu = worker.get("server_id"), worker.get("gpu_id")
+            worker_id, ray_node_id = worker.get("worker_id"), worker.get("ray_node_id")
+            engine_id = worker.get("engine_request_id")
+            if (not isinstance(server_id, str) or type(gpu) is not int or (server_id, gpu) not in expected
+                    or (server_id, gpu) in seen or worker.get("run_id") != run_id
+                    or worker.get("review_digest") != review_digest or worker.get("request_id") != request_id
+                    or worker.get("event") != "model_forward" or worker.get("model_digest") != model_digests[server_id]
+                    or not isinstance(engine_id, str) or not 1 <= len(engine_id) <= 128 or not engine_id.strip()
+                    or worker.get("node_identity") != identities[server_id]
+                    or not isinstance(worker_id, str) or not 1 <= len(worker_id) <= 128
+                    or worker_id in worker_ids or not isinstance(ray_node_id, str)
+                    or not 1 <= len(ray_node_id) <= 128):
+                return False
+            if server_id in ray_nodes and ray_nodes[server_id] != ray_node_id:
+                return False
+            ray_nodes[server_id] = ray_node_id
+            seen.add((server_id, gpu))
+            worker_ids.add(worker_id)
+        return seen == expected and len(set(ray_nodes.values())) == len(nodes)
 
     def start(self, task_id, expected_digest):
         if self.adapter is None:
-            raise ValueError("跨机执行器尚未接入；只能保存和预检，不会启动节点")
+            raise ValueError(FORMAL_EXECUTOR_UNAVAILABLE)
         if not callable(getattr(self.adapter, "fence_and_stop", None)):
             raise ValueError("执行器未提供原运行隔离与清理能力")
         task = self.get(task_id)
+        if task["plan"].get("pd_parallel") is not None and reviewed_device_partitions(task) is None:
+            raise ValueError("PD并行配置缺少逐请求参与设备验收所需的两端实测分组清单")
         review = task.get("review") or {}
         if task["status"] != "draft" or review.get("digest") != expected_digest:
             raise ValueError("任务不是待执行状态或审阅摘要已变化")
+        if task.get("plan_digest") != digest(task["plan"]):
+            raise ValueError("任务拓扑与摘要不一致；请重新审阅")
+        if not isinstance(review.get("scope"), dict) or digest(review["scope"]) != expected_digest:
+            raise ValueError("审阅内容与摘要不一致；请重新审阅")
         checked = self.preflight(task["plan"])
         current_scope = {"plan_digest": task["plan_digest"], "nodes": checked["nodes"],
-                         "commands_digest": digest(render_commands(task["plan"]))}
+                         "commands_digest": digest(current_review_material(task["plan"]))}
         if not checked["ready_for_review"] or digest(current_scope) != expected_digest:
             raise ValueError("节点观测、授权或资产变化；请重新审阅")
+        if (task["plan"]["mode"] == "sglang_pd"
+                and self.reviewed_pd_state_requirements(task) is None):
+            raise ValueError("模型额外状态的逐设备独立核验尚未接入；不能启动在线PD")
         # Adapter readiness must be read-only and precede any resource lock.
+        if self.execution_blocker:
+            raise ValueError(self.execution_blocker)
         self.adapter.preflight(task, checked)
         with self.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
             current = json.loads(db.execute("SELECT data FROM pd_tasks WHERE id=?", (task_id,)).fetchone()[0])
             if current["status"] != "draft" or current.get("review", {}).get("digest") != expected_digest:
                 raise ValueError("任务已启动或审阅摘要已变化")
+            if current.get("plan_digest") != digest(current["plan"]):
+                raise ValueError("任务拓扑与摘要不一致；请重新审阅")
+            if (not isinstance(current["review"].get("scope"), dict)
+                    or digest(current["review"]["scope"]) != expected_digest):
+                raise ValueError("审阅内容与摘要不一致；请重新审阅")
+            # Asset and stack edits acquire the same task-store write lock.
+            # Recheck after taking it, so a change between the initial check
+            # and this claim cannot start a task with a stale review.
+            locked_check = self.preflight(current["plan"])
+            locked_scope = {"plan_digest": current["plan_digest"], "nodes": locked_check["nodes"],
+                            "commands_digest": digest(current_review_material(current["plan"]))}
+            if not locked_check["ready_for_review"] or digest(locked_scope) != expected_digest:
+                raise ValueError("节点观测、授权或资产变化；请重新审阅")
             for key in self.resources(current):
                 holder = db.execute("SELECT task_id FROM locks WHERE resource=?", (key,)).fetchone()
                 if holder:
                     raise ValueError("设备或端口已由其他Pilot任务预留")
                 db.execute("INSERT INTO locks VALUES(?,?)", (key, task_id))
             current.update(status="starting", restored=False, started_nodes=[], run_id=uuid.uuid4().hex,
+                           acceptance_probe_id=uuid.uuid4().hex,
                            deadline=self.clock() + current["plan"]["duration_seconds"])
             db.execute("UPDATE pd_tasks SET data=? WHERE id=?", (json.dumps(current), task_id))
         try:
@@ -360,10 +1147,26 @@ class DistributedService:
         # Fence every planned node, including nodes for which the coordinator
         # crashed before persisting an intent. The adapter must durably reject
         # late submissions for this run, then wait for and remove owned effects.
-        for node in reversed(self.launch_order(task)):
+        ordered = list(reversed(self.launch_order(task)))
+        two_phase = callable(getattr(self.adapter, "fence", None)) and callable(getattr(self.adapter, "settle", None))
+        fenced = []
+        if two_phase:
+            # Fence every node before waiting for any cleanup. A delayed launch
+            # on the other node must not slip through while Docker settles.
+            for node in ordered:
+                server_id = node["server_id"]
+                try:
+                    result = self.adapter.fence(task, node)
+                    if (not isinstance(result, dict) or result.get("fenced") is not True
+                            or result.get("run_id") != task["run_id"] or result.get("server_id") != server_id):
+                        raise ValueError("节点运行隔离未确认")
+                    fenced.append(node)
+                except Exception as exc:
+                    errors.append({"server_id": server_id, "error_type": type(exc).__name__})
+        for node in fenced if two_phase else ordered:
             server_id = node["server_id"]
             try:
-                result = self.adapter.fence_and_stop(task, node)
+                result = self.adapter.settle(task, node) if two_phase else self.adapter.fence_and_stop(task, node)
                 if (not isinstance(result, dict) or result.get("fenced") is not True
                         or result.get("restored") is not True or result.get("run_id") != task["run_id"]
                         or result.get("server_id") != server_id):
@@ -397,7 +1200,7 @@ class DistributedService:
         """Fence a stranded run; never replay its launches or infer cleanup.
 
         The adapter must implement durable run fencing and idempotent cleanup
-        for *both* nodes. No production adapter is registered yet.
+        for *both* nodes. The registered recovery adapter cannot launch services.
         """
         if self.adapter is None or not callable(getattr(self.adapter, "fence_and_stop", None)):
             raise ValueError("跨机执行器不能隔离并恢复原运行")

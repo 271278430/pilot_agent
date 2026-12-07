@@ -50,10 +50,38 @@ def workspace_disk(disks, root):
     return max(matching, key=lambda d: len(d["mount"]), default=None)
 
 
+def _attention_dimensions(config):
+    fields = [config.get(k) for k in ("num_hidden_layers", "num_key_value_heads", "hidden_size", "num_attention_heads")]
+    if not all(type(value) is int and value > 0 for value in fields):
+        return None
+    layers, kv_heads, hidden, query_heads = fields
+    if query_heads % kv_heads or ("head_dim" not in config and hidden % query_heads):
+        return None
+    head_dim = config.get("head_dim", hidden // query_heads)
+    if type(head_dim) is not int or head_dim <= 0:
+        return None
+    return layers, kv_heads, head_dim
+
+
+def _hybrid_attention_geometry(config):
+    """Describe only the conventional KV portion of an explicit full/linear layer layout."""
+    dimensions = _attention_dimensions(config)
+    layout = config.get("layer_types")
+    if not dimensions or not isinstance(layout, list) or len(layout) != dimensions[0]:
+        return None
+    if any(kind not in ("full_attention", "linear_attention") for kind in layout):
+        return None
+    full = layout.count("full_attention")
+    if not 0 < full < len(layout):
+        return None
+    _, kv_heads, head_dim = dimensions
+    return {"full_attention_layers": full, "linear_attention_layers": len(layout) - full,
+            "full_attention_kv_bytes_per_token_fp16": 2 * full * kv_heads * head_dim * 2}
+
+
 def model_requirements(model, context, concurrency):
     if not model:
         return {"known": False, "reason": "尚未选择已登记模型"}
-    path = Path(model["path"])
     try:
         if model.get("server_id"):
             config = model["manifest"]["config"]
@@ -61,32 +89,47 @@ def model_requirements(model, context, concurrency):
                 f["bytes"] for f in model["manifest"]["files"] if f["path"].endswith(".safetensors")
             )
         else:
+            path = Path(model["path"])
             config = json.loads((path / "config.json").read_text(encoding="utf-8"))
             weights = sum(p.stat().st_size for p in path.glob("*.safetensors"))
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, TypeError):
         return {"known": False, "reason": "模型配置或权重大小无法核验"}
-    fields = [
-        config.get(k)
-        for k in ("num_hidden_layers", "num_key_value_heads", "hidden_size", "num_attention_heads")
-    ]
-    known = all(type(v) is int and v > 0 for v in fields) and weights > 0
+    if not isinstance(config, dict):
+        return {"known": False, "reason": "模型配置格式无效，容量不能判定通过"}
+    text_config = config.get("text_config")
+    configurations = [config] + ([text_config] if isinstance(text_config, dict) else [])
+    latent = any(part.get("kv_lora_rank") is not None for part in configurations)
+    hybrid = any(
+        (isinstance(part.get("layer_types"), list)
+         and any(layer != "full_attention" for layer in part["layer_types"]))
+        or any(key in part for key in ("mamba_ssm_dtype", "linear_num_key_heads", "linear_num_value_heads"))
+        for part in configurations
+    )
+    dimensions = _attention_dimensions(config)
     kv = None
-    if known:
-        layers, heads, hidden, attention = fields
-        head_dim = config.get("head_dim", hidden // attention)
-        if type(head_dim) is int and head_dim > 0:
-            kv = 2 * layers * heads * head_dim * 2 * context * concurrency
+    if dimensions and weights > 0 and not hybrid and not latent:
+        layers, heads, head_dim = dimensions
+        kv = 2 * layers * heads * head_dim * 2 * context * concurrency
+    geometry = (_hybrid_attention_geometry(configurations[-1]) if hybrid and not latent else None)
+    reason = "KV配置缺失，容量不能判定通过"
+    if kv is not None:
+        reason = "权重 + KV + 2 GiB工作区的规划估算，启动时重新核验"
+    elif hybrid:
+        reason = "混合注意力模型的额外状态容量尚无核验规则，不能判定通过"
+    elif latent:
+        reason = "多头潜在注意力（MLA）的缓存布局待核验，容量未知"
     return {
-        "known": bool(known and kv is not None),
+        "known": kv is not None,
         "weights_bytes": weights,
         "kv_bytes": kv,
+        "kv_heads": dimensions[1] if dimensions else None,
+        "query_heads": config["num_attention_heads"] if dimensions else None,
+        **({"attention_geometry": geometry} if geometry else {}),
         "dtype_assumption": "KV按BF16/FP16两字节估算",
         "context_length": context,
         "concurrency": concurrency,
         "minimum_gpu_gib": (weights + kv + 2 * GIB) / GIB if kv is not None else None,
-        "reason": "权重 + KV + 2 GiB工作区的规划估算，启动时重新核验"
-        if kv is not None
-        else "KV配置缺失，容量不能判定通过",
+        "reason": reason,
     }
 
 
@@ -214,10 +257,27 @@ def assess(server, observation, assets, model_id=None, context=4096, concurrency
     if feasible and requirements["known"]:
         gpu = feasible[0]
         weights_mib = requirements["weights_bytes"] / 1024**2
-        fraction = min(0.18, (gpu["free_mib"] - weights_mib - 2048) / gpu["total_mib"] * 0.8)
-        kv_fraction = (requirements["kv_bytes"] / 1024**2) / gpu["total_mib"]
-        if fraction >= max(0.05, kv_fraction):
-            serving = {"context_length": context, "mem_fraction_static": round(fraction, 3)}
+        kv_mib = requirements["kv_bytes"] / 1024**2
+        compatible_engines = {item["engine"] for item in engines if item["compatible"]}
+        if compatible_engines == {"sglang"}:
+            # SGLang's static fraction covers weights and KV together. Use
+            # free memory rather than nominal capacity, and retain dynamic
+            # workspace plus a margin over the estimated static minimum.
+            static_min = (weights_mib + kv_mib) / gpu["free_mib"] * 1.1
+            fraction = max(0.18, math.ceil(static_min * 1000) / 1000)
+            if fraction <= 0.6 and gpu["free_mib"] * (1 - fraction) >= 2048:
+                serving = {"context_length": context, "mem_fraction_static": fraction}
+        else:
+            # Keep the pre-existing conservative estimate for other engines.
+            fraction = min(0.18, (gpu["free_mib"] - weights_mib - 2048) / gpu["total_mib"] * 0.8)
+            kv_fraction = kv_mib / gpu["total_mib"]
+            if "sglang" in compatible_engines:
+                static_min = (weights_mib + kv_mib) / gpu["free_mib"] * 1.1
+                fraction = max(fraction, math.ceil(static_min * 1000) / 1000)
+            if (max(0.05, kv_fraction) <= fraction <= 0.6
+                    and gpu["free_mib"] >= gpu["total_mib"] * fraction + weights_mib + 2048
+                    and ("sglang" not in compatible_engines or gpu["free_mib"] * (1 - fraction) >= 2048)):
+                serving = {"context_length": context, "mem_fraction_static": round(fraction, 3)}
     limitations = [
         "容量估算不是实测吞吐或性能保证",
         "其他用户占用保持原状；不停止或抢占服务",
@@ -265,42 +325,65 @@ def assess(server, observation, assets, model_id=None, context=4096, concurrency
     }
 
 
-def check_capacity(observation, plan, limits, model, root):
+def sglang_static_mib(requirements, ranks, attention_ranks=None):
+    heads = requirements["kv_heads"]
+    group = ranks if attention_ranks is None else attention_ranks
+    if type(group) is not int or group <= 0 or ranks % group:
+        raise ValueError("Attention TP 分组必须整除已选设备数量")
+    if requirements["query_heads"] % group or (heads % group and group % heads):
+        raise ValueError("Attention TP 与模型的查询头或 KV 头无法均匀分片或复制")
+    # Grouped-query KV heads can be replicated when there are more ranks than heads.
+    per_rank = requirements["weights_bytes"] / ranks + requirements["kv_bytes"] * math.ceil(heads / group) / heads
+    return per_rank * 1.1 / 1024**2
+
+
+def check_capacity(observation, plan, limits, model, root, engine=None, *, attention_tp_size=None):
     requirements = model_requirements(
         model, plan["serving"]["context_length"], max(plan["workload"]["concurrency"])
     )
     if not requirements["known"]:
-        raise ValueError("模型KV配置缺失，不能批准容量未知的执行方案")
+        if "混合注意力" in requirements.get("reason", "") or "MLA" in requirements.get("reason", ""):
+            raise ValueError(requirements["reason"])
+        raise ValueError("模型KV配置缺失，不能批准容量未知的执行方案；" + requirements.get("reason", "未知"))
     gpus = {g["index"]: g for g in observation.get("gpus", [])}
     for device in plan["gpu_ids"]:
         gpu = gpus.get(device)
         if not gpu or gpu.get("platform") not in {"cuda", "musa"}:
             raise ValueError("设备容量未知或当前平台尚无可执行数值观测")
         total, free = gpu.get("total_mib"), gpu.get("free_mib")
-        if not all(
-            isinstance(v, (int, float)) and math.isfinite(v) and v >= 0 for v in (total, free)
-        ):
+        if (not all(type(v) in {int, float} and math.isfinite(v) and v >= 0
+                    for v in (total, free)) or total == 0 or free > total):
             raise ValueError("显存读数未知，不能批准")
-        required = max(
-            requirements["minimum_gpu_gib"] * 1024 / len(plan["gpu_ids"]),
-            total * plan["serving"]["mem_fraction_static"]
-            + requirements["weights_bytes"] / 1024**2 / len(plan["gpu_ids"])
-            + 2048,
-        )
-        if free < required:
-            raise ValueError(
-                f"GPU {device} 可用显存不足；需要约 {required:.0f} MiB，当前 {free:.0f} MiB"
+        fraction = plan["serving"]["mem_fraction_static"]
+        if type(fraction) not in {int, float} or not math.isfinite(fraction) or not 0 < fraction < 1:
+            raise ValueError("静态显存比例无效，不能批准")
+        if engine == "sglang":
+            static_required = sglang_static_mib(requirements, len(plan["gpu_ids"]), attention_tp_size)
+            static_budget = free * fraction
+            if static_required > static_budget:
+                raise ValueError(f"GPU {device} 的静态显存预算不足；估算需要约 {static_required:.0f} MiB，预算约 {static_budget:.0f} MiB")
+            if free * (1 - fraction) < 2048:
+                raise ValueError(f"GPU {device} 的动态显存余量不足；需要至少 2048 MiB")
+        else:
+            required = max(
+                requirements["minimum_gpu_gib"] * 1024 / len(plan["gpu_ids"]),
+                total * fraction + requirements["weights_bytes"] / 1024**2 / len(plan["gpu_ids"]) + 2048,
             )
+            if free < required:
+                raise ValueError(f"GPU {device} 可用显存不足；需要约 {required:.0f} MiB，当前 {free:.0f} MiB")
     cpu = observation.get("cpu", {}).get("affinity_cores")
     available = observation.get("memory", {}).get("available_bytes")
     disk = workspace_disk(observation.get("disks", []), root)
-    if not cpu or limits["cpu_cores"] > cpu:
+    if type(cpu) is not int or cpu <= 0 or limits["cpu_cores"] > cpu:
         raise ValueError("CPU配额超过当前可用范围或观测未知")
-    if available is None or limits["memory_gib"] * GIB > available:
+    if (type(available) not in {int, float} or not math.isfinite(available) or available < 0
+            or limits["memory_gib"] * GIB > available):
         raise ValueError("宿主可用内存不足或未知")
     if (
         not disk
-        or disk.get("available_bytes") is None
+        or type(disk.get("available_bytes")) not in {int, float}
+        or not math.isfinite(disk["available_bytes"])
+        or disk["available_bytes"] < 0
         or limits["disk_gib"] * GIB > disk["available_bytes"]
     ):
         raise ValueError("Pilot工作区磁盘可用空间不足或未知")

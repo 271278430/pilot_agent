@@ -37,25 +37,36 @@ def parse_ok(text):
 
 
 def model_manifest(path):
-    base = Path(path).resolve()
+    from .fleet_worker import model_file_signature, model_tree_snapshot
+
+    base = Path(path)
+    if base.is_symlink() or not base.is_dir():
+        raise ValueError("Model directory unavailable")
+    base = base.resolve()
+    initial = model_tree_snapshot(base)
     files = []
-    for p in sorted(base.rglob("*")):
-        if p.is_file() and p.suffix in {".json", ".safetensors", ".model"}:
-            if p.is_symlink() or not p.resolve().is_relative_to(base):
-                raise ValueError("Model symlink outside registered asset")
-            h = hashlib.sha256()
-            with p.open("rb") as f:
-                for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
-                    h.update(chunk)
-            files.append(
-                {
-                    "path": p.relative_to(base).as_posix(),
-                    "bytes": p.stat().st_size,
-                    "sha256": h.hexdigest(),
-                }
-            )
+    for p in sorted(base / name for name in initial if name != "."):
+        if p.is_symlink() or not p.resolve().is_relative_to(base):
+            raise ValueError("Model symlink outside registered asset")
+        if p.is_dir():
+            continue
+        if not p.is_file():
+            raise ValueError("Model contains a non-regular file")
+        before = p.stat()
+        if model_file_signature(before) != initial.get(p.relative_to(base).as_posix()):
+            raise ValueError("Model changed while computing its manifest")
+        h = hashlib.sha256()
+        with p.open("rb") as f:
+            for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
+                h.update(chunk)
+        after = p.stat()
+        if model_file_signature(before) != model_file_signature(after):
+            raise ValueError("Model changed while computing its manifest")
+        files.append({"path": p.relative_to(base).as_posix(), "bytes": after.st_size, "sha256": h.hexdigest()})
     if not any(f["path"].endswith(".safetensors") for f in files):
         raise ValueError("No full model weights in registered model asset")
+    if model_tree_snapshot(base) != initial:
+        raise ValueError("Model changed while computing its manifest")
     return {"files": files, "digest": digest(files)}
 
 
@@ -561,6 +572,7 @@ class SGLangEngine:
         before = self.verify_identity()
         if not before["passed"]:
             raise ValueError("Cannot test wrong or stopped model identity")
+        vocabulary = benchmark.model_vocabulary(self.model)
         quality = []
         for prompt, check in QUALITY:
             if cancelled():
@@ -585,15 +597,17 @@ class SGLangEngine:
                 if cancelled():
                     raise InterruptedError("Performance test stopped")
                 base = self.performance_payload(length, workload)
-                upper = 1024
-                config = Path(self.model.get("path", "")) / "config.json"
-                if config.is_file():
-                    upper = min(upper, json.loads(config.read_text()).get("vocab_size", upper))
-                def prepared(sample, base=base, length=length, concurrency=concurrency, upper=upper):
-                    return benchmark.payload(base, length, workload, f"{concurrency}:{sample}", upper)
-                def send(payload):
+                def prepared(sample, base=base, length=length, concurrency=concurrency):
+                    return benchmark.payload(base, length, workload, f"{concurrency}:{sample}", vocabulary)
+                def send(payload, length=length):
                     guard.check()
-                    return self.request(payload, native=True, timeout=workload["timeout_seconds"], guard=guard)
+                    row = self.request(payload, native=True, timeout=workload["timeout_seconds"], guard=guard)
+                    row["ok"] = bool(
+                        row["ok"]
+                        and row.get("input_tokens") == length
+                        and row.get("output_tokens") == workload["max_new_tokens"]
+                    )
+                    return row
                 warmup = [send(prepared(f"warmup-{n}")) for n in range(2)]
                 payloads = [prepared(f"sample-{n}") for n in range(workload["requests_per_case"])]
                 begin = time.perf_counter()
@@ -606,12 +620,6 @@ class SGLangEngine:
                 finally:
                     executor.shutdown(wait=True, cancel_futures=True)
                 elapsed = time.perf_counter() - begin
-                for row in rows:
-                    row["ok"] = bool(
-                        row["ok"]
-                        and row.get("input_tokens") == length
-                        and row.get("output_tokens") == workload["max_new_tokens"]
-                    )
                 cases.append(
                     {
                         "input_length": length,
@@ -621,7 +629,7 @@ class SGLangEngine:
                         "cached_input_tokens": [r.get("cached_input_tokens") for r in rows],
                         "warmup": warmup,
                         "rows": rows,
-                        **summarize(rows, elapsed),
+                        **summarize(rows, elapsed, ttft_slo_ms=plan.get("ttft_slo_ms")),
                     }
                 )
         after = self.verify_identity()
@@ -648,7 +656,7 @@ class SGLangEngine:
             "identity": after,
             "quality": quality,
             "cases": cases,
-            "metrics_protocol": "pilot-client-inference-metrics-v1",
+            "metrics_protocol": "pilot-client-inference-metrics-v3",
             "performance_target": target,
             "gates": {
                 "identity": identity,

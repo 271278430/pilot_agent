@@ -52,6 +52,7 @@ def test_serving_respects_both_operation_switches_for_baseline_and_review(tmp_pa
 
 def test_node_readiness_includes_serving_operation_permissions():
     import hashlib
+    import time
     from pathlib import Path
     from types import SimpleNamespace
 
@@ -60,13 +61,16 @@ def test_node_readiness_includes_serving_operation_permissions():
 
     server = {
         "id": "node", "enabled": True, "revision": 1, "connection": {"transport": "local"},
-        "last_node_check": {"server_revision": 1, "ready": True},
+        "last_node_check": {"server_revision": 1, "ready": True, "received_at": time.time(), "node_identity": "fixture-node",
+                            "paths": {"root": {"ready": True, "path": "/data/pilot-node", "device": 42},
+                                      "asset_root": {"ready": True, "path": "/data/pilot-node/assets", "device": 42}}},
         "policy": Authority(mode="review", approvable_gpu_ids=[0], operations=["inference"]).model_dump(),
     }
     service = object.__new__(AssetService)
     service.registry = SimpleNamespace(catalog=lambda: [server])
     service.rows = lambda _: [{"server_id": "node", "status": "ready", "kind": k} for k in ("model", "image")]
-    executor = {"server_id": "node", "server_revision": 1, "enabled": True}
+    executor = {"server_id": "node", "server_revision": 1, "enabled": True, "node_identity": "fixture-node",
+                "root": "/data/pilot-node", "asset_root": "/data/pilot-node/assets", "storage_devices": {"root": 42, "asset_root": 42}}
     service.executors = lambda: [executor]
     readiness = service.node_readiness()[0]
     assert not readiness["deployment_registered"]
@@ -78,6 +82,36 @@ def test_node_readiness_includes_serving_operation_permissions():
     assert any("版本需更新" in item for item in service.node_readiness()[0]["reasons"])
     executor["probe"] = {"worker_sha256": hashlib.sha256(Path(fleet_worker.__file__).read_bytes()).hexdigest()}
     assert service.node_readiness()[0]["deployment_registered"]
+    server["last_node_check"]["received_at"] -= 601
+    stale = service.node_readiness()[0]
+    assert not stale["node_check_current"] and not stale["deployment_registered"]
+    server["last_node_check"]["received_at"] = time.time()
+    executor["node_identity"] = "another-node"
+    assert not service.node_readiness()[0]["node_check_current"]
+
+
+def test_network_recommend_rechecks_the_registered_executor_directories():
+    from types import SimpleNamespace
+
+    service = object.__new__(NetworkService)
+    service.registry = SimpleNamespace(get=lambda _: {"revision": 3})
+    calls = []
+
+    class Assets:
+        def executor(self, server_id):
+            if server_id == "node-b":
+                raise ValueError("No executor")
+            return {"root": "/data/pilot-a", "asset_root": "/data/pilot-a/assets"}
+
+        def inspect_executor(self, args):
+            calls.append(args)
+            address = "10.0.0.1" if args["server_id"] == "node-a" else "10.0.0.2"
+            return {"network_interfaces": [{"address": address, "prefixlen": 24}]}
+
+    service.assets = Assets()
+    assert service.recommend(["node-a", "node-b"])["available"] is True
+    assert calls[0]["root"] == "/data/pilot-a" and calls[0]["asset_root"] == "/data/pilot-a/assets"
+    assert "root" not in calls[1] and "asset_root" not in calls[1]
 
 
 def test_remote_assessment_uses_its_executor_assets_and_unoccupied_devices():
@@ -129,9 +163,22 @@ def test_docker_access_separates_encrypted_reference_from_connection_and_jobs():
 
 
 def operator():
+    import hashlib
+
+    from pilot_infra.build_worker import RUNNER
+    from pilot_infra.software_templates import RMS_CHECK, material
+
     task = evidence()
-    task.update(kind="operator", checks_manifest={"verify.py": "gold"})
+    task.update(kind="operator", validation_template="rmsnorm_cuda",
+                validation_python="/usr/bin/python3", validation_timeout=120, gpu_execution=True,
+                pipeline_stages=["operator_validation"],
+                checks_manifest={name: hashlib.sha256(value.encode()).hexdigest() for name, value in {
+                    "verify.py": RMS_CHECK, "runner.py": RUNNER,
+                    "steps.json": json.dumps(material("rmsnorm_cuda", "/usr/bin/python3")["steps"], ensure_ascii=False),
+                    "policy.json": json.dumps({"timeout": 120, "gpu_execution": True}, ensure_ascii=False),
+                }.items()})
     result = task["results"][0]
+    result["steps"] = [{"stage": "operator_validation", "exit_code": 0}]
     result.update(
         gpu_execution=True, checks_manifest=task["checks_manifest"], checks_unchanged=True
     )
@@ -146,12 +193,17 @@ def operator():
         for dtype in ["torch.float16", "torch.float32"]
     ]
     result["business_evidence"] = {
-        "protocol": "pilot-rmsnorm-cuda-v1",
+        "protocol": "pilot-rmsnorm-cuda-v2",
+        "correctness_passed": True,
+        "extra_cases": ["noncontiguous", "custom_eps"],
         "cases": cases,
         "speedup": 2.0,
         "baseline_ms": 2.0,
         "candidate_ms": 1.0,
-        "timing_method": "cuda_events_median_20",
+        "timing_method": "cuda_events_alternating_20",
+        "benchmark_shape": [2048, 4096],
+        "benchmark_dtype": "torch.float16",
+        "timings_ms": [[2.0, 1.0]] * 20,
     }
     return task
 

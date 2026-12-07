@@ -8,6 +8,7 @@
 | --- | --- |
 | [README.md](README.md) | 本目录的用途和文件索引。 |
 | [client.js](client.js) | 对应功能的浏览器界面和交互。 |
+| [en.json](en.json) | 项目界面、使用说明和架构图的英文文案；中文为源码原文。 |
 | [index.mjs](index.mjs) | 插件或模块的注册入口。 |
 | [logo.svg](logo.svg) | logo架构图。 |
 | [package.json](package.json) | Node 包信息、入口或依赖声明。 |

@@ -5,5 +5,5 @@
 - 不提交密钥、模型权重、工作区、运行日志、服务器私有配置或原始会话。
 - 业务变化时维护 `src/pilot_infra/usage_guide.json`，运行 `python scripts/update_usage_guide.py`。
 - 架构边界变化时维护 `src/pilot_infra/architecture.json`，运行 `python scripts/update_architecture.py`。
-- 更新测试目录与业务映射，执行 `python scripts/full_project_check.py`。真实设备、模型和远端验证应与模拟测试区分。
+- 模型设置变更时维护 `model_tests`，执行 `python scripts/check_model_settings.py`。真实设备、模型和远端验证应与模拟测试区分。
 - 重要计划与进展分别记录在 `docs/PLAN.md`、`docs/DEVELOPMENT_LOG.md` 和 `tasks/board.json`。

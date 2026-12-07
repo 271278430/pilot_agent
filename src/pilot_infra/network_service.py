@@ -103,12 +103,16 @@ class NetworkService:
     def recommend(self, server_ids):
         if not 2 <= len(server_ids) <= 4 or len(set(server_ids)) != len(server_ids):
             raise ValueError("请指定2至4个不同节点")
-        checks = [
-            self.assets.inspect_executor(
-                {"server_id": key, "expected_revision": self.registry.get(key)["revision"]}
-            )
-            for key in server_ids
-        ]
+        checks = []
+        for key in server_ids:
+            args = {"server_id": key, "expected_revision": self.registry.get(key)["revision"]}
+            try:
+                executor = self.assets.executor(key)
+            except ValueError:
+                executor = None
+            if executor:
+                args.update(root=executor["root"], asset_root=executor.get("asset_root") or executor["root"] + "/assets")
+            checks.append(self.assets.inspect_executor(args))
         candidates = []
         for first in checks[0].get("network_interfaces", []):
             subnet = ipaddress.ip_network(

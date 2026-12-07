@@ -20,6 +20,7 @@ test('legacy stdio and control-environment overrides cannot bypass container reg
 
 test('real Docker + native MCP: root isolation, credentials, readonly snapshots, network and cancellation cleanup',
  {skip:!process.env.PILOT_TEST_MCP_IMAGE,timeout:120000},async()=>{
+ mkdirSync(privateDir,{recursive:true})
  const root=mkdtempSync(join(privateDir,'real-mcp-sandbox-')),ctx=new Context(),image=process.env.PILOT_TEST_MCP_IMAGE
  const python=join(project,'.venv/bin/python'),actors=['A','B'].map(id=>({id,role:'infra-lead',status:'idle',session:{header:{cwd:join(root,'runs',id)}}}))
  const bridge=(operation,args)=>new Promise((done,fail)=>{

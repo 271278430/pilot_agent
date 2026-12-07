@@ -1,6 +1,8 @@
 """Project-scoped SSH operations; never print credentials or delete outside this root."""
 
 import argparse
+import json
+import re
 from pathlib import Path
 
 import paramiko
@@ -8,6 +10,13 @@ from dotenv import dotenv_values
 
 ROOT = Path(__file__).resolve().parents[1]
 REMOTE = "/data/pilot-owner/pilot"
+
+
+def qa_stage(root):
+    stage = json.loads((root / ".local/infra-stage.json").read_text(encoding="utf-8"))["stage"]
+    if not isinstance(stage, str) or not re.fullmatch(re.escape(REMOTE) + r"/\.local/infra-qa-[a-f0-9]{10}", stage):
+        raise ValueError("Invalid QA stage identity")
+    return stage
 
 
 def connect():

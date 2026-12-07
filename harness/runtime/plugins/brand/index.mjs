@@ -15,7 +15,10 @@ export function apply(ctx) {
     background_color: '#f4f5f1', theme_color: '#176b59',
     icons: [{ src: '/pilot-brand.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any' }] })
   const stylesheet = readFileSync(new URL('./pilot.css', import.meta.url), 'utf8')
-  for (const [path, data, type] of [['/pilot-brand.svg', logo, 'image/svg+xml'], ['/pilot.webmanifest', manifest, 'application/manifest+json'], ['/pilot.css', stylesheet, 'text/css']])
+  const english = JSON.parse(readFileSync(new URL('./en.json', import.meta.url), 'utf8'))
+  // The catalogue contains product copy only and is available before the client starts.
+  const translations = 'window.__pilotEnglish = ' + JSON.stringify(english).replaceAll('<', '\\u003c') + ';'
+  for (const [path, data, type] of [['/pilot-brand.svg', logo, 'image/svg+xml'], ['/pilot.webmanifest', manifest, 'application/manifest+json'], ['/pilot.css', stylesheet, 'text/css'], ['/pilot-i18n.js', translations, 'text/javascript; charset=utf-8']])
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path,
       resource: async () => new Response(data, { headers: { 'content-type': type, 'cache-control': 'no-cache' } }) }))
   ctx.effect(() => ctx.webServer.tapIndex(html => html
@@ -25,7 +28,7 @@ export function apply(ctx) {
     // The framework-free boot card is constructed before client plugins run.
     // Its stable data marker lets the index style supply the product wordmark
     // from the first frame, including a failed boot, without touching boot logic.
-    .replace('</head>', `<meta name="pilot-version" content="${version}"><link rel="icon" type="image/svg+xml" href="/pilot-brand.svg"><link rel="manifest" href="/pilot.webmanifest"><link rel="stylesheet" href="/pilot.css">
+    .replace('</head>', `<meta name="pilot-version" content="${version}"><link rel="icon" type="image/svg+xml" href="/pilot-brand.svg"><link rel="manifest" href="/pilot.webmanifest"><link rel="stylesheet" href="/pilot.css"><script src="/pilot-i18n.js"></script>
       <style data-pilot-boot-brand>
         [data-dsh-boot] > div > div:first-child { display: none !important; }
         [data-dsh-boot] > div::before { content: 'Pilot'; font-family: 'Segoe UI', 'Microsoft YaHei', sans-serif; font-size: 22px; letter-spacing: -.5px; }

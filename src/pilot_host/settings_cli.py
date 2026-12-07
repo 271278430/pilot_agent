@@ -12,7 +12,7 @@ import httpx
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="pilot-harness settings")
     parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("--port", type=int, default=18888)
+    parser.add_argument("--port", type=int, help="Verify the port of this project's running Host")
     parser.add_argument(
         "operation",
         choices=[
@@ -20,6 +20,7 @@ def main(argv=None):
             "save",
             "sync",
             "test-model",
+            "discover-models",
             "check-directory",
             "check-resource-directory",
         ],
@@ -30,29 +31,33 @@ def main(argv=None):
     if args.operation in {"save", "sync"} and args.revision is None:
         parser.error("Use --revision from settings view")
     if (
-        args.operation in {"save", "test-model", "check-directory", "check-resource-directory"}
+        args.operation in {"save", "test-model", "discover-models", "check-directory", "check-resource-directory"}
         and not args.file
     ):
         parser.error("This operation requires --file")
-    if not 1 <= args.port <= 65535:
+    if args.port is not None and not 1 <= args.port <= 65535:
         parser.error("Invalid port")
     payload = json.loads(args.file.read_text(encoding="utf-8")) if args.file else {}
     if args.revision is not None:
         payload["expected_revision"] = args.revision
     entry = urlsplit(json.loads((args.root / ".local/harness-web/entry.json").read_text())["url"])
-    if entry.scheme not in {"http", "https"} or entry.hostname not in {
+    if entry.username is not None or entry.password is not None or entry.scheme not in {"http", "https"} or entry.hostname not in {
         "localhost",
         "127.0.0.1",
         "::1",
     }:
         raise ValueError("Settings CLI only connects to the local Pilot Host")
-    authority = f"127.0.0.1:{args.port}"
-    login = urlunsplit((entry.scheme, authority, entry.path, entry.query, entry.fragment))
+    port = entry.port or (443 if entry.scheme == "https" else 80)
+    if args.port is not None and args.port != port:
+        raise ValueError("Port does not match this project's running Pilot Host")
+    origin = urlunsplit((entry.scheme, entry.netloc, "", "", ""))
     try:
-        with httpx.Client(follow_redirects=True, timeout=45, trust_env=False) as client:
-            client.get(login).raise_for_status()
+        with httpx.Client(timeout=45, trust_env=False) as client:
+            login = client.get(entry.geturl())
+            if not login.is_redirect:
+                login.raise_for_status()
             response = client.post(
-                f"{entry.scheme}://{authority}/pilot-host-settings-api/{args.operation}",
+                f"{origin}/pilot-host-settings-api/{args.operation}",
                 json={
                     "type": "client-request",
                     "rpcId": str(uuid.uuid4()),

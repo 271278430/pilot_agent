@@ -7,6 +7,14 @@ from urllib.parse import urlsplit
 from pydantic import Field, model_validator
 
 from .contracts import Contract
+from .fleet_worker import (
+    DEFAULT_PACKAGE_FILE_BYTES,
+    DEFAULT_PACKAGE_FILES,
+    MAX_PACKAGE_BYTES,
+    MAX_PACKAGE_ENTRIES,
+    MAX_PACKAGE_FILE_BYTES,
+    MAX_PACKAGE_FILES,
+)
 
 
 class ExecutorInspect(Contract):
@@ -81,6 +89,35 @@ class AssetSource(Contract):
         return self
 
 
+class PackageSelection(Contract):
+    container_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+    image_id: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    site_packages: str = Field(pattern=r"^/(?:\.?[A-Za-z0-9_-][A-Za-z0-9_.-]*/)+(?:site|dist)-packages$", max_length=240)
+    entries: list[str] = Field(min_length=1, max_length=MAX_PACKAGE_ENTRIES)
+    max_bytes: int = Field(ge=1, le=MAX_PACKAGE_BYTES)
+    max_files: int = Field(default=DEFAULT_PACKAGE_FILES, ge=1, le=MAX_PACKAGE_FILES, strict=True)
+    max_file_bytes: int = Field(default=DEFAULT_PACKAGE_FILE_BYTES, ge=1, le=MAX_PACKAGE_FILE_BYTES, strict=True)
+    include_wheel_records: bool = Field(default=False, strict=True)
+
+    @model_validator(mode="after")
+    def package_names(self):
+        import re
+
+        if (len(set(self.entries)) != len(self.entries)
+                or any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]{0,149}", name) for name in self.entries)):
+            raise ValueError("运行材料需要无重复的 Python 包文件或目录名称")
+        return self
+
+
+class RuntimePackages(PackageSelection):
+    manifest_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class PackagePreview(Contract):
+    server_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    selection: PackageSelection
+
+
 class AssetSave(Contract):
     request_id: str = Field(pattern=r"^[A-Za-z0-9_-]{8,100}$")
     expected_revision: int = Field(default=0, ge=0)
@@ -91,9 +128,13 @@ class AssetSave(Contract):
     source: AssetSource
     max_bytes: int = Field(default=10 * 1024**3, ge=1024, le=2 * 1024**4)
     stack_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,80}$")
+    runtime_packages: RuntimePackages | None = None
 
     @model_validator(mode="after")
     def source_kind(self):
+        if self.runtime_packages and (self.kind != "image" or
+                (self.source.kind == "existing" and self.source.location != self.runtime_packages.image_id)):
+            raise ValueError("运行依赖必须绑定同一基础镜像")
         if self.kind == "model" and self.source.kind == "oci":
             raise ValueError("Model cannot use OCI source")
         if self.kind == "image" and (self.source.kind == "huggingface" or not self.stack_id):
@@ -106,10 +147,28 @@ class AssetSave(Contract):
         return self
 
 
+class NodeModelSource(Contract):
+    kind: Literal["node_model"]
+    location: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class AssetProposal(AssetSave):
+    source: AssetSource | NodeModelSource
+
+    @model_validator(mode="after")
+    def discovered_kind(self):
+        if self.source.kind == "node_model" and self.kind != "model":
+            raise ValueError("节点模型候选只能登记为模型")
+        return self
+
+
 class AssetAction(Contract):
     asset_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,80}$")
     expected_revision: int = Field(ge=1)
     request_id: str = Field(pattern=r"^[A-Za-z0-9_-]{8,100}$")
+    acquisition: Literal["prefer_local", "local_only"] = "prefer_local"
+    probe_gpu_id: int | None = Field(default=None, strict=True, ge=0, le=127)
+    probe_model_asset_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,80}$")
 
 
 class AssetStatus(Contract):
@@ -156,6 +215,8 @@ class StackRecipe(Contract):
     minimum_driver: str = Field(default="", max_length=40)
     quantizations: list[str] = Field(default_factory=lambda: ["none"], min_length=1, max_length=30)
     runtime_versions: list[RuntimeConstraint] = Field(default_factory=list, max_length=10)
+    python_path: str | None = Field(default=None, max_length=240)
+    image_probe_profile: Literal["standard", "sglang_pd"] = "standard"
     attention_backends: list[str] = Field(min_length=1, max_length=4)
     device_templates: list[str] = Field(default_factory=list, max_length=8)
     shared_devices: list[str] = Field(default_factory=list, max_length=8)
@@ -168,6 +229,16 @@ class StackRecipe(Contract):
         url = urlsplit(self.evidence_url)
         if url.scheme != "https" or not url.hostname or url.username or url.password:
             raise ValueError("兼容配方需要可追溯HTTPS支持资料，不在URL中放凭据")
+        if self.image_probe_profile == "sglang_pd" and (self.engine != "sglang" or "pd" not in self.capabilities):
+            raise ValueError("SGLang PD完整导入核验仅适用于声明PD能力的SGLang兼容栈")
+        if self.python_path is not None:
+            paths = self.python_path.split(":")
+            reserved = {"dev", "jit", "model", "pilot-driver", "pilot-packages", "proc", "runtime", "sys", "tmp"}
+            if (len(paths) > 4 or len(set(paths)) != len(paths)
+                    or any(not re.fullmatch(r"/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", path)
+                           or any(part in {".", ".."} for part in path.split("/"))
+                           or path.split("/")[1] in reserved for path in paths)):
+                raise ValueError("Python路径须为最多四个不重复的镜像内固定绝对目录，不能指向任务挂载或临时目录")
         prefixes = {"musa": ("musa", "mtgpu", "mtgpu."), "ascend": ("davinci",)}
         if self.platform != "cuda":
             if not self.device_templates:

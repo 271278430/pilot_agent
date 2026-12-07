@@ -59,12 +59,20 @@ def catalog():
     return value
 
 
-def current_architecture(infra):
+def current_architecture(infra, locale="zh"):
     from .usage_guide import current_guide
 
+    return architecture_with_configuration(current_guide(infra, locale)["configuration"], locale)
+
+
+def architecture_with_configuration(configuration, locale):
     value = catalog()
-    return {**value, "views": [{**v, "svg": svg(v, value["components"])} for v in value["views"]],
-            "configuration": current_guide(infra)["configuration"]}
+    if locale == "en":
+        from .localization import english_product_copy
+
+        value = english_product_copy(value)
+    return {**value, "views": [{**v, "svg": svg(v, value["components"], locale=locale)} for v in value["views"]],
+            "configuration": configuration}
 
 
 def markdown():

@@ -30,7 +30,6 @@ div:has(> [data-slot='rightbar']) { padding: 12px 12px 12px 0; box-sizing: borde
 .pilot-welcome-label { display: flex; align-items: center; gap: 12px; color: var(--pilot-accent); font-size: 16px; font-weight: 650; letter-spacing: 3px; }
 .pilot-welcome-title { font-size: 32px; font-weight: 600; line-height: 1.4; letter-spacing: -.9px; }
 .pilot-welcome-note { font-size: 14px; font-weight: 400; line-height: 1.65; color: var(--dsw-alias-label-secondary); }
-.pilot-welcome-steps { display: flex; flex-wrap: wrap; gap: 20px; font-size: 12px; font-weight: 450; color: var(--dsw-alias-label-secondary); }
 .pilot-pane { --pilot-accent: #176b59 !important; }
 body[data-ds-dark-theme] .pilot-pane { --pilot-accent: #78c7ad !important; }
 body[data-ds-dark-theme] .pilot-btn-primary { color: #102018; }
@@ -74,7 +73,6 @@ body[data-ds-dark-theme] .pilot-btn-primary { color: #102018; }
   div:has(> [data-slot='rightbar']) { padding: 6px; }
   [data-slot='rightbar'] > div { border-radius: 14px; }
   .pilot-welcome-title { font-size: 24px; }
-  .pilot-welcome-steps { gap: 12px; }
   .pilot-workbench .pilot-top { padding: 22px 18px 0; }
   .pilot-workbench .pilot-scroll { padding: 20px 18px; }
 }

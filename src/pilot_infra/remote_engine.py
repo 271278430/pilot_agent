@@ -28,8 +28,25 @@ class RemoteEngine(SGLangEngine):
     def call(self, action, payload):
         return self.assets.transport.call(self.server, self.executor, action, payload)
 
+    def supports_bound_stop(self, probe):
+        from .fleet_transport import worker_current
+
+        if not worker_current(self.executor):
+            # Existing older workers remain usable for cleanup; they cannot
+            # enforce the new launch binding until reconfigured while idle.
+            return False
+        if probe.get("worker_sha256") != self.executor.get("probe", {}).get("worker_sha256"):
+            raise ValueError("节点执行器身份变化，不能清理原服务")
+        return True
+
     def operation(self, action, cancelled=lambda: False, extra=None):
         probe = self.call("probe", {})
+        if (action == "launch" and self.candidate.get("runtime_packages_sha256")
+                and probe.get("fixed_runtime_packages") != 1):
+            raise ValueError("节点执行器不能挂载此候选绑定的运行依赖")
+        if action == "stop":
+            if self.supports_bound_stop(probe) and (not isinstance(extra, dict) or "expected_launch" not in extra):
+                raise ValueError("Stop must identify the original launch")
         if self.executor.get("node_identity") and probe.get("node_identity") != self.executor["node_identity"]:
             raise ValueError("Registered node hardware identity changed")
         # A compensating stop is a different effect from the launch it cleans.
@@ -172,13 +189,14 @@ class RemoteEngine(SGLangEngine):
         return "http://127.0.0.1:" + str(self.tunnel.server_address[1])
 
     def stop(self):
+        self.supports_bound_stop(self.call("probe", {}))
         value = self.call("identity", {"task_id": self.task["id"]})
         original = value.get("launch_operation") or value.get("receipt", {}).get("labels", {}).get(
             "pilot.infra.launch"
         )
         if original:
             self.call("cancel", {"operation_id": original})
-        return self.operation("stop")
+        return self.operation("stop", extra={"expected_launch": original or ""})
 
     def logs(self):
         return self.call("logs", {"task_id": self.task["id"]})["text"]

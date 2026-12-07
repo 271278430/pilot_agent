@@ -161,9 +161,10 @@ def test_native_roots_skill_compaction_and_cold_restore(tmp_path):
                 },
             )["records"]
 
-        def prompt(sid, text):
+        def prompt(sid, text, *, local_reply=False):
             nonlocal step
             step = 0
+            start = len(events(sid))
             count = len(observed)
             rpc(
                 "session/prompt",
@@ -179,8 +180,10 @@ def test_native_roots_skill_compaction_and_cold_restore(tmp_path):
             end = time.monotonic() + 150
             while time.monotonic() < end:
                 idle = rpc("session/wait", {"request": {"sessionId": sid, "timeoutMs": 5000}})
-                if idle.get("reason") == "idle" and len(observed) > count:
-                    return events(sid)
+                if idle.get("reason") == "idle" and (local_reply or len(observed) > count):
+                    records = events(sid)
+                    if any(row["event"]["type"] == "turn/end" for row in records[start:]):
+                        return records
             raise AssertionError("Native memory turn did not settle")
 
         try:
@@ -230,12 +233,19 @@ def test_native_roots_skill_compaction_and_cold_restore(tmp_path):
                 if row["event"]["type"] == "tool/result"
             ]
             assert not results[-1]["isError"] and secret_a in json.dumps(results[-1])
-            # Force compaction through the native command API, retaining exact
-            # raw events rather than inferring compression from shortened text.
+            # Restore a history with enough pressure to need a real summary.
+            # A local turn should defer maintenance until actual business resumes.
             phase = "seed"
             prompt(a, "Pilot记忆压力核验：" + ("这是一段可压缩的历史背景。" * 1200))
             stop()
             launch()
+            calls_before = len(model.requests)
+            prior_events = len(events(a))
+            local = prompt(a, "能告诉我一些物理知识吗", local_reply=True)[prior_events:]
+            replies = [r["event"]["data"]["message"] for r in local if r["event"]["type"] == "assistant/message"]
+            assert replies and "Pilot" in "".join(block.get("text", "") for block in replies[-1]["content"])
+            assert "usage" not in replies[-1] and len(model.requests) == calls_before
+            assert not any(r["event"]["type"].startswith("compaction/") for r in local)
             phase = "cold"
             records = prompt(a, "Pilot冷恢复后读取原始事件")
             results = [

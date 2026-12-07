@@ -2,7 +2,7 @@
 $taskRoot = Split-Path -Parent $PSScriptRoot
 $taskState = Join-Path $taskRoot '.local\local-launch.json'
 if (-not (Test-Path -LiteralPath $taskState)) { Write-Output '没有本地启动记录。'; exit 0 }
-$taskSaved = Get-Content -LiteralPath $taskState -Raw | ConvertFrom-Json
+$taskSaved = Get-Content -LiteralPath $taskState -Encoding UTF8 -Raw | ConvertFrom-Json
 if ($taskSaved.root -ne $taskRoot) { throw '启动记录目录不匹配。' }
 foreach ($taskItem in @(@{id=$taskSaved.host_pid; hint='pilot_host.cli'},@{id=$taskSaved.entry_pid; hint='local_entry.py'})) {
     $taskProcess = Get-CimInstance Win32_Process -Filter "ProcessId=$($taskItem.id)" -ErrorAction SilentlyContinue

@@ -8,6 +8,9 @@ import {fullyQualified} from '@deepseek-ai/dsh-host-directory-picker-browse'
 export class SettingError extends Error{}
 const fail=m=>{throw new SettingError(m)}
 export const NOAUTH_REF='PILOT_MODEL_NOAUTH'
+export const UNCONFIGURED_MODEL='pilot-unconfigured'
+export const UNCONFIGURED_URL='http://127.0.0.1:1/v1'
+export const needsSetup=model=>model?.model_id===UNCONFIGURED_MODEL||model?.base_url===UNCONFIGURED_URL
 export function pathOf(root){return resolve(root,'.local/host-settings.json')}
 export function stored(root){
   const path=pathOf(root);if(!existsSync(path))return null
@@ -31,6 +34,7 @@ export function stored(root){
     if(!selected?.enabled)fail('默认模型必须启用')
     if(value.version===2&&JSON.stringify(section.model)!==JSON.stringify(selected))fail('默认模型投影不一致')
     section.model=selected
+    ensureProviderGroups(section)
   }
   value.version=2
   return value
@@ -61,9 +65,54 @@ export function checkedModel(input){
   const key=input.api_key??'';if(typeof key!=='string'||key.length>8192||/[\r\n\0]/.test(key))fail('API Key格式无效')
   return {model_id:input.model_id,base_url,context_window,max_output_tokens,auth_required:input.auth_required,api_key:key,confirm_saved_key:input.confirm_saved_key===true,...input.config_id?{config_id:input.config_id}:{},display_name:input.display_name??input.model_id,enabled:input.enabled??true,vision:input.vision??false,reasoning:input.reasoning??'auto'}
 }
+export function checkedProvider(input){
+  if(!input||typeof input!=='object'||Array.isArray(input))fail('请填写供应商连接')
+  const fields=['id','display_name','base_url','auth_required','api_key','confirm_saved_key','protocol','enabled']
+  if(Object.keys(input).some(k=>!fields.includes(k)))fail('供应商配置包含不支持的字段')
+  if(input.id!==undefined&&!/^(apps|[a-f0-9]{32})$/.test(input.id))fail('供应商ID无效')
+  if(typeof input.display_name!=='string'||!input.display_name.trim()||input.display_name.length>80||/[\x00-\x1f\x7f]/.test(input.display_name))fail('供应商名称需为1–80字')
+  if(input.protocol!==undefined&&!['openai-completions','anthropic-messages'].includes(input.protocol))fail('不支持的API格式')
+  if(input.enabled!==undefined&&typeof input.enabled!=='boolean')fail('供应商状态无效')
+  const checked=checkedModel({model_id:'provider-check',base_url:input.base_url,context_window:4096,max_output_tokens:64,
+    auth_required:input.auth_required,api_key:input.api_key??'',confirm_saved_key:input.confirm_saved_key})
+  const base_url=input.protocol==='anthropic-messages'?checked.base_url.replace(/\/v1(?:\/messages)?$/,''):checked.base_url
+  return {...input.id?{id:input.id}:{},display_name:input.display_name,base_url,
+    auth_required:checked.auth_required,api_key:checked.api_key,confirm_saved_key:checked.confirm_saved_key,
+    protocol:input.protocol??'openai-completions',enabled:input.enabled??true}
+}
+export function ensureProviderGroups(section){
+  // Existing v1/v2 installations remain separate providers, even when URLs
+  // happen to match: a URL is not proof that two credentials are the same.
+  section.provider_groups??=section.models.map(m=>({id:m.config_id,display_name:m.display_name,
+    base_url:m.base_url,auth_required:m.auth_required,credential_ref:m.credential_ref,
+    credential_file:m.credential_file,model_ids:[m.config_id]}))
+  const groups=section.provider_groups
+  if(!Array.isArray(groups)||!groups.length||groups.length>16)fail('供应商目录需保留1–16项')
+  const ids=new Set(),members=new Set()
+  for(const group of groups){
+    if(!group||Object.keys(group).some(k=>!['id','display_name','base_url','auth_required','credential_ref','credential_file','model_ids','protocol','enabled'].includes(k)))fail('供应商配置格式无效')
+    group.protocol??='openai-completions';group.enabled??=true
+    checkedProvider({id:group.id,display_name:group.display_name,base_url:group.base_url,auth_required:group.auth_required,protocol:group.protocol,enabled:group.enabled})
+    if(typeof group.id!=='string'||ids.has(group.id)||!Array.isArray(group.model_ids)||group.model_ids.length>16||
+       typeof group.credential_ref!=='string'||!/^(REPOPILOT_API_KEY|PILOT_MODEL_(NOAUTH|KEY_[A-F0-9]{32}))$/.test(group.credential_ref)||!fullyQualified(group.credential_file))fail('供应商配置格式无效')
+    ids.add(group.id)
+    for(const id of group.model_ids){
+      const model=section.models.find(m=>m.config_id===id)
+      if(!model||members.has(id)||['base_url','auth_required','credential_ref','credential_file'].some(k=>model[k]!==group[k]))fail('供应商与模型连接不一致')
+      members.add(id)
+    }
+  }
+  if(members.size!==section.models.length)fail('模型必须属于一个供应商')
+  const selectedGroup=groups.find(g=>g.model_ids.includes(section.default_model_id))
+  if(!selectedGroup?.enabled)fail('默认模型所属供应商必须启用')
+  return section
+}
+export const groupOf=(section,model)=>section.provider_groups.find(g=>g.model_ids.includes(model.config_id))
+export const activeModels=section=>section.models.filter(m=>m.enabled&&groupOf(section,m)?.enabled)
 export function isZhipuEndpoint(model){return new URL(model.base_url).hostname==='open.bigmodel.cn'}
 export function configuredModel(input){
   const model=checkedModel(input)
+  if(needsSetup(model))fail('请先配置实际模型和接口地址')
   // Keep structurally valid historical drafts readable, but reject unusable
   // public-provider settings before saving, testing or applying them.
   if(isZhipuEndpoint(model)){
@@ -104,23 +153,33 @@ export function probeFailure(model,status,data){
   return {error_category:status===401?'authentication':status===403?'api-permission':status===429?'rate-limit':'http',message:status===401?'认证失败，请检查此模型保存的Key和接口地址':status===403?'接口拒绝访问，请检查此Key的API或模型权限；403不能直接判定为Key无效':status===429?'接口限流或额度不足，请检查平台账户状态':'接口拒绝测试请求，请检查模型ID、地址与Chat Completions协议'}
 }
 export const providerOf=model=>model.config_id&&model.config_id!=='apps'?'pilot_model_'+model.config_id:'apps'
+export const managedProvider=id=>id==='apps'||id.startsWith('pilot_model_')
+export function catalogMatches(section,native){
+  const active=activeModels(section)
+  return Object.keys(native).filter(managedProvider).length===active.length&&
+    active.every(m=>profileMatches(native[providerOf(m)],profile(m,groupOf(section,m))))
+}
+export function sameSelection(a,b){
+  return a?.provider===b?.provider&&a?.model===b?.model&&a?.reasoningEffort===b?.reasoningEffort
+}
 export function profileMatches(actual,expected){
   if(Array.isArray(expected))return Array.isArray(actual)&&actual.length===expected.length&&expected.every((v,i)=>profileMatches(actual[i],v))
   if(expected&&typeof expected==='object')return actual&&Object.keys(expected).every(k=>profileMatches(actual[k],expected[k]))
   return actual===expected
 }
-export function projectDefault(section){section.model=section.models.find(m=>m.config_id===section.default_model_id);if(!section.model?.enabled)fail('默认模型必须启用');return section}
+export function projectDefault(section){section.model=section.models.find(m=>m.config_id===section.default_model_id);if(!section.model?.enabled)fail('默认模型必须启用');if(section.provider_groups&&!groupOf(section,section.model)?.enabled)fail('默认模型所属供应商必须启用');return section}
 export function providers(section,previous={}){
-  const result=Object.fromEntries(Object.entries(previous).filter(([k])=>k!=='apps'&&!k.startsWith('pilot_model_')))
-  for(const m of section.models)if(m.enabled)result[providerOf(m)]=profile(m)
+  const result=Object.fromEntries(Object.entries(previous).filter(([k])=>!managedProvider(k)))
+  for(const m of activeModels(section))result[providerOf(m)]=profile(m,groupOf(section,m))
   return result
 }
-export function profile(model){
-  const required=model.model_id.startsWith('glm-5.3'),glm=model.model_id.startsWith('glm')
+export function profile(model,group){
+  const id=model.model_id.toLowerCase(),required=id.startsWith('glm-5.3'),glm=id.startsWith('glm')
   const reasoning=model.reasoning??'auto',efforts=reasoning==='off'?false:reasoning==='low'?{low:'low',high:'high'}:required?{low:'low',high:'high'}:{off:null,low:'low'}
-  return {displayName:model.display_name??model.model_id,api:'openai-completions',apiKeyEnv:model.credential_ref,baseURL:model.base_url,timeoutMs:180000,reasoning:reasoning==='auto'?required?'low':'off':reasoning,compat:{supportsDeveloperRole:false,...glm?{thinkingFormat:'zai'}:{}},models:[{id:model.model_id,name:(model.display_name??model.model_id)+(model.vision?' · 图片':' · 文本'),input:model.vision?['text','image']:['text'],contextWindow:model.context_window,maxTokens:model.max_output_tokens,reasoningEfforts:efforts}]}
+  const api=group?.protocol??'openai-completions'
+  return {displayName:group?.display_name??model.display_name??model.model_id,api,apiKeyEnv:model.credential_ref,baseURL:model.base_url,timeoutMs:180000,reasoning:reasoning==='auto'?required?'low':'off':reasoning,compat:api==='anthropic-messages'?{}:{supportsDeveloperRole:false,...glm?{thinkingFormat:'zai'}:{}},models:[{id:model.model_id,name:(model.display_name??model.model_id)+(model.vision?' · 图片':' · 文本'),input:model.vision?['text','image']:['text'],contextWindow:model.context_window,maxTokens:model.max_output_tokens,reasoningEfforts:efforts}]}
 }
-export function selection(model){return {provider:providerOf(model),model:model.model_id,...model.reasoning==='off'?{}:{reasoningEffort:model.reasoning&&model.reasoning!=='auto'?model.reasoning:model.model_id.startsWith('glm-5.3')?'low':'off'}}}
+export function selection(model){return {provider:providerOf(model),model:model.model_id,...model.reasoning==='off'?{}:{reasoningEffort:model.reasoning&&model.reasoning!=='auto'?model.reasoning:model.model_id.toLowerCase().startsWith('glm-5.3')?'low':'off'}}}
 // The official compaction policies are composed at Host startup. Compare only
 // fields used by those policies, so credential or display changes do not warn.
 export function compactionSignature(models){return JSON.stringify(models.filter(m=>m.enabled!==false).map(m=>[providerOf(m),m.model_id,m.context_window,m.max_output_tokens]).sort((a,b)=>a[0].localeCompare(b[0])))}
@@ -156,5 +215,5 @@ export async function prepareResourceRoot(project,value){
   if(!existsSync(marker))writeFileSync(marker,JSON.stringify({version:1,owner_namespace:checked.namespace}),{flag:'wx',mode:0o600})
   return checked.path
 }
-export function publicModel(model,hasKey){const {credential_ref,credential_file,...value}=model;return {...value,key_configured:!!hasKey,provider:providerOf(model)}}
-export function initial(root,input){const model={...input,config_id:'apps',display_name:input.display_name??input.model_id,enabled:true,vision:input.vision??false,reasoning:input.reasoning??'auto'},section={workspace_root:resolve(root,'runs/harness-inbox'),resource_root:resolve(root,'resources'),model,models:[model],default_model_id:'apps'};return {version:2,revision:0,applied_revision:0,desired:structuredClone(section),applied:structuredClone(section),last_sync:null}}
+export function publicModel(model,hasKey){const {credential_ref,credential_file,...value}=model;return {...value,key_configured:!!hasKey,provider:providerOf(model),...needsSetup(model)?{setup_required:true}:{}}}
+export function initial(root,input){const model={...input,config_id:'apps',display_name:needsSetup(input)?'待配置模型':input.display_name??input.model_id,enabled:true,vision:input.vision??false,reasoning:input.reasoning??'auto'},section={workspace_root:resolve(root,'runs/harness-inbox'),resource_root:resolve(root,'resources'),model,models:[model],default_model_id:'apps'};ensureProviderGroups(section);return {version:2,revision:0,applied_revision:0,desired:structuredClone(section),applied:structuredClone(section),last_sync:null}}

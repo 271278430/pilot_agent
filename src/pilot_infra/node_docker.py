@@ -5,12 +5,17 @@ from .resource_registry import ResourceVault
 
 PRIVATE_ENV = {"PILOT_NODE_DOCKER_SUDO_PASSWORD", "PILOT_NODE_DOCKER_USE_SUDO"}
 
-REMOTE_WRAPPER = """import json,os,subprocess,sys
+REMOTE_WRAPPER = """import errno,json,os,subprocess,sys
 v=json.load(sys.stdin);password=v.get('docker_password');env=dict(os.environ)
 for k in ['PILOT_NODE_DOCKER_SUDO_PASSWORD','PILOT_NODE_DOCKER_USE_SUDO']:env.pop(k,None)
 if v['docker_mode']=='sudo_password':env['PILOT_NODE_DOCKER_SUDO_PASSWORD']=password
 elif v['docker_mode']=='sudo_nopasswd':env['PILOT_NODE_DOCKER_USE_SUDO']='1'
-p=subprocess.run(v['command'],input=json.dumps(v['payload']) if v['payload'] is not None else None,capture_output=True,text=True,env=env,timeout=v['timeout'])
+try:
+ p=subprocess.run(v['command'],input=json.dumps(v['payload']) if v['payload'] is not None else None,capture_output=True,text=True,env=env,timeout=v['timeout'])
+except OSError as exc:
+ if exc.errno!=errno.E2BIG:raise
+ sys.stderr.write("PILOT_NODE_EXEC_ARG_LIMIT")
+ sys.exit(126)
 sys.stdout.write(p.stdout.replace(password,'[REDACTED]') if password else p.stdout)
 sys.stderr.write(p.stderr.replace(password,'[REDACTED]') if password else p.stderr)
 sys.exit(p.returncode)

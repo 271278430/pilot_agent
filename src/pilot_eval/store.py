@@ -4,6 +4,7 @@ import json
 import sqlite3
 import time
 import uuid
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from pilot_infra.store import digest
@@ -25,10 +26,11 @@ class EvaluationStore:
             db.execute("CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY,manifest TEXT,digest TEXT)")
             db.execute("CREATE TABLE IF NOT EXISTS trials(id TEXT PRIMARY KEY,run_id TEXT,data TEXT)")
 
+    @contextmanager
     def db(self):
-        connection = sqlite3.connect(self.path, timeout=30)
-        connection.row_factory = sqlite3.Row
-        return connection
+        with closing(sqlite3.connect(self.path, timeout=30)) as connection, connection:
+            connection.row_factory = sqlite3.Row
+            yield connection
 
     def freeze(self, plan, identities):
         plan = EvaluationPlan.model_validate(plan)

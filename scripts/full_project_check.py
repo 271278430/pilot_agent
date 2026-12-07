@@ -1,10 +1,11 @@
-"""Discover, catalogue and run the complete local Pilot regression suite."""
+"""Discover and run project, Agent and model-settings regression suites."""
 
 from __future__ import annotations
 
 import argparse
 import ast
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -18,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CATALOG = ROOT / "tests" / "FULL_TEST_CATALOG.md"
 NODE_PATTERNS = ("*.test.mjs", "*.test.js", "*.test.cjs")
 SOURCE_SUFFIXES = {".py", ".mjs", ".js", ".cjs"}
+SUPPLEMENTAL_SUITES = ("agent_checks", "model_tests")
 
 
 def discover(test_root: Path) -> dict[str, list[Path]]:
@@ -42,7 +44,7 @@ def python_definitions(path: Path) -> tuple[int, str]:
     return count, description[0].strip() if description else ""
 
 
-def render_catalog(test_root: Path) -> str:
+def render_catalog(test_root: Path, supplemental_roots: tuple[Path, ...] = ()) -> str:
     inventory = discover(test_root)
     lines = [
         "# Pilot 全量测试脚本目录",
@@ -76,6 +78,20 @@ def render_catalog(test_root: Path) -> str:
     for path in inventory["support"]:
         label = path.relative_to(test_root).as_posix()
         lines.append(f"- [{label}]({label})")
+    for root in supplemental_roots:
+        suite = discover(root)
+        lines.extend(["", f"## {root.name} 专项检查", ""])
+        for kind in ("python", "node", "support"):
+            for path in suite[kind]:
+                label = path.relative_to(root).as_posix()
+                target = Path(os.path.relpath(path, test_root)).as_posix()
+                detail = ""
+                if kind == "python":
+                    count, description = python_definitions(path)
+                    detail = f"：{count} 个测试定义" + ("；" + description.replace("|", "\\|") if description else "")
+                elif kind == "support":
+                    detail = "：辅助脚本"
+                lines.append(f"- [{label}]({target}){detail}")
     return "\n".join(lines) + "\n"
 
 
@@ -95,10 +111,13 @@ def run_command(name: str, command: list[str], report: Path) -> dict:
     print(f"\n=== {name} ===", flush=True)
     start = time.monotonic()
     log = report / f"{name}.log"
+    # A reused virtualenv can contain an editable install of another checkout.
+    # All stages and their subprocesses must import this checkout's sources.
+    env = {**os.environ, "PYTHONPATH": str(ROOT / "src"), "PYTHONIOENCODING": "utf-8"}
     try:
         with log.open("x", encoding="utf-8", newline="\n") as output:
             proc = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    text=True, encoding="utf-8", errors="replace", bufsize=1)
+                                    text=True, encoding="utf-8", errors="replace", bufsize=1, env=env)
             assert proc.stdout is not None
             for line in proc.stdout:
                 output.write(line)
@@ -111,8 +130,33 @@ def run_command(name: str, command: list[str], report: Path) -> dict:
     return {"stage": name, "exit_code": code, "seconds": round(time.monotonic() - start, 2), "log": log.name}
 
 
-def pytest_counts(report: Path) -> dict | None:
-    path = report / "pytest.xml"
+def run_with_reports(root: Path, suite: str, requested: Path | None, run) -> int:
+    """Keep explicit exports and failed diagnostics. Reclaim ordinary successful runs."""
+    if requested is not None:
+        report = requested.resolve()
+    else:
+        scratch = root.resolve() / ".local/tmp/validation"
+        if scratch.resolve() != scratch:
+            raise ValueError("Validation scratch must be inside this checkout")
+        report = scratch / f"{suite}-{uuid.uuid4().hex}"
+    # Both runners create this exact directory exclusively. Never reuse prior evidence.
+    print(f"Validation output: {report}", flush=True)
+    code = run(report)
+    if code == 0 and requested is None:
+        try:
+            if report.resolve() != report:
+                raise OSError("Validation directory changed")
+            for output in report.iterdir():
+                if output.name == "summary.json" or output.suffix in {".xml", ".log"}:
+                    output.unlink()
+            report.rmdir()
+        except OSError:
+            print(f"Some validation output remains at {report}", file=sys.stderr)
+    return code
+
+
+def pytest_counts(report: Path, filename: str = "pytest.xml") -> dict | None:
+    path = report / filename
     if not path.is_file():
         return None
     tree = ET.parse(path)
@@ -133,11 +177,16 @@ def full_run(report: Path) -> int:
     inventory = discover(ROOT / "tests")
     if not inventory["python"] or not inventory["node"]:
         raise RuntimeError("Expected both Python and Node test scripts; refusing an incomplete suite")
+    supplemental = {name: discover(ROOT / name) for name in SUPPLEMENTAL_SUITES}
+    if any(not suite["python"] or not suite["node"] for suite in supplemental.values()):
+        raise RuntimeError("Expected Python and Node scripts in each supplemental suite")
     node = shutil.which("node")
     if not node:
         raise RuntimeError("Node.js is required for the complete suite")
     report.mkdir(parents=True, exist_ok=False)
-    state = {"test_scripts": {key: len(value) for key, value in inventory.items()}, "stages": []}
+    state = {"test_scripts": {key: len(value) for key, value in inventory.items()},
+             "supplemental_test_scripts": {name: {key: len(value) for key, value in suite.items()}
+                                           for name, suite in supplemental.items()}, "stages": []}
 
     def save(result: dict) -> None:
         state["stages"].append(result)
@@ -168,15 +217,30 @@ def full_run(report: Path) -> int:
         log.write(f"Checked {len(files)} plugin files; failures: {len(syntax_errors)}\n")
     print(f"\n=== plugin-syntax: {len(files)} files, {len(syntax_errors)} failures ===", flush=True)
     save({"stage": "plugin-syntax", "exit_code": int(bool(syntax_errors)), "seconds": round(time.monotonic() - syntax_start, 2), "log": "plugin-syntax.log", "checked": len(files), "failures": syntax_errors})
-    result = run_command("node", [node, "--test", *(str(p) for p in inventory["node"])], report)
+    # Integration fixtures start native Host processes. Limit concurrent test
+    # files so a full local run does not exhaust memory with parallel hosts.
+    result = run_command("node", [node, "--test", "--test-concurrency=1", *(str(p) for p in inventory["node"])], report)
     result["counts"] = node_counts(report / "node.log")
     save(result)
-    result = run_command("pytest", [python, "-B", "-m", "pytest", "-v", "--tb=short", f"--junitxml={report / 'pytest.xml'}"], report)
+    result = run_command("pytest", [python, "-B", "-m", "pytest", "-v", "--tb=short", str(ROOT / "tests"), f"--junitxml={report / 'pytest.xml'}"], report)
     result["counts"] = pytest_counts(report)
     save(result)
+    # Each Python tree has a different temporary-directory guard, so run it
+    # separately instead of loading all conftest.py files in one invocation.
+    for name, suite in supplemental.items():
+        stage = name + "-node"
+        result = run_command(stage, [node, "--test", "--test-concurrency=1", *(str(p) for p in suite["node"])], report)
+        result["counts"] = node_counts(report / (stage + ".log"))
+        save(result)
+        stage = name + "-python"
+        junit = stage + ".xml"
+        result = run_command(stage, [python, "-B", "-m", "pytest", "-v", "--tb=short", str(ROOT / name),
+                                     f"--junitxml={report / junit}"], report)
+        result["counts"] = pytest_counts(report, junit)
+        save(result)
     state["passed"] = all(stage["exit_code"] == 0 for stage in state["stages"])
     (report / "summary.json").write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"\nReport: {report}\nOverall: {'passed' if state['passed'] else 'failed'}", flush=True)
+    print(f"\nOverall: {'passed' if state['passed'] else 'failed'}", flush=True)
     return 0 if state["passed"] else 1
 
 
@@ -189,10 +253,16 @@ def main() -> int:
     parser.add_argument("--report-dir", type=Path, help="New report directory; existing directories are never overwritten")
     args = parser.parse_args()
     if args.list:
-        print(json.dumps({key: [p.relative_to(ROOT).as_posix() for p in paths] for key, paths in discover(ROOT / "tests").items()}, ensure_ascii=False, indent=2))
+        listed = {key: [p.relative_to(ROOT).as_posix() for p in paths]
+                  for key, paths in discover(ROOT / "tests").items()}
+        listed["supplemental"] = {
+            name: {key: [p.relative_to(ROOT).as_posix() for p in paths]
+                   for key, paths in discover(ROOT / name).items()}
+            for name in SUPPLEMENTAL_SUITES}
+        print(json.dumps(listed, ensure_ascii=False, indent=2))
         return 0
     if args.update_catalog or args.check_catalog:
-        generated = render_catalog(ROOT / "tests")
+        generated = render_catalog(ROOT / "tests", tuple(ROOT / name for name in SUPPLEMENTAL_SUITES))
         if args.update_catalog:
             CATALOG.write_text(generated, encoding="utf-8")
             print(f"Updated {CATALOG.relative_to(ROOT)}")
@@ -202,8 +272,7 @@ def main() -> int:
             return 1
         print("Test catalogue matches current scripts")
         return 0
-    report = (args.report_dir or ROOT / "reports/full-project-check" / (time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8])).resolve()
-    return full_run(report)
+    return run_with_reports(ROOT, "full", args.report_dir, full_run)
 
 
 if __name__ == "__main__":

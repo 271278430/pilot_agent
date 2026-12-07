@@ -1,0 +1,614 @@
+"""Rank model-matched PD drafts using registered assets and current node conditions."""
+
+import json
+import math
+import re
+from itertools import combinations
+
+from pydantic import ValidationError
+
+from .asset_service import validated_runtime_fingerprint
+from .distributed_contracts import DistributedPlan
+from .distributed_preparation import current_observation
+from .fleet_transport import worker_current
+from .node_authority import allowed_operations, current_node_check
+from .pd_baseline_history import baseline_target, matching_baselines
+from .pd_capacity import frozen_fractions, pd_capacity_advice
+from .resource_assessment import (
+    GIB,
+    check_capacity,
+    gpu_occupancy_known,
+    model_requirements,
+    sglang_static_mib,
+    workspace_disk,
+)
+from .resource_contracts import ResourceLimits
+from .stack_catalog import select_stacks
+from .store import digest
+
+
+def _model_evidence(assets, server, asset):
+    if asset.get("operation_id"):
+        return None
+    if asset["status"] == "ready":
+        manifest = (asset.get("prepared") or {}).get("manifest") or {}
+        if re.fullmatch(r"[a-f0-9]{64}", str(manifest.get("digest"))) and isinstance(manifest.get("config"), dict):
+            return {"basis": "current", "manifest": manifest}
+    if historical := assets.historical_model_manifest(asset, server):
+        return {"basis": "historical", "manifest": historical[1]["manifest"]}
+    return None
+
+
+def _available(observed, required):
+    return type(observed) in (int, float) and math.isfinite(observed) and observed >= required
+
+
+def _node_inventory(service, server, executor, model_assets, images, signature, locks):
+    node_id = server["id"]
+    policy = server["policy"]
+    observation = current_observation(server, executor, service.infra.resources)
+    checks = []
+    if not server["enabled"] or policy["mode"] != "review" or not {"network", "inference", "containers"} <= allowed_operations(policy):
+        checks.append("review_policy")
+    if not executor or not worker_current(executor):
+        checks.append("prepare_executor")
+    elif not current_node_check(server, executor, service.clock()):
+        checks.append("verify_node")
+    eligible = None
+    if observation and gpu_occupancy_known(observation):
+        busy = {p["gpu_uuid"] for p in observation["gpu_processes"]}
+        eligible = sorted(g["index"] for g in observation["gpus"] if g["uuid"] not in busy
+                          and g["index"] in policy["approvable_gpu_ids"] and f"{node_id}:gpu:{g['index']}" not in locks)
+        if not eligible:
+            checks.append("no_available_devices")
+    else:
+        checks.append("refresh_observation")
+    matches = {k: item for k, item in model_assets.items() if item["server_id"] == node_id}
+    if not matches:
+        checks.append("verify_peer_model")
+    elif not any(item["basis"] == "current" for item in matches.values()):
+        checks.append("verify_local_asset")
+    config = signature["manifest"]["config"]
+    model_type = config.get("model_type")
+    quantization = config.get("quantization_config") or {}
+    quant = quantization.get("quant_method", "none") if isinstance(quantization, dict) else None
+    stack_ids = []
+    for image in images:
+        stack = image.get("stack_recipe") or {}
+        if (image["server_id"] == node_id and image.get("engine") == "sglang" and "pd" in stack.get("capabilities", [])
+                and model_type in stack.get("model_types", []) and quant in stack.get("quantizations", ["none"])
+                and (not observation or image.get("platform") == observation["accelerator_platform"])):
+            if observation:
+                try:
+                    candidates = select_stacks([stack], observation, config, ("pd",))
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if not candidates[0]["matched"]:
+                    continue
+            stack_ids.append(image["id"])
+    if not stack_ids:
+        checks.append("verify_pd_image")
+    return {"server_id": node_id, "model_assets": [{"id": k, "basis": v["basis"]} for k, v in sorted(matches.items())],
+            "registered_pd_image_ids": sorted(stack_ids), "idle_authorized_gpu_ids": eligible, "next_checks": checks}, observation
+
+
+def _last_device_sizes(service, server, executor):
+    # Nominal capacity may disqualify an estimate even if the last observation
+    # is too old for occupancy. Never publish the old free-memory value.
+    obs = service.infra.resources.latest(server["id"], required=False) if executor else None
+    if (not obs or not executor.get("machine_identity") or obs.get("schema_version") != 1 or obs.get("scope") != "whole-machine"
+            or obs.get("accelerator_platform") != executor.get("platform")
+            or (obs.get("identity") or {}).get("machine_fingerprint") != executor["machine_identity"]):
+        return {}
+    rows = obs.get("gpus")
+    if not isinstance(rows, list) or not all(isinstance(g, dict) and type(g.get("index")) is int
+            and g.get("platform") == executor["platform"] and _available(g.get("total_mib"), 1) for g in rows):
+        return {}
+    sizes = {g["index"]: g["total_mib"] * 1024**2 for g in rows}
+    return sizes if len(sizes) == len(rows) else {}
+
+
+def _role_checks(plan, node, inventory, observation, server, executor, evidence, locks, sizes):
+    from .distributed_service import authority_for_node
+
+    steps = list(inventory["next_checks"])
+    scope = authority_for_node(server, node)
+    if any(scope[key] for key in ("missing_gpu_ids", "missing_operations", "missing_port_roles", "insufficient_limits")):
+        steps.append("review_policy")
+    if node.image_asset not in inventory["registered_pd_image_ids"]:
+        steps.append("verify_pd_image")
+    if evidence["basis"] != "current":
+        steps.append("verify_local_asset")
+    if any(f"{node.server_id}:port:{port}" in locks for port in node.ports.values()):
+        steps.append("wait_for_resource_release")
+    if observation:
+        idle = inventory["idle_authorized_gpu_ids"]
+        if idle is not None and not set(node.gpu_ids) <= set(idle):
+            steps.append("check_selected_gpus")
+        if not _available(observation.get("cpu", {}).get("affinity_cores"), node.limits.cpu_cores):
+            steps.append("verify_cpu_capacity")
+        if not _available(observation.get("memory", {}).get("available_bytes"), node.limits.memory_gib * GIB):
+            steps.append("verify_host_memory")
+        disk = workspace_disk(observation.get("disks") or [], executor["root"])
+        if not _available((disk or {}).get("available_bytes"), node.limits.disk_gib * GIB):
+            steps.append("verify_workspace_space")
+    model = {"server_id": node.server_id, "manifest": evidence["manifest"]}
+    advice = pd_capacity_advice(plan, node, model, observation if evidence["basis"] == "current" else None)
+    if (advice.get("even_shard_weight_bytes") and all(i in sizes for i in node.gpu_ids)
+            and advice["even_shard_weight_bytes"] * len(node.gpu_ids) >
+            sum(sizes[i] for i in node.gpu_ids) * advice["mem_fraction_static"]):
+        steps.append("static_budget_below_weights")
+    for step in advice["next_checks"]:
+        if step not in {"measure_rank_peaks", "measure_draft_buffers", "refresh_observation"}:
+            steps.append(step)
+    if "static_budget_bytes" in advice and advice["observed_min_free_mib"] * (1-advice["mem_fraction_static"]) < 2048:
+        steps.append("review_weight_placement")
+    return {"role": node.role, "server_id": node.server_id, "model_asset": node.model_asset, "image_asset": node.image_asset,
+            "gpu_ids": node.gpu_ids, "model_basis": evidence["basis"], "draft_mem_fraction_static": advice.get("mem_fraction_static"),
+            "fraction_source": advice.get("fraction_source"), "next_checks": list(dict.fromkeys(steps))}
+
+
+def _seed_roles(request, inventory, observations, servers, executors, matches, images):
+    """Choose an equal-TP pair and common static fraction using observed free memory on every rank."""
+    context, concurrency = request.context_length or 1024, request.concurrency or 1
+    viable = {}
+    findings = set()
+    limits = ResourceLimits().model_dump()
+    for node_id, row in inventory.items():
+        obs, executor = observations[node_id], executors[node_id]
+        if row["next_checks"] or not obs or not executor:
+            if row["model_assets"]:
+                findings.update(row["next_checks"])
+            continue
+        policy = servers[node_id]["policy"]
+        asset = next(model["id"] for model in row["model_assets"] if model["basis"] == "current")
+        model = {"server_id": node_id, "manifest": matches[asset]["manifest"]}
+        requirements = model_requirements(model, context, concurrency)
+        if not requirements["known"]:
+            findings.add("measure_state_pool" if requirements.get("attention_geometry") else "inspect_cache_layout")
+            continue
+        if request.pd_transport == "ssh_tcp" and servers[node_id]["connection"]["transport"] not in {"ssh", "ssh_chain", "existing_tunnel"}:
+            findings.add("review_peer_network")
+            continue
+        if request.pd_transport == "rdma" and not any(h.get("state")=="4: ACTIVE" for h in (servers[node_id].get("last_node_check") or {}).get("rdma_hcas", [])):
+            findings.add("review_peer_network")
+            continue
+        free = {g["index"]: g.get("free_mib") for g in obs["gpus"]}
+        ids = sorted((i for i in row["idle_authorized_gpu_ids"] if _available(free.get(i), 0)), key=lambda i: (-free[i], i))
+        if any(policy["max_"+k] < v for k, v in limits.items()):
+            findings.add("review_policy")
+            continue
+        if not _available(obs.get("cpu", {}).get("affinity_cores"), limits["cpu_cores"]):
+            findings.add("verify_cpu_capacity")
+            continue
+        if not _available(obs.get("memory", {}).get("available_bytes"), limits["memory_gib"]*GIB):
+            findings.add("verify_host_memory")
+            continue
+        disk = workspace_disk(obs.get("disks") or [], executor["root"])
+        if not _available((disk or {}).get("available_bytes"), limits["disk_gib"] * GIB):
+            findings.add("verify_workspace_space")
+            continue
+        for tp in range(1, min(len(ids), 8)+1):
+            gpu_ids = sorted(ids[:tp])
+            lowest = min(free[gpu] for gpu in gpu_ids)
+            if lowest <= 0:
+                continue
+            try:
+                fraction = max(0.18, math.ceil(1000 * sglang_static_mib(requirements, tp) / lowest) / 1000)
+                seed = {"gpu_ids": gpu_ids, "serving": {"context_length": context, "mem_fraction_static": fraction},
+                        "workload": {"concurrency": [concurrency]}}
+                check_capacity(obs, seed, limits, model, executor["root"], "sglang")
+            except ValueError:
+                continue
+            viable[node_id, tp] = ({"server_id": node_id, "model_asset": asset, "gpu_ids": gpu_ids}, fraction, lowest)
+        if not any(key[0] == node_id for key in viable):
+            findings.add("verify_rank_capacity")
+    images_by_id = {image["id"]: image for image in images}
+    for tp in range(1, 9):
+        nodes = [k for k, size in viable if size == tp]
+        for left, right in combinations(nodes, 2):
+            if executors[left].get("node_identity") == executors[right].get("node_identity"):
+                findings.add("verify_node")
+                continue
+            p, p_fraction, p_free = viable[left,tp]
+            d, d_fraction, d_free = viable[right,tp]
+            fraction = max(p_fraction, d_fraction)
+            if min(p_free, d_free) * (1 - fraction) < 2048:
+                findings.add("verify_rank_capacity")
+                continue
+            for a in inventory[left]["registered_pd_image_ids"]:
+                for b in inventory[right]["registered_pd_image_ids"]:
+                    pair = [images_by_id[a], images_by_id[b]]
+                    if pair[0].get("platform") != pair[1].get("platform"):
+                        continue
+                    ids = [i.get("digest") for i in pair]
+                    if not all(re.fullmatch("sha256:[a-f0-9]{64}", str(i)) for i in ids):
+                        continue
+                    if not pair[0].get("environment") or pair[0]["environment"] != pair[1].get("environment"):
+                        continue
+                    fingerprints = [validated_runtime_fingerprint(i.get("runtime_fingerprint"), i["digest"]) for i in pair]
+                    if ids[0] != ids[1] and (not all(fingerprints) or fingerprints[0]["runtime_sha256"] != fingerprints[1]["runtime_sha256"]):
+                        continue
+                    return {"basis": "registered_asset_estimate", "tensor_ranks_per_node": tp, "context_length": context,
+                            "max_concurrency": concurrency, "mem_fraction_static": fraction, "limits_per_node": limits,
+                            "requested_transport": request.pd_transport,
+                            "roles": [{**p, "role": "prefill", "image_asset": a},
+                                      {**d, "role": "decode", "image_asset": b}],
+                            "next_checks": ["review_peer_network", "review_runtime_limits", "compose_pair_draft"]}, []
+            findings.add("verify_matching_images")
+    return None, sorted(findings)
+
+
+def _owner_drafts(db, request, matches):
+    """Filter by exact asset identities before loading and ranking a bounded set of distinct recipes."""
+    selected = json.dumps(list(matches))
+    rows = db.execute("""
+        SELECT id, json_extract(data,'$.plan'), json_extract(data,'$.plan_digest') FROM pd_tasks
+        WHERE json_extract(data,'$.status')='draft' AND json_extract(data,'$.plan.mode')='sglang_pd'
+          AND json_extract(data,'$.session_id') IS NULL
+          AND json_extract(data,'$.plan.nodes[0].model_asset') IN (SELECT value FROM json_each(?))
+          AND json_extract(data,'$.plan.nodes[1].model_asset') IN (SELECT value FROM json_each(?))
+          AND (? IS NULL OR coalesce(json_extract(data,'$.plan.pd_transport'),'rdma')=?)
+          AND coalesce(json_extract(data,'$.plan.context_length'),4096)>=?
+          AND coalesce(json_extract(data,'$.plan.max_concurrency'),2)>=?
+        ORDER BY rowid DESC""", (selected, selected, request.pd_transport, request.pd_transport,
+                                  request.context_length or 0, request.concurrency or 0))
+    seen, drafts = set(), []
+    for index, (task_id, raw, checksum) in enumerate(rows):
+        if index == 1000:
+            return drafts, True
+        source = json.loads(raw)
+        if digest(source) != checksum:
+            continue
+        try:
+            plan = DistributedPlan.model_validate(source)
+        except ValidationError:
+            continue
+        if any(n.model_asset not in matches or matches[n.model_asset]["server_id"] != n.server_id for n in plan.nodes):
+            continue
+        identity = digest(plan.model_dump(exclude={"request_id", "title"}))
+        if identity not in seen:
+            if len(drafts) == 48:
+                return drafts, True
+            drafts.append((task_id, plan))
+            seen.add(identity)
+    return drafts, False
+
+
+def recommend(service, request, servers):
+    """Expose bounded public summaries. Selection never claims resources or creates a task."""
+    target = request.model_asset
+    registered = {s["id"]: s for s in servers}
+    registered_assets = service.assets.rows("fleet_assets")
+    assets = {a["asset_id"]: a for a in registered_assets if a["kind"] == "model"}
+    result = {"model_asset": target, "nodes": [], "candidates": [], "ready_for_execution": False}
+    asset = assets.get(target)
+    if not asset:
+        return {**result, "next_checks": ["select_registered_model"]}
+    target_server = registered.get(asset["server_id"]) or service.registry.get(asset["server_id"])
+    signature = _model_evidence(service.assets, target_server, asset)
+    if not signature:
+        return {**result, "next_checks": ["verify_local_asset"]}
+    model_digest = signature["manifest"]["digest"]
+    result["model_manifest_digest"] = model_digest
+    matches = {}
+    for key, other in assets.items():
+        server = registered.get(other["server_id"])
+        if server:
+            evidence = signature if key == target else _model_evidence(service.assets, server, other)
+            if evidence and evidence["manifest"]["digest"] == model_digest:
+                matches[key] = {**evidence, "server_id": server["id"]}
+    _, images = service.assets.projected()
+    with service.store.db() as db:
+        locks = {key for (key,) in db.execute("SELECT resource FROM locks")}
+        drafts, result["scan_truncated"] = _owner_drafts(db, request, matches)
+        failures = _native_trial_history(db, model_digest, matches, request.pd_transport)
+        if failures:
+            result["prior_native_failures"] = failures
+        targets = [baseline_target(registered[m["server_id"]], key, model_digest, image)
+                   for key, m in matches.items() for image in registered_assets
+                   if image["kind"] == "image" and image["server_id"] == m["server_id"]]
+        baselines = matching_baselines(db, targets)
+        if baselines:
+            result["prior_single_node_baselines"] = baselines
+        namespace = digest(str(service.root))
+        transfers, requests = _paired_transfer_history(db, targets, model_digest, request.pd_transport, namespace)
+        if transfers:
+            result["prior_pd_transfers"] = transfers
+        if request.pd_transport in (None, "ssh_tcp"):
+            from .pd_transport_benchmark import previous_benchmarks
+
+            benchmarks = previous_benchmarks(db, targets, namespace)
+            if benchmarks:
+                result["prior_transport_benchmarks"] = benchmarks
+    inventory, observations, executors, sizes = {}, {}, {}, {}
+    for node_id, server in registered.items():
+        try:
+            executor = service.assets.executor(node_id)
+        except ValueError:
+            executor = None
+        row, obs = _node_inventory(service, server, executor, matches, images, signature, locks)
+        inventory[node_id], observations[node_id], executors[node_id] = row, obs, executor
+        sizes[node_id] = _last_device_sizes(service, server, executor)
+    result["nodes"] = list(inventory.values())
+    candidates = []
+    from .pd_transport_benchmark import advice_for_draft
+
+    for task_id, plan in drafts:
+        roles = [_role_checks(plan, n, inventory[n.server_id], observations[n.server_id], registered[n.server_id],
+                              executors[n.server_id], matches[n.model_asset], locks, sizes[n.server_id]) for n in plan.nodes]
+        gaps = sum(len(n["next_checks"]) for n in roles)
+        checked = not gaps and service.preflight(plan.model_dump())["ready_for_review"]
+        path_advice = advice_for_draft(plan, result.get("prior_transport_benchmarks", []))
+        candidates.append({"source_task_id": task_id, "title": plan.title, "pd_transport": plan.pd_transport,
+                           "context_length": plan.context_length, "max_concurrency": plan.max_concurrency,
+                           "roles": roles, "condition_gaps": gaps, "static_review_passed": bool(checked),
+                           "next_checks": [] if checked else ["inspect_saved_plan"],
+                           **({"transport_advice": path_advice} if path_advice else {})})
+    candidates.sort(key=lambda c: (not c["static_review_passed"],
+                                   any("static_budget_below_weights" in role["next_checks"] for role in c["roles"]),
+                                   c["condition_gaps"]))
+    result["candidate_count"] = len(candidates)
+    result["candidates"] = candidates[:5]
+    for candidate in result["candidates"]:
+        task_id = candidate["source_task_id"]
+        plan_digest = service.get(task_id)["plan_digest"]
+        path = candidate.get("transport_advice")
+        if path and path["action"] == "verify_model_request_on_pair" and requests:
+            benchmark = next(b for b in benchmarks if b["run_id"] == path["source_run_id"])
+            plan = next(p for key, p in drafts if key == task_id)
+            with service.store.db() as db:
+                advice = _next_request_step(db, task_id, plan_digest, plan, benchmark, requests, namespace)
+            if advice:
+                path.update(advice)
+        for receipt in service.rehearsal_runs(task_id):
+            if settings := frozen_fractions(receipt, task_id, plan_digest):
+                candidate["last_frozen_memory_fractions"] = settings
+                break
+    has_peer_model = len({m["server_id"] for m in matches.values()}) >= 2
+    result["next_checks"] = ["inspect_saved_plan"] if candidates else ["verify_peer_model"]
+    if has_peer_model and not any(c["static_review_passed"] for c in candidates):
+        proposal, steps = _seed_roles(request, inventory, observations, registered, executors, matches, images)
+        result["asset_proposal"] = proposal
+        result["next_checks"] = ["inspect_saved_plan"] if candidates else []
+        result["next_checks"].extend(["compose_pair_draft"] if proposal else steps)
+    return result
+
+
+def _native_trial_history(db, model_digest, matches, transport):
+    """Keep failed trial evidence advisory, scoped to compatible registered nodes and the transport filter."""
+    from .pd_trial import NEXT_CHECK
+
+    selected = json.dumps(list(matches))
+    rows = db.execute("""
+        SELECT t.id,t.task_id,t.summary,json_extract(p.data,'$.plan'),json_extract(p.data,'$.plan_digest')
+        FROM pd_trials t JOIN pd_tasks p ON p.id=t.task_id
+        WHERE json_extract(p.data,'$.session_id') IS NULL AND json_extract(p.data,'$.plan.mode')='sglang_pd'
+          AND json_extract(t.summary,'$.model_manifest_sha256')=?
+          AND json_extract(t.summary,'$.stage') IN ('native_crash_with_pending_extra_state','engine_native_crash')
+          AND json_extract(p.data,'$.plan.nodes[0].model_asset') IN (SELECT value FROM json_each(?))
+          AND json_extract(p.data,'$.plan.nodes[1].model_asset') IN (SELECT value FROM json_each(?))
+          AND (? IS NULL OR coalesce(json_extract(p.data,'$.plan.pd_transport'),'rdma')=?)
+        ORDER BY t.rowid DESC LIMIT 3""", (model_digest, selected, selected, transport, transport))
+    history = []
+    for run_id, task_id, raw, saved, checksum in rows:
+        summary, plan = json.loads(raw), json.loads(saved)
+        if (summary.get("run_id") != run_id or summary.get("plan_digest") != checksum or digest(plan) != checksum
+                or any(matches[node["model_asset"]]["server_id"] != node["server_id"] for node in plan["nodes"])):
+            continue
+        history.append({"run_id": run_id, "source_task_id": task_id, "stage": summary["stage"],
+                        "native_failure": summary["native_failure"], "pd_transport": plan.get("pd_transport", "rdma"),
+                        "tensor_ranks": {n["role"]: len(n["gpu_ids"]) for n in plan["nodes"]},
+                        "next_checks": [NEXT_CHECK[summary["stage"]], "verify_single_node_then_same_request_pd"],
+                        "formal_acceptance": False, "provenance": summary["provenance"]})
+    return history
+
+
+def _paired_transfer_history(db, targets, model_digest, transport, namespace):
+    """Carry settled two-node request evidence into planning for the same physical nodes and base images."""
+    from .pd_owned_run import _stored_run
+    from .pd_transfer_material import read_transfer_material
+    from .pd_trial import followup
+
+    selected = {(t["server_id"], t["model_asset"], t["image_asset"], t["node_identity"], t["image_id"])
+                for t in targets if t}
+    if len({item[0] for item in selected}) < 2:
+        return [], []
+    nodes = json.dumps(sorted({item[0] for item in selected}))
+    rows = db.execute("""
+        SELECT t.id,t.task_id,t.summary,json_extract(p.data,'$.plan'),json_extract(p.data,'$.plan_digest')
+        FROM pd_trials t JOIN pd_tasks p ON p.id=t.task_id JOIN pd_rehearsal_runs r ON r.id=t.id AND r.task_id=t.task_id
+        WHERE json_extract(p.data,'$.session_id') IS NULL AND json_extract(p.data,'$.plan.mode')='sglang_pd'
+          AND json_extract(t.summary,'$.model_manifest_sha256')=? AND json_extract(t.summary,'$.owner_request.dispatch_basis')='owner_response'
+          AND (json_type(t.summary,'$.route_correlated')='true' OR json_extract(t.summary,'$.stage')='request_kv_observed'
+               OR json_type(t.summary,'$.owner_request.response_sha256')='text')
+          AND json_extract(r.receipt,'$.execution_mode')='disaggregated_pair' AND json_type(r.receipt,'$.container_cleanup_confirmed')='true'
+          AND json_extract(p.data,'$.plan.nodes[0].server_id') IN (SELECT value FROM json_each(?))
+          AND json_extract(p.data,'$.plan.nodes[1].server_id') IN (SELECT value FROM json_each(?))
+          AND (? IS NULL OR coalesce(json_extract(p.data,'$.plan.pd_transport'),'rdma')=?)
+        ORDER BY t.rowid DESC LIMIT 48""", (model_digest, nodes, nodes, transport, transport))
+    history, requests = [], []
+    for run_id, task_id, raw, saved, checksum in rows:
+        summary, plan = json.loads(raw), json.loads(saved)
+        if (summary.get("run_id") != run_id or summary.get("plan_digest") != checksum or digest(plan) != checksum
+                or summary.get("stage") == "model_manifest_mismatch"):
+            continue
+        try:
+            run, bindings = _stored_run(db, task_id, run_id)
+        except (ValueError, KeyError, TypeError):
+            continue
+        observed = set()
+        for node in plan["nodes"]:
+            proof = bindings.get(node["server_id"], {})
+            observed.add((node["server_id"], node["model_asset"], node["image_asset"],
+                          proof.get("node_identity"), proof.get("binding", {}).get("image_id")))
+        if run.get("plan_digest") != checksum or len(observed) != 2 or not observed <= selected:
+            continue
+        fields = ("stage", "run_id", "probe_id", "http_status", "generation_observed", "prefill_ranks", "decode_ranks", "owner_request",
+                  "extra_state_returns", "aux_returns", "request_transfer_failures", "request_transfer_pending", "prefill_timeout_log", "cleanup_confirmed")
+        item = {**{key: summary[key] for key in fields if key in summary}, "source_task_id": task_id,
+                        "pd_transport": plan.get("pd_transport", "rdma"), "tensor_ranks": {n["role"]:len(n["gpu_ids"]) for n in plan["nodes"]},
+                        "provenance": summary["provenance"], "next_checks": followup(summary)["next_checks"], "formal_acceptance": False}
+        try:
+            material = read_transfer_material(db, task_id, run_id)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if material and material["plan_digest"] == checksum and all(
+                material["role_recipe_sha256"].get(n["role"]) == bindings[n["server_id"]]["binding"]["recipe_sha256"] for n in plan["nodes"]):
+            item["observed_transfer_settings"] = material["settings"]
+            item["transfer_evidence_sha256"] = material["evidence_sha256"]
+            if material.get("relay_settings"):
+                item["observed_transfer_settings"] = {**material["settings"], **material["relay_settings"]}
+                item["relay_evidence_sha256"] = material["relay_evidence_sha256"]
+                if material["relay_settings"].get("data_path") == "peer_ssh_stdio":
+                    from .pd_peer_report import path_observation
+
+                    item["peer_path"] = path_observation(db, run, material["role_recipe_sha256"])
+            profile = _model_profile(plan, run, bindings, material, namespace)
+            if profile and _has_request_receipt(run, summary, item.get("peer_path")):
+                requests.append((item, profile))
+        if len(history) < 3:
+            history.append(item)
+    return history, requests
+
+
+def _model_profile(plan, run, bindings, material, namespace):
+    """Describe the witnessed model conditions. Source digests and settings are safe to present."""
+    from typing import get_args
+
+    from .pd_workload import Tuning
+
+    scope = run.get("workload_scope") or {}
+    if (not material or run.get("execution_mode") != "disaggregated_pair" or run.get("formal_acceptance") is not False
+            or not isinstance(scope, dict) or material.get("plan_digest") != run.get("plan_digest")
+            or scope.get("plan_digest") != run["plan_digest"]
+            or not isinstance(scope.get("settings"), dict) or not scope["settings"]
+            or not set(scope["settings"]).issubset(get_args(Tuning))
+            or any(type(v) not in (bool, int, float) or not math.isfinite(v) for v in scope["settings"].values())
+            or not re.fullmatch(r"[a-f0-9]{64}", str(scope.get("environment_sha256")))
+            or any(proof.get("workspace", {}).get("owner_namespace") != namespace for proof in bindings.values())):
+        return None
+    try:
+        plan = DistributedPlan.model_validate(plan)
+        recipes = {n.role: bindings[n.server_id]["binding"]["recipe_sha256"] for n in plan.nodes}
+        roles = {n.role: (bindings[n.server_id]["node_identity"], bindings[n.server_id]["binding"]["image_id"])
+                 for n in plan.nodes}
+    except (KeyError, TypeError, ValueError):
+        return None
+    if recipes != material["role_recipe_sha256"] or plan.pd_transport != "ssh_tcp":
+        return None
+    transfer = {**material["settings"], **material.get("relay_settings", {})}
+    if (not re.fullmatch(r"[a-f0-9]{64}", str(transfer.get("transfer_native_sha256")))
+            or transfer.get("transfer_batch_blocks") != scope["settings"].get("transfer_batch_blocks")
+            or transfer.get("data_path") not in (None, "peer_ssh_stdio")):
+        return None
+    return {"plan": digest(plan.model_dump(exclude={"title", "request_id"})), "roles": roles, "transfer": transfer,
+            "settings": scope["settings"], "environment_sha256": scope["environment_sha256"]}
+
+
+def _has_request_receipt(run, summary, peer):
+    """Require the original owner response, including its probe and digest, before advancing advice."""
+    from .pd_trial import NEXT_CHECK
+
+    probe, owner = summary.get("probe_id"), summary.get("owner_request") or {}
+    manifest = summary.get("model_manifest_sha256")
+    if (run.get("workspace_cleanup") != "verified_absent" or run.get("container_cleanup_confirmed") is not True
+            or not re.fullmatch(r"[a-f0-9]{64}", str(manifest))
+            or summary.get("model_manifests") != {"prefill": manifest, "decode": manifest}
+            or not re.fullmatch(r"[a-f0-9]{32}", str(probe)) or owner.get("dispatch_basis") != "owner_response"
+            or not re.fullmatch(r"[a-f0-9]{64}", str(owner.get("response_sha256")))
+            or summary.get("matches_planned_alias") is not True or summary.get("formal_acceptance") is not False):
+        return False
+    stages = [s for s in run["stages"] if s.get("stage") in
+              {"send_probe", "probe_dispatched", "generation_failed", "generation_observed"}]
+    terminal = owner.get("terminal_stage")
+    if (terminal not in {"generation_failed", "generation_observed"}
+            or [s.get("stage") for s in stages] != ["send_probe", "probe_dispatched", terminal]
+            or any(s.get("probe_id") != probe for s in stages)
+            or stages[-1].get("response_sha256") != owner["response_sha256"]
+            or type(summary.get("http_status")) is not int
+            or not (summary["http_status"] == owner.get("http_status") == stages[-1].get("http_status"))
+            or summary.get("generation_observed") is not (terminal == "generation_observed")):
+        return False
+    positive = summary["stage"] == "request_kv_observed"
+    if positive and (terminal != "generation_observed" or summary["http_status"] != 200
+                     or summary.get("route_correlated") is not True):
+        return False
+    if peer is not None:
+        window = peer.get("request_window") or {}
+        rounds = peer.get("rounds") or []
+        if (len(rounds) != 1 or rounds[0].get("challenge") != probe or window.get("probe_id") != probe
+                or window.get("state") not in {"reconciled", "unreconciled"}):
+            return False
+        # The request snapshots bracket this response. Persistent model connections
+        # can still be open after all its KV bytes have been received and committed.
+        if positive and window["state"] != "reconciled":
+            return False
+    return positive or summary["stage"] in NEXT_CHECK
+
+
+def _next_request_step(db, task_id, checksum, plan, benchmark, requests, namespace):
+    from .pd_owned_run import _stored_run
+    from .pd_transfer_material import read_transfer_material
+
+    signature = digest(plan.model_dump(exclude={"title", "request_id"}))
+    anchor = db.execute("SELECT id FROM pd_rehearsal_runs WHERE task_id=? AND "
+                        "json_extract(receipt,'$.execution_mode')='disaggregated_pair' ORDER BY rowid DESC LIMIT 1",
+                        (task_id,)).fetchone()
+    profile = None
+    if anchor:
+        try:
+            run, bindings = _stored_run(db, task_id, anchor[0])
+            material = read_transfer_material(db, task_id, anchor[0])
+            profile = _model_profile(plan.model_dump(), run, bindings, material, namespace)
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not profile or run["plan_digest"] != checksum:
+            return None
+    for request, witnessed in requests:
+        values = witnessed["transfer"]
+        if (witnessed["plan"] != signature or profile is not None and witnessed != profile
+                or values["transfer_native_sha256"] != benchmark["native_sha256"]
+                or any(values.get(k) != benchmark.get(k) for k in (
+                    "data_path", "data_path_source_sha256", "relay_window_frames", "relay_source_sha256"))):
+            continue
+        positive = request["stage"] == "request_kv_observed"
+        rounds = (request.get("peer_path") or {}).get("rounds") or []
+        settlement = ({"whole_path_clean_completion": rounds[0].get("clean_completion")} if rounds else {})
+        return {"action": "retest_target_workload" if positive else "inspect_model_request_stage",
+                "model_run_id": request["run_id"], "model_task_id": request["source_task_id"],
+                "probe_id": request["probe_id"], "request_stage": request["stage"],
+                "request_checks": request["next_checks"], "response_sha256": request["owner_request"]["response_sha256"],
+                "workload_observation_ids": _workload_ids(db, request, witnessed),
+                "settings_basis": "draft_freeze" if profile else "suggested_from_history",
+                "model_conditions_sha256": digest(witnessed), "frozen_model_settings": witnessed["settings"],
+                "frozen_transfer_settings": values, **settlement, "formal_acceptance": False}
+    return None
+
+
+def _workload_ids(db, request, witnessed):
+    from .pd_workload import run_environment, verified_batches
+
+    task, run = request["source_task_id"], request["run_id"]
+    rows = db.execute("""
+        SELECT w.id,w.sha256,w.raw,b.measured_digest,b.raw,r.receipt,t.summary
+        FROM pd_workloads w JOIN pd_runner_batches b ON b.task_id=w.task_id AND b.id=?
+        JOIN pd_rehearsal_runs r ON r.id=b.id AND r.task_id=b.task_id
+        JOIN pd_trials t ON t.id=r.id AND t.task_id=r.task_id
+        WHERE w.task_id=? AND json_extract(w.raw,'$.run_id')=?
+        ORDER BY w.rowid DESC LIMIT 8""", (run, task, run))
+    result = []
+    for observation_id, checksum, raw, measured, channel, history, trial in rows:
+        try:
+            evidence, stored = json.loads(raw), json.loads(history)
+            if (digest(evidence) != checksum or evidence["task_id"] != task or evidence["observation_id"] != observation_id
+                    or not re.fullmatch(r"[a-f0-9]{32}", str(observation_id)) or evidence["settings"] != witnessed["settings"]
+                    or evidence["plan_digest"] != stored["plan_digest"] or not stored.get("sampler_batches_sha256")
+                    or evidence["environment_sha256"] != run_environment(stored["workload_scope"], json.loads(trial), run)):
+                continue
+            batches = verified_batches(channel, measured, stored)
+            if batches["measured"] == {k: evidence[k] for k in ("samples", "elapsed_ms", "concurrency")}:
+                result.append(observation_id)
+        except (KeyError, TypeError, ValueError):
+            continue
+    return result

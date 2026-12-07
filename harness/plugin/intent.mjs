@@ -1,6 +1,6 @@
 /** Conservative request admission over native user messages, not an Agent. */
 export const VERSION = 'pilot-request-admission-v2'
-export const PLAN_TOOLS = new Set(['pilot_infra_plan', 'pilot_infra_workbench_plan', 'pilot_infra_network_plan', 'pilot_infra_resource_propose', 'pilot_infra_resource_execute', 'pilot_infra_revise'])
+export const PLAN_TOOLS = new Set(['pilot_infra_plan', 'pilot_infra_workbench_plan', 'pilot_infra_network_plan', 'pilot_infra_distributed_plan', 'pilot_infra_resource_propose', 'pilot_infra_resource_execute', 'pilot_infra_revise'])
 const observe = /(?:查看|看看|检查|观察|查询|分析|解释|介绍|说明|为什么|怎么回事|什么是|是什么|什么意思|有哪些|需要哪些|需要什么|能做什么|能否|能不能|你(?:能|会|可以)|是否可以|可以.*[吗么]|如何|怎么样|区别|(?:什么|哪些|[吗么?？])\s*$|\b(?:what|why|how|explain|describe|show|inspect|check)\b|can you|could you)/i
 const request = /(?:部署|搭建|搭环境|准备.*环境|安装|适配|修复|创建.*(?:任务|方案|环境)|提出.*方案|生成.*方案|保存.*方案|修改|调整|改成|改为|设为|对比|比较|测评|评测|测试|验证|\b(?:deploy|install|adapt|repair|fix|change|revise|benchmark|compare|test|verify)\b|\bcreate.*(?:plan|task|environment)|\bpropose.*plan|\bsave.*(?:draft|plan))/i
 const explicit = /(?:请|帮我|替我|给我|我(?:想|要|需要|希望)|现在就|开始|please|i (?:want|need)|help me)/i
@@ -17,7 +17,9 @@ export function textOf(message) {
 // explicit request to save a proposal. Prohibiting the draft itself wins.
 export function draftRequested(text) {
   text = String(text ?? '').replace(/```[\s\S]*?```/g, '')
-  const action = /(?:制定|生成|创建|保存|提出|给出|规划|修改|调整)[^。；;\n]{0,60}(?:方案|草稿)|(?:create|save|propose|draft|revise)\s+(?:(?:a|the|deployment|environment)\s+){0,3}(?:plan|draft|proposal)/i
+  // “查看保存的草稿” refers to an existing draft. Keep separate imperatives
+  // such as “查看保存的草稿，然后保存新方案” eligible for review.
+  const action = /(?:制定|生成|创建|保存|提出|给出|规划|修改|调整)(?!\s*(?:过|好|完毕|完成)?的)[^。；;\n]{0,60}(?:方案|草稿)|\b(?:create|save|propose|draft|revise)\s+(?:(?:a|the|deployment|environment)\s+){0,3}(?:plan|draft|proposal)/i
   const denied = /(?:不要|不需要|不用|无需|先不|暂不|别)[^。；;，,\n]{0,8}(?:制定|生成|创建|保存|提出|给出|规划|修改|调整)[^。；;，,\n]{0,30}(?:方案|草稿)|(?:don't|do not)\s+(?:create|save|propose|draft|revise)\s+(?:(?:a|the)\s+)?(?:plan|draft|proposal)/i
   const discussion = /^(?:我(?:想|要|需要|希望)(?:先)?(?:问|了解|知道|咨询)|(?:请|帮我)(?:解释|介绍|说明))/.test(text)
     || (observe.test(text) && !explicit.test(text) && /(?:什么|如何|怎么|哪些|what|why|how|can you|could you)/i.test(text))

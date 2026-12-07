@@ -16,10 +16,10 @@ MAP = ROOT / "tests/business_test_map.json"
 OUTPUT = ROOT / "tests/BUSINESS_TEST_MATRIX.md"
 LIVE_VALIDATORS = [
     ("scripts/domain_eval.py", "Owner 领域评测编排；执行前需配置隔离环境和预算"),
-    ("scripts/evaluate_pilot_infra.py", "历史固定 GPU 业务验收；原 A100 资产已清理，须先重新配置"),
+    ("scripts/evaluate_pilot_infra.py", "固定 GPU 配方的业务验收，需要先准备目标模型、设备和隔离环境"),
     ("scripts/evaluate_infra_agents.py", "历史真实模型 Agent 对照；须重新准备环境和预算"),
-    ("scripts/infra_remote_eval.py", "历史 A100 QA 包装；依赖已清理的旧目录，不能直接使用"),
-    ("scripts/benchmark_infra.py", "历史真实服务器基准；硬编码的旧实验目录已清理"),
+    ("scripts/infra_remote_eval.py", "在已准备的隔离 QA 工作区调用指定评测入口"),
+    ("scripts/benchmark_infra.py", "固定实验布局的历史基准，运行前须核对输入资产和隔离目录"),
     ("scripts/harness_host_live.py", "真实模型/应用交付验证；会产生 API 和部署副作用"),
 ]
 
@@ -47,7 +47,7 @@ def render(guide: Path, mapping: Path, test_root: Path, project_root: Path | Non
         lines.append(f"| {feature['title']} | {refs} |")
     if project_root is not None:
         lines.extend(["", "## 实机和真实模型评测脚本", "",
-                      "以下脚本可能产生真实模型费用、服务器或 GPU 副作用，不纳入默认回归；旧目录清理后不能直接重放。", "",
+                      "以下脚本可能产生真实模型费用、服务器或 GPU 副作用，不纳入默认回归；手工复测前需核对目标环境与用量预算。", "",
                       "| 脚本 | 范围和前提 |", "|---|---|"])
         for path, note in LIVE_VALIDATORS:
             if not (project_root / path).is_file():

@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import sqlite3
 from pathlib import PurePosixPath
 from types import SimpleNamespace
 
@@ -10,9 +11,41 @@ import pytest
 
 from pilot_infra import fleet_worker, node_storage, worker
 from pilot_infra.fleet_contracts import ExecutorUpdate
+from pilot_infra.resource_registry import ResourceRegistry, ResourceVault
 from pilot_infra.store import AssetRegistry
 from tests.test_fleet_assets import fleet
-from tests.test_pilot_infra import plan
+from tests.test_pilot_infra import plan, setup
+
+
+def test_registry_releases_its_database_on_commit_and_rollback(tmp_path):
+    registry = ResourceRegistry(tmp_path)
+    with registry.db() as committed:
+        committed.execute("INSERT INTO configuration_requests VALUES('committed', '{}')")
+    with pytest.raises(sqlite3.ProgrammingError):
+        committed.execute("SELECT 1")
+    with pytest.raises(RuntimeError, match="rollback"):
+        with registry.db() as aborted:
+            aborted.execute("INSERT INTO configuration_requests VALUES('rolled-back', '{}')")
+            raise RuntimeError("rollback")
+    with pytest.raises(sqlite3.ProgrammingError):
+        aborted.execute("SELECT 1")
+    with registry.db() as reader:
+        assert [r[0] for r in reader.execute("SELECT id FROM configuration_requests")] == ["committed"]
+
+
+def test_credential_vault_releases_its_initialization_lock(tmp_path, monkeypatch):
+    opened = []
+    connect = sqlite3.connect
+
+    def record_connection(*args, **kwargs):
+        opened.append(connect(*args, **kwargs))
+        return opened[-1]
+
+    monkeypatch.setattr(sqlite3, "connect", record_connection)
+    ResourceVault(tmp_path).cipher()
+    assert len(opened) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        opened[0].execute("SELECT 1")
 
 
 def test_mnt_data_path_is_supported_but_host_paths_and_system_paths_are_not():
@@ -117,6 +150,36 @@ def test_changed_data_mount_blocks_worker_before_docker(tmp_path, monkeypatch):
     monkeypatch.setattr(fleet_worker, "docker", lambda *a, **k: pytest.fail("Changed mount cannot access Docker"))
     with pytest.raises(ValueError, match="mount changed"):
         fleet_worker.verify_storage(tmp_path)
+
+
+def test_plan_validation_and_approval_use_assets_on_the_selected_node(tmp_path, monkeypatch):
+    from pilot_infra.asset_service import AssetService
+
+    infra = setup(tmp_path)
+    catalog = infra.assets.read()
+    legacy_model, legacy_image = catalog["models"][0], catalog["images"][0]
+    catalog["machines"].append({"id": "peer", "transport": "ssh", "allowed_gpu_ids": [2]})
+    remote_model = {"id": legacy_model["id"], "server_id": "peer", "manifest_digest": "d"*64,
+                    "manifest": {"config": {"model_type": "qwen3"}}}
+    remote_image = {"id": legacy_image["id"], "server_id": "peer", "digest": "sha256:"+"e"*64,
+                    "engine": "vllm", "platform": "cuda", "environment": {"modules": {"vllm": True}},
+                    "stack_recipe": {"model_types": ["qwen3"], "attention_backends": ["flash_attn"]}}
+    catalog["models"].append(remote_model)
+    catalog["images"].append(remote_image)
+    monkeypatch.setattr(infra.assets, "read", lambda: catalog)
+    monkeypatch.setattr(AssetService, "executor", lambda _, node: {"platform": "cuda"})
+    remote = plan(machine_id="peer", gpu_ids=[2], serving={"attention_backend": "flash_attn"})
+    for request, expected_model, expected_image in [(remote, remote_model, remote_image), (plan(), legacy_model, legacy_image)]:
+        machine, model, image = infra.assets.validate(request)
+        assert machine["id"] == request["machine_id"] and (model, image) == (expected_model, expected_image)
+        frozen = infra.resources.snapshot_assets(request)
+        assert (frozen["model"], frozen["image"]) == (expected_model, expected_image)
+
+    catalog["images"].remove(remote_image)
+    with pytest.raises(ValueError, match="must be registered"):
+        infra.assets.validate(remote)
+    with pytest.raises(ValueError, match="已登记模型和引擎"):
+        infra.resources.snapshot_assets(remote)
 
 
 def test_unimplemented_remote_source_load_is_rejected_before_build_or_launch(tmp_path, monkeypatch):

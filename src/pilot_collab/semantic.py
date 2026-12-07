@@ -126,7 +126,7 @@ class SemanticRouter:
         self.config = config
 
     def complete(self, system, data, *, max_tokens=850):
-        if self.config["REPOPILOT_MODEL"].startswith("glm-5.3"):
+        if self.config["REPOPILOT_MODEL"].lower().startswith("glm-5.3"):
             # This model counts thinking in its output budget; keep room for JSON.
             max_tokens = max(max_tokens, 2048)
         c = self.config
@@ -137,7 +137,7 @@ class SemanticRouter:
         with httpx.Client(
             timeout=httpx.Timeout(25, connect=5), trust_env=False, follow_redirects=False
         ) as client:
-            if base.endswith("/anthropic"):
+            if c.get("REPOPILOT_API_PROTOCOL") == "anthropic-messages" or ("REPOPILOT_API_PROTOCOL" not in c and base.endswith("/anthropic")):
                 response = client.post(
                     base + "/v1/messages",
                     headers={

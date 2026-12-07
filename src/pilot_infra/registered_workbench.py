@@ -10,6 +10,7 @@ from .fleet_transport import FleetTransport
 from .node_authority import require_operation
 from .resource_assessment import check_gpu_occupancy
 from .resource_registry import ResourceRegistry
+from .software_templates import RMS_TEMPLATES
 
 
 class RegisteredWorkbench:
@@ -33,37 +34,55 @@ class RegisteredWorkbench:
         pass
 
     def admit(self, edit=False):
+        return [device['uuid'] for device in self.admitted_devices(edit)]
+
+    def admitted_devices(self, edit=False):
         current = ResourceRegistry(self.project).get(self.server["id"])
         if current["revision"] != self.server["revision"]:
             raise ValueError("节点连接或权限已变化，请重新审阅软件任务；恢复/清理仍使用原快照")
         require_operation(current, "software", source_edit=edit)
         require_operation(current, "containers")
-        if current["policy"]["max_cpu_cores"] < 1 or current["policy"]["max_memory_gib"] < 2:
-            raise ValueError("节点软件任务需至少1CPU/2GiB授权限额")
+        limits = self.scope.get("limits")
+        if limits is None:
+            limits = (
+            {"cpu_cores": 2, "memory_gib": 4} if self.profile.get("kind") == "pd"
+            else {"cpu_cores": 1, "memory_gib": 2}
+            )
+        if (limits not in ({"cpu_cores": 1, "memory_gib": 2},
+                           {"cpu_cores": 1, "memory_gib": 4},
+                           {"cpu_cores": 2, "memory_gib": 4})
+                or any(type(v) is not int for v in limits.values())):
+            raise ValueError("软件任务冻结资源限额无效")
+        if (current["policy"]["max_cpu_cores"] < limits["cpu_cores"]
+                or current["policy"]["max_memory_gib"] < limits["memory_gib"]):
+            raise ValueError("节点授权的CPU或内存限额不足，需调整授权后重新审阅")
+        if self.profile.get("template") == "rmsnorm_musa" and limits["memory_gib"] < 4:
+            raise ValueError("MUSA算子任务需按4GiB内存重新审阅")
         if self.profile["timeout"] > current["policy"]["max_duration_seconds"]:
             raise ValueError("软件任务时限超过节点授权")
         if self.profile.get("kind") == "profile":
             require_operation(current, "profiling")
         if self.profile.get("kind") == "pd":
             require_operation(current, "inference")
-            if current["policy"]["max_memory_gib"] < 4 or current["policy"]["max_cpu_cores"] < 2:
+            if limits != {"cpu_cores": 2, "memory_gib": 4}:
                 raise ValueError("PD检查需至少2CPU/4GiB授权")
         ids = self.scope["gpu_ids"]
         if not set(ids).issubset(current["policy"]["approvable_gpu_ids"]):
             raise ValueError("软件GPU任务超出节点设备配额")
-        gpu_uuids = []
+        selected = []
         if ids:
             observed = self.transport.transport.observe(current)
+            share = current['policy'].get('gpu_sharing') == 'shared' and self.profile.get('template') not in RMS_TEMPLATES
             check_gpu_occupancy(
-                observed, ids, allow_shared=current["policy"].get("gpu_sharing") == "shared"
+                observed, ids, allow_shared=share
             )
             devices = {g["index"]: g for g in observed["gpus"]}
             for gpu in ids:
                 free = devices.get(gpu, {}).get("free_mib")
                 if type(free) not in {int, float} or not math.isfinite(free) or free < self.profile.get("minimum_gpu_mib", 512):
                     raise ValueError("软件GPU任务设备不可用或显存不足")
-                gpu_uuids.append(devices[gpu]["uuid"])
-        return gpu_uuids
+                selected.append(devices[gpu])
+        return selected
 
     def bootstrap(self):
         self.admit()
@@ -99,13 +118,22 @@ print(json.dumps({'ok':True,'value':{'prepared':True,'root':str(p)}}))
         )["value"]
 
     def call(self, action, args):
-        uuids = (
-            self.admit(edit=action in {"write", "patch"})
-            if action not in {"cleanup", "inspect", "read", "read_candidate"}
-            else []
-        )
         payload = dict(args)
+        if action == 'run' and self.profile.get('kind') == 'operator':
+            devices = self.admitted_devices()
+            payload['observed_devices'] = [{k: gpu.get(k) for k in ('index', 'uuid', 'driver')} for gpu in devices]
+        elif action not in {'cleanup', 'inspect', 'read', 'read_candidate'}:
+            uuids = self.admit(edit=action in {'write', 'patch'})
         if action == "prepare":
+            frozen_limits = self.scope.get("limits")
+            if frozen_limits is None:
+                frozen_limits = ({"cpu_cores": 2, "memory_gib": 4} if self.profile.get("kind") == "pd"
+                                 else {"cpu_cores": 1, "memory_gib": 2})
+            supplied = payload["profile"]
+            if any((key not in supplied and "limits" in self.scope)
+                   or (key in supplied and (type(supplied[key]) is not int or supplied[key] != value))
+                   for key, value in frozen_limits.items()):
+                raise ValueError("准备材料与审阅的资源限额不一致")
             check = self.transport.inspect_storage(
                 self.server,
                 {
@@ -119,6 +147,7 @@ print(json.dumps({'ok':True,'value':{'prepared':True,'root':str(p)}}))
                 raise ValueError("节点目录、数据挂载或身份已变化")
             payload["profile"] = {
                 **payload["profile"],
+                **frozen_limits,
                 "gpu_ids": self.scope["gpu_ids"],
                 "gpu_uuids": uuids,
                 "cuda_runtime": check.get("cuda_runtime", {"mode": "nvidia"}),

@@ -10,9 +10,10 @@
 | [__init__.py](__init__.py) | Python 包入口。 |
 | [asset_cli.py](asset_cli.py) | Human Owner CLI for the same node registry used by Pilot Web. |
 | [bridge.py](bridge.py) | JSON domain bridge. No agent loop, chat history writer or shell tool. |
-| [business_cli.py](business_cli.py) | Owner CLI for reviewed software and network tasks in the same registries. |
+| [business_cli.py](business_cli.py) | Owner CLI for reviewed software, network and distributed tasks in the same registries. |
 | [cli.py](cli.py) | Launch the official Web profile with domain plugins and official Presets. |
 | [compaction_policy.py](compaction_policy.py) | Model-aware settings for the official compactor; no custom summary or loop. |
+| [pilot_lead.txt](pilot_lead.txt) | Web 主控的通用对话、上下文与证据约定。 |
 | [settings_cli.py](settings_cli.py) | Owner CLI for the same settings coordinator as the Web. |
 | [storage_cli.py](storage_cli.py) | Owner storage inspection and reversible housekeeping. |
 | [tool_cli.py](tool_cli.py) | CLI and Web share the exact Node configuration validator and private file. |

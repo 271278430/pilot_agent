@@ -1,32 +1,70 @@
 window.__ModuleLoader__.load({
   id: '@pilot/brand',
   factory: require => {
+    // Only explicitly marked product copy is translated; values from users and services stay untouched.
+    let locale
+    const T = text => locale && !/^zh(?:-|$)/i.test(locale.getSnapshot().active) ? (window.__pilotEnglish?.[text] ?? text) : text
+    const localizedMap = entries => new Proxy(entries, { get: (target, key) => typeof target[key] === 'string' ? T(target[key]) : target[key] })
+    const useLocale = () => locale ? React.useSyncExternalStore(listener => locale.subscribe(listener), () => locale.getSnapshot().active, () => 'zh') : 'zh'
+
     const React = require('react'), h = React.createElement
-    const inject = ['slots', 'theme', 'connection']
-    function Mark({ size = 28, className }) {
+    const inject = ['slots', 'theme', 'connection', 'locale']
+    function Mark({ size = 28, className }) {useLocale();
       return h('img', { src: '/pilot-brand.svg', alt: 'Pilot', width: size, height: size, className, style: { display: 'block', flex: 'none' } })
     }
-    function HeroBrand({ size = 34 }) {
+    function HeroBrand({ size = 34 }) {useLocale();
       return h('span', { 'data-pilot-hero-brand': true }, h('span', { className: 'pilot-welcome-label' }, h(Mark, { size }), 'PILOT'),
-        h('span', { className: 'pilot-welcome-title' }, '让推理服务，经得起验证。'),
-        h('span', { className: 'pilot-welcome-note' }, '面向整台服务器，诊断故障、修复候选并独立复验。'),
-        h('span', { className: 'pilot-welcome-steps' }, ...['01 · 目标', '02 · 实验', '03 · 证据'].map(text => h('span', { key: text }, text))))
+        h('span', { className: 'pilot-welcome-title' }, T('你想部署或诊断哪个推理服务？')),
+        h('span', { className: 'pilot-welcome-note' }, T('可以从可用的 GPU、目标模型或一段报错开始，也可以询问 Pilot 的用法。')))
     }
-    function apply(ctx) {
+    function apply(ctx) {locale = ctx.locale;
+      function RuntimeDiagnostics() {
+        useLocale()
+        const [data,setData]=React.useState(null),[error,setError]=React.useState(''),[busy,setBusy]=React.useState(false)
+        const request=React.useRef(0)
+        const read=async()=>{
+          const id=++request.current;setBusy(true);setError('')
+          try {
+            const response=await ctx.connection.rpc.call('/pilot-infra-api','runtime-diagnostics',{})
+            if(!response.ok)throw new Error('Diagnostics unavailable')
+            if(id===request.current)setData(response.value)
+          } catch {if(id===request.current){setData(null);setError('无法读取运行诊断，请重试。')}}
+          finally {if(id===request.current)setBusy(false)}
+        }
+        React.useEffect(()=>{read();return()=>{request.current++}},[])
+        const labels={read_queue:T('领域读取排队'),read_execution:T('领域读取处理'),
+          intent_classification:T('意图识别（含能力读取）'),model_first_text:T('模型首段文本'),model_stream:T('模型流完成')}
+        const duration=value=>value==null?'—':(value/1000).toFixed(2)+' s'
+        return h('section',{className:'pilot-diagnostics','data-pilot-diagnostics':true},
+          h('div',{className:'pilot-diagram-heading'},h('h2',null,T('运行诊断')),
+            h('button',{type:'button',disabled:busy,onClick:read},busy?T('正在读取…'):T('刷新诊断'))),
+          error&&h('p',{role:'alert'},T(error)),!data&&busy&&h('p',{role:'status'},T('正在读取运行诊断…')),
+          data&&h(React.Fragment,null,
+            h('p',null,T('主控已运行秒数：'),data.uptime_seconds,' · ',T('读取进程：'),data.pool.active,' / ',data.pool.workers,
+              ' · ',T('排队：'),data.pool.queued,' / ',data.pool.queue_limit),
+            h('div',{className:'pilot-diagnostics-scroll'},h('table',null,
+              h('thead',null,h('tr',null,...[T('阶段'),T('成功样本'),T('最近'),T('中位数'),T('P95'),T('失败 / 超时 / 取消')].map(x=>h('th',{key:x,scope:'col'},x)))),
+              h('tbody',null,...Object.entries(labels).map(([key,label])=>{const item=data.stages[key];return h('tr',{key},
+                h('th',{scope:'row'},label),h('td',null,item.samples),h('td',null,duration(item.last_ms)),h('td',null,duration(item.p50_ms)),h('td',null,duration(item.p95_ms)),
+                h('td',null,item.counts.error,' / ',item.counts.timeout,' / ',item.counts.cancelled+item.counts.interrupted))})))),
+            h('p',{className:'pilot-diagnostics-note'},T('仅保留本次启动后最近的成功样本，不记录对话、模型名称、路径或凭据；少于20个样本不显示P95。')),
+            h('p',{className:'pilot-diagnostics-note'},T('最近值是各阶段最近一次成功，不一定来自同一请求。阶段可能重叠，不能相加为整轮耗时；模型统计仅覆盖主控请求，首段文本不是页面首屏时间。'))))
+      }
       function ProjectArchitecture() {
+        const language = useLocale()
         const [data,setData]=React.useState(null),[error,setError]=React.useState(''),[busy,setBusy]=React.useState(false)
         const [viewId,setView]=React.useState('system'),[scale,setScale]=React.useState(null),[full,setFull]=React.useState(false),[selected,setSelected]=React.useState(''),[exportError,setExportError]=React.useState('')
         const request=React.useRef(0),top=React.useRef(null),canvas=React.useRef(null),dialog=React.useRef(null)
         const read=async()=>{
           const id=++request.current;setBusy(true);setError('')
           try {
-            const response=await ctx.connection.rpc.call('/pilot-infra-api','architecture',{})
+            const response=await ctx.connection.rpc.call('/pilot-infra-api','architecture',!/^zh(?:-|$)/i.test(language) ? {locale:'en'} : {})
             if(!response.ok)throw new Error('Architecture unavailable')
             if(id===request.current)setData(response.value)
           } catch {if(id===request.current){setData(null);setError('无法读取项目架构图，请重试。')}}
           finally {if(id===request.current)setBusy(false)}
         }
-        React.useEffect(()=>{read();return()=>{request.current++}},[])
+        React.useEffect(()=>{read();return()=>{request.current++}},[language])
         React.useEffect(()=>{if(full)canvas.current?.scrollTo?.({left:0,top:0});else top.current?.scrollIntoView({block:'start'})},[viewId])
         React.useEffect(()=>{if(full&&!dialog.current?.open)dialog.current?.showModal();return()=>{if(dialog.current?.open)dialog.current.close()}},[full])
         const pages=new Map(data?.views.map(v=>[v.id,v])??[]),view=pages.get(viewId)??pages.get(data?.entry),trail=[]
@@ -61,96 +99,97 @@ window.__ModuleLoader__.load({
             setTimeout(()=>URL.revokeObjectURL(output),30000)
           } catch {setExportError('图片导出失败，请重试。')}
         }
-        const menu=()=>h('label',{className:'pilot-diagram-menu'},'切换图 ',h('select',{'aria-label':'切换架构图',value:view.id,onChange:e=>go(e.target.value)},
-          h('option',{value:data.entry},'系统总图'),...data.views.filter(v=>v.parent===data.entry).map(p=>h('optgroup',{key:p.id,label:p.label},
-            h('option',{value:p.id},p.label+' ·模块图'),...data.views.filter(v=>v.parent===p.id).map(v=>h('option',{key:v.id,value:v.id},v.label))))))
-        const legend=()=>h(React.Fragment,null,h('div',{className:'pilot-diagram-legend'},...Object.entries({flow:['#386b55','调用 /执行'],data:['#5d7f9e','数据 /结果'],event:['#b47b43','消息 /恢复'],control:['#8b71a7','权限 /控制']}).map(([key,[color,label]])=>h('span',{key},h('i',{style:{background:color}}),label))),h('p',{className:'pilot-diagram-boundary-key'},'实线框：执行位置或服务依赖。虚线框：会话、文件或原生调用范围。节点颜色区分原生能力与Pilot程序，不表示数据可信或权限等级。'))
-        const graphic=()=>h('div',{ref:canvas,className:'pilot-diagram-canvas',tabIndex:0,'aria-label':'架构流程图画布'},
+        const menu=()=>h('label',{className:'pilot-diagram-menu'},T('切换图 '),h('select',{'aria-label':T('切换架构图'),value:view.id,onChange:e=>go(e.target.value)},
+          h('option',{value:data.entry},T('系统总图')),...data.views.filter(v=>v.parent===data.entry).map(p=>h('optgroup',{key:p.id,label:p.label},
+            h('option',{value:p.id},p.label+T(' ·模块图')),...data.views.filter(v=>v.parent===p.id).map(v=>h('option',{key:v.id,value:v.id},v.label))))))
+        const legend=()=>h(React.Fragment,null,h('div',{className:'pilot-diagram-legend'},...Object.entries({flow:['#386b55',T('调用 /执行')],data:['#5d7f9e',T('数据 /结果')],event:['#b47b43',T('消息 /恢复')],control:['#8b71a7',T('权限 /控制')]}).map(([key,[color,label]])=>h('span',{key},h('i',{style:{background:color}}),label))),h('p',{className:'pilot-diagram-boundary-key'},T('实线框：执行位置或服务依赖。虚线框：会话、文件或原生调用范围。节点颜色区分原生能力与Pilot程序，不表示数据可信或权限等级。')))
+        const graphic=()=>h('div',{ref:canvas,className:'pilot-diagram-canvas',tabIndex:0,'aria-label':T('架构流程图画布')},
           h('div',{className:'pilot-diagram-svg',style:{width:scale?view.diagram.width*scale:'100%'},'data-diagram-id':view.id,
             onClick:act,onKeyDown:e=>{if(['Enter',' '].includes(e.key))act(e)},dangerouslySetInnerHTML:{__html:view.svg}}))
         const controls=()=>h('div',{className:'pilot-diagram-controls'},
-          h('button',{type:'button',onClick:()=>adjust(.8),'aria-label':'缩小架构图'},'−'),h('button',{type:'button',onClick:()=>adjust(1.25),'aria-label':'放大架构图'},'+'),
-          h('button',{type:'button',onClick:()=>setScale(null)},'适应宽度'),full&&h('button',{type:'button',onClick:fitAll},'查看全图'),
-          h('button',{type:'button',onClick:()=>save('svg')},'保存SVG'),h('button',{type:'button',onClick:()=>save('png')},'保存PNG'))
+          h('button',{type:'button',onClick:()=>adjust(.8),'aria-label':T('缩小架构图')},'−'),h('button',{type:'button',onClick:()=>adjust(1.25),'aria-label':T('放大架构图')},'+'),
+          h('button',{type:'button',onClick:()=>setScale(null)},T('适应宽度')),full&&h('button',{type:'button',onClick:fitAll},T('查看全图')),
+          h('button',{type:'button',onClick:()=>save('svg')},T('保存SVG')),h('button',{type:'button',onClick:()=>save('png')},T('保存PNG')))
         const detail=()=>selected&&data.components[selected]&&h('details',{className:'pilot-diagram-detail',open:true},
-          h('summary',null,data.components[selected].label+' ·职责与代码'),h('button',{type:'button',onClick:()=>setSelected('')},'关闭详情'),
+          h('summary',null,data.components[selected].label+T(' ·职责与代码')),h('button',{type:'button',onClick:()=>setSelected('')},T('关闭详情')),
           h('ul',null,...data.components[selected].points.map((p,i)=>h('li',{key:i},p))),
           h('p',null,...data.components[selected].refs.map(p=>h('code',{key:p},p))),
           data.components[selected].tools.length>0&&h('p',null,...data.components[selected].tools.map(t=>h('code',{key:t},'pilot_infra_'+t))))
         return h('section',{ref:top,className:'pilot-architecture','data-pilot-architecture':true,'data-architecture-page':view?.id},
-          h('div',{className:'pilot-diagram-heading'},h('h2',null,view?.id==='system'?'Pilot 系统架构总图':'Pilot ·'+(view?.label??'项目架构')),
-            h('button',{type:'button',disabled:busy,onClick:read},busy?'正在读取…':error?'重试读取架构图':'刷新架构图')),
-          error&&h('p',{role:'alert'},error),!data&&busy&&h('p',{role:'status'},'正在读取当前架构图…'),
+          h('div',{className:'pilot-diagram-heading'},h('h2',null,view?.id==='system'?T('Pilot 系统架构总图'):'Pilot ·'+(view?.label??T('项目架构'))),
+            h('button',{type:'button',disabled:busy,onClick:read},busy?T('正在读取…'):error?T('重试读取架构图'):T('刷新架构图'))),
+          error&&h('p',{role:'alert'},T(error)),!data&&busy&&h('p',{role:'status'},T('正在读取当前架构图…')),
           data&&h(React.Fragment,null,
-            h('nav',{className:'pilot-diagram-breadcrumb','aria-label':'架构图层级'},...trail.map((p,i)=>h(React.Fragment,{key:p.id},i>0&&h('span',{'aria-hidden':true},'›'),i===trail.length-1?h('strong',{'aria-current':'page'},p.id===data.entry?'系统总图':p.label):h('button',{type:'button',onClick:()=>go(p.id)},p.id===data.entry?'系统总图':p.label)))),
-            h('div',{className:'pilot-diagram-nav'},menu(),h('button',{type:'button',onClick:()=>setFull(true)},'全屏看图')),
+            h('nav',{className:'pilot-diagram-breadcrumb','aria-label':T('架构图层级')},...trail.map((p,i)=>h(React.Fragment,{key:p.id},i>0&&h('span',{'aria-hidden':true},'›'),i===trail.length-1?h('strong',{'aria-current':'page'},p.id===data.entry?T('系统总图'):p.label):h('button',{type:'button',onClick:()=>go(p.id)},p.id===data.entry?T('系统总图'):p.label)))),
+            h('div',{className:'pilot-diagram-nav'},menu(),h('button',{type:'button',onClick:()=>setFull(true)},T('全屏看图'))),
             legend(),!full&&h(React.Fragment,null,controls(),graphic(),detail()),
-            h('p',{className:'pilot-diagram-hint'},'点击图中的模块或边界进入分图；静态设计图，'+data.updated_at+'。'),
-            exportError&&h('p',{role:'alert'},exportError),
-            full&&h('dialog',{ref:dialog,className:'pilot-diagram-full','aria-label':'Pilot架构图全屏画布',onCancel:()=>setFull(false)},
-              h('header',null,h('strong',null,view.id===data.entry?'Pilot 系统架构总图':view.label),view.parent&&h('button',{type:'button',onClick:()=>go(view.parent)},'返回上级图'),h('button',{type:'button',onClick:()=>setFull(false)},'关闭全屏')),
-              h('div',{className:'pilot-diagram-full-toolbar'},menu(),controls()),graphic(),detail(),exportError&&h('p',{role:'alert'},exportError)),
-            h('details',{className:'pilot-diagram-boundaries'},h('summary',null,'实现边界与代码依据'),h('p',null,data.intro),h('ul',null,...data.boundaries.map((p,i)=>h('li',{key:i},p))),
+            h('p',{className:'pilot-diagram-hint'},T('点击图中的模块或边界进入分图；静态设计图，')+data.updated_at+'。'),
+            exportError&&h('p',{role:'alert'},T(exportError)),
+            full&&h('dialog',{ref:dialog,className:'pilot-diagram-full','aria-label':T('Pilot架构图全屏画布'),onCancel:()=>setFull(false)},
+              h('header',null,h('strong',null,view.id===data.entry?T('Pilot 系统架构总图'):view.label),view.parent&&h('button',{type:'button',onClick:()=>go(view.parent)},T('返回上级图')),h('button',{type:'button',onClick:()=>setFull(false)},T('关闭全屏'))),
+              h('div',{className:'pilot-diagram-full-toolbar'},menu(),controls()),graphic(),detail(),exportError&&h('p',{role:'alert'},T(exportError))),
+            h('details',{className:'pilot-diagram-boundaries'},h('summary',null,T('实现边界与代码依据')),h('p',null,data.intro),h('ul',null,...data.boundaries.map((p,i)=>h('li',{key:i},p))),
               ...data.configuration.warnings.map((p,i)=>h('p',{key:i,role:'alert'},p)))))
       }
       function UsageGuide() {
+        const language = useLocale()
         const [guide,setGuide]=React.useState(null), [error,setError]=React.useState(''), [busy,setBusy]=React.useState(false), [query,setQuery]=React.useState('')
         const request=React.useRef(0)
         const read=async()=>{
           const id=++request.current;setBusy(true);setError('')
           try {
-            const response=await ctx.connection.rpc.call('/pilot-infra-api','guide',{})
+            const response=await ctx.connection.rpc.call('/pilot-infra-api','guide',!/^zh(?:-|$)/i.test(language) ? {locale:'en'} : {})
             if(!response.ok)throw new Error('Guide unavailable')
             if(id===request.current)setGuide(response.value)
           } catch {
             if(id===request.current){setGuide(null);setError('无法读取当前使用说明，请重试。')}
           } finally { if(id===request.current)setBusy(false) }
         }
-        React.useEffect(()=>{read();return()=>{request.current++}},[])
+        React.useEffect(()=>{read();return()=>{request.current++}},[language])
         const list=(items,ordered=false)=>h(ordered?'ol':'ul',null,...items.map((text,i)=>h('li',{key:i},text)))
         const features=guide?.features.filter(item=>JSON.stringify(item).toLowerCase().includes(query.trim().toLowerCase()))??[]
         return h('section',{className:'pilot-usage-guide','data-pilot-guide':true},
-          h('h2',null,'使用 Pilot'),
+          h('h2',null,T('使用 Pilot')),
           h('div',{className:'pilot-guide-toolbar'},
-            h('label',null,'搜索功能',h('input',{type:'search',value:query,placeholder:'例如：配额、源码、回滚、预算',onChange:e=>setQuery(e.target.value)})),
-            h('button',{type:'button',disabled:busy,onClick:read},busy?'正在读取说明…':error?'重试读取说明':'刷新说明')),
-          error&&h('p',{role:'alert'},error),
-          !guide&&busy&&h('p',{role:'status'},'正在读取当前功能与登记条件…'),
+            h('label',null,T('搜索功能'),h('input',{type:'search',value:query,placeholder:T('例如：配额、源码、回滚、预算'),onChange:e=>setQuery(e.target.value)})),
+            h('button',{type:'button',disabled:busy,onClick:read},busy?T('正在读取说明…'):error?T('重试读取说明'):T('刷新说明'))),
+          error&&h('p',{role:'alert'},T(error)),
+          !guide&&busy&&h('p',{role:'status'},T('正在读取当前功能与登记条件…')),
           guide&&h(React.Fragment,null,
             h('p',null,guide.intro),
-            h('p',{className:'pilot-guide-meta'},'说明更新：'+guide.updated_at+' · 共'+guide.features.length+'项功能'),
-            h('details',{className:'pilot-guide-config'},h('summary',null,'当前登记条件'),
-              h('p',null,'读取时间：'+new Date(guide.configuration.checked_at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})),
-              h('p',null,'模型：'+(guide.configuration.models.join('、')||'尚未登记')),
-              h('p',null,'引擎环境：'+(guide.configuration.engines.join('、')||'尚未登记')),
-              h('p',null,'源码配方：'+(guide.configuration.engine_recipes.join('、')||'尚未登记')),
-              h('p',null,'独立CPU执行器：'+guide.configuration.cpu_executors+'个'),
-              list(guide.configuration.execution_quotas.map(q=>q.server+'：当前设备配额 '+(q.gpu_ids.length?q.gpu_ids.map(g=>'GPU '+g).join('、'):'暂无')+'；'+(q.executor_registered?'推理执行器已登记':'推理执行器未登记'))),
+            h('p',{className:'pilot-guide-meta'},T('说明更新：')+guide.updated_at+T(' · 共')+guide.features.length+T('项功能')),
+            h('details',{className:'pilot-guide-config'},h('summary',null,T('当前登记条件')),
+              h('p',null,T('读取时间：')+new Date(guide.configuration.checked_at).toLocaleString(language,{timeZone:'Asia/Shanghai'})),
+              h('p',null,T('模型：')+(guide.configuration.models.join('、')||T('尚未登记'))),
+              h('p',null,T('引擎环境：')+(guide.configuration.engines.join('、')||T('尚未登记'))),
+              h('p',null,T('源码配方：')+(guide.configuration.engine_recipes.join('、')||T('尚未登记'))),
+              h('p',null,T('独立CPU执行器：')+guide.configuration.cpu_executors+T('个')),
+              list(guide.configuration.execution_quotas.map(q=>q.server+T('：当前设备配额 ')+(q.gpu_ids.length?q.gpu_ids.map(g=>'GPU '+g).join('、'):T('暂无'))+'；'+(q.executor_registered?T('推理执行器已登记'):T('推理执行器未登记')))),
               ...guide.configuration.warnings.map((text,i)=>h('p',{key:i,role:'alert'},text)),h('p',null,guide.configuration_note)),
-            !query.trim()&&h('section',null,h('h3',null,'从需求到交付'),list(guide.quick_start,true)),
+            !query.trim()&&h('section',null,h('h3',null,T('从需求到交付')),list(guide.quick_start,true)),
             !query.trim()&&guide.environment_setup&&h('details',{className:'pilot-guide-feature','data-pilot-environment-flow':true},
               h('summary',null,h('strong',null,guide.environment_setup.title)),h('p',null,guide.environment_setup.summary),
-              list(guide.environment_setup.steps,true),h('strong',null,'当前边界'),list(guide.environment_setup.limits)),
+              list(guide.environment_setup.steps,true),h('strong',null,T('当前边界')),list(guide.environment_setup.limits)),
             ...guide.groups.map(group=>{
               const rows=features.filter(item=>item.group===group.id)
               return rows.length?h('section',{key:group.id},h('h3',null,group.title),...rows.map(item=>h('details',{key:item.id,className:'pilot-guide-feature'},
                 h('summary',null,h('strong',null,item.title),h('span',{'data-availability':item.availability.state},item.availability.label)),
-                h('p',null,item.summary),h('p',null,h('strong',null,'入口：'),item.entry),
-                item.workflow&&h(React.Fragment,null,h('p',null,h('strong',null,'典型场景：'),item.workflow.scenario),
-                  h('p',null,h('strong',null,'执行者：'),item.workflow.actors),h('h4',null,'资源来源'),list(item.workflow.resources)),
-                h('h4',null,'操作流程'),list(item.steps,true),
-                item.workflow&&h(React.Fragment,null,h('h4',null,'需要你决定的地方'),list(item.workflow.decisions),
-                  h('h4',null,'交付结果'),list(item.workflow.outputs),h('h4',null,'失败与恢复'),list(item.workflow.failure)),
-                item.roles&&h(React.Fragment,null,h('p',null,'默认协作：'+item.default_strategy+'（按证据选择）。'),
-                  h('table',null,h('thead',null,h('tr',null,...['角色','使用场景','职责','默认行为'].map(title=>h('th',{key:title},title)))),
+                h('p',null,item.summary),h('p',null,h('strong',null,T('入口：')),item.entry),
+                item.workflow&&h(React.Fragment,null,h('p',null,h('strong',null,T('典型场景：')),item.workflow.scenario),
+                  h('p',null,h('strong',null,T('执行者：')),item.workflow.actors),h('h4',null,T('资源来源')),list(item.workflow.resources)),
+                h('h4',null,T('操作流程')),list(item.steps,true),
+                item.workflow&&h(React.Fragment,null,h('h4',null,T('需要你决定的地方')),list(item.workflow.decisions),
+                  h('h4',null,T('交付结果')),list(item.workflow.outputs),h('h4',null,T('失败与恢复')),list(item.workflow.failure)),
+                item.roles&&h(React.Fragment,null,h('p',null,T('默认协作：')+item.default_strategy+T('（按证据选择）。')),
+                  h('table',null,h('thead',null,h('tr',null,...[T('角色'),T('使用场景'),T('职责'),T('默认行为')].map(title=>h('th',{key:title},title)))),
                     h('tbody',null,...item.roles.map(role=>h('tr',{key:role.id},...['title','when','responsibility','default'].map(key=>h('td',{key},role[key])))))),
-                  h('h4',null,'协作策略'),list(item.strategies),h('h4',null,'程序与历史角色'),list(item.support_components)),
-                item.example&&h('blockquote',null,item.example),h('p',{className:'pilot-guide-meta'},item.availability.note),h('strong',null,'使用边界'),list(item.limits)))):null
+                  h('h4',null,T('协作策略')),list(item.strategies),h('h4',null,T('程序与历史角色')),list(item.support_components)),
+                item.example&&h('blockquote',null,item.example),h('p',{className:'pilot-guide-meta'},item.availability.note),h('strong',null,T('使用边界')),list(item.limits)))):null
             }),
-            !features.length&&h('p',{role:'status'},'没有匹配的功能，请换一个关键词。'),
-            !query.trim()&&h('section',null,h('h3',null,'尚未完成的能力'),list(guide.pending))))
+            !features.length&&h('p',{role:'status'},T('没有匹配的功能，请换一个关键词。')),
+            !query.trim()&&h('section',null,h('h3',null,T('尚未完成的能力')),list(guide.pending))))
       }
-      function FontSettings() {
+      function FontSettings() {useLocale();
         const snapshot = React.useSyncExternalStore(listener => ctx.on('theme/change', listener), () => ctx.theme.getTheme())
         const [error, setError] = React.useState('')
         const change = (role, size) => {
@@ -158,12 +197,12 @@ window.__ModuleLoader__.load({
           catch (e) { setError(e.message) }
         }
         return h('section', { className: 'pilot-font-settings' },
-          ...[['text', '会话字号', 10, 22], ['code', '代码字号', 10, 16]].map(([role, title, min, max]) =>
+          ...[['text', T('会话字号'), 10, 22], ['code', T('代码字号'), 10, 16]].map(([role, title, min, max]) =>
             h('div', { key: role, className: 'pilot-font-row' }, h('span', null, title),
-              h('div', null, h('button', { type: 'button', 'aria-label': '减小' + title, disabled: snapshot.fontSizes[role] <= min,
+              h('div', null, h('button', { type: 'button', 'aria-label': T('减小') + title, disabled: snapshot.fontSizes[role] <= min,
                 onClick: () => change(role, snapshot.fontSizes[role] - 1) }, '−'),
                 h('output', { 'aria-label': title }, snapshot.fontSizes[role] + ' px'),
-                h('button', { type: 'button', 'aria-label': '增大' + title, disabled: snapshot.fontSizes[role] >= max,
+                h('button', { type: 'button', 'aria-label': T('增大') + title, disabled: snapshot.fontSizes[role] >= max,
                   onClick: () => change(role, snapshot.fontSizes[role] + 1) }, '+')))),
           error && h('p', { role: 'alert' }, error))
       }
@@ -173,7 +212,7 @@ window.__ModuleLoader__.load({
       // Official product welcome copy is irrelevant to this configured Pilot
       // Host. Finish its public onboarding slot without persisting an upstream
       // acknowledgement or touching the user's model/credential settings.
-      function PilotWelcome({ complete }) {
+      function PilotWelcome({ complete }) {useLocale();
         React.useEffect(() => complete(), [complete])
         return null
       }
@@ -185,9 +224,11 @@ window.__ModuleLoader__.load({
       ctx.effect(() => ctx.slots.inject('sidebar.brand.name', () => ctx.slots.register({ name: 'sidebar.brand.name', priority: -100 },
         () => h('span', { style: { fontFamily: 'var(--dsw-font-family)', fontWeight: 650, fontSize: 20, letterSpacing: '-.5px' } }, 'Pilot'))))
       ctx.effect(() => ctx.slots.inject('settings.section', () => ctx.slots.register({ name: 'settings.section',
-        id: 'pilot-guide', label: () => '使用说明', order: 30 }, UsageGuide)))
+        id: 'pilot-guide', label: () => T('使用说明'), order: 30 }, UsageGuide)))
       ctx.effect(() => ctx.slots.inject('settings.section', () => ctx.slots.register({ name: 'settings.section',
-        id: 'pilot-architecture', label: () => '项目架构', order: 40 }, ProjectArchitecture)))
+        id: 'pilot-diagnostics', label: () => T('运行诊断'), order: 38 }, RuntimeDiagnostics)))
+      ctx.effect(() => ctx.slots.inject('settings.section', () => ctx.slots.register({ name: 'settings.section',
+        id: 'pilot-architecture', label: () => T('项目架构'), order: 40 }, ProjectArchitecture)))
       // Replace stock chrome through public slots without changing stored
       // permissions, developer preferences or model credentials.
       const Empty = () => null
@@ -239,6 +280,12 @@ window.__ModuleLoader__.load({
         .pilot-usage-guide table { width: 100%; border-collapse: collapse; table-layout: fixed; margin: 12px 0; font-size: inherit; }
         .pilot-usage-guide th, .pilot-usage-guide td { text-align: left; vertical-align: top; padding: 8px; border-bottom: 1px solid var(--dsw-color-border, #dce4df); overflow-wrap: anywhere; }
         .pilot-usage-guide th:first-child, .pilot-usage-guide td:first-child { width: 18%; font-weight: 600; }
+        .pilot-diagnostics { color:var(--dsw-alias-label-primary); line-height:1.5; }
+        .pilot-diagnostics button { border:1px solid #cbd6d2; border-radius:7px; padding:5px 8px; font:inherit; color:inherit; background:transparent; cursor:pointer; }
+        .pilot-diagnostics-scroll { overflow-x:auto; }
+        .pilot-diagnostics table { width:100%; min-width:630px; border-collapse:collapse; font-size:12px; }
+        .pilot-diagnostics th, .pilot-diagnostics td { text-align:left; padding:9px 8px; border-bottom:1px solid var(--dsw-color-border,#dce4df); }
+        .pilot-diagnostics-note { color:var(--dsw-alias-label-secondary); font-size:12px; }
         .pilot-architecture { color: var(--dsw-alias-label-primary); line-height: 1.5; }
         .pilot-diagram-heading { display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:12px; }
         .pilot-diagram-heading h2 { font-size:20px; margin:0; letter-spacing:-.4px; }

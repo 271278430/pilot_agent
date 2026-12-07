@@ -1,40 +1,58 @@
-"""Check staged source files for common private material before publication."""
+"""Check the Git index and publishable worktree files for private material."""
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import re
+import sqlite3
 import subprocess
+import sys
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 PRIVATE_TOP = {".local", ".venv", "resources", "runs", "reports", "workspace", "workspaces", "upstream"}
-PRIVATE_PARTS = {"node_modules", "__pycache__", "private"}
-PRIVATE_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".sqlite", ".sqlite3", ".db", ".safetensors"}
-KEY = re.compile(rb"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")
+PRIVATE_PARTS = {"node_modules", "__pycache__", "private", ".local", ".ssh"}
+PRIVATE_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".ppk", ".sqlite", ".sqlite3", ".db", ".safetensors", ".log"}
+PRIVATE_NAMES = {"host-settings.json", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "id_ed25519_sk",
+                 "id_ecdsa_sk", "known_hosts", ".netrc", "_netrc"}
+KEY = re.compile(rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----|^PuTTY-User-Key-File-[23]:", re.M)
+PLACEHOLDER = re.compile(rb"(?:^|[^a-z0-9])(?:fixture|example|fake|placeholder|dummy|test|replace|masked)(?:[^a-z0-9]|$)")
 TOKEN = re.compile(rb"\b(?:sk-[A-Za-z0-9_-]{18,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[0-9A-Z]{16}|hf_[A-Za-z0-9]{25,}|xox[baprs]-[A-Za-z0-9-]{16,}|AIza[A-Za-z0-9_-]{35})\b")
-ASSIGNMENT = re.compile(rb"\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|password)\s*[:=]\s*[\"']([^\"'\r\n]{8,})[\"']", re.I)
+ASSIGNMENT = re.compile(rb"(?<![\w.-])(?:api[_-]?key|secret[_-]?key|access[_-]?token|password)[\"']?\s*[:=]\s*[\"']([^\"'\r\n]{8,})[\"']", re.I)
+ENV_VALUE = re.compile(rb"^[ \t]*(?:export[ \t]+)?[A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|PASSWORD)[ \t]*=[ \t]*([^\s#'\"\r\n]{8,})[ \t]*(?:#[^\r\n]*)?\r?$", re.I | re.M)
 USERINFO = re.compile(rb"https?://[^\s/:@]+:[^\s/@]+@[^\s/\"']+", re.I)
 
 
 def check_blob(name: str, data: bytes) -> list[str]:
-    parts = Path(name).parts
+    parts = tuple(part.lower() for part in Path(name).parts)
     reasons = []
     if parts[0] in PRIVATE_TOP or any(part in PRIVATE_PARTS for part in parts):
         reasons.append("private or generated directory")
     filename = parts[-1].lower()
-    if filename == ".env" or (filename.startswith(".env.") and not filename.endswith(".example")):
+    if filename.endswith(".env") or (filename.startswith(".env.") and not filename.endswith(".example")):
         reasons.append("private environment file")
+    if (filename in PRIVATE_NAMES or parts[-2:] in {(".docker", "config.json"), (".kube", "config")}
+            or filename.startswith(".credentials.") or filename.endswith(("-known_hosts", ".sqlite-wal", ".sqlite-shm", ".sqlite3-wal", ".sqlite3-shm", ".db-wal", ".db-shm"))):
+        reasons.append("private credential or database file")
     if Path(filename).suffix in PRIVATE_SUFFIXES:
         reasons.append("private credential or database file")
     if KEY.search(data):
         reasons.append("private-key marker")
     if TOKEN.search(data):
         reasons.append("credential-like token")
-    for match in ASSIGNMENT.finditer(data):
+    assignments = list(ASSIGNMENT.finditer(data))
+    if re.search(r"(?:^|\.)env(?:\.|$)", filename):
+        assignments.extend(ENV_VALUE.finditer(data))
+    for match in assignments:
         value = match.group(1).lower()
-        examples = (b"fixture", b"example", b"fake", b"placeholder", b"dummy", b"test", b"replace", b"masked")
-        if not any(marker in value for marker in examples) and value not in {b"secret value", b"private", b"password"}:
+        if parts[0] in {"tests", "model_tests", "agent_checks"} and value in {b"private-sentinel", b"secret-sentinel", b"private-secret-value"}:
+            continue
+        if re.fullmatch(rb"\$\{[a-z_][a-z0-9_]*\}", value):
+            continue
+        if not PLACEHOLDER.search(value) and value not in {b"secret value", b"private", b"password"}:
             reasons.append("credential-like assignment")
     for match in USERINFO.finditer(data):
         try:
@@ -46,9 +64,173 @@ def check_blob(name: str, data: bytes) -> list[str]:
     return reasons
 
 
-def main() -> int:
-    argparse.ArgumentParser(description=__doc__).parse_args()
-    result = subprocess.run(["git", "ls-files", "--stage", "-z"], cwd=ROOT, capture_output=True, check=True)
+def private_server_markers(root: Path) -> list[bytes]:
+    """Use registered node identities and site-specific aliases without printing their values."""
+    path = root / ".local/resources/registry.sqlite3"
+    if not path.exists():
+        return []
+    if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
+        raise ValueError("Private registry path is invalid")
+    markers = set()
+    with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10) as db:
+        rows = db.execute("SELECT data FROM servers").fetchall()
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "fleet_executors" in tables:
+            for (raw,) in db.execute("SELECT data FROM fleet_executors"):
+                executor = json.loads(raw)
+                for key in ("node_identity", "machine_identity", "owner_namespace"):
+                    value = executor.get(key)
+                    if isinstance(value, str) and re.fullmatch(r"[a-f0-9]{32,64}", value, re.I):
+                        markers.add(value.lower().encode())
+    for (raw,) in rows:
+        server = json.loads(raw)
+        alias = server.get("id")
+        if isinstance(alias, str) and len(alias) >= 4 and not re.fullmatch(r"(?:a100|s5000|h100|910b)", alias, re.I):
+            markers.add(alias.encode("utf-8").lower())
+        observed = (server.get("last_node_check") or {}).get("node_identity")
+        if isinstance(observed, str) and re.fullmatch(r"[a-f0-9]{32,64}", observed, re.I):
+            markers.add(observed.encode("utf-8").lower())
+        connection = server.get("connection", {})
+        for endpoint in [*(connection.get("jumps") or []), connection.get("target")]:
+            if not isinstance(endpoint, dict):
+                continue
+            for key in ("host", "fingerprint"):
+                value = endpoint.get(key)
+                if isinstance(value, str) and len(value) >= 7 and value.lower() not in {"localhost", "127.0.0.1"}:
+                    markers.add(value.encode("utf-8").lower())
+    return sorted(markers)
+
+
+def private_credential_markers(root: Path) -> list[bytes]:
+    """Read local credentials only for comparison; never report their contents."""
+    values = set()
+
+    def add(value):
+        if isinstance(value, str) and len(value.encode("utf-8")) >= 8:
+            values.add(value.encode("utf-8"))
+
+    vault_key = root / ".local/resources/vault.key"
+    secrets = root / ".local/resources/secrets"
+    if secrets.exists():
+        if not vault_key.is_file() or vault_key.is_symlink() or not secrets.is_dir() or secrets.is_symlink():
+            raise ValueError("Local credential store cannot be checked")
+        sys.path.insert(0, str(root / "src"))
+        from pilot_infra.resource_registry import ResourceVault
+
+        vault = ResourceVault(root)
+        try:
+            for item in vault.catalog():
+                add(vault.get(item["credential_ref"], item["kind"]))
+        except Exception:
+            raise ValueError("Local credential store cannot be checked") from None
+
+    from dotenv import dotenv_values
+
+    for path in (root / ".env", root / ".local/glm.env", root / ".local/workbench/model.env"):
+        if path.is_file() and not path.is_symlink():
+            for key, value in dotenv_values(path).items():
+                if re.search(r"(?:api.?key|password|secret|token)$", key, re.I):
+                    add(value)
+    add(os.environ.get("REPOPILOT_API_KEY"))
+    settings = root / ".local/host-settings.json"
+    if settings.is_file() and not settings.is_symlink():
+        value = json.loads(settings.read_text(encoding="utf-8"))
+        references = set()
+        for name in ("desired", "applied"):
+            section = value.get(name, {})
+            for model in section.get("models", [section.get("model")]) + section.get("provider_groups", []):
+                if isinstance(model, dict) and model.get("auth_required") and model.get("credential_file"):
+                    references.add((model.get("credential_file"), model.get("credential_ref")))
+        helper = root / "harness/runtime/plugins/host-settings/key-reader.mjs"
+        for path, ref in references:
+            if isinstance(ref, str):
+                add(os.environ.get(ref))
+            if ref == "PILOT_MODEL_NOAUTH" or not Path(path).is_file():
+                continue
+            try:
+                response = subprocess.run(["node", str(helper)], input=json.dumps({"path": path, "ref": ref}),
+                                          capture_output=True, text=True, timeout=20, check=True)
+                add(json.loads(response.stdout).get("value"))
+            except Exception:
+                raise ValueError("Local model credentials cannot be checked") from None
+    return sorted(values)
+
+
+def local_path_markers(root: Path) -> list[bytes]:
+    """Detect this installation and user profile in native, JSON and POSIX path spellings."""
+    paths = {str(root.resolve()), str(Path.home())}
+    settings = root / ".local/host-settings.json"
+    if settings.is_file() and not settings.is_symlink():
+        value = json.loads(settings.read_bytes())
+        for name in ("applied", "desired"):
+            section = value.get(name) or {}
+            paths.update(section.get(k) for k in ("workspace_root", "resource_root"))
+            for model in [*(section.get("models") or []), *(section.get("provider_groups") or [])]:
+                if isinstance(model, dict):
+                    paths.add(model.get("credential_file"))
+    return sorted({variant.lower().encode("utf-8") for p in paths if isinstance(p, str) and Path(p).is_absolute()
+                   and len(Path(p).parts) >= 2 and len(p) >= 7
+                   for variant in (p, p.replace("\\", "/"), p.replace("\\", "\\\\"))})
+
+
+def public_scan_findings(name, data, markers, credentials, local_paths=()):
+    """Check the exact publication bytes. Return categories, never source values."""
+    result = set(check_blob(name, data))
+    lower = data.lower()
+    lower_name = name.lower().encode("utf-8")
+    if any(m in lower or m in lower_name for m in markers):
+        result.add("registered private server identity")
+    if any(m in lower or m in lower_name for m in local_paths):
+        result.add("private local path")
+    if any(m in data or m in name.encode("utf-8") for m in credentials):
+        result.add("locally registered credential")
+    return result
+
+
+def publication_markers(root: Path):
+    return private_server_markers(root), private_credential_markers(root), local_path_markers(root)
+
+
+def _display_name(name, markers, credentials):
+    # A pasted credential or host can occur in a filename as well as its contents.
+    raw = name.encode("utf-8")
+    for value in credentials:
+        raw = raw.replace(value, b"[redacted]")
+    for value in markers:
+        raw = re.sub(re.escape(value), b"[redacted]", raw, flags=re.I)
+    raw = TOKEN.sub(b"[redacted]", USERINFO.sub(b"[redacted]", raw))
+    return "".join(c if c.isprintable() else "?" for c in raw.decode("utf-8", "replace"))
+
+
+def _history(revision):
+    if revision is None:
+        return []
+    if revision == "all":
+        refs = ["--all"]
+    elif re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./^~@{}-]{0,250}", revision):
+        refs = [revision]
+    else:
+        raise ValueError("Invalid history revision or range")
+    return subprocess.check_output(["git", "rev-list", "--topo-order", *refs, "--"], cwd=ROOT).splitlines()
+
+
+def _read_object(proc, object_id, kind):
+    if not re.fullmatch(rb"(?:[0-9a-f]{40}|[0-9a-f]{64})", object_id):
+        raise ValueError("Invalid Git object ID")
+    proc.stdin.write(object_id + b"\n")
+    proc.stdin.flush()
+    header = proc.stdout.readline().split()
+    if len(header) != 3 or header[1] != kind:
+        raise ValueError("Cannot read the expected Git object")
+    data = proc.stdout.read(int(header[2]))
+    if len(data) != int(header[2]) or proc.stdout.read(1) != b"\n":
+        raise ValueError("Incomplete Git object response")
+    return data
+
+
+def index_entries(root: Path) -> list[tuple[str, str]]:
+    """Return regular, resolved entries as (repository-relative path, staged blob ID)."""
+    result = subprocess.run(["git", "ls-files", "--stage", "-z"], cwd=root, capture_output=True, check=True)
     entries = []
     for row in result.stdout.split(b"\0"):
         if not row:
@@ -60,25 +242,81 @@ def main() -> int:
         entries.append((filename.decode("utf-8"), sha))
     if not entries:
         raise ValueError("No tracked files to inspect")
-    proc = subprocess.Popen(["git", "cat-file", "--batch"], cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    assert proc.stdin and proc.stdout
-    failures = []
-    for name, sha in entries:
-        proc.stdin.write((sha + "\n").encode("ascii"))
-        proc.stdin.flush()
-        header = proc.stdout.readline().decode("ascii").split()
-        if len(header) != 3 or header[1] != "blob":
-            raise ValueError("Cannot inspect tracked file")
-        data = proc.stdout.read(int(header[2]))
-        if proc.stdout.read(1) != b"\n":
-            raise ValueError("Invalid Git blob response")
-        failures.extend((name, reason) for reason in check_blob(name, data))
-    proc.stdin.close()
-    if proc.wait(timeout=30):
-        raise ValueError("Git could not complete the index scan")
-    for name, reason in failures:
-        print(f"{name}: {reason}")
-    print(f"Publication scan: {len(entries)} tracked files, {len(failures)} findings")
+    return entries
+
+
+@contextmanager
+def _git_objects(root):
+    with subprocess.Popen(["git", "cat-file", "--batch"], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        try:
+            yield proc
+        finally:
+            proc.stdin.close()
+        if proc.wait(timeout=30):
+            raise ValueError("Git could not complete the publication scan")
+
+
+def index_blobs(root, entries):
+    """Yield (path, bytes) from the captured index, without reopening working files."""
+    with _git_objects(root) as proc:
+        for name, sha in entries:
+            yield name, _read_object(proc, sha.encode("ascii"), b"blob")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--history", nargs="?", const="all", metavar="REVISION_OR_RANGE",
+                        help="also inspect commits and removed or renamed paths, optionally limited to e.g. origin/main..HEAD")
+    revision = parser.parse_args().history
+    commits = _history(revision)
+    entries = index_entries(ROOT)
+    failures = set()
+    markers, credentials, paths = publication_markers(ROOT)
+
+    def inspect(name, data, source):
+        failures.update((name, source, reason) for reason in public_scan_findings(name, data, markers, credentials, paths))
+
+    # A blob may appear under both a public filename and a private filename.
+    # Deduplicate by (path, object) so that rename-and-delete history is inspected.
+    seen, trees = set(), set()
+    for name, data in index_blobs(ROOT, entries):
+        inspect(name, data, "index")
+    if commits:
+        with _git_objects(ROOT) as proc:
+            for oid in commits:
+                commit = _read_object(proc, oid, b"commit")
+                headers, _, message = commit.partition(b"\n\n")
+                tree = headers.splitlines()[0].removeprefix(b"tree ")
+                ref = "history " + oid[:12].decode("ascii")
+                inspect("<commit message>", message, ref)
+                if tree in trees:
+                    continue
+                trees.add(tree)
+                listing = subprocess.check_output(["git", "ls-tree", "-rz", tree.decode("ascii")], cwd=ROOT)
+                for entry in filter(None, listing.split(b"\0")):
+                    metadata, raw_name = entry.split(b"\t", 1)
+                    mode, kind, blob = metadata.split()
+                    name = raw_name.decode("utf-8")
+                    if (name, blob) in seen:
+                        continue
+                    seen.add((name, blob))
+                    if kind != b"blob" or mode not in {b"100644", b"100755"}:
+                        failures.add((name, ref, "non-file history entry"))
+                    if kind == b"blob":
+                        inspect(name, _read_object(proc, blob, kind), ref)
+    result = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=ROOT, capture_output=True, check=True)
+    candidates = [name.decode("utf-8") for name in result.stdout.split(b"\0") if name]
+    for name in candidates:
+        path = ROOT / name
+        if path.is_symlink():
+            failures.add((name, "worktree", "symlink requires review"))
+        elif path.is_file():
+            inspect(name, path.read_bytes(), "worktree")
+    for name, source, reason in sorted(failures):
+        print(f"{_display_name(name, [*markers, *paths], credentials)} ({source}): {reason}")
+    print(f"Publication scan: {len(entries)} index files, {len(candidates)} worktree candidates, {len(failures)} findings")
+    if revision is not None:
+        print(f"History scan: {len(commits)} commits, {len(seen)} distinct path/blob pairs")
     return int(bool(failures))
 
 

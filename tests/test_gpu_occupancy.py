@@ -143,6 +143,11 @@ def test_workbench_gpu_admission_refuses_unknown_occupancy_but_cpu_still_works(t
     observation["gpu_processes"] = [{"gpu_uuid": "GPU-fixture"}]
     with pytest.raises(ValueError, match="已有业务占用"):
         workbench.admit()
+    server['policy']['gpu_sharing'] = 'shared'
+    assert workbench.admit() == ['GPU-fixture']
+    workbench.profile['template'] = 'rmsnorm_torch'
+    with pytest.raises(ValueError, match='已有业务占用'):
+        workbench.admit()
     workbench.scope["gpu_ids"] = []
     observation["gpu_processes_known"] = False
     assert workbench.admit() == []

@@ -58,6 +58,7 @@ class ToolResult(BaseModel):
 
 class Acceptance(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    attempt_id: str | None = None
     passed: bool = False
     reason: str
     baseline: str

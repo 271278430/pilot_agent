@@ -1,5 +1,36 @@
 """One operation policy for assets, containers, software and node tests."""
 
+import math
+
+
+def current_node_check(server, executor, now):
+    """Check the exact node, directories and mounts used by an executor."""
+    check = server.get("last_node_check")
+    if not isinstance(check, dict):
+        return False
+    received = check.get("received_at")
+    if (check.get("ready") is not True or check.get("server_revision") != server.get("revision")
+            or type(received) not in (int, float) or not math.isfinite(received)
+            or not 0 <= now - received <= 600):
+        return False
+    if executor is None:
+        return True
+    if (not isinstance(executor, dict) or not executor.get("node_identity")
+            or executor.get("node_identity") != check.get("node_identity")):
+        return False
+    root = executor.get("root")
+    asset_root = executor.get("asset_root") or (root + "/assets" if isinstance(root, str) else None)
+    paths, devices = check.get("paths"), executor.get("storage_devices")
+    if not isinstance(paths, dict) or not isinstance(devices, dict):
+        return False
+    for key, expected in (("root", root), ("asset_root", asset_root)):
+        value, device = paths.get(key), devices.get(key)
+        if (not isinstance(expected, str) or not isinstance(value, dict) or value.get("ready") is not True
+                or value.get("path") != expected or type(device) is not int
+                or type(value.get("device")) is not int or value.get("device") != device):
+            return False
+    return True
+
 
 def allowed_operations(policy):
     if policy.get("operations") is not None:

@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -26,7 +27,7 @@ from pilot_infra.service import InfraService
 from pilot_infra.worker import run
 
 
-def setup(root):
+def setup(root, machine_id="a100-server", gpu_ids=None):
     model = root / "models/fixture"
     model.mkdir(parents=True)
     (model / "config.json").write_text('{"vocab_size":152000}')
@@ -35,7 +36,7 @@ def setup(root):
     local.mkdir(exist_ok=True)
     assets = {
         "machines": [
-            {"id": "a100-server", "allowed_gpu_ids": [7], "observed_gpu_ids": list(range(8))}
+            {"id": machine_id, "allowed_gpu_ids": [7] if gpu_ids is None else gpu_ids, "observed_gpu_ids": list(range(8))}
         ],
         "models": [
             {
@@ -57,6 +58,8 @@ def plan(**values):
         {
             "title": "推理部署测试",
             "goal": "验证登记服务的身份和输出协议",
+            "machine_id": "a100-server",
+            "gpu_ids": [7],
             "model_asset": "fixture",
             "image_asset": "sglang-fixture",
             **values,
@@ -70,6 +73,25 @@ def create(s, **values):
     s.store.bind("session-" + t["id"], t["id"])
     s.store.update(t["id"], session_id="session-" + t["id"])
     return s.store.get(t["id"])
+
+
+def test_implicit_draft_placement_uses_current_registry_and_preserves_retry(tmp_path, monkeypatch):
+    service = setup(tmp_path, machine_id="fixture-lab-b", gpu_ids=[2])
+    draft = plan()
+    del draft["machine_id"], draft["gpu_ids"]
+    args = {"request_id": "unique-registry-draft", "plan": json.dumps(draft)}
+    first = service.create(args)["task"]
+    assert first["plan"]["machine_id"] == "fixture-lab-b" and first["plan"]["gpu_ids"] == [2]
+    assets = service.assets.read()
+    assets["machines"].append({**assets["machines"][0], "id": "fixture-lab-c"})
+    monkeypatch.setattr(service.assets, "read", lambda: assets)
+    assert service.create(args)["task"]["id"] == first["id"]
+    with pytest.raises(ValueError, match="machine_id"):
+        service.create({**args, "request_id": "another-registry-draft"})
+    assets["machines"][0]["allowed_gpu_ids"] = [2, 4]
+    with pytest.raises(ValueError, match="gpu_ids"):
+        service.create({"request_id": "ambiguous-devices", "plan": {**draft, "machine_id": "fixture-lab-b"}})
+    assert service.assets.place_plan({**draft, "machine_id": "fixture-lab-b", "gpu_ids": [4]})["gpu_ids"] == [4]
 
 
 def test_chat_plan_preserves_root_and_review_receipt_on_identical_retry(tmp_path):
@@ -152,6 +174,56 @@ def start(s, t):
     return s.control(
         t["id"], "start", {"request_id": uuid.uuid4().hex, "expected_revision": t["revision"]}
     )["task"]
+
+
+def test_idle_settlement_preserves_manual_or_newer_task_state(tmp_path):
+    service = setup(tmp_path)
+    task = start(service, create(service))
+    session_id = task["state"]["session_id"]
+    service.store.update(task["id"], execution_mode="manual")
+    result = service.dispatch("infra-idle", session_id, "owner", {"expected_revision": task["revision"]})
+    assert result["task"]["state"]["status"] == "running"
+    service.store.update(task["id"], execution_mode="agent")
+    result = service.dispatch("infra-idle", session_id, "owner", {"expected_revision": task["revision"] - 1})
+    assert result["task"]["state"]["status"] == "running"
+    job_id = service.store.claim(task["id"], "launch", {"consumer_task_id": task["id"], "candidate_id": "c1"})
+    result = service.dispatch("infra-idle", session_id, "owner", {"expected_revision": task["revision"]})
+    assert result["task"]["state"]["status"] == "running"
+    service.store.start_operation(job_id)
+    service.store.operation(job_id, "completed")
+    result = service.dispatch("infra-idle", session_id, "owner", {"expected_revision": task["revision"]})
+    assert result["task"]["state"]["status"] == "running"
+    service.store.event(task["id"], "job_settled", {"id": job_id})
+    result = service.dispatch("infra-idle", session_id, "owner", {"expected_revision": task["revision"]})
+    assert result["task"]["state"]["status"] == "running"
+    service.store.update(task["id"], notified_jobs=[job_id])
+    result = service.dispatch("infra-idle", session_id, "owner", {"expected_revision": task["revision"]})
+    assert result["task"]["state"]["status"] == "paused"
+
+
+def test_job_settlement_rolls_back_state_and_locks_if_event_write_fails(tmp_path):
+    service = setup(tmp_path)
+    task = start(service, create(service))
+    job_id = service.store.claim(task["id"], "launch", {"consumer_task_id": task["id"], "candidate_id": "c1"})
+    service.store.update(task["id"], active_job=job_id)
+    service.store.start_operation(job_id)
+    with service.store.db() as db:
+        db.execute("CREATE TRIGGER reject_settlement BEFORE INSERT ON events "
+                   "WHEN NEW.kind='job_settled' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END")
+    with pytest.raises(sqlite3.IntegrityError, match="fixture failure"):
+        service.store.settle_operation(job_id, task["id"], task["id"], "failed", {"passed": False}, "launch", "c1")
+    assert service.store.operation(job_id)["status"] == "running"
+    assert service.store.get(task["id"])["state"]["active_job"] == job_id
+    with service.store.db() as db:
+        assert db.execute("SELECT task_id FROM locks WHERE task_id=?", (task["id"],)).fetchone()
+        assert not db.execute("SELECT 1 FROM events WHERE kind='job_settled'").fetchone()
+        db.execute("DROP TRIGGER reject_settlement")
+    service.store.settle_operation(job_id, task["id"], task["id"], "failed", {"passed": False}, "launch", "c1")
+    assert service.store.operation(job_id)["status"] == "failed"
+    assert service.store.get(task["id"])["state"]["active_job"] is None
+    with service.store.db() as db:
+        assert not db.execute("SELECT 1 FROM locks WHERE task_id=?", (task["id"],)).fetchone()
+        assert db.execute("SELECT 1 FROM events WHERE kind='job_settled'").fetchone()
 
 
 class FakeEngine:

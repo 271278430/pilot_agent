@@ -6,13 +6,21 @@ import os
 import subprocess
 import sys
 import tempfile
+from importlib.resources import files
 from pathlib import Path
 
 from pilot_apps.contracts import ApplicationPlan
 from pilot_apps.roles import CONTROLS, DOMAINS, HISTORY_TOOLS, PROMPTS
 from pilot_apps.service import DESCRIPTIONS
-from pilot_core.config import PROJECT, credentials, host_settings
-from pilot_core.model_protocol import context_window, reasoning_options
+from pilot_core.config import (
+    PROJECT,
+    credentials,
+    host_settings,
+    model_group,
+    native_model_profile,
+    provider_of,
+)
+from pilot_core.model_protocol import context_window
 from pilot_core.storage import StorageLayout
 from repopilot.harness import dsh_executable
 from repopilot.models import Budget
@@ -34,6 +42,12 @@ GROUPS = {
     "model-assets": {"prepare_model"},
     "delivery": {"status", "verify", "finish", "plan", "resources", "revise_plan", "feedback"},
 }
+
+# A loopback-only bootstrap profile lets the native settings service start on
+# a fresh install. The settings coordinator blocks turns and synchronization
+# until the owner replaces this reserved model with a real configuration.
+UNCONFIGURED_MODEL = "pilot-unconfigured"
+UNCONFIGURED_URL = "http://127.0.0.1:1/v1"
 
 
 def plan_parameters():
@@ -127,7 +141,20 @@ def tool(name):
 
 def composition(root, config, *, settings_root=None):
     root = Path(root).resolve()
-    reasoning = reasoning_options(config["REPOPILOT_MODEL"])
+    unconfigured = not config.get("REPOPILOT_MODEL") or not config.get("REPOPILOT_BASE_URL")
+    if unconfigured:
+        config = {**config, "REPOPILOT_MODEL": UNCONFIGURED_MODEL, "REPOPILOT_BASE_URL": UNCONFIGURED_URL}
+    model_id = config["REPOPILOT_MODEL"]
+    startup_provider = native_model_profile({
+        "model_id": model_id,
+        "display_name": "待配置模型" if unconfigured else model_id,
+        "base_url": config["REPOPILOT_BASE_URL"],
+        "credential_ref": "PILOT_MODEL_NOAUTH" if unconfigured else "REPOPILOT_API_KEY",
+        "context_window": context_window(model_id),
+        "max_output_tokens": 6000,
+        "vision": False,
+        "reasoning": "auto",
+    })
     # Start with the installed official Web bundle, disable its generic Presets
     # and model side channels; role tools and domain permissions are explicit.
     patch = [
@@ -197,35 +224,12 @@ def composition(root, config, *, settings_root=None):
             "config": {
                 "provider": "apps",
                 "model": config["REPOPILOT_MODEL"],
-                "reasoningEffort": reasoning["reasoning"],
+                "reasoningEffort": startup_provider["reasoning"],
             },
         },
         {
             "id": "llm-pi-ai",
-            "config": {
-                "providers": {
-                    "apps": {
-                        "apiKeyEnv": "REPOPILOT_API_KEY",
-                        "api": "openai-completions",
-                        "baseURL": config["REPOPILOT_BASE_URL"],
-                        "timeoutMs": 180000,
-                        "reasoning": reasoning["reasoning"],
-                        "compat": {
-                            "supportsDeveloperRole": False,
-                            "thinkingFormat": "zai",
-                            "supportsReasoningEffort": reasoning["supportsReasoningEffort"],
-                        },
-                        "models": [
-                            {
-                                "id": config["REPOPILOT_MODEL"],
-                                "contextWindow": context_window(config["REPOPILOT_MODEL"]),
-                                "maxTokens": 6000,
-                                "reasoningEfforts": reasoning["reasoningEfforts"],
-                            }
-                        ],
-                    }
-                }
-            },
+            "config": {"providers": {"apps": startup_provider}},
         },
         {
             "id": "working-directory",
@@ -274,8 +278,6 @@ def composition(root, config, *, settings_root=None):
     applied = host_settings(root if settings_root is None else settings_root)
     if applied:
         if applied.get("applied_revision", 0) > 0:
-            from pilot_core.config import native_model_profile, provider_of
-
             selected = applied["applied"]["model"]
             for row in patch:
                 if row["id"] == "llm-pi-ai":
@@ -286,9 +288,9 @@ def composition(root, config, *, settings_root=None):
                             if k != "apps" and not k.startswith("pilot_model_")
                         },
                         **{
-                            provider_of(m): native_model_profile(m)
+                            provider_of(m): native_model_profile(m, model_group(applied["applied"], m))
                             for m in applied["applied"]["models"]
-                            if m["enabled"]
+                            if m["enabled"] and model_group(applied["applied"], m).get("enabled", True)
                         },
                     }
                 elif row["id"] == "agent-default-model":
@@ -299,7 +301,7 @@ def composition(root, config, *, settings_root=None):
                     if selected["reasoning"] == "off":
                         row["config"].pop("reasoningEffort", None)
                     else:
-                        row["config"]["reasoningEffort"] = native_model_profile(selected)[
+                        row["config"]["reasoningEffort"] = native_model_profile(selected, model_group(applied["applied"], selected))[
                             "reasoning"
                         ]
                 elif row["id"] in {"working-directory", "sandbox-policy"}:
@@ -347,7 +349,7 @@ def composition(root, config, *, settings_root=None):
         plugins += [
             {"id": "persona", "name": "@deepseek-ai/dsh-persona", "config": {"prefix": prompt}},
             {"id": "history", "name": "@pilot/history", "config": {"maxSearchResults": 10}},
-            {"id": "controls", "name": "@deepseek-ai/dsh-tool-subagent-control"},
+            {"id": "controls", "name": (Path(__file__).resolve().parents[2] / "harness/runtime/plugins/intent-router/native-controls.mjs").as_uri()},
             {
                 "id": "role-skills",
                 "name": "cordis:group",
@@ -364,7 +366,7 @@ def composition(root, config, *, settings_root=None):
                             "watch": False,
                         },
                     },
-                    {"id": "tool-skill", "name": "@deepseek-ai/dsh-tool-skill"},
+                    {"id": "tool-skill", "name": (Path(__file__).resolve().parents[2] / "harness/runtime/plugins/intent-router/native-skill.mjs").as_uri()},
                 ],
             },
             {
@@ -387,7 +389,7 @@ def composition(root, config, *, settings_root=None):
                 plugins.append(
                     {
                         "id": "delegate-" + child,
-                        "name": "@deepseek-ai/dsh-tool-subagent",
+                        "name": (Path(__file__).resolve().parents[2] / "harness/runtime/plugins/intent-router/native-delegation.mjs").as_uri(),
                         "config": {
                             "provider": "spawn",
                             "toolName": child + "_agent",
@@ -417,10 +419,11 @@ def composition(root, config, *, settings_root=None):
             {
                 "id": "persona",
                 "name": "@deepseek-ai/dsh-persona",
-                "config": {"prefix": PROMPT + ROLE_PROMPTS[role]},
+                "config": {"prefix": files("pilot_host").joinpath("pilot_lead.txt").read_text(encoding="utf-8")
+                           if role == "infra-lead" else PROMPT + ROLE_PROMPTS[role]},
             },
             {"id": "history", "name": "@pilot/history", "config": {"maxSearchResults": 10}},
-            {"id": "controls", "name": "@deepseek-ai/dsh-tool-subagent-control"},
+            {"id": "controls", "name": (Path(__file__).resolve().parents[2] / "harness/runtime/plugins/intent-router/native-controls.mjs").as_uri()},
             {
                 "id": "role-skills",
                 "name": "cordis:group",
@@ -437,7 +440,7 @@ def composition(root, config, *, settings_root=None):
                             "watch": False,
                         },
                     },
-                    {"id": "tool-skill", "name": "@deepseek-ai/dsh-tool-skill"},
+                    {"id": "tool-skill", "name": (Path(__file__).resolve().parents[2] / "harness/runtime/plugins/intent-router/native-skill.mjs").as_uri()},
                 ],
             },
             {
@@ -448,7 +451,8 @@ def composition(root, config, *, settings_root=None):
                 "config": [
                     {
                         "id": "compaction-basic",
-                        "name": "@deepseek-ai/dsh-compaction-basic",
+                        "name": (Path(__file__).resolve().parents[2] / "harness/runtime/plugins/intent-router/native-compaction.mjs").as_uri()
+                        if role == "infra-lead" else "@deepseek-ai/dsh-compaction-basic",
                         "config": compaction,
                     },
                 ],
@@ -466,7 +470,7 @@ def composition(root, config, *, settings_root=None):
                 plugins.append(
                     {
                         "id": "delegate-" + child,
-                        "name": "@deepseek-ai/dsh-tool-subagent",
+                        "name": (Path(__file__).resolve().parents[2] / "harness/runtime/plugins/intent-router/native-delegation.mjs").as_uri(),
                         "config": {
                             "provider": "spawn",
                             "toolName": child + "_specialist",
@@ -513,7 +517,8 @@ def composition(root, config, *, settings_root=None):
                 "history_tools": list(HISTORY_TOOLS),
             },
         },
-        {"id": "pilot-context", "name": "@pilot/context"},
+        {"id": "pilot-context", "name": "@pilot/context",
+         "config": {"infraLeadGuide": PROMPT + ROLE_PROMPTS["infra-lead"]}},
         {
             "id": "pilot-policy",
             "name": "@pilot/policy",
@@ -574,6 +579,11 @@ def main():
         from pilot_host.asset_cli import main as assets_main
 
         assets_main(sys.argv[2:])
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == "native-build":
+        from pilot_infra.native_build import main as native_build_main
+
+        native_build_main(sys.argv[2:])
         return
     if len(sys.argv) > 1 and sys.argv[1] == "tools":
         from pilot_host.tool_cli import main as tools_main

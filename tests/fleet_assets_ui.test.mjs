@@ -25,8 +25,41 @@ function fixture(handler,component='AssetWorkbench',props={}){
  return {calls,render:()=>{cursor=0;const tree=components[component](props);for(const fn of effects.splice(0))fn();return tree}}
 }
 const catalog=()=>({assets:[],stacks:[],executors:[],operations:[],proposals:[]})
-const server={id:'s5000-a',label:'节点 A',revision:2,enabled:true,last_connection_test:{ready:true}}
+const server={id:'fixture-node-alpha',label:'节点 A',revision:2,enabled:true,last_connection_test:{ready:true}}
 const basic=(op)=>({ok:true,value:op==='resource-catalog'?{servers:[server]}:catalog()})
+
+test('PD image entry checks require an explicit eligible GPU and always reuse the local image',async()=>{
+ const data=catalog(),device={...server,policy:{mode:'review',approvable_gpu_ids:[0,3],operations:['assets','containers','inference']}}
+ data.stacks=[{recipe:{id:'musa-pd',platform:'musa',image_probe_profile:'sglang_pd',model_types:['qwen35']}}]
+ data.assets=[{asset_id:'engine',label:'Engine',kind:'image',status:'ready',server_id:server.id,revision:4,
+   stack_id:'musa-pd',source:{kind:'existing',location:'sha256:fixture'}}]
+ const model={kind:'model',asset_id:'target',label:'Target',server_id:server.id,revision:2,status:'ready',
+   source:{kind:'existing',location:'/model'},prepared:{manifest:{config:{model_type:'qwen35'}}}}
+ data.assets.push(model,{...model,asset_id:'other',server_id:'remote'},{...model,asset_id:'pending',status:'registered'},
+   {...model,asset_id:'unsupported',prepared:{manifest:{config:{model_type:'different'}}}})
+ const f=fixture(op=>({ok:true,value:op==='resource-catalog'?{servers:[device]}:data}))
+ f.render();await settle()
+ const name='在空闲卡上核验本地镜像'
+ assert.equal(button(f.render(),name).props.disabled,true)
+ const label=nodes(f.render()).find(n=>n.type==='label'&&n.children[0]==='单卡入口核验')
+ label.children[1].props.onChange({target:{value:'0'}})
+ await button(f.render(),name).props.onClick()
+ const call=f.calls.find(v=>v.op==='asset-prepare')
+ assert.equal(call.payload.probe_gpu_id,0)
+ assert.equal(call.payload.acquisition,'local_only')
+ assert.equal(call.payload.expected_revision,4)
+ assert.equal(call.payload.probe_model_asset_id,undefined)
+ const selector=nodes(f.render()).find(n=>n.type==='label'&&n.children[0]==='核验模型类').children[1]
+ assert.deepEqual(selector.children.map(o=>o.props.value),['','target'])
+ selector.props.onChange({target:{value:'target'}})
+ await button(f.render(),name).props.onClick()
+ assert.equal(f.calls.filter(v=>v.op==='asset-prepare').at(-1).payload.probe_model_asset_id,'target')
+ await button(f.render(),'在 CPU 上核验本地镜像').props.onClick()
+ const cpu=f.calls.filter(v=>v.op==='asset-prepare').at(-1).payload
+ assert.equal(cpu.probe_model_asset_id,'target')
+ assert.equal(cpu.probe_gpu_id,undefined)
+ assert.equal(cpu.acquisition,'local_only')
+})
 
 test('executor form restores local and registered paths; remote defaults await real data disk check',async()=>{
  const paths={root:'/data/pilot/resources',local_executor:'/data/pilot/resources/executor',remote_executor:'/data/pilot-executor'}
@@ -92,7 +125,7 @@ test('model form saves one fixed node revision, without starting any download',a
  const field=(label,value)=>{const tree=f.render(),n=nodes(tree).find(n=>n.type==='label'&&n.children[0]===label);n.children.find(v=>typeof v==='object').props.onChange({target:{value}})}
  field('资产ID','qwen-node');field('显示名称','Qwen fixture');field('模型组织/仓库','Qwen/Qwen3-0.6B');field('固定40位revision','a'.repeat(40))
  await nodes(f.render()).find(n=>n.type==='form').props.onSubmit({preventDefault(){}})
- assert.equal(saved.server_id,'s5000-a');assert.equal(saved.source.revision,'a'.repeat(40));assert.equal(saved.expected_revision,0)
+ assert.equal(saved.server_id,'fixture-node-alpha');assert.equal(saved.source.revision,'a'.repeat(40));assert.equal(saved.expected_revision,0)
  assert.ok(!f.calls.some(c=>c.op==='asset-prepare'))
 })
 
@@ -119,4 +152,22 @@ test('executor cleanup requires a separate concrete confirmation and uses the se
  assert.ok(!f.calls.some(c=>c.op==='asset-executor-cleanup'));assert.match(text(f.render()),/共享Docker镜像保留/)
  await button(f.render(),'确认归档并清理专属目录').props.onClick()
  assert.equal(f.calls.at(-1).payload.server_id,server.id)
+})
+
+
+test('lost executor cleanup refreshes state and blocks retries when outcome is unknown',async()=>{
+ const data=catalog();data.executors=[{server_id:server.id,server_revision:2,enabled:true,root:'/data/pilot-fixture'}]
+ const f=fixture(op=>{
+  if(op==='asset-executor-cleanup'){
+   data.executors[0]={...data.executors[0],enabled:false,cleanup:{status:'unknown'}}
+   return {ok:false,error:{message:'清理回执丢失'}}
+  }
+  return {ok:true,value:data}
+ },'ExecutorControl',{server})
+ f.render();await settle();button(f.render(),'清理执行器试验目录').props.onClick()
+ await button(f.render(),'确认归档并清理专属目录').props.onClick()
+ const tree=f.render();assert.match(text(tree),/清理结果未知/)
+ assert.equal(button(tree,'清理执行器试验目录').props.disabled,true)
+ assert.equal(button(tree,'保存执行器配置').props.disabled,true)
+ assert.equal(f.calls.filter(c=>c.op==='asset-executor-cleanup').length,1)
 })

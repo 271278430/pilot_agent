@@ -147,7 +147,6 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
         if action == "stop":
             engine.stop()
             store.update(owner["id"], service_candidate=None)
-            store.release(owner["id"])
             result = {"passed": True, "stopped": candidate["id"]}
         else:
             if cancelled():
@@ -211,7 +210,6 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
             try:
                 cleanup.stop()
                 store.update(owner["id"], service_candidate=None)
-                store.release(owner["id"])
             except Exception as failure:
                 state, result = (
                     "unknown",
@@ -284,25 +282,8 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
             store.update(
                 task["id"], experiments=[*current["state"]["experiments"], summary], phase="review"
             )
-        store.operation(operation_id, state, result=summary, ended_epoch=time.time())
-        if state != "unknown":
-            store.update(owner["id"], active_job=None)
-            if task["id"] != owner["id"]:
-                store.update(task["id"], active_job=None)
-        if state != "unknown" and not store.get(owner["id"])["state"].get("service_candidate"):
-            store.release(owner["id"])
-        store.event(
-            task["id"],
-            "job_settled",
-            {
-                "id": operation_id,
-                "action": job["action"],
-                "candidate_id": candidate["id"],
-                "status": state,
-                "result": summary,
-                "evidence": f"jobs/{operation_id}/result.json",
-            },
-        )
+        store.settle_operation(operation_id, owner["id"], task["id"], state, summary,
+                               job["action"], candidate["id"])
     return result
 
 

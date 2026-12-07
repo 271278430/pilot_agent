@@ -41,28 +41,26 @@ def generate_api(config, request, client):
     current = credentials()
     if current["REPOPILOT_MODEL"] != config["model_id"] or not all(current.values()):
         raise ValueError("已批准的API模型或配置已变化，请重新确认")
+    anthropic = current.get("REPOPILOT_API_PROTOCOL") == "anthropic-messages"
+    headers = ({"x-api-key": current["REPOPILOT_API_KEY"], "anthropic-version": "2023-06-01"}
+               if anthropic else {"Authorization": "Bearer " + current["REPOPILOT_API_KEY"]})
     response = client.post(
-        current["REPOPILOT_BASE_URL"].rstrip("/") + "/chat/completions",
-        headers={"Authorization": "Bearer " + current["REPOPILOT_API_KEY"]},
-        json={
-            "model": config["model_id"],
-            "messages": [m.model_dump() for m in request.messages],
-            "stream": False,
-            "max_tokens": 2048,
-            **chat_thinking(config["model_id"]),
-        },
+        current["REPOPILOT_BASE_URL"].rstrip("/") + ("/v1/messages" if anthropic else "/chat/completions"),
+        headers=headers,
+        json={"model": config["model_id"], "messages": [m.model_dump() for m in request.messages],
+              "stream": False, "max_tokens": 2048, **({} if anthropic else chat_thinking(config["model_id"]))},
     )
     response.raise_for_status()
     body = response.json()
-    choice = body["choices"][0]
-    text = choice["message"].get("content")
+    choice = None if anthropic else body["choices"][0]
+    text = "".join(part.get("text", "") for part in body.get("content", []) if part.get("type") == "text") if anthropic else choice["message"].get("content")
     if not isinstance(text, str) or not text.strip():
         raise ValueError("API没有返回完整答案；不展示历史结果或把思考作为答案")
     return {
         "text": text,
-        "completion_tokens": body.get("usage", {}).get("completion_tokens"),
-        "input_tokens": body.get("usage", {}).get("prompt_tokens"),
-        "finish_reason": "length" if choice.get("finish_reason") == "length" else "stop",
+        "completion_tokens": body.get("usage", {}).get("output_tokens" if anthropic else "completion_tokens"),
+        "input_tokens": body.get("usage", {}).get("input_tokens" if anthropic else "prompt_tokens"),
+        "finish_reason": "length" if (body.get("stop_reason") == "max_tokens" if anthropic else choice.get("finish_reason") == "length") else "stop",
     }
 
 

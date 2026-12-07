@@ -7,6 +7,7 @@ ROUTES = {
     "帮我部署Qwen3，先保存方案不要启动": "plan",
     "请为登记模型创建推理部署和验证方案，保存草稿等Owner开始。": "plan",
     "请创建登记源码配方的隔离编译方案，保存草稿等Owner准备。": "plan",
+    "只读检查跨机 PD 的登记状态和执行阻塞，不创建任务。": "observe",
     "Read the prepared workbench status only. Do not build or delegate.": "observe",
     "Ask approval for the frozen proposal; materialize only if allowed.": "plan",
     "Ask native Owner approval for the exact frozen engine artifact. Do not launch.": "execute",

@@ -9,7 +9,7 @@ description = "Auditable issue repair and AI infrastructure environment agents"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-  "typer>=0.15,<1", "pydantic>=2.10,<3", "httpx>=0.28,<1",
+  "typer>=0.15,<1", "pydantic>=2.10,<3", "httpx>=0.28,<1", "packaging>=24,<27", "pyelftools>=0.32,<0.33",
   "tree-sitter>=0.25,<0.26", "tree-sitter-python>=0.25,<0.26",
   "networkx>=3.4,<4", "python-dotenv>=1.0,<2",
   "deepseek-harness-sdk==0.2.1rc2",
@@ -31,12 +31,18 @@ pilot-harness = "pilot_host.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
+pilot_host = ["pilot_lead.txt"]
 pilot_infra = ["usage_guide.json", "architecture.json", "intent_catalog.json"]
 pilot_eval = ["approval_authorizer.mjs"]
 
+[tool.setuptools.data-files]
+"share/repopilot-agent/brand" = ["harness/runtime/plugins/brand/en.json"]
+
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "agent_checks", "model_tests"]
 cache_dir = ".cache/pytest"
+tmp_path_retention_policy = "failed"
+pythonpath = ["src", "."]
 
 [tool.ruff]
 line-length = 100

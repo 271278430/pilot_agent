@@ -53,6 +53,19 @@ def host_settings(root):
             if value["version"] == 2:
                 assert selected == item["model"]
             item["model"] = selected
+            groups = item.get("provider_groups")
+            if groups is not None:
+                assert isinstance(groups, list) and 1 <= len(groups) <= 16
+                members = set()
+                for group in groups:
+                    assert group.get("protocol", "openai-completions") in {"openai-completions", "anthropic-messages"}
+                    assert type(group.get("enabled", True)) is bool
+                    assert isinstance(group.get("model_ids"), list)
+                    for model_id in group["model_ids"]:
+                        assert model_id in ids and model_id not in members
+                        members.add(model_id)
+                assert members == ids
+                assert model_group(item, selected).get("enabled", True)
         value["version"] = 2
         return value
     except (AssertionError, KeyError, TypeError, ValueError, OSError, StopIteration):
@@ -92,8 +105,14 @@ def provider_of(model):
     return "apps" if model["config_id"] == "apps" else "pilot_model_" + model["config_id"]
 
 
-def native_model_profile(model):
-    required = model["model_id"].startswith("glm-5.3")
+def model_group(section, model):
+    return next((g for g in section.get("provider_groups", []) if model["config_id"] in g["model_ids"]), {})
+
+
+def native_model_profile(model, group=None):
+    group = group or {}
+    model_id = model["model_id"].lower()
+    required = model_id.startswith("glm-5.3")
     mode = model["reasoning"]
     efforts = (
         False
@@ -103,15 +122,15 @@ def native_model_profile(model):
         else {"off": None, "low": "low"}
     )
     return {
-        "displayName": model["display_name"],
-        "api": "openai-completions",
+        "displayName": group.get("display_name", model["display_name"]),
+        "api": group.get("protocol", "openai-completions"),
         "apiKeyEnv": model["credential_ref"],
         "baseURL": model["base_url"],
         "timeoutMs": 180000,
         "reasoning": ("low" if required else "off") if mode == "auto" else mode,
-        "compat": {
+        "compat": {} if group.get("protocol") == "anthropic-messages" else {
             "supportsDeveloperRole": False,
-            **({"thinkingFormat": "zai"} if model["model_id"].startswith("glm") else {}),
+            **({"thinkingFormat": "zai"} if model_id.startswith("glm") else {}),
         },
         "models": [
             {
@@ -136,6 +155,7 @@ def credentials():
         key: os.getenv(key) or values.get(key, "")
         for key in ("REPOPILOT_MODEL", "REPOPILOT_BASE_URL", "REPOPILOT_API_KEY")
     }
+    current["REPOPILOT_API_PROTOCOL"] = "openai-completions"
     root = Path(os.getenv("PILOT_HOST_ROOT", str(PROJECT))).resolve()
     saved = host_settings(root)
     if saved:
@@ -143,6 +163,7 @@ def credentials():
         if saved.get("applied_revision", 0) > 0:
             current["REPOPILOT_MODEL"] = model["model_id"]
             current["REPOPILOT_BASE_URL"] = model["base_url"]
+            current["REPOPILOT_API_PROTOCOL"] = model_group(saved["applied"], model).get("protocol", "openai-completions")
             if not model["auth_required"]:
                 current["REPOPILOT_API_KEY"] = "pilot-local-no-auth"
             elif (

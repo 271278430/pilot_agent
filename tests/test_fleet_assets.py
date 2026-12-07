@@ -1,5 +1,7 @@
 """Registration never implies execution; node operations retain exact ownership."""
 
+import copy
+import json
 import uuid
 from types import SimpleNamespace
 
@@ -8,7 +10,50 @@ import pytest
 from pilot_infra.asset_service import AssetService
 from pilot_infra.fleet_contracts import AssetSave, ExecutorUpdate, StackRecipe
 from pilot_infra.stack_catalog import select_stacks
+from pilot_infra.store import InfraStore
 from tests.test_resource_authority import fixture
+
+
+def test_large_runtime_selection_checks_registered_worker_bounds():
+    from pilot_infra.asset_service import check_package_limits
+    from pilot_infra.fleet_contracts import MAX_PACKAGE_BYTES, MAX_PACKAGE_ENTRIES, PackageSelection
+
+    data = {"container_id": "c"*64, "image_id": "sha256:"+"d"*64, "site_packages": "/env/site-packages",
+            "entries": [f"package_{i}" for i in range(121)], "max_bytes": 270_000_012}
+    selection = PackageSelection.model_validate(data).model_dump()
+    old = {"fixed_runtime_packages": 1}
+    with pytest.raises(ValueError, match="条目上限"):
+        check_package_limits(old, selection)
+    check_package_limits(old, {**selection, "entries": ["small"], "max_bytes": 1024})
+    check_package_limits({**old, "runtime_package_limits": {"entries": MAX_PACKAGE_ENTRIES, "bytes": MAX_PACKAGE_BYTES}}, selection)
+    with pytest.raises(ValueError):
+        PackageSelection.model_validate({**data, "max_bytes": MAX_PACKAGE_BYTES + 1})
+    with pytest.raises(ValueError):
+        PackageSelection.model_validate({**data, "entries": [f"package_{i}" for i in range(MAX_PACKAGE_ENTRIES+1)]})
+
+
+def test_expanded_package_allowlist_and_limits_require_matching_node_capabilities():
+    from pilot_infra.asset_service import check_package_limits
+    from pilot_infra.fleet_contracts import PackageSelection
+    from pilot_infra.fleet_worker import package_preview_seconds
+
+    legacy = {"fixed_runtime_packages": 1, "runtime_package_limits": {"bytes": 512 * 1024**2, "entries": 256}}
+    current = {"fixed_runtime_packages": 1, "runtime_package_limits": {"bytes": 2 * 1024**3,
+               "files": 48_000, "file_bytes": 192 * 1024**2, "entries": 1024}}
+    data = {"container_id": "a"*64, "image_id": "sha256:"+"b"*64, "site_packages": "/venv/site-packages",
+            "entries": ["reviewed_module"], "max_bytes": 1_400_000_000, "max_files": 32_001, "max_file_bytes": 150_000_000}
+    selection = PackageSelection.model_validate(data).model_dump()
+    check_package_limits(current, selection)
+    assert package_preview_seconds(selection) == 600
+    with pytest.raises(ValueError):
+        check_package_limits(legacy, selection)
+    small = {**selection, "max_bytes":1024, "max_files":5, "max_file_bytes":10}
+    with pytest.raises(ValueError, match="限额"):
+        check_package_limits(legacy, small)
+    check_package_limits(current, small)
+    for change in ({"entries":["*"]}, {"max_file_bytes": 193*1024**2}, {"max_files":48_001}):
+        with pytest.raises(ValueError):
+            PackageSelection.model_validate({**data, **change})
 
 
 def recipe():
@@ -72,7 +117,8 @@ class Transport:
     def call(self, server, executor, action, payload):
         self.calls.append((action, payload))
         if action == "probe":
-            return {"boot_id": "boot"}
+            return {"boot_id": "boot", "local_asset_reuse": 1, "fixed_runtime_packages": 1,
+                    "musa_pd_device_probe": 1, "sglang_model_import_probe": 1}
         if action == "submit":
             self.jobs[payload["operation_id"]] = {
                 "status": "running",
@@ -102,7 +148,30 @@ def fleet(tmp_path):
     return service, transport, server
 
 
+def test_catalog_matches_content_and_retains_local_acquisition_on_each_node(tmp_path, monkeypatch):
+    service, _, _ = fleet(tmp_path)
+    shared = {"kind": "existing", "location": "/data/model"}
+    records = [dict(asset_id=node, server_id=node, kind="model", label="model", source=shared,
+                    status="registered") for node in ("a", "b")]
+    original_rows = service.rows
+    monkeypatch.setattr(service, "rows", lambda table: records if table == "fleet_assets" else original_rows(table))
+    assert len(service.catalog()["logical_assets"]) == 2
+    for record in records:
+        record["source"] = {"kind": "huggingface", "location": "org/model", "revision": "c" * 40}
+    records[0].update(status="ready", prepared={"manifest":{"digest":"1"*64}, "downloaded_bytes":16,
+                                                "acquisition":"downloaded", "owned":True})
+    group, = service.catalog()["logical_assets"]
+    assert group["identity_consistent"] is None and group["locations"][0]["downloaded_bytes"] == 16
+    records[1].update(status="ready", prepared={"manifest":{"digest":"2"*64}, "downloaded_bytes":0,
+                                                "acquisition":"reused", "owned":True})
+    assert service.catalog()["logical_assets"][0]["identity_consistent"] is False
+    records[1]["prepared"]["manifest"]["digest"] = "1"*64
+    assert service.catalog()["logical_assets"][0]["identity_consistent"] is True
+
+
 def test_contracts_require_fixed_sources_and_device_scope():
+    from pilot_infra.fleet_worker import validate_image_python_path
+
     value = model_request("node")
     value["source"]["revision"] = "main"
     with pytest.raises(ValueError, match="40位"):
@@ -125,6 +194,62 @@ def test_contracts_require_fixed_sources_and_device_scope():
     value["verified"] = True
     with pytest.raises(ValueError, match="回执"):
         StackRecipe.model_validate(value)
+    for path in ("relative/path", "/opt/../model", "/tmp/code", "/model/code", "/proc/code", "/opt/a:b",
+                 "/opt/a:", ":/opt/a", "/opt/a::/opt/b", "/opt/a:/tmp/code", "/opt/a:/opt/a",
+                 "/a:/b:/c:/d:/e"):
+        with pytest.raises(ValueError):
+            StackRecipe.model_validate({**recipe(), "python_path": path})
+        with pytest.raises(ValueError):
+            validate_image_python_path(path)
+    assert StackRecipe.model_validate({**recipe(), "python_path": "/opt/engine/python"}).python_path == "/opt/engine/python"
+    assert validate_image_python_path("/opt/engine/python") == "/opt/engine/python"
+    paths = "/opt/pilot-deps:/opt/engine/python"
+    assert StackRecipe.model_validate({**recipe(), "python_path": paths}).python_path == paths
+    assert validate_image_python_path(paths) == paths
+    with pytest.raises(ValueError, match="PD完整导入核验"):
+        StackRecipe.model_validate({**recipe(), "image_probe_profile": "sglang_pd"})
+    with pytest.raises(ValueError, match="PD完整导入核验"):
+        StackRecipe.model_validate({**recipe(), "engine": "vllm", "capabilities": ["pd"],
+                                    "image_probe_profile": "sglang_pd"})
+
+
+def test_agent_asset_views_omit_node_connections_paths_and_foreign_operations(tmp_path):
+    from pilot_infra.service import InfraService
+
+    service, _, server = fleet(tmp_path)
+    request = model_request(server["id"])
+    request["source"] = {"kind": "existing", "location": "/private-server/secret-model"}
+    asset = service.save(request)
+    with service.registry.db() as db:
+        executor = json.loads(db.execute("SELECT data FROM fleet_executors WHERE server_id=?", (server["id"],)).fetchone()[0])
+        executor["server_snapshot"]["connection"] = {"host": "private-host.invalid", "username": "private-user"}
+        db.execute("UPDATE fleet_executors SET data=? WHERE server_id=?", (json.dumps(executor), server["id"]))
+        operation = {"id": "a" * 32, "asset_id": asset["asset_id"], "server_id": server["id"],
+                     "status": "completed", "revision": 1, "root_session": "root-a",
+                     "executor_snapshot": executor, "node": {"error": "private-error-path",
+                     "progress": {"file": "/private-server/secret-file", "downloaded_bytes": 12, "expected_bytes": 20},
+                     "result": {"path": "/private-server/secret-model", "manifest": {
+                         "digest": "f" * 64, "bytes": 100, "files": [{"path": "secret-name"}],
+                         "config": {"model_type": "qwen3", "private": "private-config"}}}}}
+        db.execute("INSERT INTO fleet_operations VALUES(?,?,?,?)",
+                   (operation["id"], "request-private", asset["asset_id"], json.dumps(operation)))
+        other = {**operation, "id": "b" * 32, "root_session": "root-b"}
+        db.execute("INSERT INTO fleet_operations VALUES(?,?,?,?)",
+                   (other["id"], "request-other", asset["asset_id"], json.dumps(other)))
+    infra = InfraService(tmp_path)
+    owner = service.catalog()
+    assert owner["executors"][0]["server_snapshot"]["connection"]["host"] == "private-host.invalid"
+    catalog = infra.call_tool("asset_catalog", "root-a", "infra-lead", {})
+    status = infra.call_tool("asset_status", "root-a", "infra-lead", {"operation_id": operation["id"]})
+    encoded = json.dumps({"catalog": catalog, "status": status})
+    assert all(secret not in encoded for secret in ("private-host.invalid", "private-user", "/private-server/",
+                                                     "private-error-path", "private-config", "secret-name"))
+    assert catalog["assets"][0]["source"] == {"kind": "existing"}
+    assert [row["id"] for row in catalog["operations"]] == [operation["id"]]
+    assert status["node"]["progress"] == {"downloaded_bytes": 12, "expected_bytes": 20}
+    assert status["node"]["result"]["manifest"]["model_type"] == "qwen3"
+    with pytest.raises(ValueError, match="不属于当前根会话"):
+        infra.call_tool("asset_status", "root-b", "infra-lead", {"operation_id": operation["id"]})
 
 
 def test_owner_registration_is_idle_data_and_prepare_is_idempotent(tmp_path):
@@ -155,6 +280,299 @@ def test_owner_registration_is_idle_data_and_prepare_is_idempotent(tmp_path):
     assert service.asset(asset["asset_id"])["status"] == "ready"
     models, images = service.projected()
     assert models[0]["server_id"] == server["id"] and not images
+
+
+def test_only_assets_referenced_by_unsettled_rehearsal_are_protected(tmp_path):
+    from pilot_infra.distributed_service import DistributedService
+    from pilot_infra.service import InfraService
+
+    service, _, server = fleet(tmp_path)
+    trials = DistributedService(InfraService(tmp_path))
+    model = model_request(server["id"])
+    stack = recipe()
+    service.save_stack({"expected_revision":0, "recipe":stack})
+    image = {"asset_id":"reviewed-image", "kind":"image", "label":"Image", "server_id":server["id"],
+             "stack_id":stack["id"], "source":{"kind":"existing","location":"sha256:"+"a"*64}}
+    members = [model,image,{**model, "asset_id":"unrelated"}]
+    for asset in members:
+        service.save({**asset,"expected_revision":0,"request_id":uuid.uuid4().hex})
+    draft = {"id":"d"*32, "status":"draft", "restored":True,
+             "plan":{"nodes":[{"model_asset":model["asset_id"], "image_asset":image["asset_id"]}]}}
+    run = "f"*32
+    with trials.store.db() as db:
+        db.execute("INSERT INTO pd_tasks VALUES(?,?,?)", (draft["id"], "rehearsal", json.dumps(draft)))
+        db.execute("INSERT INTO pd_rehearsal_runs VALUES(?,?,?)",
+                   (run,draft["id"],json.dumps({"container_cleanup_confirmed":False})))
+        db.execute("INSERT INTO locks VALUES(?,?)",(server["id"]+":gpu:0","pd-rehearsal-"+run))
+    def update(asset):
+        return service.save({**asset,"expected_revision":1,"request_id":uuid.uuid4().hex})
+    assert update(members[-1])["revision"] == 2
+    for asset in members[:2]:
+        with pytest.raises(ValueError,match="未清理的跨机任务"):
+            update(asset)
+    with pytest.raises(ValueError,match="未清理的跨机任务"):
+        service.save_stack({"expected_revision":1, "recipe":stack})
+    with trials.store.db() as db:
+        db.execute("DELETE FROM locks WHERE task_id=?", ("pd-rehearsal-"+run,))
+    with pytest.raises(ValueError,match="未清理的跨机任务"):
+        update(model)
+    with trials.store.db() as db:
+        db.execute("UPDATE pd_rehearsal_runs SET receipt=? WHERE id=?",(json.dumps({"container_cleanup_confirmed":True}),run))
+    assert all(update(asset)["revision"] == 2 for asset in members[:2])
+    service.save_stack({"expected_revision":1,"recipe":stack})
+    assert next(row for row in service.rows("fleet_stacks") if row["recipe"]["id"] == stack["id"])["revision"] == 2
+
+
+@pytest.mark.parametrize("operations,acquisition,allowed", [
+    (["assets"], "prefer_local", False), (["assets","downloads"], "local_only", False),
+    (["assets","downloads"], "prefer_local", True)])
+def test_one_time_review_and_worker_agree_on_download_authority(tmp_path, operations, acquisition, allowed):
+    service, transport, server = fleet(tmp_path)
+    # Keep the exact inspected executor generation while varying the test policy.
+    with service.registry.db() as db:
+        row = json.loads(db.execute("SELECT data FROM servers WHERE id=?", (server["id"],)).fetchone()[0])
+        row["policy"]["operations"] = operations
+        db.execute("UPDATE servers SET data=? WHERE id=?", (json.dumps(row),server["id"]))
+    asset = service.save(model_request(server["id"]))
+    review = service.request_prepare({"request_id":uuid.uuid4().hex,"asset_id":asset["asset_id"],
+                                      "expected_revision":asset["revision"],"acquisition":acquisition}, "root")
+    assert review["scope"]["allow_download"] is allowed
+    service.decide_prepare({"review_id":review["id"], "expected_digest":review["digest"],
+                            "decision":"allowed-once"}, "root")
+    submit = next(p for name, p in transport.calls if name=="submit")
+    assert submit["request"]["allow_download"] is allowed
+
+
+def test_registration_with_disabled_executor_cannot_prepare(tmp_path):
+    service, transport, server = fleet(tmp_path)
+    executor = service.executor(server["id"])
+    service.configure_executor({"server_id":server["id"], "expected_revision":server["revision"],
+                                "enabled":False, "root":executor["root"]})
+    asset = service.save(model_request(server["id"]))
+    assert asset["status"] == "registered" and not transport.calls
+    with pytest.raises(ValueError, match="停用"):
+        service.request_prepare({"request_id":uuid.uuid4().hex, "asset_id":asset["asset_id"],
+                                 "expected_revision":asset["revision"]}, "root")
+
+
+def test_discovered_directory_is_rechecked_before_owner_registration(tmp_path, monkeypatch):
+    service, _, server = fleet(tmp_path)
+    candidate = "a" * 64
+    inventory = {"images":[], "containers":[], "truncated":False, "model_paths_truncated":False,
+                 "model_directories":[{"candidate_id":candidate, "label":"fixture","path":"/private/models/fixture"}]}
+    monkeypatch.setattr(service, "docker_inventory", lambda _: inventory)
+    view = service.discover_assets({"server_id":server["id"]})
+    assert view["model_candidates"] == [{"candidate_id":candidate,"label":"fixture"}]
+    assert "/private/" not in json.dumps(view)
+    request = {**model_request(server["id"]), "source":{"kind":"node_model","location":candidate}}
+    proposal = service.propose("asset", request, "root")
+    assert proposal["payload"]["source"]["location"] == "/private/models/fixture"
+    inventory["model_directories"].clear()
+    with pytest.raises(ValueError, match="重新盘点"):
+        service.propose("asset", {**request, "request_id":uuid.uuid4().hex}, "root")
+
+
+@pytest.mark.parametrize("python_path", ["/opt/engine/python", "/opt/pilot-deps:/opt/engine/python"])
+def test_image_module_path_is_frozen_into_probe_and_invalidates_changed_stack(tmp_path, python_path):
+    service, transport, server = fleet(tmp_path)
+    configured = {**recipe(), "python_path": python_path}
+    service.save_stack({"expected_revision": 0, "recipe": configured})
+    image = service.save({"request_id": uuid.uuid4().hex, "asset_id": "image-node", "server_id": server["id"],
+                          "label": "Image", "kind": "image", "stack_id": configured["id"],
+                          "source": {"kind": "existing", "location": "sha256:" + "a" * 64}})
+    op = service.prepare({"asset_id": image["asset_id"], "expected_revision": 1, "request_id": uuid.uuid4().hex})
+    submitted = next(payload for action, payload in transport.calls if action == "submit")
+    assert submitted["request"]["probe_python_path"] == configured["python_path"]
+    fingerprint = {"schema_version": 1, "image_digest": "sha256:" + "a" * 64, "runtime_sha256": "b" * 64}
+    transport.jobs[op["id"]] = {"status": "completed", "result": {
+        "digest": "sha256:" + "a" * 64,
+        "environment": {"modules": {"sglang": True}, "packages": {}, "python_path": configured["python_path"]},
+        "runtime_fingerprint": fingerprint,
+    }}
+    service.refresh(op["id"])
+    projected = service.projected()[1][0]
+    assert projected["stack_recipe"]["python_path"] == configured["python_path"]
+    assert projected["runtime_fingerprint"] == fingerprint
+    service.save_stack({"expected_revision": 1, "recipe": {**configured, "python_path": "/opt/other/python"}})
+    assert service.projected()[1] == []
+
+
+@pytest.mark.parametrize("case", ["busy", "unknown", "reserved", "outside", "lost_reply", "completed", "failed"])
+def test_single_gpu_image_probe_uses_one_time_scope_and_shared_lease(tmp_path, case):
+    from pilot_infra.fleet_contracts import AssetAction
+    service, transport, server = fleet(tmp_path)
+    gpu = server["policy"]["approvable_gpu_ids"][0]
+    recipe_pd = {**recipe(), "capabilities": ["pd"], "image_probe_profile": "sglang_pd"}
+    service.save_stack({"expected_revision": 0, "recipe": recipe_pd})
+    image = service.save({"request_id": uuid.uuid4().hex, "asset_id": "pd-probe", "server_id": server["id"],
+                          "label": "PD image", "kind": "image", "stack_id": recipe_pd["id"],
+                          "source": {"kind": "oci", "location": "org/image@sha256:" + "a" * 64}})
+    args = {"asset_id": image["asset_id"], "expected_revision": 1, "request_id": uuid.uuid4().hex,
+            "probe_gpu_id": gpu}
+    with pytest.raises(ValueError):
+        AssetAction.model_validate({**args, "probe_gpu_id": False})
+    if case == "outside":
+        with pytest.raises(ValueError, match="可审批"):
+            service.request_prepare({**args, "probe_gpu_id": 127}, "root")
+        return
+    transport.observation.update(scope="whole-machine", gpus=[{"index": gpu, "uuid": "GPU-test"}],
+                                 gpu_processes_known=case != "unknown",
+                                 gpu_processes=[{"gpu_uuid": "GPU-test"}] if case == "busy" else [])
+    store = InfraStore(tmp_path)
+    other = {"id": "other", "plan": {"machine_id": server["id"], "gpu_ids": [gpu]}}
+    if case == "reserved":
+        store.acquire(other)
+    review = service.request_prepare(args, "root")
+    limits = review["scope"]["image_probe_limits"]
+    assert limits["exclusive_gpu_id"] == gpu and limits["gpu_count"] == 1 and not review["scope"]["allow_download"]
+    decision = {"review_id": review["id"], "expected_digest": review["digest"], "decision": "allowed-once"}
+    if case in {"unknown", "busy", "reserved"}:
+        with pytest.raises(ValueError, match="占用|预留"):
+            service.decide_prepare(decision, "root")
+        assert not any(action == "submit" for action, _ in transport.calls)
+        return
+    if case == "lost_reply":
+        transport.lost = True
+        with pytest.raises(ValueError, match="响应丢失"):
+            service.decide_prepare(decision, "root")
+        op = service.asset(image["asset_id"])["operation_id"]
+    else:
+        op = service.decide_prepare(decision, "root")["operation"]["id"]
+    submitted = next(payload["request"] for action, payload in transport.calls if action == "submit")
+    assert submitted["probe_gpu"]["id"] == gpu and not submitted["allow_download"]
+    with pytest.raises(ValueError, match="owned"):
+        store.acquire(other)
+    transport.jobs[op] = {"status": "unknown"}
+    assert service.refresh(op)["status"] == "unknown"
+    with pytest.raises(ValueError, match="owned"):
+        store.acquire(other)
+    terminal = "completed" if case == "completed" else "failed"
+    transport.jobs[op] = {"status": terminal, "result": {}}
+    assert service.refresh(op)["status"] == terminal
+    store.acquire(other)
+    service.refresh(op)
+    with store.db() as db:
+        assert db.execute("SELECT task_id FROM locks").fetchone()[0] == "other"
+
+
+@pytest.mark.parametrize("case", ["valid", "stale", "other_node", "not_ready", "in_flight", "invalid_class",
+                                  "invalid_digest", "incompatible_type", "worker_outdated"])
+def test_asset_review_binds_model_import_to_a_current_local_manifest(tmp_path, case, monkeypatch):
+    service, transport, server = fleet(tmp_path)
+    configured = {**recipe(), "capabilities": ["pd"], "image_probe_profile": "sglang_pd"}
+    service.save_stack({"expected_revision": 0, "recipe": configured})
+    image = service.save({"request_id": uuid.uuid4().hex, "asset_id": "image", "server_id": server["id"],
+                          "label": "Image", "kind": "image", "stack_id": configured["id"],
+                          "source": {"kind": "existing", "location": "sha256:" + "a" * 64}})
+    model = service.save(model_request(server["id"]))
+    model["status"] = "registered" if case == "not_ready" else "ready"
+    config = {"model_type": "other" if case == "incompatible_type" else "qwen3",
+              "architectures": ["import sys" if case == "invalid_class" else "QwenForGeneration"]}
+    model["prepared"] = {"path": "/private/weight-location", "manifest": {
+        "digest": "broken" if case == "invalid_digest" else "c" * 64, "config": config}}
+    if case == "other_node":
+        model["server_id"] = "other"
+    if case == "in_flight":
+        model["operation_id"] = "other-operation"
+    def update_model():
+        with service.registry.db() as db:
+            db.execute("UPDATE fleet_assets SET data=? WHERE id=?", (json.dumps(model), model["asset_id"]))
+    update_model()
+    args = {"asset_id": image["asset_id"], "expected_revision": 1, "request_id": uuid.uuid4().hex,
+            "acquisition": "local_only", "probe_model_asset_id": model["asset_id"]}
+    if case not in {"valid", "stale", "worker_outdated"}:
+        with pytest.raises(ValueError, match="本节点已核验"):
+            service.request_prepare(args, "root")
+        assert not any(action == "submit" for action, _ in transport.calls)
+        return
+    review = service.request_prepare(args, "root")
+    model_identity = {"manifest_digest": "c" * 64, "architectures": config["architectures"]}
+    assert review["scope"]["probe_model"] == {**model_identity, "asset_id": model["asset_id"], "revision": model["revision"]}
+    assert "/private/" not in json.dumps(review["scope"]["probe_model"])
+    decision = {"review_id": review["id"], "expected_digest": review["digest"], "decision": "allowed-once"}
+    if case == "stale":
+        model["prepared"]["manifest"]["digest"] = "d" * 64
+        update_model()
+        with pytest.raises(ValueError, match="审批后变化|重新审阅"):
+            service.decide_prepare(decision, "root")
+    elif case == "worker_outdated":
+        original = transport.call
+        monkeypatch.setattr(transport, "call", lambda s, e, op, data: {"boot_id": "boot"} if op == "probe"
+                            else original(s, e, op, data))
+        with pytest.raises(ValueError, match="执行器需更新"):
+            service.decide_prepare(decision, "root")
+    else:
+        service.decide_prepare(decision, "root")
+        payload = next(payload["request"] for action, payload in transport.calls if action == "submit")
+        assert payload["probe_model"] == model_identity and "/private/" not in json.dumps(payload)
+        assert "probe_gpu" not in payload and payload["allow_download"] is False
+        return
+    assert not any(action == "submit" for action, _ in transport.calls)
+    assert service.asset(image["asset_id"]).get("operation_id") is None
+
+
+def test_extended_image_probe_is_reviewed_and_bound_to_the_stack(tmp_path):
+    service, transport, server = fleet(tmp_path)
+    configured = {**recipe(), "capabilities": ["chat", "pd"], "image_probe_profile": "sglang_pd"}
+    service.save_stack({"expected_revision": 0, "recipe": configured})
+    image = service.save({"request_id": uuid.uuid4().hex, "asset_id": "pd-image", "server_id": server["id"],
+                          "label": "PD image", "kind": "image", "stack_id": configured["id"],
+                          "source": {"kind": "existing", "location": "sha256:" + "a" * 64}})
+    args = {"asset_id": image["asset_id"], "expected_revision": 1, "request_id": uuid.uuid4().hex}
+    review = service.request_prepare(args, "root-a")
+    assert review["scope"]["image_probe_profile"] == "sglang_pd"
+    assert review["scope"]["image_probe_limits"] == {"cpu_cores": 2, "memory_gib": 4, "duration_seconds": 150,
+                                                    "gpu_count": 0, "network": "none"}
+    result = service.decide_prepare({"review_id": review["id"], "expected_digest": review["digest"],
+                                     "decision": "allowed-once"}, "root-a")
+    submitted = next(payload for action, payload in transport.calls if action == "submit")
+    assert submitted["request"]["probe_profile"] == "sglang_pd"
+    op = result["operation"]["id"]
+    environment = {"modules": {"sglang": True}, "packages": {}, "probe_profile": "sglang_pd",
+                   "cli_checks": {"sglang_rdma_map_import": True}}
+    transport.jobs[op] = {"status": "completed", "result": {"digest": "sha256:" + "a" * 64,
+                                                                "environment": environment}}
+    service.refresh(op)
+    assert service.projected()[1][0]["environment"]["cli_checks"]["sglang_rdma_map_import"] is True
+    service.save_stack({"expected_revision": 1, "recipe": {**configured, "image_probe_profile": "standard"}})
+    assert service.projected()[1] == []
+
+
+@pytest.mark.parametrize("constraint", ["cpu", "memory", "duration", "containers"])
+def test_extended_image_probe_cannot_exceed_node_policy(tmp_path, monkeypatch, constraint):
+    service, transport, server = fleet(tmp_path)
+    configured = {**recipe(), "capabilities": ["chat", "pd"], "image_probe_profile": "sglang_pd"}
+    service.save_stack({"expected_revision": 0, "recipe": configured})
+    image = service.save({"request_id": uuid.uuid4().hex, "asset_id": "pd-image", "server_id": server["id"],
+                          "label": "PD image", "kind": "image", "stack_id": configured["id"],
+                          "source": {"kind": "existing", "location": "sha256:" + "a" * 64}})
+    changed = copy.deepcopy(service.registry.get(server["id"]))
+    policy = changed["policy"]
+    if constraint == "containers":
+        policy["operations"] = ["assets"]
+    else:
+        policy[{"cpu": "max_cpu_cores", "memory": "max_memory_gib", "duration": "max_duration_seconds"}[constraint]] = 1
+    monkeypatch.setattr(service.registry, "get", lambda _: changed)
+    with pytest.raises(ValueError):
+        service.prepare({"asset_id": image["asset_id"], "expected_revision": 1, "request_id": uuid.uuid4().hex})
+    assert not any(action == "submit" for action, _ in transport.calls)
+    assert service.asset(image["asset_id"])["status"] == "registered"
+
+
+def test_image_approval_expires_if_module_path_changes(tmp_path):
+    service, transport, server = fleet(tmp_path)
+    configured = {**recipe(), "python_path": "/opt/engine/python"}
+    service.save_stack({"expected_revision": 0, "recipe": configured})
+    image = service.save({"request_id": uuid.uuid4().hex, "asset_id": "image-node", "server_id": server["id"],
+                          "label": "Image", "kind": "image", "stack_id": configured["id"],
+                          "source": {"kind": "existing", "location": "sha256:" + "a" * 64}})
+    review = service.request_prepare({"asset_id": image["asset_id"], "expected_revision": 1,
+                                      "request_id": uuid.uuid4().hex}, "root-a")
+    service.save_stack({"expected_revision": 1, "recipe": {**configured, "python_path": "/opt/other/python"}})
+    with pytest.raises(ValueError, match="审批失效"):
+        service.decide_prepare({"review_id": review["id"], "expected_digest": review["digest"],
+                                "decision": "allowed-once"}, "root-a")
+    assert not transport.calls
 
 
 def test_lost_response_is_unknown_and_cannot_create_a_second_download(tmp_path):
@@ -395,3 +813,250 @@ def test_disable_does_not_require_node_connectivity_and_retains_cleanup_snapshot
     with pytest.raises(ValueError, match="停用"):
         service.executor(server["id"])
     assert service.executor(server["id"], cleanup=True)["root"] == before["root"]
+
+
+def test_executor_does_not_reconfigure_after_distributed_run_claims_node(tmp_path):
+    service, transport, server = fleet(tmp_path)
+    store = InfraStore(tmp_path)
+    store_id = uuid.uuid4().hex
+    with store.db() as db:
+        db.execute("CREATE TABLE IF NOT EXISTS pd_tasks(id TEXT PRIMARY KEY, request_id TEXT UNIQUE, data TEXT)")
+    inspect = transport.inspect_storage
+    def race(server_arg, request):
+        value = inspect(server_arg, request)
+        with store.db() as db:
+            db.execute("INSERT INTO pd_tasks VALUES(?,?,?)", (store_id, store_id, json.dumps({
+                "id": store_id, "server_ids": [server["id"]], "status": "starting", "restored": False,
+            })))
+        return value
+    transport.inspect_storage = race
+    with pytest.raises(ValueError, match="未结算"):
+        service.configure_executor({"server_id": server["id"], "expected_revision": server["revision"],
+                                    "enabled": True, "root": "/data/pilot-test-executor"})
+    assert service.executor(server["id"])["enabled"]
+
+
+def test_pending_reconfiguration_blocks_distributed_admission(tmp_path):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    service, transport, server = fleet(tmp_path)
+    store = InfraStore(tmp_path)
+    entered, resume = threading.Event(), threading.Event()
+    bootstrap = transport.bootstrap
+    def hold(server_arg, executor):
+        entered.set()
+        assert resume.wait(5)
+        return bootstrap(server_arg, executor)
+    transport.bootstrap = hold
+    request = {"server_id": server["id"], "expected_revision": server["revision"],
+               "enabled": True, "root": "/data/pilot-test-executor"}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(service.configure_executor, request)
+        try:
+            assert entered.wait(5)
+            with store.db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                with pytest.raises(ValueError, match="停用"):
+                    service.executor(server["id"])
+        finally:
+            resume.set()
+        assert pending.result(timeout=10)["enabled"]
+
+
+@pytest.mark.parametrize("claim", ["active_job", "gpu_lock"])
+def test_executor_rechecks_single_node_claim_after_inspection(tmp_path, claim):
+    service, transport, server = fleet(tmp_path)
+    store = InfraStore(tmp_path)
+    inspect = transport.inspect_storage
+    def race(server_arg, request):
+        value = inspect(server_arg, request)
+        with store.db() as db:
+            if claim == "active_job":
+                db.execute("INSERT INTO tasks VALUES(?,?,?,?,?,?)", (uuid.uuid4().hex, uuid.uuid4().hex,
+                           json.dumps({"machine_id": server["id"]}), json.dumps({"active_job": "running"}), 1, "now"))
+            else:
+                db.execute("INSERT INTO locks VALUES(?,?)", (server["id"] + ":gpu:0", "task"))
+        return value
+    transport.inspect_storage = race
+    with pytest.raises(ValueError, match="未结算"):
+        service.configure_executor({"server_id": server["id"], "expected_revision": server["revision"],
+                                    "enabled": True, "root": "/data/pilot-test-executor"})
+    assert service.executor(server["id"])["enabled"]
+
+
+def test_cleanup_reserves_node_before_remote_effects(tmp_path):
+    service, transport, server = fleet(tmp_path)
+    calls = []
+    def call(_server, _executor, action, _payload):
+        calls.append(action)
+        if action == "export":
+            with pytest.raises(ValueError, match="停用"):
+                service.executor(server["id"])
+            return {"operations": [], "services": []}
+        if action == "cleanup_executor":
+            return {"restored": True}
+        raise AssertionError(action)
+    transport.call = call
+    result = service.cleanup_executor({"server_id": server["id"]})
+    assert result["restored"] and calls == ["export", "cleanup_executor"]
+    assert not service.executor(server["id"], cleanup=True)["enabled"]
+    assert service.cleanup_executor({"server_id": server["id"]}) == result
+    assert calls == ["export", "cleanup_executor"]
+
+
+def test_lost_cleanup_ack_keeps_executor_disabled_and_is_not_replayed(tmp_path):
+    service, transport, server = fleet(tmp_path)
+    calls = []
+    def call(_server, _executor, action, _payload):
+        calls.append(action)
+        if action == "export":
+            return {"operations": [], "services": []}
+        if action == "cleanup_executor":
+            raise TimeoutError("lost reply")
+        raise AssertionError(action)
+    transport.call = call
+    with pytest.raises((TimeoutError, ValueError)):
+        service.cleanup_executor({"server_id": server["id"]})
+    state = service.executor(server["id"], cleanup=True)
+    assert not state["enabled"] and state["cleanup"]["status"] == "unknown"
+    assert json.loads((tmp_path / state["cleanup"]["archive"]).read_bytes()) == {"operations": [], "services": []}
+    with pytest.raises(ValueError, match="清理"):
+        service.cleanup_executor({"server_id": server["id"]})
+    with pytest.raises(ValueError, match="清理"):
+        service.configure_executor({"server_id": server["id"], "expected_revision": server["revision"],
+                                    "enabled": True, "root": "/data/pilot-test-executor"})
+    assert calls == ["export", "cleanup_executor"]
+
+
+@pytest.mark.parametrize("previously_enabled", [True, False])
+@pytest.mark.parametrize("failure", ["export", "archive"])
+def test_executor_cleanup_can_retry_before_any_removal(tmp_path, monkeypatch, failure, previously_enabled):
+    from repopilot import storage
+
+    service, transport, server = fleet(tmp_path)
+    args = {"server_id": server["id"]}
+    if not previously_enabled:
+        service.configure_executor({**args, "expected_revision": server["revision"],
+                                    "enabled": False, "root": "/data/pilot-test-executor"})
+    calls = []
+    def call(_server, _executor, action, _payload):
+        calls.append(action)
+        if calls == ["export"] and failure == "export":
+            raise TimeoutError("read timeout")
+        return {"operations": [], "services": []} if action == "export" else {"restored": True}
+
+    def disk_error(*_):
+        raise OSError("archive full")
+
+    transport.call = call
+    with monkeypatch.context() as patch:
+        if failure == "archive":
+            patch.setattr(storage, "atomic_json", disk_error)
+        with pytest.raises(OSError):
+            service.cleanup_executor(args)
+    failed = service.executor(server["id"], cleanup=True)
+    assert failed["enabled"] is previously_enabled and failed["cleanup"]["status"] == "archive_failed"
+    assert calls == ["export"]
+    assert service.cleanup_executor(args)["restored"]
+    assert calls == ["export", "export", "cleanup_executor"]
+
+
+def test_two_owners_resuming_an_interrupted_cleanup_archive_submit_once(tmp_path):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    service, transport, server = fleet(tmp_path)
+    args = {"server_id": server["id"]}
+    review = {**args, "expected_revision": server["revision"], "root": "/data/pilot-test-executor"}
+
+    def interrupted(*_):
+        raise SystemExit("Owner closed while reading the node")
+
+    transport.call = interrupted
+    with pytest.raises(SystemExit):
+        service.cleanup_executor(args)
+    old = service.executor(server["id"], cleanup=True)
+    assert not old["enabled"] and old["cleanup"]["status"] == "archiving"
+    for enabled in (True, False):
+        with pytest.raises(ValueError, match="清理"):
+            service.configure_executor({**review, "enabled": enabled})
+
+    both_reading = threading.Barrier(2)
+    submitted = []
+    def call(_server, _executor, action, _payload):
+        if action == "export":
+            snapshot = {"reader": threading.get_ident(), "operations": [], "services": []}
+            both_reading.wait(timeout=10)
+            return snapshot
+        assert action == "cleanup_executor"
+        current = service.executor(server["id"], cleanup=True)["cleanup"]
+        assert current["id"] == old["cleanup"]["id"] and current["status"] == "unknown"
+        submitted.append(json.loads((tmp_path / current["archive"]).read_bytes()))
+        return {"restored": True}
+
+    transport.call = call
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [pool.submit(service.cleanup_executor, args) for _ in range(2)]
+        outcomes = [j.exception(timeout=15) for j in jobs]
+    assert outcomes.count(None) == 1 and any(isinstance(exc, ValueError) for exc in outcomes)
+    assert len(submitted) == 1
+    result = service.cleanup_executor(args)
+    assert result["restored"] and json.loads((tmp_path / result["archive"]).read_bytes()) == submitted[0]
+    assert len(list((tmp_path / ".local/fleet-archives").glob("*.json"))) == 1
+
+
+def test_definite_pre_worker_cleanup_refusal_preserves_executor_and_allows_later_cleanup(tmp_path):
+    service, transport, server = fleet(tmp_path)
+    calls = []
+    def call(_server, _executor, action, _payload):
+        if action == "export":
+            return {"operations": [], "services": []}
+        assert action == "cleanup_executor"
+        calls.append(action)
+        if len(calls) == 1:
+            return {"restored":False,"declined_before_worker":True,"reason":"mounted_filesystem_present"}
+        return {"restored":True}
+    transport.call = call
+    with pytest.raises(ValueError, match="挂载"):
+        service.cleanup_executor({"server_id":server["id"]})
+    assert service.executor(server["id"])["cleanup"]["status"] == "refused"
+    assert service.cleanup_executor({"server_id":server["id"]})["restored"]
+
+
+@pytest.mark.parametrize("case", ["clear","root_mount","child_mount","sibling","malformed","staged"])
+def test_whole_executor_removal_refuses_nested_mounts_and_staged_material(tmp_path, case):
+    from pilot_infra.fleet_transport import cleanup_blocker
+
+    root = tmp_path / "pilot-worker with space"
+    root.mkdir()
+    table = tmp_path/"mountinfo"
+    path = {"root_mount":root, "child_mount":root/"work/cache", "sibling":root.with_name(root.name+"-other")}.get(case, tmp_path)
+    encoded = path.as_posix().replace(" ", r"\040")
+    table.write_text("bad" if case == "malformed" else f"44 1 9:1 / {encoded} rw,relatime - ext4 /dev/test rw")
+    if case == "staged":
+        (root/"pd-rehearsals"/"run").mkdir(parents=True)
+    expected = {"root_mount":"mounted_filesystem_present","child_mount":"mounted_filesystem_present",
+                "malformed":"unverified_storage","staged":"rehearsal_workspace_present"}.get(case)
+    assert cleanup_blocker(root,table) == expected
+
+
+def test_cleanup_refuses_a_distributed_claim_made_during_lookup(tmp_path):
+    service, transport, server = fleet(tmp_path)
+    store = InfraStore(tmp_path)
+    task_id = uuid.uuid4().hex
+    with store.db() as db:
+        db.execute("CREATE TABLE IF NOT EXISTS pd_tasks(id TEXT PRIMARY KEY, request_id TEXT UNIQUE, data TEXT)")
+    lookup = service.executor
+    def race(server_id, cleanup=False):
+        result = lookup(server_id, cleanup=cleanup)
+        with store.db() as db:
+            db.execute("INSERT INTO pd_tasks VALUES(?,?,?)", (task_id, task_id, json.dumps({
+                "id": task_id, "server_ids": [server_id], "status": "starting", "restored": False,
+            })))
+        return result
+    service.executor = race
+    transport.call = lambda *_args: pytest.fail("must not contact node after a run claims it")
+    with pytest.raises(ValueError, match="未结算"):
+        service.cleanup_executor({"server_id": server["id"]})
+    assert lookup(server["id"])["enabled"]

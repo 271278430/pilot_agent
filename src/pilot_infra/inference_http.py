@@ -4,6 +4,7 @@ import asyncio
 import json
 import threading
 import time
+import uuid
 
 import httpx
 
@@ -49,7 +50,7 @@ class RequestGuard:
         self.thread.join(timeout=0.5)
 
 
-async def _stream(url, payload, sglang_native, timeout, guard):
+async def _stream(url, payload, sglang_native, timeout, guard, client_request_id):
     started = time.perf_counter()
     first, last_content, content_chunks = None, None, 0
     final, events, ended, output = None, [], False, ""
@@ -57,27 +58,47 @@ async def _stream(url, payload, sglang_native, timeout, guard):
     async def consume():
         nonlocal first, last_content, content_chunks, final, ended, output
         async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
-            async with client.stream("POST", url, json={**payload, "stream": True}) as response:
+            body = {**payload, "stream": True}
+            # SGLang routers can drop headers but forward the OpenAI user field.
+            if not sglang_native and httpx.URL(url).path.endswith("/chat/completions"):
+                body.setdefault("user", client_request_id)
+            async with client.stream("POST", url, json=body, headers={"X-Request-ID": client_request_id}) as response:
                 response.raise_for_status()
                 async for line in response.aiter_lines():
                     if line.startswith("data:") and line[5:].strip() == "[DONE]":
                         ended = True
-                        continue
+                        break
                     if not line.startswith("data:"):
                         continue
                     item = json.loads(line[5:].strip())
                     events.append(item)
+                    if item.get("error") is not None:
+                        raise ValueError("Inference stream reported an engine error")
                     if sglang_native:
-                        text = item.get("text", "")
+                        text = item.get("text", output)
+                        if not isinstance(text, str):
+                            raise ValueError("Native text generation returned an invalid text snapshot")
                         changed = bool(text and text != output)
-                        output, final = text, item.get("meta_info", {})
+                        output = text
+                        meta = item.get("meta_info") or {}
+                        # A native usage-only trailer can complete the last text
+                        # snapshot. Output counts apply only to their snapshot.
+                        if changed and final:
+                            final.pop("completion_tokens", None)
+                        final = {**(final or {}), **meta}
+                        finish = meta.get("finish_reason")
+                        if isinstance(finish, dict):
+                            finish = finish.get("type", "unknown")
                     else:
                         choice = (item.get("choices") or [{}])[0]
+                        finish = choice.get("finish_reason")
                         delta = choice.get("text") or choice.get("delta", {}).get("content") or ""
                         changed = bool(delta)
                         output += delta
                         if item.get("usage"):
                             final = item["usage"]
+                    if finish not in (None, "stop", "length"):
+                        raise ValueError("Engine did not finish the requested text generation")
                     if changed:
                         stamp = time.perf_counter() - started
                         if first is None:
@@ -139,4 +160,8 @@ def request(url, payload, *, sglang_native=False, timeout=90, guard=None):
         with RequestGuard() as own_guard:
             return request(url, payload, sglang_native=sglang_native, timeout=timeout, guard=own_guard)
     guard.check()
-    return asyncio.run(_stream(url, payload, sglang_native, timeout, guard))
+    client_request_id = uuid.uuid4().hex
+    started_at = time.time()
+    result = asyncio.run(_stream(url, payload, sglang_native, timeout, guard, client_request_id))
+    return {**result, "client_request_id": client_request_id,
+            "started_at": started_at, "finished_at": time.time()}

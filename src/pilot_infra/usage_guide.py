@@ -1,64 +1,123 @@
 """One business guide shared by the settings page and generated Markdown."""
 
 import json
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
 CATALOG = Path(__file__).with_name("usage_guide.json")
+CONFIGURATION_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.DatabaseError)
 
 
 def catalog():
     return json.loads(CATALOG.read_text(encoding="utf-8"))
 
 
-def current_guide(infra):
+def settings_page(root, endpoint, role, locale="zh", *, read_assets=None):
+    """Serve the Owner's reference pages even when the task store cannot open."""
+    if role != "owner":
+        raise ValueError("Settings pages require authenticated Owner")
+    guide = _current_guide(root, locale, read_assets)
+    if endpoint == "guide":
+        return guide
+    if endpoint == "architecture":
+        from .architecture import architecture_with_configuration
+
+        return architecture_with_configuration(guide["configuration"], locale)
+    raise ValueError("Unknown settings page")
+
+
+def current_guide(infra, locale="zh"):
+    return _current_guide(infra.root, locale, infra.assets.read)
+
+
+def recipe_ids(rows):
+    if not isinstance(rows, list):
+        raise ValueError("Invalid recipe list")
+    identifiers = {row["id"] for row in rows}
+    if not all(isinstance(identifier, str) and identifier for identifier in identifiers):
+        raise ValueError("Invalid recipe ID")
+    return identifiers
+
+
+def readonly_database(path):
+    if not path.is_file() or path.resolve() != path:
+        raise ValueError("Invalid database location")
+    return closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.5))
+
+
+def fleet_counts(path):
+    with readonly_database(path) as db:
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assets = db.execute("SELECT COUNT(*) FROM fleet_assets").fetchone()[0] if "fleet_assets" in tables else 0
+        stacks = db.execute("SELECT COUNT(*) FROM fleet_stacks").fetchone()[0] if "fleet_stacks" in tables else 0
+        nodes = (sum(json.loads(row[0]).get("enabled") is True for row in db.execute("SELECT data FROM fleet_executors"))
+                 if "fleet_executors" in tables else 0)
+        return assets, stacks, nodes
+
+
+def _current_guide(root, locale, read_assets):
     value = catalog()
     warnings = []
+    fleet_database = root / ".local/resources/registry.sqlite3"
     try:
-        assets = infra.assets.read()
-    except (OSError, ValueError, KeyError, TypeError):
+        if read_assets is None:
+            from .engine_source import catalog as source_profiles
+            from .store import AssetRegistry
+
+            registry = AssetRegistry(root)
+            assets = (registry.read() if registry.path.exists() or fleet_database.exists()
+                      else {"engine_source_profiles": source_profiles(root)})
+        else:
+            assets = read_assets()
+        for field in ("machines", "models", "images", "engine_source_profiles"):
+            rows = assets.get(field, [])
+            if not isinstance(rows, list) or not all(isinstance(row, dict) and isinstance(row.get("id"), str) for row in rows):
+                raise ValueError("Invalid registered asset list")
+    except CONFIGURATION_ERRORS:
         assets = {"machines": [], "models": [], "images": [], "engine_source_profiles": []}
         warnings.append("推理资产配置暂不可读取，登记条件待核对。")
+    builds = set()
+    build_warning = "独立工作区执行器配置暂不可读取，启用条件待核对。"
     try:
-        path = infra.root / ".local/workbench-profiles.json"
-        builds = json.loads(path.read_text(encoding="utf-8"))["profiles"] if path.is_file() else []
-        database = infra.root / "runs/pilot-infra/infra.sqlite3"
-        if database.is_file():
-            import sqlite3
-
-            with sqlite3.connect("file:" + database.as_posix() + "?mode=ro", uri=True) as db:
+        path = root / ".local/workbench-profiles.json"
+        if path.exists():
+            builds = recipe_ids(json.loads(path.read_text(encoding="utf-8"))["profiles"])
+    except CONFIGURATION_ERRORS:
+        warnings.append(build_warning)
+    try:
+        database = root / "runs/pilot-infra/infra.sqlite3"
+        if database.exists():
+            with readonly_database(database) as db:
                 if db.execute("SELECT 1 FROM sqlite_master WHERE name='software_recipes'").fetchone():
                     saved = [json.loads(row[0]) for row in db.execute("SELECT data FROM software_recipes")]
-                    keys = {r["id"] for r in saved}
-                    builds = [r for r in builds if r["id"] not in keys] + saved
-    except (OSError, ValueError, KeyError, TypeError):
-        builds = []
-        warnings.append("独立工作区执行器配置暂不可读取，启用条件待核对。")
+                    builds.update(recipe_ids(saved))
+    except CONFIGURATION_ERRORS:
+        if build_warning not in warnings:
+            warnings.append(build_warning)
     machines = assets.get("machines", [])
     models, images = assets.get("models", []), assets.get("images", [])
     recipes = assets.get("engine_source_profiles", [])
     serving = bool(assets.get("ready"))
     engine = serving and any(p.get("image_id") in {i["id"] for i in images} for p in recipes)
-    fleet = {"assets": [], "stacks": [], "executors": []}
-    if (infra.root / ".local/resources/registry.sqlite3").is_file():
+    node_assets = stack_recipes = nodes = 0
+    if fleet_database.exists():
         try:
-            from .asset_service import AssetService
-
-            fleet = AssetService(infra.root).catalog()
-        except (OSError, ValueError, KeyError, TypeError):
+            node_assets, stack_recipes, nodes = fleet_counts(fleet_database)
+        except CONFIGURATION_ERRORS:
             warnings.append("节点资产配置暂不可读取，登记条件待核对。")
-    nodes = [e for e in fleet["executors"] if e.get("enabled")]
     agent_models = []
     try:
         from pilot_core.config import host_settings
 
-        settings = host_settings(infra.root)
+        settings = host_settings(root)
         if settings and settings["applied_revision"] > 0:
             agent_models = [
                 {"label": m["display_name"], "vision": m["vision"], "enabled": m["enabled"]}
                 for m in settings["applied"]["models"]
             ]
-    except (OSError, ValueError, KeyError, TypeError):
+    except CONFIGURATION_ERRORS:
         warnings.append("控制模型目录暂不可读取，图片能力需核对已应用配置。")
     vision = any(m["vision"] and m["enabled"] for m in agent_models)
     gates = {
@@ -90,7 +149,7 @@ def current_guide(infra):
         "vision": {
             "state": "registered" if vision else "unconfigured",
             "label": "已登记图片模型" if vision else "需先添加图片模型",
-            "note": "在工作区与模型保存同步支持图片的API，并在输入框选择；能力声明和连接测试不代表识图质量已验收。",
+            "note": "在模型设置保存同步支持图片的API，并在输入框选择；能力声明和连接测试不代表识图质量已验收。",
         },
     }
     # Project only public labels and quotas, never private paths or credentials.
@@ -100,10 +159,10 @@ def current_guide(infra):
         "engines": [str(i.get("label", i.get("id", ""))) for i in images],
         "engine_recipes": [str(i.get("label", i.get("id", ""))) for i in recipes],
         "cpu_executors": len(builds),
-        "node_executors": len(nodes),
+        "node_executors": nodes,
         "agent_models": agent_models,
-        "node_assets": len(fleet["assets"]),
-        "stack_recipes": len(fleet["stacks"]),
+        "node_assets": node_assets,
+        "stack_recipes": stack_recipes,
         "execution_quotas": [
             {
                 "server": str(m.get("label", m.get("id", ""))),
@@ -114,6 +173,13 @@ def current_guide(infra):
         ],
         "warnings": warnings,
     }
+    if locale == "en":
+        from .localization import english_product_copy
+
+        value = english_product_copy(value)
+        gates = english_product_copy(gates)
+        # Names, quotas and other registered values belong to the user.
+        configuration["warnings"] = english_product_copy(warnings)
     return {
         **value,
         "configuration": configuration,

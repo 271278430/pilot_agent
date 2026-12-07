@@ -5,6 +5,7 @@ import argparse
 import ast
 import os
 import re
+import subprocess
 from pathlib import Path
 from urllib.parse import quote
 
@@ -89,6 +90,7 @@ WORDS = {
     "version": "版本", "authorization": "权限", "completion": "完成", "memory": "记忆", "composition": "组合",
     "default": "默认值", "terminal": "终端", "planning": "规划", "failed": "失败", "logs": "日志",
     "git": "Git", "goal": "目标", "applications": "应用", "integration": "集成", "download": "下载",
+    "device": "设备", "devices": "设备", "musa": "MUSA",
     "knowledge": "知识", "live": "实时", "multimodal": "多模态", "management": "管理", "registration": "登记",
     "pilot": "Pilot", "revision": "修订", "stream": "流式输出", "retrieval": "检索", "image": "镜像",
     "owner": "所有者", "start": "启动", "picker": "选择器", "stub": "替身",
@@ -104,6 +106,71 @@ FILES = {
     "package-lock.json": "Node 依赖的精确版本与完整性信息。",
     "index.mjs": "插件或模块的注册入口。",
     "client.js": "对应功能的浏览器界面和交互。",
+    "en.json": "项目界面、使用说明和架构图的英文文案；中文为源码原文。",
+    "localization.py": "本地化项目自有目录，不改写用户配置与业务数据。",
+    "pilot_lead.txt": "Web 主控的通用对话、上下文与证据约定。",
+    "gpu_profile_check.py": "在任务容器中采集候选的内核事件或当前流的算子计时。",
+    "distributed_preparation.py": "整理跨机方案中每个角色的资源、资产与命令检查。",
+    "distributed_readiness_browser.mjs": "在真实浏览器核对两种屏宽下的当前准备项、历史镜像证据与授权缺口。",
+    "pd_participants.py": "根据已审阅布局核对当前请求实际参与的 DP 设备。",
+    "pd_baseline_history.py": "按物理节点、模型内容与镜像匹配已成功的单机生成，给新方案返回带来源的历史实测。",
+    "pd_baseline_report.py": "重建两次单机冻结配方，核对权重、运行材料和测量条件，给出单项调优的实测差异。",
+    "pd_model_verification.py": "按登记的文件清单核验模型权重，把内容摘要和读取条件关联到同一模型的两次运行。",
+    "pd_model_transport_ports.py": "通过容器身份、物理设备、进程和套接字记录，核对模型每个 rank 实际监听的传输端口。",
+    "pd_model_peer_admission.py": "依据两个节点的最新容器与传输端口观测，核准已审阅模型的数据连接。",
+    "pd_model_rank_residency.py": "根据各 rank 的实际显存占用确定主要物理 GPU，并保存节点与 Owner 时钟之间的观测区间。",
+    "pd_pair_retest.py": "核对双机历史请求及两端冻结配方，用新的运行编号、请求编号和租约生成复测设置。",
+    "pd_batch_comparison.py": "重建传输批宽变更涉及的引擎源码，逐角色核对实际文件、冻结环境、权重与受管请求。",
+    "test_pd_batch_comparison.py": "验证批宽归因需要完整引擎树和真实冻结条件，覆盖文件漂移、缺失回执与抽样不符。",
+    "pd_engine_inventory.py": "从已授权的角色容器只读采集完整引擎文件清单，前后核查同一容器代次与文件身份。",
+    "test_pd_engine_inventory.py": "验证节点独立采集器的清单编码，并覆盖文件替换、代次变化、别名与预算限制。",
+    "pd_workload_timing.py": "将热态请求与同一个 bootstrap room 的 Prefill rank 记录匹配，保存混合状态传输耗时及证据覆盖率。",
+    "pd_staging_recovery.py": "按运行标识、文件摘要和目录身份核查容器创建前留下的暂存文件。",
+    "node_argv.py": "在启动节点进程前校验 Linux 单参数字节数和 Windows 完整命令行长度。",
+    "pd_node_submission.py": "将节点程序已冻结的附件随标准输入提交，按原摘要校验后写入任务工作区。",
+    "test_pd_node_submission.py": "验证节点提交的参数限制、附件完整性、原程序行为和启动前拒绝。",
+    "test_pd_model_rank_residency.py": "验证多卡显存矩阵、设备归属、时钟区间和证据不足时的拒绝。",
+    "test_pd_model_transport_ports.py": "验证模型传输端口与对应进程、设备及容器的归属，覆盖重绑和观测不完整的情形。",
+    "pd_peer_data.py": "在已授权的两端流之间传递数据帧，核对通道身份、序号、截止时间和可用窗口。",
+    "test_pd_peer_data.py": "验证两端数据帧的授权、顺序、流量限制、到期关闭及冻结配方。",
+    "pd_peer_report.py": "配对核查两端的发送与接收字节、流关闭状态和审阅身份，归档每轮结果。",
+    "test_pd_peer_report.py": "验证两端计数的一致性、回执身份校验和未完成测量的保留。",
+    "test_pd_model_verification.py": "验证两轮运行能共用一次权重核查，并覆盖额度、内容不符和权限撤回等情形。",
+    "wheel_cache.py": "按明确版本、Python ABI 和平台从 PyPI 获取 wheel，核对字节数和摘要，保留来源回执。",
+    "wheel_abi.py": "静态读取缓存 wheel 中指定 ELF 的依赖，按目标镜像已观测到的动态库名称逐项比对。",
+    "native_build.py": "Owner 审阅登记节点、固定源码、镜像与配额，通过冻结的原生依赖配方运行、导出和恢复。",
+    "native_build_worker.py": "在节点核对构建材料、执行根和权限，管理任务专属 CPU 容器、产物与回收。",
+    "native_build_guest.py": "在断网的非 root 容器中按固定 CMake 配方构建 Mooncake 传输组件并核对输出。",
+    "native_build_sources.py": "登记可离线构建的源码仓库、确切提交、归档大小和内容摘要。",
+    "resource_transport.py": "按登记的主机指纹连接 SSH 跳板和节点，在原时限内重试瞬时握手故障。",
+    "test_ssh_setup_recovery.py": "验证 SSH 跳板恢复、主机指纹、认证和总时限，确保已提交命令不会重放。",
+    "test_native_build.py": "验证原生依赖的源码校验、离线容器、TCP 头布局、产物导出和任务回收。",
+    "pd_container.py": "在任务专属禁网容器中使用冻结配方启动 SGLang 服务、路由并发送一次关联请求。",
+    "pd_rehearsal.py": "冻结单机对照或双机 PD 配方，核对引擎与占卡，通过直连或路由提交有标识的生成请求。",
+    "pd_transfer_probe.py": "在专属 CPU 或 MUSA 缓冲间验证一次定长写入，核对发送结果、原生状态和目的端内容。",
+    "pd_transport_benchmark.py": "按 rank 核对跨机 MUSA 批量写入的字节数、内容摘要、耗时和两端退出状态。",
+    "pd_state_batch_material.py": "导出批量写入程序、两份固定依赖和校验清单，供已登记的容器使用。",
+    "pd_state_batch_worker.py": "在单个获准的 MUSA rank 上执行十二块定长缓冲的传输并生成回执。",
+    "test_pd_state_batch_material.py": "验证批量写入程序的导出内容、依赖摘要和运行回执。",
+    "pd_transfer_material.py": "按运行归档双机冻结配方，核对两端的配方摘要、传输参数与源码及原生库身份。",
+    "test_pd_transport_benchmark.py": "以固定缓冲验证批量写入回执对设备归属、内容、字节数和时序的要求。",
+    "pd_fixture_channel.py": "通过受管通道依次调度两个传输探针，由现场适配器核对容器设备和已批准的监听端口。",
+    "pd_trial.py": "绑定试跑、模型、镜像与设备，诊断请求级传输证据并保存脱敏回执和恢复状态。",
+    "pd_owned_run.py": "核验预置容器、通道与物理 GPU 归属，驱动双机 PD 或单机推理基线，并结算对应资源。",
+    "pd_workspace.py": "绑定运行目录与模型文件系统身份，审阅宿主实验残留、引用和归档证据。",
+    "pd_workload_probe.py": "在路由容器内向固定的本机端口发送少量流式请求，记录输入输出摘要、用时与 token 使用量。",
+    "pd_workload.py": "绑定冻结配置与逐请求测量，保存预热和热态样本，为单机或双机的候选对照提供核查入口。",
+    "pd_capacity.py": "按角色计算模型、完整 KV 与混合注意力状态的容量边界，列出仍需采集的数据。",
+    "pd_cpu_affinity.py": "按实际引擎绑核算法与节点可用 CPU 分配各 TP rank 的核，并核对已预置的容器。",
+    "pd_recommend.py": "按已登记模型清单、节点环境和资源需求比较双机草稿与可用组合。",
+    "pd_sandbox.py": "从节点登记确定容器挂载、写入额度和专属目录，核对远程实际文件系统。",
+    "read-pool.mjs": "有界领域读取进程池；操作白名单、取消、超时与异常处理。",
+    "diagnostics.mjs": "主控阶段耗时的有限内存统计，不保存会话内容。",
+    "native-delegation.mjs": "复用原生专家工具，并按当前请求限制工具展示与准入。",
+    "gated-tools.mjs": "将当前意图准入应用到原生工具注册与提示。",
+    "native-compaction.mjs": "本地固定回复延后自动历史压缩，业务轮沿用原生压缩。",
+    "native-controls.mjs": "按当前请求准入原生子智能体控制工具。",
+    "native-skill.mjs": "按当前请求准入原生技能加载工具。",
     "cli.mjs": "对应功能的 Node 命令行入口。",
     "ci.yml": "安装依赖并运行完整回归的 CI 工作流。",
     "Dockerfile": "定义隔离执行环境的容器镜像。",
@@ -194,9 +261,18 @@ def link(name: str, directory: bool = False) -> str:
     return f"[{name}]({quote(name)}{suffix})"
 
 
-def render(path: Path) -> str:
-    children = sorted((x for x in path.iterdir() if x.is_dir() and x.name not in SKIP and not x.name.endswith(".egg-info")), key=lambda p: p.name.casefold())
-    files = sorted((x for x in path.iterdir() if x.is_file() and x.name != "README.md" and x.suffix not in {".pyc", ".pyo"}), key=lambda p: p.name.casefold())
+def public_entries() -> set[Path] | None:
+    if not (ROOT / ".git").exists():
+        return None
+    output = subprocess.check_output(["git", "ls-files", "-coz", "--exclude-standard", "--", *TOP], cwd=ROOT)
+    paths = {ROOT / os.fsdecode(name) for name in output.split(b"\0") if name}
+    return paths | {ROOT / parent for path in paths for parent in path.relative_to(ROOT).parents}
+
+
+def render(path: Path, entries: set[Path] | None = None) -> str:
+    items = [x for x in path.iterdir() if (entries is None or x in entries) and not x.is_symlink()]
+    children = sorted((x for x in items if x.is_dir() and x.name not in SKIP and not x.name.endswith(".egg-info")), key=lambda p: p.name.casefold())
+    files = sorted((x for x in items if x.is_file() and x.name != "README.md" and x.suffix not in {".pyc", ".pyo"}), key=lambda p: p.name.casefold())
     lines = [f"# {path.name}", "", describe_directory(path), ""]
     if children:
         lines.extend(["## 子目录", "", "| 目录 | 内容 |", "| --- | --- |"])
@@ -226,18 +302,20 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
+    entries = public_entries()
     directories = []
     for top in TOP:
         base = ROOT / top
         if not base.is_dir():
             continue
         for current, subdirs, _ in os.walk(base):
-            subdirs[:] = [name for name in subdirs if name not in SKIP and not name.endswith(".egg-info")]
+            subdirs[:] = [name for name in subdirs if name not in SKIP and not name.endswith(".egg-info")
+                          and (entries is None or Path(current, name) in entries) and not Path(current, name).is_symlink()]
             directories.append(Path(current))
     stale = []
     for directory in sorted(directories):
         target = directory / "README.md"
-        expected = render(directory)
+        expected = render(directory, entries)
         if not target.exists() or target.read_text(encoding="utf-8") != expected:
             if args.check:
                 stale.append(target.relative_to(ROOT).as_posix())

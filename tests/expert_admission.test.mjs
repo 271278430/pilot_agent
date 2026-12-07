@@ -12,7 +12,7 @@ async function fixture() {
   const ctx={on:(name,fn)=>{const rows=hooks.get(name)??[];rows.push(fn);hooks.set(name,rows)},effect:fn=>fn(),
     tools:{guard:fn=>{guard=fn}},agents:{get:id=>agents.get(id)},subagents:{listChildren:async()=>children},
     agentPresets:{composedPreset:scope=>scope?.role??'infra-lead'},workingDirectory:{get:()=>'/approved'},
-    pilotWorkspace:{rootId:()=> 'root',ensure:async()=>({task})}}
+    pilotWorkspace:{rootId:()=> 'root',ensure:async()=>({task}),stepView:async()=>({task})}}
   const source=readFileSync(new URL('../harness/runtime/plugins/policy/index.mjs',import.meta.url),'utf8').replace(/^import .*$/gm,'').replaceAll('export ','')
   vm.runInNewContext(source+'\napply(ctx,{root:"/fixture",budget:{},allowed:{"infra-lead":["infra_specialist","repo_specialist"]}})',{
     ctx,Intent,Budget:{apply:(ctx)=>ctx.on('agent/pre-step',(_e,next)=>next())},LlmError:Error,

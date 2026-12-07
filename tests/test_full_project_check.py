@@ -1,11 +1,161 @@
 """The complete test entry discovers new scripts and detects a stale catalogue."""
 
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from textwrap import dedent
+from types import SimpleNamespace
 
 import pytest
 
+from scripts import full_project_check
 from scripts.business_test_matrix import render
-from scripts.full_project_check import discover, node_counts, pytest_counts, render_catalog
+from scripts.full_project_check import (
+    ROOT,
+    discover,
+    node_counts,
+    pytest_counts,
+    render_catalog,
+    run_command,
+    run_with_reports,
+)
+from scripts.pytest_scratch import _remove_run, allocate_pytest_scratch, configure_scratch
+
+
+@pytest.mark.parametrize(("exit_code", "export"), [(0, False), (1, False), (0, True)])
+def test_only_successful_default_validation_outputs_are_disposable(tmp_path, exit_code, export):
+    created = []
+    def check(report):
+        report.mkdir(parents=True, exist_ok=False)
+        (report / "summary.json").write_text("{}")
+        (report / "pytest.xml").write_text("<testsuites/>")
+        (report / "node.log").write_text("fixture")
+        created.append(report)
+        return exit_code
+
+    destination = tmp_path / "export" if export else None
+    assert run_with_reports(tmp_path, "full", destination, check) == exit_code
+    assert created[0].is_dir() == (export or exit_code != 0)
+    assert not (tmp_path / "reports").exists()
+    if export:
+        with pytest.raises(FileExistsError):
+            run_with_reports(tmp_path, "full", destination, check)
+
+
+def test_pytest_run_can_only_claim_a_fresh_directory_under_its_own_suite(tmp_path):
+    suite = "tests"
+    scratch = tmp_path / ".local/tmp" / suite
+    existing = allocate_pytest_scratch(tmp_path, suite, None)
+    marker = existing / "keep.txt"
+    marker.write_text("other active run", encoding="utf-8")
+    for target in (scratch, existing, tmp_path / ".local/models", tmp_path / ".local/tmp/model-tests/peer"):
+        with pytest.raises(ValueError):
+            allocate_pytest_scratch(tmp_path, suite, str(target))
+    with pytest.raises(ValueError):
+        allocate_pytest_scratch(tmp_path, str(tmp_path / "elsewhere"), None)
+    assert marker.read_text(encoding="utf-8") == "other active run"
+    chosen = scratch / "chosen"
+    assert allocate_pytest_scratch(tmp_path, suite, str(chosen)) == chosen
+    assert chosen.is_dir()
+
+
+def test_mixed_suite_hooks_reuse_one_claim(tmp_path):
+    plugins = []
+    config = SimpleNamespace(
+        stash=pytest.Stash(), option=SimpleNamespace(basetemp=None),
+        invocation_params=SimpleNamespace(dir=tmp_path),
+        args=["tests/test_pd_workload.py::test_example", "agent_checks", "model_tests"],
+        pluginmanager=SimpleNamespace(register=plugins.append),
+    )
+    for suite in ("tests", "agent-checks", "model-tests"):
+        configure_scratch(config, tmp_path, suite)
+    target = Path(config.option.basetemp)
+    assert target.parent.parent == tmp_path / ".local/tmp/combined-tests"
+    assert len(plugins) == 1 and target.parent.is_dir()
+    config.option.basetemp = str(tmp_path)
+    with pytest.raises(pytest.UsageError, match="replaced"):
+        configure_scratch(config, tmp_path, "model-tests")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows verbatim paths and DOS device names")
+def test_windows_cleanup_removes_long_session_paths_and_literal_names(tmp_path):
+    root = allocate_pytest_scratch(tmp_path, "tests", None)
+    path = str(root)
+    literal = Path("\\\\?\\UNC\\" + path[2:] if path.startswith("\\\\") else "\\\\?\\" + path)
+    nested = literal / ("session-workspace-" * 8) / ("session-id-" * 9)
+    nested.mkdir(parents=True)
+    session = nested / "session.v4.jsonl.zstd"
+    assert len(str(session)) > 264
+    session.write_bytes(b"session")
+    (literal / "NUL").write_bytes(b"literal file")
+    (literal / "trace. ").write_bytes(b"trailing dot and space")
+    _remove_run(root, root.lstat())
+    assert not literal.exists()
+
+
+@pytest.mark.parametrize("result", ["passed", "failed", "explicit"])
+def test_real_pytest_scratch_preserves_only_requested_or_failed_sessions(tmp_path, result):
+    project = tmp_path / "checkout"
+    project.mkdir()
+    peer = allocate_pytest_scratch(project, "tests", None)
+    (peer / "keep").write_text("in use")
+    private = tmp_path / "outside"
+    private.mkdir()
+    protected = private / "keep"
+    protected.write_text("external")
+    (project / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (project / "conftest.py").write_text(dedent("""
+        from pathlib import Path
+        import pytest
+        from scripts.pytest_scratch import configure_scratch
+
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_configure(config):
+            configure_scratch(config, Path(__file__).parent, "tests")
+    """), encoding="utf-8")
+    (project / "test_case.py").write_text(dedent("""
+        import os
+        import stat
+        from pathlib import Path
+
+        def test_case(tmp_path_factory):
+            base = tmp_path_factory.getbasetemp()
+            (Path(__file__).parent / "location").write_text(str(base), encoding="utf-8")
+            fixture = base / ".git" / "objects"
+            fixture.mkdir(parents=True)
+            blob = fixture / "object"
+            blob.write_text("git object")
+            blob.chmod(stat.S_IREAD)
+            if os.environ["EXPECTED"] == "passed":
+                external = Path(os.environ["PROTECTED"])
+                external_file = external / "keep"
+                os.link(external_file, base / "hardlink")
+                external_file.chmod(stat.S_IREAD)
+                if os.name == "nt":
+                    import _winapi
+                    _winapi.CreateJunction(str(external), str(fixture / "linked"))
+                else:
+                    (fixture / "linked").symlink_to(external, target_is_directory=True)
+            assert os.environ["EXPECTED"] != "failed"
+    """), encoding="utf-8")
+    command = [sys.executable, "-m", "pytest", "-q", "test_case.py"]
+    if result == "explicit":
+        command.extend(["--basetemp", str(peer.parent / "chosen")])
+    env = dict(os.environ, PYTHONPATH=str(ROOT), PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+               PYTEST_ADDOPTS="", EXPECTED=result, PROTECTED=str(private))
+    run = subprocess.run(command, cwd=project, env=env, capture_output=True, text=True, timeout=30)
+    assert run.returncode == int(result == "failed"), run.stdout + run.stderr
+    base = Path((project / "location").read_text(encoding="utf-8"))
+    if result == "passed":
+        assert list(peer.parent.iterdir()) == [peer]
+        assert protected.read_text() == "external"
+        assert not (protected.stat().st_mode & 0o200)
+        protected.chmod(0o600)
+    else:
+        assert (base / ".git/objects/object").read_text() == "git object"
+    assert (peer / "keep").read_text() == "in use"
 
 
 def test_discovery_includes_nested_test_scripts_but_keeps_fixtures_as_support(tmp_path):
@@ -20,6 +170,18 @@ def test_discovery_includes_nested_test_scripts_but_keeps_fixtures_as_support(tm
     assert [p.name for p in found["support"]] == ["fixture.py"]
 
 
+def test_full_check_imports_this_checkout_even_with_a_conflicting_pythonpath(tmp_path, monkeypatch):
+    foreign = tmp_path / "foreign" / "pilot_infra"
+    foreign.mkdir(parents=True)
+    (foreign / "__init__.py").write_text("raise RuntimeError('wrong checkout')\n", encoding="utf-8")
+    monkeypatch.setenv("PYTHONPATH", str(foreign.parent))
+    result = run_command("source", [sys.executable, "-c", "import pilot_infra; print(pilot_infra.__file__)"], tmp_path)
+    assert result["exit_code"] == 0
+    assert Path((tmp_path / "source.log").read_text(encoding="utf-8").strip()).resolve() == (
+        ROOT / "src" / "pilot_infra" / "__init__.py"
+    ).resolve()
+
+
 def test_catalogue_changes_when_test_scripts_or_definitions_change(tmp_path):
     test = tmp_path / "test_business.py"
     test.write_text("def test_one(): pass\n", encoding="utf-8")
@@ -29,6 +191,39 @@ def test_catalogue_changes_when_test_scripts_or_definitions_change(tmp_path):
     assert "1 个测试定义" in first and "2 个测试定义" in second
     (tmp_path / "new.test.mjs").write_text("// node test\n", encoding="utf-8")
     assert "new.test.mjs" in render_catalog(tmp_path)
+
+
+def test_catalogue_includes_each_supplemental_suite(tmp_path):
+    main, agent, model = (tmp_path / name for name in ("tests", "agent_checks", "model_tests"))
+    for directory in (main, agent, model):
+        directory.mkdir()
+        (directory / "test_sample.py").write_text('"""Suite description."""\ndef test_sample(): pass\n', encoding="utf-8")
+        (directory / "sample.test.mjs").write_text("// node test\n", encoding="utf-8")
+    result = render_catalog(main, (agent, model))
+    assert "../agent_checks/test_sample.py" in result
+    assert "../model_tests/sample.test.mjs" in result
+
+
+def test_full_run_keeps_supplemental_pytest_roots_separate(tmp_path, monkeypatch):
+    for name in ("tests", "agent_checks", "model_tests"):
+        directory = tmp_path / name
+        directory.mkdir()
+        (directory / "test_sample.py").write_text("def test_sample(): pass\n", encoding="utf-8")
+        (directory / "sample.test.mjs").write_text("// node test\n", encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(full_project_check, "ROOT", tmp_path)
+    monkeypatch.setattr(full_project_check, "plugin_files", lambda _: [])
+    monkeypatch.setattr(full_project_check.shutil, "which", lambda _: "node")
+    def run(stage, command, report):
+        calls.append((stage, command))
+        return {"stage": stage, "exit_code": 0}
+    monkeypatch.setattr(full_project_check, "run_command", run)
+    assert full_project_check.full_run(tmp_path / "report") == 0
+    for name in ("agent_checks", "model_tests"):
+        command = dict(calls)[name + "-python"]
+        assert str(tmp_path / name) in command
+        assert all(str(tmp_path / other) not in command for other in ("tests", "agent_checks", "model_tests") if other != name)
+        assert "--test-concurrency=1" in dict(calls)[name + "-node"]
 
 
 def test_business_matrix_rejects_new_features_and_missing_test_scripts(tmp_path):

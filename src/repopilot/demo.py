@@ -15,6 +15,8 @@ DEMO_FILES = {
     "tests/test_regression.py": "from checkout import total\nfrom money import apply_discount\n\ndef test_empty_order():\n    assert total([], 0) == 0\n\ndef test_no_discount():\n    assert total([(7, 3)], 0) == 21\n\ndef test_discount_units():\n    assert apply_discount(20, 25) == 15\n",
     ".gitignore": "__pycache__/\n.pytest_cache/\n",
     ".gitattributes": "* text eol=lf\n",
+    # The fixture is often cloned below Pilot or another Python checkout.
+    "pytest.ini": "[pytest]\ntestpaths = tests\n",
 }
 
 DEMO_ACTIONS = [

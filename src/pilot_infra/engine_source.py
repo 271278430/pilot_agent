@@ -17,7 +17,7 @@ from pathlib import Path
 from repopilot.storage import atomic_json
 
 from .contracts import EngineReview, EngineSourcePatch, EngineSourceRead, EngineSourceSearch
-from .store import digest
+from .store import deployment_assets, digest
 
 
 def file_sha(path):
@@ -198,17 +198,22 @@ class EngineSource:
                 "CREATE TABLE IF NOT EXISTS engine_reviews(task_id TEXT,candidate_id TEXT,digest TEXT,decision TEXT,source TEXT,PRIMARY KEY(task_id,candidate_id))"
             )
 
-    def recipe(self, task, validate=True):
-        row = profile(self.root, task["plan"].get("engine_source_profile"))
-        image = next(
-            i for i in self.infra.assets.read()["images"] if i["id"] == task["plan"]["image_asset"]
+    def recipe_image(self, task, row):
+        plan = task["plan"]
+        _, _, image = deployment_assets(
+            self.infra.assets.read(), plan["machine_id"], plan["model_asset"], plan["image_asset"]
         )
         if (
-            row["image_id"] != image["id"]
+            not image or image.get("server_id") or row["image_id"] != image["id"]
             or image.get("backend", "docker") != "docker"
             or image.get("engine", "sglang") != "sglang"
         ):
             raise ValueError("Engine source recipe and registered runtime differ")
+        return image
+
+    def recipe(self, task, validate=True):
+        row = profile(self.root, task["plan"].get("engine_source_profile"))
+        self.recipe_image(task, row)
         if validate and digest(file_manifest(Path(row["source_root"]))) != row["source_digest"]:
             raise ValueError("Owner engine inputs changed; create a newly reviewed recipe")
         return row
@@ -560,7 +565,7 @@ def build_artifact(infra, task, candidate, operation_id, cancelled):
 
     from .container_runtime import base_args, contract_checks, inspect, stop_owned
 
-    image = next(i for i in infra.assets.read()["images"] if i["id"] == recipe["image_id"])
+    image = source.recipe_image(task, recipe)
     name = "pilot-engine-build-" + operation_id
     labels = {
         "pilot.infra.task": task["id"],

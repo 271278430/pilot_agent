@@ -1,11 +1,13 @@
 """Portable journal/manifest behavior, no actual GPU claims."""
 
+import copy
 import hashlib
 import io
 import json
 import os
 import subprocess
 import sys
+import tarfile
 import time
 import uuid
 from pathlib import Path
@@ -13,6 +15,68 @@ from pathlib import Path
 import pytest
 
 from pilot_infra import fleet_worker as worker
+
+
+def image_fixture():
+    return {"Id": "sha256:" + "a" * 64, "Created": "2026-01-01T00:00:00Z",
+            "Os": "linux", "Architecture": "amd64", "Variant": None, "OsVersion": None,
+            "OsFeatures": ["feature"],
+            "RootFS": {"Type": "layers", "Layers": ["sha256:" + "1" * 64, "sha256:" + "2" * 64]},
+            "Config": {"User": "pilot", "Env": ["PRIVATE=fixture-value"],
+                       "Entrypoint": ["python"], "Cmd": ["-m", "engine"]}}
+
+
+def test_image_runtime_fingerprint_compares_content_without_exposing_config():
+    original = image_fixture()
+    changed = copy.deepcopy(original)
+    changed.update(Id="sha256:" + "b" * 64, Created="2026-02-01T00:00:00Z")
+    # Reordering object keys and a different Docker creation time do not
+    # change the filesystem or runtime defaults.
+    changed["Config"] = dict(reversed(list(changed["Config"].items())))
+    first, second = worker.image_runtime_fingerprint(original), worker.image_runtime_fingerprint(changed)
+    assert first["runtime_sha256"] == second["runtime_sha256"]
+    assert first["image_digest"] == original["Id"] and second["image_digest"] == changed["Id"]
+    assert "fixture-value" not in json.dumps(first) and set(first) == {
+        "schema_version", "image_digest", "runtime_sha256"
+    }
+
+
+@pytest.mark.parametrize("change", [
+    lambda value: value["RootFS"]["Layers"].reverse(),
+    lambda value: value["RootFS"]["Layers"].__setitem__(0, "sha256:" + "3" * 64),
+    lambda value: value["Config"].update(Env=["PRIVATE=different"]),
+    lambda value: value["Config"].update(Entrypoint=["other"]),
+    lambda value: value["Config"].update(User="root"),
+    lambda value: value["Config"].update(WorkingDir="/different"),
+    lambda value: value.update(Architecture="arm64"),
+    lambda value: value.update(Variant="v8"),
+    lambda value: value.update(OsVersion="different"),
+    lambda value: value.update(OsFeatures=["other"]),
+])
+def test_image_runtime_fingerprint_changes_with_runtime_material(change):
+    original, changed = image_fixture(), image_fixture()
+    change(changed)
+    assert worker.image_runtime_fingerprint(original)["runtime_sha256"] != (
+        worker.image_runtime_fingerprint(changed)["runtime_sha256"]
+    )
+
+
+@pytest.mark.parametrize("change", [
+    lambda value: value.update(Id="sha256:bad"),
+    lambda value: value.update(Os="windows"),
+    lambda value: value.update(Architecture="unknown"),
+    lambda value: value.update(RootFS={"Type": "layers", "Layers": []}),
+    lambda value: value["RootFS"].update(Layers=["sha256:bad"]),
+    lambda value: value["RootFS"].update(extra=True),
+    lambda value: value.update(Config=None),
+    lambda value: value.update(OsFeatures=True),
+    lambda value: value["Config"].update(Env=[float("nan")]),
+    lambda value: value["Config"].update(Env=["\ud800"]),
+])
+def test_image_runtime_fingerprint_rejects_invalid_material(change):
+    image = image_fixture()
+    change(image)
+    assert worker.image_runtime_fingerprint(image) is None
 
 
 def model(directory):
@@ -38,6 +102,114 @@ def test_manifest_rejects_partial_shards_and_outside_symlinks(tmp_path):
         (tmp_path / "outside").write_bytes(b"outside")
         with pytest.raises(ValueError, match="symlink"):
             worker.model_manifest(directory)
+
+
+def test_model_manifest_binds_all_files_including_model_code(tmp_path):
+    from pilot_infra.engine import model_manifest
+
+    directory = model(tmp_path / "model")
+    (directory / "custom_code.py").write_text("version = 1\n")
+    (directory / "vocab.bpe").write_text("tokens\n")
+    (directory / "chat_template.jinja").write_text("{{ message }}\n")
+    first = worker.model_manifest(directory)
+    assert {item["path"] for item in first["files"]} >= {"custom_code.py", "vocab.bpe", "chat_template.jinja"}
+    assert model_manifest(directory)["digest"] == first["digest"]
+    (directory / "custom_code.py").write_text("version = 2\n")
+    second = worker.model_manifest(directory)
+    assert second["digest"] != first["digest"]
+    assert model_manifest(directory)["digest"] == second["digest"]
+
+
+def test_model_manifest_rejects_files_changed_while_hashing(tmp_path, monkeypatch):
+    directory = model(tmp_path / "model")
+    original = worker.sha
+
+    def changed(path):
+        result = original(path)
+        path.write_bytes(path.read_bytes() + b"changed")
+        return result
+
+    monkeypatch.setattr(worker, "sha", changed)
+    with pytest.raises(ValueError, match="changed while"):
+        worker.model_manifest(directory)
+
+
+def test_existing_model_budget_is_checked_before_hashing(tmp_path, monkeypatch):
+    directory = model(tmp_path / "model")
+    monkeypatch.setattr(worker, "sha", lambda *_args: pytest.fail("budget should be checked first"))
+    with pytest.raises(ValueError, match="reviewed size limit"):
+        worker.model_manifest(directory, max_bytes=1)
+
+
+def test_large_model_hash_honors_cancellation_during_a_file(tmp_path):
+    path = tmp_path / "large.safetensors"
+    path.write_bytes(b"a" * (5 * 1024**2))
+    checks = 0
+
+    def cancelled():
+        nonlocal checks
+        checks += 1
+        return checks == 2
+
+    with pytest.raises(InterruptedError, match="cancelled"):
+        worker.sha(path, cancelled)
+    assert checks == 2
+
+
+def test_model_manifest_reports_bounded_progress(tmp_path):
+    directory = model(tmp_path / "model")
+    progress = []
+    manifest = worker.model_manifest(directory, max_bytes=1024, check_cancelled=lambda: False,
+                                     on_progress=lambda scanned, total: progress.append((scanned, total)))
+    assert progress and progress[-1] == (manifest["bytes"], manifest["bytes"])
+    assert all(0 <= scanned <= total == manifest["bytes"] for scanned, total in progress)
+
+
+@pytest.mark.parametrize("implementation", ["node", "local"])
+@pytest.mark.parametrize("change", ["added", "changed"])
+def test_model_manifest_rejects_tree_changes_during_large_weight_read(tmp_path, monkeypatch, implementation, change):
+    from pilot_infra.engine import model_manifest as local_manifest
+
+    directory = model(tmp_path / "model")
+    previously_hashed = directory / "custom_code.py"
+    previously_hashed.write_text("version = 1\n")
+    original = Path.open
+    injected = False
+
+    def open_with_change(path, mode="r", *args, **kwargs):
+        nonlocal injected
+        stream = original(path, mode, *args, **kwargs)
+        if path.name == "model.safetensors" and mode == "rb" and not injected:
+            injected = True
+            if change == "added":
+                (directory / "new_code.py").write_text("new module\n")
+            else:
+                previously_hashed.write_text("version = 2\n")
+        return stream
+
+    monkeypatch.setattr(Path, "open", open_with_change)
+    with pytest.raises(ValueError, match="changed while"):
+        (worker.model_manifest if implementation == "node" else local_manifest)(directory)
+    assert injected
+
+
+@pytest.mark.parametrize("implementation", ["node", "local"])
+def test_model_manifest_rejects_an_unreadable_subdirectory(tmp_path, monkeypatch, implementation):
+    from pilot_infra.engine import model_manifest as local_manifest
+
+    directory = model(tmp_path / "model")
+    blocked = directory / "unreadable"
+    blocked.mkdir()
+    original = os.scandir
+
+    def scandir(path):
+        if Path(path) == blocked:
+            raise PermissionError("unreadable fixture")
+        return original(path)
+
+    monkeypatch.setattr(worker.os, "scandir", scandir)
+    with pytest.raises(ValueError, match="completely inspected"):
+        (worker.model_manifest if implementation == "node" else local_manifest)(directory)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Node journal uses Linux fcntl and /proc")
@@ -114,6 +286,224 @@ def test_foreign_container_is_never_stopped(tmp_path, monkeypatch):
     assert calls == []
 
 
+def test_queued_stop_does_not_touch_a_replacement_launch(tmp_path, monkeypatch):
+    task_id, old, new = uuid.uuid4().hex, uuid.uuid4().hex, uuid.uuid4().hex
+    worker.atomic(worker.state_path(tmp_path, task_id), {
+        "name": "replacement", "labels": {"pilot.infra.launch": new}, "resources": []})
+    calls = []
+    monkeypatch.setattr(worker, "inspect", lambda name: calls.append(name))
+    for expected in (None, "invalid"):
+        with pytest.raises(ValueError, match="identify the original"):
+            worker.perform(tmp_path, {"action": "stop", "task_id": task_id, "expected_launch": expected}, old)
+    for expected in ("", old):
+        with pytest.raises(ValueError, match="launch changed"):
+            worker.perform(tmp_path, {"action": "stop", "task_id": task_id, "expected_launch": expected}, old)
+    assert not calls
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Node watchdog locking uses Linux fcntl")
+def test_stale_watchdog_does_not_stop_replacement_after_waiting_for_lock(tmp_path, monkeypatch):
+    import fcntl
+    import threading
+
+    task_id, old, new = uuid.uuid4().hex, uuid.uuid4().hex, uuid.uuid4().hex
+    state = worker.state_path(tmp_path, task_id)
+    first = {"name": "first", "labels": {"pilot.infra.launch": old}, "deadline": time.time() + 60}
+    replacement = {"name": "replacement", "labels": {"pilot.infra.launch": new}, "deadline": time.time() + 60}
+    worker.atomic(state, first)
+    observed, calls = threading.Event(), []
+    def cancelled(_root, operation_id, _deadline):
+        assert operation_id == old
+        observed.set()
+        return True
+    monkeypatch.setattr(worker, "cancelled", cancelled)
+    monkeypatch.setattr(worker, "inspect", lambda name: calls.append(name))
+    with (tmp_path / "node-mutation.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        thread = threading.Thread(target=worker.watch_service, args=(tmp_path, task_id, old))
+        thread.start()
+        assert observed.wait(5)
+        worker.atomic(state, replacement)
+        fcntl.flock(lock, fcntl.LOCK_UN)
+    thread.join(timeout=5)
+    assert not thread.is_alive() and not calls and json.loads(state.read_text()) == replacement
+
+
+def test_old_watchdog_never_adopts_a_replacement_before_its_first_read(tmp_path, monkeypatch):
+    task_id, old, new = uuid.uuid4().hex, uuid.uuid4().hex, uuid.uuid4().hex
+    state = worker.state_path(tmp_path, task_id)
+    replacement = {"name": "replacement", "labels": {"pilot.infra.launch": new}, "deadline": time.time() + 60}
+    worker.atomic(state, replacement)
+    monkeypatch.setattr(worker, "cancelled", lambda *_: pytest.fail("old watcher must not adopt a new launch"))
+    worker.watch_service(tmp_path, task_id, old)
+    assert json.loads(state.read_text()) == replacement
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Node mutation locking uses Linux fcntl")
+def test_failed_old_launch_cleanup_does_not_touch_replacement(tmp_path, monkeypatch):
+    import fcntl
+    import threading
+    from types import SimpleNamespace
+
+    task_id, old, new = uuid.uuid4().hex, uuid.uuid4().hex, uuid.uuid4().hex
+    state = worker.state_path(tmp_path, task_id)
+    worker.atomic(state, {"name": "old", "labels": {"pilot.infra.launch": old}, "resources": []})
+    row = worker.journal(tmp_path, old)
+    worker.atomic(row, {"operation_id": old, "status": "submitted", "pid": 1, "request": {
+        "action": "launch", "task_id": task_id, "deadline": time.time() + 60,
+        "machine_identity": "machine", "boot_id": "boot"}})
+    waiting, resume = threading.Event(), threading.Event()
+    real_flock, acquisitions = fcntl.flock, 0
+    def flock(lock, operation):
+        nonlocal acquisitions
+        acquisitions += 1
+        if acquisitions == 2:
+            waiting.set()
+            assert resume.wait(5)
+        return real_flock(lock, operation)
+    monkeypatch.setattr(worker, "fcntl", SimpleNamespace(flock=flock, LOCK_EX=fcntl.LOCK_EX))
+    monkeypatch.setattr(worker, "identity", lambda: "machine")
+    monkeypatch.setattr(worker, "boot", lambda: "boot")
+    monkeypatch.setattr(worker, "alive", lambda _: True)
+    monkeypatch.setattr(worker, "perform", lambda *_: (_ for _ in ()).throw(ValueError("launch failed")))
+    calls = []
+    monkeypatch.setattr(worker, "inspect", lambda name: calls.append(name))
+    thread = threading.Thread(target=worker.run_operation, args=(tmp_path, old))
+    thread.start()
+    assert waiting.wait(5)
+    replacement = {"name": "replacement", "labels": {"pilot.infra.launch": new}, "resources": []}
+    with (tmp_path / "node-mutation.lock").open("a") as lock:
+        real_flock(lock, fcntl.LOCK_EX)
+        worker.atomic(state, replacement)
+        real_flock(lock, fcntl.LOCK_UN)
+    resume.set()
+    thread.join(timeout=5)
+    assert not thread.is_alive() and not calls and json.loads(state.read_text()) == replacement
+    assert json.loads(row.read_text())["status"] == "unknown"
+
+
+@pytest.mark.parametrize("python_path", ["/opt/engine/python", "/opt/pilot-deps:/opt/engine/python"])
+def test_image_probe_runs_with_configured_image_path_and_records_it(tmp_path, monkeypatch, python_path):
+    from types import SimpleNamespace
+
+    op = uuid.uuid4().hex
+    image_id = "sha256:" + "a" * 64
+    worker.atomic(worker.journal(tmp_path, op), {"operation_id": op})
+    commands = []
+
+    def docker(args, **_):
+        commands.append(args)
+        if args[:2] == ["image", "inspect"]:
+            image = image_fixture()
+            image.update(Id=image_id, Size=100, RepoDigests=[])
+            return SimpleNamespace(returncode=0, stdout=json.dumps([image]))
+        assert args[0] == "run"
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"modules": {"sglang": True}}))
+
+    monkeypatch.setattr(worker, "docker", docker)
+    result = worker.image_asset(tmp_path, {"source": {"kind": "existing", "location": image_id},
+        "max_bytes": 1024, "probe_python_path": python_path}, op)
+    command = next(args for args in commands if args[0] == "run")
+    assert "PYTHONPATH=" + python_path in command
+    assert "p.resolve()==p" in command[-1]
+    assert repr(python_path.split(":")) in command[-1]
+    assert result["environment"]["python_path"] == python_path
+    assert result["runtime_fingerprint"] == worker.image_runtime_fingerprint(image_fixture())
+
+
+def test_extended_pd_probe_is_bounded_and_never_gets_gpu_or_network(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    op = uuid.uuid4().hex
+    image = image_fixture()
+    image.update(Size=100, RepoDigests=[])
+    worker.atomic(worker.journal(tmp_path, op), {"operation_id": op})
+    calls, capacity_checks = [], []
+    monkeypatch.setattr(worker, "require_extended_image_probe_resources", lambda deadline: capacity_checks.append(deadline))
+    def docker(args, **kwargs):
+        calls.append((args, kwargs))
+        if args[:2] == ["image", "inspect"]:
+            return SimpleNamespace(returncode=0, stdout=json.dumps([image]))
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"modules": {"sglang": True},
+            "cli_checks": {"sglang_rdma_map_import": True}}))
+    monkeypatch.setattr(worker, "docker", docker)
+    deadline = time.time() + 180
+    result = worker.image_asset(tmp_path, {"source": {"kind": "existing", "location": image["Id"]},
+        "max_bytes": 1024, "probe_profile": "sglang_pd", "deadline": deadline}, op)
+    command, options = next((args, kwargs) for args, kwargs in calls if args[0] == "run")
+    assert capacity_checks == [deadline, deadline]
+    assert command[command.index("--network") + 1] == "none" and "--read-only" in command
+    assert command[command.index("--memory") + 1] == "4g"
+    assert command[command.index("--cpus") + 1] == "2" and command[command.index("--pids-limit") + 1] == "128"
+    assert "--gpus" not in command and "--device" not in command
+    assert "MUSA_VISIBLE_DEVICES=-1" in command and "PILOT_IMAGE_PROBE_PROFILE=sglang_pd" in command
+    assert any(item.startswith("/jit:rw,nosuid,nodev,exec,") for item in command)
+    assert options["timeout"] == 150 and result["environment"]["probe_profile"] == "sglang_pd"
+
+
+@pytest.mark.parametrize("available,cpus,remaining,accepted", [
+    (6 * 1024**3, 2, 180, True), (6 * 1024**3 - 1, 2, 180, False),
+    (8 * 1024**3, 1, 180, False), (8 * 1024**3, 2, 154, False),
+])
+def test_extended_probe_requires_host_capacity_and_deadline(monkeypatch, available, cpus, remaining, accepted):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(worker, "Path", lambda _: SimpleNamespace(read_text=lambda: f"MemAvailable: {available // 1024} kB\n"))
+    monkeypatch.setattr(worker.os, "sched_getaffinity", lambda _: set(range(cpus)), raising=False)
+    monkeypatch.setattr(worker.time, "time", lambda: 1000)
+    if accepted:
+        worker.require_extended_image_probe_resources(1000 + remaining)
+    else:
+        with pytest.raises(ValueError):
+            worker.require_extended_image_probe_resources(1000 + remaining)
+
+
+@pytest.mark.parametrize("defect", ["missing", "symlink"])
+def test_image_probe_rejects_a_bad_second_directory(tmp_path, monkeypatch, defect):
+    from types import SimpleNamespace
+
+    op = uuid.uuid4().hex
+    image = image_fixture()
+    image.update(Size=100, RepoDigests=[])
+    worker.atomic(worker.journal(tmp_path, op), {"operation_id": op})
+    commands = []
+    def docker(args, **_):
+        commands.append(args)
+        if args[:2] == ["image", "inspect"]:
+            return SimpleNamespace(returncode=0, stdout=json.dumps([image]))
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"modules": {"sglang": True}}))
+    monkeypatch.setattr(worker, "docker", docker)
+    worker.image_asset(tmp_path, {"source": {"kind": "existing", "location": image["Id"]},
+        "max_bytes": 1024, "probe_python_path": "/opt/good:/opt/bad"}, op)
+    code = next(args[-1] for args in commands if args[0] == "run").split(worker.IMAGE_PROBE, 1)[0]
+    checked = []
+    class ImagePath:
+        def __init__(self, path):
+            self.path = path
+            checked.append(path)
+        def is_dir(self):
+            return self.path != "/opt/bad" or defect != "missing"
+        def resolve(self):
+            return object() if self.path == "/opt/bad" and defect == "symlink" else self
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "pathlib", SimpleNamespace(Path=ImagePath))
+        with pytest.raises(AssertionError, match="unavailable or symbolic"):
+            exec(code, {})
+    assert checked == ["/opt/good", "/opt/bad"]
+
+
+@pytest.mark.parametrize(("requested", "checked"), [
+    ("/opt/engine/python", "/opt/other"),
+    ("/opt/deps:/opt/engine", "/opt/engine:/opt/deps"),
+])
+def test_remote_launch_rejects_path_not_checked_with_image(tmp_path, monkeypatch, requested, checked):
+    monkeypatch.setattr(worker, "docker", lambda *_a, **_k: pytest.fail("unverified image must not run"))
+    request = {"task_id": uuid.uuid4().hex, "recipe": {"python_path": requested},
+               "candidate": {"serving": {}}, "image": {"environment": {"python_path": checked}}}
+    with pytest.raises(ValueError, match="differs from its non-root probe"):
+        worker.launch(tmp_path, request, uuid.uuid4().hex)
+
+
 @pytest.mark.parametrize("corrupt", [False, True, "low_disk"])
 def test_fixed_download_checks_bytes_hash_and_reuses_verified_cache(tmp_path, monkeypatch, corrupt):
     contents = {
@@ -158,6 +548,7 @@ def test_fixed_download_checks_bytes_hash_and_reuses_verified_cache(tmp_path, mo
         },
         "asset_id": "model",
         "max_bytes": 1024,
+        "allow_download": True,
         "deadline": time.time() + 30,
     }
     if corrupt:
@@ -168,6 +559,269 @@ def test_fixed_download_checks_bytes_hash_and_reuses_verified_cache(tmp_path, mo
         assert not list((tmp_path / "assets").rglob("*.safetensors"))
     else:
         first = worker.download_model(tmp_path, request, op)
-        second = worker.download_model(tmp_path, request, op)
-        assert first == second and len(calls) == len(files)
+        monkeypatch.setattr(worker, "resolve_model", lambda *_: pytest.fail("upstream metadata accessed"))
+        with monkeypatch.context() as patch:
+            patch.setattr(worker.shutil, "disk_usage", lambda *_: pytest.fail("cache hit requested storage"))
+            second = worker.download_model(tmp_path, {**request, "asset_id": "another", "allow_download": False}, op)
+        assert first["manifest"] == second["manifest"] and len(calls) == len(files)
+        assert (first["acquisition"], second["acquisition"]) == ("downloaded", "reused")
         assert first["manifest"]["bytes"] == manifest["bytes"]
+        assert first["path"] == second["path"] and second["downloaded_bytes"] == 0
+        path = Path(first["path"]) / "tokenizer.json"
+        path.chmod(0o644)
+        path.write_bytes(b"[]")
+        with pytest.raises(worker.AssetIntegrityError):
+            worker.download_model(tmp_path, request, op)
+        path.unlink()
+        with pytest.raises(worker.AssetUnavailable):
+            worker.download_model(tmp_path, {**request, "allow_download": False}, op)
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(worker.shutil, "disk_usage", lambda *_: SimpleNamespace(free=512*1024**2 + 2))
+        repaired = worker.download_model(tmp_path, request, op)
+        assert repaired["downloaded_bytes"] == 2 and repaired["manifest"] == first["manifest"]
+        assert calls == list(contents) + ["tokenizer.json"]
+
+
+@pytest.mark.parametrize("case", ["present", "absent", "denied", "wrong_repo", "approved_miss"])
+def test_oci_local_identity_precedes_upstream_access(tmp_path, monkeypatch, case):
+    from types import SimpleNamespace
+
+    ref = "org/engine@sha256:" + "b" * 64
+    image = image_fixture()
+    image.update(RepoDigests=["docker.io/" + ref] if case != "wrong_repo" else [], Size=100)
+    op = uuid.uuid4().hex
+    worker.atomic(worker.journal(tmp_path, op), {})
+    commands = []
+    def docker(args, **_):
+        commands.append(args)
+        if args[:2] == ["image", "inspect"]:
+            if case in {"absent", "approved_miss", "denied"}:
+                error = "permission denied" if case == "denied" else "Error: No such image: " + ref
+                return SimpleNamespace(returncode=1, stderr=error)
+            return SimpleNamespace(returncode=0, stdout=json.dumps([image]))
+        if args[:2] == ["manifest", "inspect"] and case == "approved_miss":
+            return SimpleNamespace(stdout=json.dumps({"layers": [{"size": 2048}]}))
+        assert case == "present" and args[0] == "run" and args[args.index("--pull")+1] == "never"
+        return SimpleNamespace(stdout="{}")
+    monkeypatch.setattr(worker, "docker", docker)
+    request = {"source":{"kind":"oci","location":ref},"allow_download":case in {"approved_miss","denied"},
+               "max_bytes":1024}
+    if case == "present":
+        result = worker.image_asset(tmp_path, request, op)
+        assert result["owned"] is False and result["acquisition"] == "reused"
+    else:
+        with pytest.raises(ValueError, match={"absent":"approval","denied":"inventory","wrong_repo":"manifest",
+                                             "approved_miss":"budget"}[case]):
+            worker.image_asset(tmp_path, request, op)
+    assert len(commands) == (2 if case in {"present","approved_miss"} else 1)
+
+
+@pytest.mark.parametrize("case", ["available", "busy", "reserved", "network"])
+def test_device_probe_rechecks_occupancy_and_binds_only_reviewed_devices(tmp_path, monkeypatch, case):
+    from types import SimpleNamespace
+    image = {**image_fixture(), "Size": 100}
+    op = uuid.uuid4().hex
+    worker.atomic(worker.journal(tmp_path, op), {})
+    request = {"source": {"kind":"existing", "location": image["Id"]}, "probe_profile":"sglang_pd",
+               "deadline":time.time()+600, "allow_download":case == "network", "max_bytes":1024,
+               "probe_gpu":{"id":3, "device_templates":["/dev/mtgpu.{index}"], "shared_devices":[]}}
+    monkeypatch.setattr(worker, "local_image", lambda _: image)
+    monkeypatch.setattr(worker, "require_extended_image_probe_resources", lambda *_: None)
+    monkeypatch.setattr(worker, "musa_capacity", lambda: ({3: 16384}, {3} if case == "busy" else set()))
+    if case == "reserved":
+        worker.atomic(tmp_path / "locks/musa-3.json", {"task_id":"other"})
+    def bindings(ids, templates, shared):
+        assert ids == [3] and templates == ["/dev/mtgpu.{index}"] and shared == []
+        return {"devices":["/dev/mtgpu.3","/dev/dri/renderD130"],"visible_ids":["0"],"groups":[27]}
+    monkeypatch.setattr(worker, "musa_device_bindings", bindings)
+    monkeypatch.setattr(worker, "inspect", lambda _: None)
+    calls = []
+    def docker(argv, **kwargs):
+        calls.append(argv)
+        return SimpleNamespace(stdout=json.dumps({"cli_checks":{"sglang_server_help":True}}))
+    monkeypatch.setattr(worker, "docker", docker)
+    if case != "available":
+        with pytest.raises(ValueError, match="occupied|local-only"):
+            worker.image_asset(tmp_path, request, op)
+        assert not calls
+        return
+    out = worker.image_asset(tmp_path, request, op)
+    assert out["probe_gpu_id"] == 3 and out["environment"]["probe_accelerator"] == "musa"
+    argv, = calls
+    for flag, value in [("--network","none"),("--user","65534:65534"),("--pull","never"),("--cap-drop","ALL")]:
+        assert argv[argv.index(flag)+1] == value
+    assert argv.count("--device") == 2 and "MUSA_VISIBLE_DEVICES=0" in argv
+    assert worker.LEASE_SUPERVISOR in argv and "torch.musa.device_count()==1" in argv[-1]
+
+
+@pytest.mark.parametrize("defect", ["valid", "hash", "escape", "link", "mounted", "wrong_image"])
+def test_reviewed_runtime_packages_are_verified_before_publication(tmp_path, monkeypatch, defect):
+    cid = "a" * 64
+    image = "sha256:" + "2" * 64
+    folder = tmp_path / "fixture"
+    folder.mkdir()
+    (folder / "fixed.py").write_bytes(b"integer = 42\n")
+    signature, size = worker.package_manifest(folder)
+    material = {"container_id":cid, "image_id":image, "entries":["fixed.py"], "max_bytes":size,
+                "manifest_sha256":signature, "site_packages":"/opt/.venv/lib/python3.10/site-packages"}
+    source = {"Id":cid, "Image":image, "Mounts":[]}
+    if defect == "mounted":
+        source["Mounts"] = [{"Destination":"/opt/.venv"}]
+    if defect == "wrong_image":
+        source["Image"] = "sha256:" + "3" * 64
+    monkeypatch.setattr(worker, "inspect", lambda _: source)
+    def copy_archive(_cid, _location, output, _limit, _timeout):
+        with tarfile.open(fileobj=output, mode="w") as archive:
+            entry = tarfile.TarInfo("fixed.py" if defect != "escape" else "fixed.py/../foreign")
+            if defect == "link":
+                entry.type = tarfile.SYMTYPE
+            data = b"integer = 43\n" if defect == "hash" else b"integer = 42\n"
+            entry.size = 0 if defect == "link" else len(data)
+            archive.addfile(entry, io.BytesIO(data))
+        output.seek(0)
+    monkeypatch.setattr(worker, "copy_package_archive", copy_archive)
+    if defect == "valid":
+        path = worker.prepare_packages(tmp_path, material, image, time.time()+30)
+        assert path.joinpath("fixed.py").read_bytes() == (folder / "fixed.py").read_bytes()
+        monkeypatch.setattr(worker, "inspect", lambda *_: pytest.fail("verified local bundle must be reusable"))
+        assert worker.prepare_packages(tmp_path, material, image, time.time()+30) == path
+    else:
+        with pytest.raises(ValueError):
+            worker.prepare_packages(tmp_path, material, image, time.time()+30)
+        assert not (tmp_path / "runtime-packages" / signature).exists()
+
+
+def test_selected_wheel_records_only_index_reviewed_files(tmp_path, monkeypatch):
+    from importlib.metadata import Distribution
+
+    cid, image = "c"*64, "sha256:"+"a"*64
+    info = "grammar-1.0.dist-info"
+    rows = {info+"/METADATA": b"Name: grammar\nVersion: 1.0\n",
+            info+"/RECORD": b"grammar/libgrammar.so,,\n../../../bin/tool,,\nother/private,,\ngrammar/libgrammar.so,,\n",
+            "grammar/libgrammar.so": b"fixture"}
+    def archive_for(_cid, location, output, _limit, _timeout):
+        with tarfile.open(fileobj=output, mode="w") as archive:
+            for name, data in rows.items():
+                if name.split("/")[0] == Path(location).name:
+                    member = tarfile.TarInfo(name)
+                    member.size = len(data)
+                    archive.addfile(member, io.BytesIO(data))
+        output.seek(0)
+    monkeypatch.setattr(worker,"copy_package_archive",archive_for)
+    monkeypatch.setattr(worker,"inspect",lambda _: {"Id":cid,"Image":image,"Mounts":[]})
+    material = {"image_id":image,"container_id":cid,"site_packages":"/env/site-packages",
+                "entries":[info,"grammar"],"max_bytes":1024}
+    def prepare(spec):
+        measured = worker.prepare_packages(tmp_path,spec,image,time.time()+30,preview=True)
+        target = worker.prepare_packages(tmp_path,{**spec,"max_bytes":measured["bytes"],
+            "manifest_sha256":measured["manifest_sha256"]},image,time.time()+30)
+        return measured,target
+    old,old_path = prepare(material)
+    assert not (old_path/info/"RECORD").exists()
+    current,path = prepare({**material,"include_wheel_records":True})
+    assert old["manifest_sha256"] != current["manifest_sha256"] and current["files"] == 3
+    files = Distribution.at(path/info).files
+    assert [str(item) for item in files] == ["grammar/libgrammar.so",info+"/RECORD"]
+    assert files[0].locate().read_bytes() == b"fixture" and files[0].size == 7
+    with pytest.raises(ValueError, match="budget"):
+        worker.prepare_packages(tmp_path,{**material,"include_wheel_records":True,"max_bytes":old["bytes"]},
+                                image,time.time()+30,preview=True)
+
+
+def test_package_manifest_accepts_reviewed_large_geometry_and_rejects_overages_before_hashing(tmp_path, monkeypatch):
+    # Exercise file-count and byte budgets independently using a synthetic large package.
+    files, total = 32_001, 1_374_000_017
+    size, extra = divmod(total, files)
+    tree = {f"chosen/{i}.py": (1, i+1, 0o100444, size + (i < extra), 1, 1) for i in range(files)}
+    calls = []
+    def snapshot(_directory, *, max_entries):
+        calls.append(max_entries)
+        return tree
+
+    monkeypatch.setattr(worker, "model_tree_snapshot", snapshot)
+    hashes = []
+    def hash_file(path, _, *, max_bytes):
+        hashes.append(max_bytes)
+        return "a"*64
+
+    monkeypatch.setattr(worker, "sha", hash_file)
+    bounds = {"max_files":files, "max_bytes":total, "max_file_bytes":150_000_000}
+    for key, too_small in (("max_bytes", total-1), ("max_files", files-1), ("max_file_bytes", size)):
+        with pytest.raises(ValueError, match="budget"):
+            worker.package_manifest(tmp_path, **{**bounds, key:too_small})
+        assert not hashes
+    signature, used = worker.package_manifest(tmp_path, **bounds)
+    assert len(signature) == 64 and used == total == sum(hashes)
+    assert len(hashes) == files and all(c == 2 * files or c == 2 * (files-1) for c in calls)
+
+
+@pytest.mark.parametrize("case", ["file_count", "single_file", "disk_budget", "archive_headers", "reuse_tighter"])
+def test_expanded_package_staging_enforces_each_budget_and_publishes_only_verified_bytes(tmp_path, monkeypatch, case):
+    from types import SimpleNamespace
+
+    cid, image = "a"*64, "sha256:"+"b"*64
+    material = {"container_id":cid, "image_id":image, "site_packages":"/env/site-packages",
+                "entries":["chosen"], "max_bytes":1_400_000_000, "max_file_bytes":150_000_000, "max_files":32_001}
+    monkeypatch.setattr(worker, "inspect", lambda _: {"Id":cid, "Image":image, "Mounts":[]})
+    monkeypatch.setattr(worker.shutil, "disk_usage", lambda _: SimpleNamespace(free=(1 if case=="disk_budget" else 6*1024**3)))
+    def copy_archive(_cid, _location, stream, limit, _timeout):
+        assert case != "disk_budget"
+        with tarfile.open(fileobj=stream, mode="w") as archive:
+            for name in ["chosen/first.py", "chosen/second.py"]:
+                item = tarfile.TarInfo(name)
+                item.size = 3
+                archive.addfile(item, io.BytesIO(b"abc"))
+        assert stream.tell() <= limit
+        stream.seek(0)
+
+    monkeypatch.setattr(worker, "copy_package_archive", copy_archive)
+    if case == "archive_headers":
+        stream = io.BytesIO()
+        copy_archive(cid,"/env/site-packages/chosen",stream,1024**2,10)
+        with pytest.raises(ValueError, match="member budget"):
+            worker.unpack_package(stream, "chosen", tmp_path, {"bytes":20, "file_bytes":5, "files":3, "members":1})
+        return
+    if case == "file_count":
+        material["max_files"] = 1
+    if case == "single_file":
+        material["max_file_bytes"] = 2
+    if case != "reuse_tighter":
+        with pytest.raises(ValueError):
+            worker.prepare_packages(tmp_path, material, image, time.time()+30, preview=True)
+        assert not (tmp_path / "runtime-packages").exists()
+        return
+    preview = worker.prepare_packages(tmp_path, material, image, time.time()+30, preview=True)
+    source = {**material,"manifest_sha256":preview["manifest_sha256"]}
+    target = worker.prepare_packages(tmp_path, source, image, time.time()+30)
+    monkeypatch.setattr(worker, "copy_package_archive", lambda *_:pytest.fail("cache hit must not copy"))
+    assert worker.prepare_packages(tmp_path, source, image, time.time()+30) == target
+    with pytest.raises(ValueError, match="budget"):
+        worker.prepare_packages(tmp_path, {**source, "max_files":1}, image, time.time()+30)
+    with pytest.raises(ValueError, match="unselected"):
+        worker.prepare_packages(tmp_path, {**source, "entries":["different"]}, image, time.time()+30)
+    assert (target/"chosen"/"second.py").read_bytes() == b"abc"
+
+
+@pytest.mark.parametrize("case", ["cancel", "deadline", "unknown"])
+def test_orphaned_worker_does_not_wait_forever_or_launch(tmp_path, monkeypatch, case):
+    from threading import Thread
+
+    root = tmp_path / "pilot-executor"
+    root.mkdir()
+    op, task_id = uuid.uuid4().hex, uuid.uuid4().hex
+    request = {"action": "launch", "task_id": task_id,
+               "deadline": time.time() - 1 if case == "deadline" else time.time() + 30}
+    path = worker.journal(root, op)
+    worker.atomic(path, {"operation_id": op, "request": request,
+                         "status": "unknown" if case == "unknown" else "submitted"})
+    if case == "cancel":
+        (root / "operations" / (op + ".cancel")).touch()
+    effects = []
+    monkeypatch.setattr(worker, "perform", lambda *_: effects.append("effect"))
+    thread = Thread(target=worker.run_operation, args=(root, op), daemon=True)
+    thread.start()
+    thread.join(timeout=1)
+    assert not thread.is_alive()
+    assert json.loads(path.read_text())["status"] in {"cancelled", "failed"}
+    assert not effects and not (root / "services").exists()

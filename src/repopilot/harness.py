@@ -128,5 +128,7 @@ def execute(run: Path, api_key: str, resume: bool = False, acknowledge_unknown: 
     report["patch_accepted"] = acceptance.passed
     report["passed"] = bool(acceptance.passed and report["status"] == "completed")
     atomic_json(run / "report.json", redact(report))
-    store.event("run_finished", passed=report["passed"], status=report["status"], duration_seconds=report["duration_seconds"])
+    store.event("run_finished", passed=report["passed"], status=report["status"],
+                duration_seconds=report["duration_seconds"], acceptance_attempt=acceptance.attempt_id,
+                acceptance_reason=acceptance.reason)
     return report

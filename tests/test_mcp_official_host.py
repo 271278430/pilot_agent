@@ -161,6 +161,7 @@ def test_native_mcp_same_config_route_approval_and_real_catalog(tmp_path, outcom
             for prompt, allowed in [("给我写一首关于月亮的诗", False), ("你能部署Qwen吗", True)]:
                 count = 0
                 start = len(calls)
+                provider_start = len(model.requests)
                 sid = rpc("new-session", {}, "pilot-infra-api")["sessionId"]
                 rpc(
                     "session/prompt",
@@ -191,7 +192,7 @@ def test_native_mcp_same_config_route_approval_and_real_catalog(tmp_path, outcom
                         break
                 else:
                     pytest.fail("MCP turn did not settle")
-                if bool(calls[start:]) != allowed or (allowed and "mcp__fixture__echo" not in calls[start]):
+                if allowed and (not calls[start:] or "mcp__fixture__echo" not in calls[start]):
                     diagnostic = rpc("catalog", {"session_id": sid}, "pilot-tools-api")
                     pytest.fail(json.dumps({"servers": diagnostic["servers"], "selected_session": diagnostic["selected_session"]}))
                 records = rpc(
@@ -208,7 +209,8 @@ def test_native_mcp_same_config_route_approval_and_real_catalog(tmp_path, outcom
                 assert len(asked) == int(allowed)
                 results = [e["data"]["message"] for e in events if e["type"] == "tool/result"]
                 if not allowed:
-                    assert not results and len(calls) == start
+                    assert not results and not any(e["type"] == "tool/call" for e in events)
+                    assert len(model.requests) == provider_start and len(calls) == start
                 if allowed:
                     assert results and results[0]["isError"] == (outcome == "rejected")
                     assert (

@@ -93,6 +93,19 @@ def approve(service, source, task, c):
     )
 
 
+def test_source_recipe_and_build_select_only_the_tasks_local_image(tmp_path, monkeypatch):
+    service, source, task = fixture(tmp_path)
+    catalog = service.assets.read()
+    local = catalog["images"][0]
+    catalog["images"].insert(0, {**local, "server_id": "other", "engine": "vllm"})
+    monkeypatch.setattr(service.assets, "read", lambda: catalog)
+    recipe = source.recipe(task)
+    assert source.recipe_image(task, recipe) == local
+    catalog["images"].remove(local)
+    with pytest.raises(ValueError, match="registered runtime differ"):
+        source.recipe(task)
+
+
 def test_source_scope_hash_conflict_and_frozen_identity(tmp_path):
     service, source, task = fixture(tmp_path)
     read = source.read(task, {"path": "sglang/srt/layers/sampler.py"})

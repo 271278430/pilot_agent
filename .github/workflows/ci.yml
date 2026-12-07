@@ -14,13 +14,27 @@ jobs:
         with:
           node-version: '24'
       - run: npm ci --prefix harness/runtime --no-audit --no-fund
+      - name: Install browser for end-to-end checks
+        run: |
+          npm install --prefix "$RUNNER_TEMP/pilot-browser" --no-audit --no-fund --package-lock=false playwright@1.62.1
+          node "$RUNNER_TEMP/pilot-browser/node_modules/playwright/cli.js" install --with-deps chromium
+          echo "PILOT_TEST_PLAYWRIGHT=$RUNNER_TEMP/pilot-browser/node_modules/playwright" >> "$GITHUB_ENV"
       - run: |
           python -m venv .venv
-          mkdir -p .cache/build
           .venv/bin/python -m pip install -r requirements.lock -e '.[dev]'
+      - name: Build the isolated MCP test server
+        run: |
+          fixture="$RUNNER_TEMP/pilot-mcp-fixture"
+          mkdir "$fixture"
+          cp tests/sandbox_mcp_fixture.py "$fixture/server.py"
+          docker build --iidfile "$fixture/image-id" -f - "$fixture" <<'DOCKERFILE'
+          FROM python:3.12.12-slim
+          COPY server.py /opt/server.py
+          DOCKERFILE
+          echo "PILOT_TEST_MCP_IMAGE=$(cat "$fixture/image-id")" >> "$GITHUB_ENV"
       - run: .venv/bin/python scripts/full_project_check.py --report-dir reports/ci-full-project-check
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: test-report
-          path: reports/ci-full-project-check/
+          path: reports/ci-full-project-check/summary.json

@@ -177,8 +177,16 @@ def text(parent, x, y, value, size=22, weight="400", anchor="middle", color="#24
     return node
 
 
-def svg(view, components):
+def svg(view, components, locale="zh"):
     diagram = view["diagram"]
+    english = locale == "en"
+    open_design = ", open design" if english else "，打开设计"
+    view_responsibilities = ", view responsibilities" if english else "，查看职责"
+
+    def fit(value, width, size):
+        # English labels can be longer than the Chinese copy in a fixed diagram.
+        estimated = len(value) * size * 0.57
+        return {"textLength": str(max(1, width)), "lengthAdjust": "spacingAndGlyphs"} if english and estimated > width else {}
     width, height = diagram["width"], diagram["height"]
     prefix = "pilot_" + view["id"]
     root = Element("svg", {"xmlns": "http://www.w3.org/2000/svg", "viewBox": f"0 0 {width} {height}", "width": str(width), "height": str(height), "role": "group", "aria-label": view["label"], "data-architecture-view": view["id"], "font-family": "Microsoft YaHei, Segoe UI, sans-serif"})
@@ -193,15 +201,20 @@ def svg(view, components):
         fill, stroke, meaning = BOUNDARIES[region["kind"]]
         attrs = {"data-architecture-boundary": region["id"], "data-boundary-kind": region["kind"], "role": "group", "aria-label": region["label"]}
         boundary = SubElement(root, "g", attrs)
-        SubElement(boundary, "title").text = meaning + "：" + region["subtitle"]
+        if english:
+            meaning = {"host": "Execution · trusted host", "container": "Execution · container workload",
+                       "remote": "Execution · authorized remote node", "external": "Dependency · external service",
+                       "client": "Entry · user client", "session": "Data · session scope",
+                       "workspace": "Data · workspace storage", "runtime": "Calls · native runtime"}[region["kind"]]
+        SubElement(boundary, "title").text = meaning + (": " if english else "：") + region["subtitle"]
         SubElement(boundary, "rect", {"x": str(region["x"]), "y": str(region["y"]), "width": str(region["w"]), "height": str(region["h"]), "rx": "16", "fill": fill, "fill-opacity": ".5", "stroke": stroke, "stroke-width": "2", "stroke-dasharray": "9 5" if region["kind"] in {"session", "workspace", "runtime"} else "none"})
-        header = SubElement(boundary, "g", {"role": "button", "tabindex": "0", "data-architecture-target": region["target"], "aria-label": region["label"] + "，打开设计", "style": "cursor:pointer"} if region.get("target") else {})
-        text(header, region["x"] + 18, region["y"] + 26, region["label"], region.get("font_size", 18), "650", "start", stroke)
-        text(header, region["x"] + 18, region["y"] + 49, region["subtitle"], region.get("subtitle_size", 14), anchor="start", color=stroke)
+        header = SubElement(boundary, "g", {"role": "button", "tabindex": "0", "data-architecture-target": region["target"], "aria-label": region["label"] + open_design, "style": "cursor:pointer"} if region.get("target") else {})
+        text(header, region["x"] + 18, region["y"] + 26, region["label"], region.get("font_size", 18), "650", "start", stroke, **fit(region["label"], region["w"]-36, region.get("font_size", 18)))
+        text(header, region["x"] + 18, region["y"] + 49, region["subtitle"], region.get("subtitle_size", 14), anchor="start", color=stroke, **fit(region["subtitle"], region["w"]-36, region.get("subtitle_size", 14)))
     for group in diagram.get("groups", []):
         fill, stroke = TONES[group.get("tone", "runtime")]
         SubElement(root, "rect", {"x": str(group["x"]), "y": str(group["y"]), "width": str(group["w"]), "height": str(group["h"]), "rx": "18", "fill": fill, "fill-opacity": ".35", "stroke": stroke, "stroke-width": "1.5", "stroke-dasharray": "7 5"})
-        attrs = {"role": "button", "tabindex": "0", "data-architecture-target": group["target"], "aria-label": group["label"] + "，打开设计", "style": "cursor:pointer"} if group.get("target") else {}
+        attrs = {"role": "button", "tabindex": "0", "data-architecture-target": group["target"], "aria-label": group["label"] + open_design, "style": "cursor:pointer"} if group.get("target") else {}
         header = SubElement(root, "g", attrs)
         if group.get("target"):
             SubElement(header, "rect", {"x": str(group["x"] + 8), "y": str(group["y"] + 4),
@@ -227,9 +240,9 @@ def svg(view, components):
         label, subtitle = node.get("label", component.get("label", "")), node.get("subtitle", component.get("subtitle", ""))
         attrs = {"data-architecture-node": node["id"]}
         if node.get("target"):
-            attrs.update({"data-architecture-target": node["target"], "role": "button", "tabindex": "0", "aria-label": label + "，打开设计", "style": "cursor:pointer"})
+            attrs.update({"data-architecture-target": node["target"], "role": "button", "tabindex": "0", "aria-label": label + open_design, "style": "cursor:pointer"})
         elif node.get("component"):
-            attrs.update({"data-architecture-component": node["component"], "role": "button", "tabindex": "0", "aria-label": label + "，查看职责", "style": "cursor:pointer"})
+            attrs.update({"data-architecture-component": node["component"], "role": "button", "tabindex": "0", "aria-label": label + view_responsibilities, "style": "cursor:pointer"})
         g = SubElement(root, "g", attrs)
         x, y, w, h = (node[k] for k in ("x", "y", "w", "h"))
         fill, stroke = TONES[node.get("tone", "neutral")]
@@ -247,10 +260,10 @@ def svg(view, components):
             SubElement(g, "rect", {"x": str(x), "y": str(y), "width": str(w), "height": str(h), "rx": "12", **common})
         labels = label.split("\n")
         for i, line in enumerate(labels):
-            text(g, x+w/2, y+h/2-6 + (i-(len(labels)-1)/2)*26, line, node.get("font_size", 22), "650")
+            text(g, x+w/2, y+h/2-6 + (i-(len(labels)-1)/2)*26, line, node.get("font_size", 22), "650", **fit(line, w-20, node.get("font_size", 22)))
         if subtitle:
             text(g, x+w/2, y+h/2+(17 if shape == "diamond" else 25), subtitle,
-                 node.get("subtitle_size", 14 if shape == "diamond" else 16), color="#647987")
+                 node.get("subtitle_size", 14 if shape == "diamond" else 16), color="#647987", **fit(subtitle, w-20, node.get("subtitle_size", 14 if shape == "diamond" else 16)))
     for note in diagram.get("annotations", []):
         text(root, note["x"], note["y"], note["text"], note.get("size", 16), anchor=note.get("anchor", "middle"), color="#6b7f8d")
     return tostring(root, encoding="unicode") + "\n"

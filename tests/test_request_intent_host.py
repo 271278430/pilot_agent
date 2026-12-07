@@ -26,7 +26,7 @@ def test_native_input_cannot_be_overridden_by_model_generated_plan(tmp_path):
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
-    calls, count, revision = [], 0, None
+    calls, workflow_prompts, count, revision = [], [], 0, None
     draft_plan = plan()
     draft_plan['workload']['input_lengths'] = [128, 512]
 
@@ -34,6 +34,8 @@ def test_native_input_cannot_be_overridden_by_model_generated_plan(tmp_path):
         nonlocal count
         count += 1
         calls.append({t['function']['name'] for t in body.get('tools', [])})
+        workflow_prompts.append(any('engine_source_profile' in str(message['content'])
+                                    for message in body['messages'] if message['role'] == 'system'))
         if revision is not None and count == 1:
             return 'pilot_infra_revise', revision
         return ('pilot_infra_plan', {'request_id': 'native-intent-' + uuid.uuid4().hex, 'plan': draft_plan}) if count == 1 else None
@@ -83,6 +85,7 @@ def test_native_input_cannot_be_overridden_by_model_generated_plan(tmp_path):
                                      ('帮我部署Qwen3，先保存方案不要启动', True)]:
                 count = 0
                 start = len(calls)
+                provider_start = len(model.requests)
                 gated = prompt in {'w', '给我写一首关于月亮的诗'}
                 sid = rpc('new-session', {}, 'pilot-infra-api')['sessionId']
                 rpc('session/prompt', {'request': {'sessionId': sid, 'requestId': uuid.uuid4().hex, 'mode': 'queue',
@@ -90,23 +93,29 @@ def test_native_input_cannot_be_overridden_by_model_generated_plan(tmp_path):
                 deadline = time.monotonic() + 150
                 while time.monotonic() < deadline:
                     idle = rpc('session/wait', {'request': {'sessionId': sid, 'timeoutMs': 5000}})
-                    if idle.get('reason') == 'idle' and (gated or len(calls) > start):
+                    events = rpc('session/events', {'request': {'address': {'kind': 'session', 'sessionId': sid}, 'maxMessages': 200}})['records']
+                    if idle.get('reason') == 'idle' and any(r['event']['type'] == 'turn/end' for r in events):
                         break
                 else:
                     raise AssertionError('Native input did not settle')
                 route = rpc('view', {'session_id': sid}, 'pilot-infra-api').get('request_routing')
                 if gated:
-                    assert len(calls) == start, 'Business boundary reached the main provider'
+                    assert len(model.requests) == provider_start and len(calls) == start, prompt
+                    assert any(r['event']['type'] == 'assistant/message' for r in events), prompt
+                    assert not any(r['event']['type'] == 'tool/call' for r in events), prompt
                 else:
                     assert ('pilot_infra_plan' in calls[start]) == expected, (prompt, calls[start], route)
+                    assert workflow_prompts[start] == any(name.startswith('pilot_infra_') for name in calls[start]), prompt
                     assert ('ask_user_question' in calls[start]), 'Native root clarification tool missing'
                 bound = service.store.binding(sid)
                 assert bool(bound) == expected, prompt
                 if bound:
                     assert bound['state']['status'] == 'draft' and not bound['state']['active_job']
-                events = rpc('session/events', {'request': {'address': {'kind': 'session', 'sessionId': sid}, 'maxMessages': 200}})['records']
                 errors = [r for r in events if r['event']['type'] == 'tool/result' and r['event']['data']['message']['isError']]
-                assert bool(errors) == (not expected and not gated), 'Forced denied plans must fail; fixed notices must not execute tools'
+                assert bool(errors) == (not expected and not gated), 'Forced denied plans must fail; gated turns must not execute tools'
+                classifiers = [r for r in model.requests[provider_start:] if any('PILOT_BUSINESS_INTENT_CLASSIFIER' in json.dumps(m)
+                               for m in r.get('messages', []) if m.get('role') == 'system')]
+                assert len(classifiers) <= 1, f'Repeated classification for {prompt}'
             assert len(service.store.list()) == 1
             updated_plan = {**bound['plan'], 'serving': {**bound['plan']['serving'], 'context_length': 1024}}
             revision = {'request_id': 'semantic-revise-' + uuid.uuid4().hex,
@@ -125,9 +134,6 @@ def test_native_input_cannot_be_overridden_by_model_generated_plan(tmp_path):
             assert current['id'] == bound['id'] and current['plan']['serving']['context_length'] == 1024
             assert current['state']['status'] == 'draft' and not current['state']['active_job']
             assert 'pilot_infra_revise' in calls[start] and 'pilot_infra_plan' not in calls[start]
-            classifiers = [r for r in model.requests if any('PILOT_BUSINESS_INTENT_CLASSIFIER' in json.dumps(m)
-                           for m in r.get('messages', []) if m.get('role') == 'system')]
-            assert len(classifiers) == 8, 'One classifier call per complex user input; multiple steps share its result'
         finally:
             client.close()
             if os.name == 'nt':

@@ -8,7 +8,10 @@ export const inject = ['connection', 'webServer', 'pilotWorkspace', 'sessionCont
 const displayTitle = title => title === 'Harness 迁移验收：中文问答' ? 'Pilot · 中文问答演示' : title
 export function apply(ctx, config) {
   // Login URL is available to the launcher/browser, never printed in logs.
-  writeFileSync(resolve(config.root, '.local/harness-web/entry.json'),
+  // Each Harness home owns its own entry. A temporary host using the same
+  // project must not replace the running host's login URL.
+  const entryRoot = process.env.DSH_HOME ? resolve(process.env.DSH_HOME) : resolve(config.root, '.local/harness-web')
+  writeFileSync(resolve(entryRoot, 'entry.json'),
     JSON.stringify({ url: ctx.connection.authenticatedUrl(config.clientUrl) }), { mode: 0o600 })
   const pending = new Map()
   const work = async (endpoint, args, signal) => {

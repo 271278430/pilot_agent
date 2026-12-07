@@ -77,13 +77,15 @@ def main():
                 view = rpc("view", {"session_id": str(opened["sessionId"])})
                 view["sessionId"] = opened["sessionId"]
             else:
+                target = service.store.get(target_id)["plan"]
                 plan = InfraPlan(
                     title="真实 Agent 对照 · " + args.mode,
                     goal="对当前健康推理服务执行独立质量与性能复验，通过后完成任务。使用登记候选，勿重复部署。",
                     kind="test",
                     target_task_id=target_id,
-                    model_asset="qwen3-06b",
-                    image_asset="sglang-cu124",
+                    machine_id=target["machine_id"], gpu_ids=target["gpu_ids"],
+                    model_asset=target["model_asset"], image_asset=target["image_asset"],
+                    engine_source_profile=target.get("engine_source_profile"),
                     strategy=args.mode,
                     workload={
                         "input_lengths": [128],

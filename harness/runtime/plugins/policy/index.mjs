@@ -27,7 +27,7 @@ export function apply(ctx, config) {
   ctx.on('agent/disposed', ({ agent }) => { planning.delete(agent.id); views.delete(agent.id); delegating.delete(agent.id) })
   ctx.on('tools/result', (exec, result) => {
     if (delegating.get(exec.agent?.id) === exec.token) delegating.delete(exec.agent.id)
-    if (!['pilot_plan', 'pilot_revise_plan', 'pilot_feedback', 'pilot_infra_plan', 'pilot_infra_revise', 'pilot_infra_workbench_plan'].includes(exec.name) || !exec.agent) return
+    if (!['pilot_plan', 'pilot_revise_plan', 'pilot_feedback', 'pilot_infra_plan', 'pilot_infra_revise', 'pilot_infra_workbench_plan', 'pilot_infra_distributed_plan'].includes(exec.name) || !exec.agent) return
     const state = planning.get(exec.agent.id)
     if (!state) return
     state.failures = result.isError ? state.failures + 1 : 0
@@ -96,7 +96,7 @@ export function apply(ctx, config) {
     return families.get(id)
   }
   ctx.effect(() => ctx.tools.guard(exec => {
-    const intentDenied = ctx.pilotWorkspace.router ? ctx.pilotWorkspace.routingDenial(exec.agent,exec.name)
+    const intentDenied = ctx.pilotWorkspace.router ? ctx.pilotWorkspace.routingDenial(exec.agent,exec.name,exec.arguments)
       : Intent.denial(exec.name, ctx.pilotWorkspace.intent?.(exec.agent))
     if (intentDenied) return intentDenied
     const role = exec.agent && ctx.agentPresets.composedPreset(exec.agent.ctx)
@@ -139,6 +139,9 @@ export function apply(ctx, config) {
     return config.allowed[role]?.includes(exec.name) ? undefined : `Tool is outside this role permission scope (${role ?? 'unknown'}: ${exec.name})`
   }))
   ctx.on('agent/pre-step', async (event, next) => {
+    // The router owns the fixed reply and admits no business tools. A local
+    // turn needs neither a task snapshot nor a step from its execution budget.
+    if (ctx.pilotWorkspace.router?.localBoundary?.(event.agent)) return next()
     // A planning failure remains a failure even if the model changes JSON
     // whitespace or searches history between retries. Let the official loop
     // close this turn, preserving its errors; a new user turn can recover.
@@ -149,7 +152,7 @@ export function apply(ctx, config) {
     }
     if (state.failures >= planFailureLimit)
       throw new Error(`pilot_plan failed ${state.failures} times in this turn; stopped to avoid unproductive retries. Correct the plan and continue in a new turn. Last error: ${state.lastError.slice(0, 500)}`)
-    const view = await ctx.pilotWorkspace.ensure(event.agent, event.signal)
+    const view = await ctx.pilotWorkspace.stepView(event)
     views.set(event.agent.id, view)
     if (view.application) budgetPaths.set(ctx.pilotWorkspace.rootId(event.agent),
       resolve(config.root, 'runs/apps', view.application.id, 'budget-policy.json'))

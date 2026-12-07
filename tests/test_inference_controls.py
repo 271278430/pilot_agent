@@ -84,6 +84,61 @@ def test_warmup_cancellation_sends_no_further_samples(tmp_path, monkeypatch):
     assert state["native_calls"] == 1
 
 
+@pytest.mark.parametrize("engine_name", ["sglang", "vllm"])
+@pytest.mark.parametrize("short_warmup", [False, True])
+def test_matrix_receipt_exposes_goodput_and_rejects_wrong_warmup_counts(tmp_path, monkeypatch, engine_name, short_warmup):
+    from pilot_infra.engine import VLLMEngine
+    from pilot_infra.service import result_summary
+
+    service = setup(tmp_path)
+    assets = service.assets.read()
+    assets["images"][0]["engine"] = engine_name
+    service.assets.path.write_text(json.dumps(assets))
+    proposal = plan(serving={"attention_backend": "torch_native"}, ttft_slo_ms=600000,
+                    workload={"input_lengths": [32], "concurrency": [2], "requests_per_case": 4, "max_new_tokens": 8})
+    task = start(service, create(service, plan=proposal))
+    candidate = service.candidate(task, {"request_id": "metrics-candidate", "serving": proposal["serving"],
+                                         "reason": "Measure service target with a fixed request matrix"})
+    engine_class = VLLMEngine if engine_name == "vllm" else SGLangEngine
+    engine = engine_class(service.assets, task, candidate)
+    # The coordinator has a different config at the same path. The registered
+    # node manifest determines which token IDs the remote text decoder accepts.
+    engine.model = {**engine.model, "server_id": "worker-fixture",
+                    "manifest": {"config": {"text_config": {"vocab_size": 37}}}}
+    monkeypatch.setattr(engine, "verify_identity", lambda: {"passed": True})
+    monkeypatch.setattr(engine, "endpoint", lambda: "http://measurement.invalid")
+    quality = iter(["A", "4", "猫", '{"ok":true}'])
+    observed = []
+
+    def respond(request):
+        payload = json.loads(request.content)
+        if "messages" in payload:
+            item = {"choices": [{"delta": {"content": next(quality)}}], "usage": {"completion_tokens": 1}}
+        else:
+            assert request.url.path == ("/generate" if engine_name == "sglang" else "/v1/completions")
+            ids = payload.get("input_ids", payload.get("prompt"))
+            assert len(ids) == 32 and all(16 <= token < 37 for token in ids)
+            observed.append(request.headers["x-request-id"])
+            tokens = 7 if short_warmup and len(observed) == 1 else 8
+            usage = {"prompt_tokens": 32, "completion_tokens": tokens}
+            item = ({"text": "x", "meta_info": usage} if engine_name == "sglang"
+                    else {"choices": [{"text": "x"}], "usage": usage})
+        return httpx.Response(200, text="data: " + json.dumps(item) + "\n\ndata: [DONE]\n\n")
+
+    original = httpx.AsyncClient
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr("pilot_infra.inference_http.httpx.AsyncClient",
+                        lambda **kwargs: original(transport=transport, **kwargs))
+    result = engine.test({})
+    case = result_summary(result)["cases"][0]
+    assert len(set(observed)) == 6 and case["attempted"] == 4 and "warmup" not in case
+    assert case["ttft_goodput"]["met"] == 4
+    assert case["ttft_goodput"]["requests_per_second"] == pytest.approx(4 / case["elapsed_seconds"])
+    assert result["gates"]["test_complete"] is (not short_warmup)
+    assert result["passed"] is (not short_warmup)
+    assert result["performance_target"]["status"] == ("failed" if short_warmup else "passed")
+
+
 def test_comparison_requires_distinct_candidates_at_schema_and_finish(tmp_path, monkeypatch):
     with pytest.raises(ValidationError, match="distinct"):
         plan(kind="compare", target_task_id="a" * 32, candidate_ids=["c1", "c1"])
@@ -107,3 +162,42 @@ def test_cold_payloads_are_unique_reproducible_and_warm_prefix_is_explicit():
     warm = {**workload, "cache_mode": "warm_prefix"}
     assert input_tokens(128, warm, "warmup") == input_tokens(128, warm, "sample")
     assert input_tokens(128, {}, "legacy") == [1024] * 128
+    assert input_tokens(4, {}, "legacy", upper=256) == [255] * 4
+
+
+def test_failed_latest_comparison_job_supersedes_success_until_frozen_candidate_is_retested(tmp_path, monkeypatch):
+    from pilot_infra import benchmark
+    from pilot_infra.worker import run
+    from tests.test_pilot_infra import FakeEngine, deploy_test
+
+    class Measured(FakeEngine):
+        def test(self, adapter, cancelled, plan):
+            result = super().test(adapter, cancelled, plan)
+            result["protocol_digest"] = benchmark.identity(plan["workload"])
+            return result
+
+    service = setup(tmp_path)
+    target = start(service, create(service))
+    first = deploy_test(service, target, monkeypatch)["id"]
+    second = service.candidate(service.store.get(target["id"]), {
+        "request_id": "paired-measurement", "serving": {**target["plan"]["serving"], "context_length": 2048},
+        "reason": "比较第二个冻结配置"})["id"]
+    compare = start(service, create(service, plan=plan(kind="compare", target_task_id=target["id"],
+                                                       candidate_ids=[first, second])))
+
+    def execute(action, cid):
+        job = service.submit(service.store.get(compare["id"]), action, cid)
+        return run(service.root, job["job_id"], Measured, lambda *_: {})
+
+    execute("test", first)
+    execute("launch", second)
+    execute("test", second)
+    assert execute("test", first)["passed"] is False
+    with pytest.raises(ValueError, match="complete latest"):
+        service.finish(compare)
+    execute("launch", first)
+    execute("test", first)
+    receipt = service.finish(compare)
+    comparison = receipt["task"]["state"]["outcome"]["comparison"]
+    assert comparison["baseline"] == first and comparison["candidate"] == second
+    assert comparison["reason"] == "workload_matrix_mismatch" and comparison["cases"] == []

@@ -1,5 +1,6 @@
 """Independent scoring, immutable admissions and public evidence boundaries."""
 import json
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -60,6 +61,8 @@ def test_frozen_manifest_detects_database_drift(tmp_path):
     identity = s.freeze(plan(), {"model": "original"})
     with s.db() as db:
         db.execute("UPDATE runs SET manifest=? WHERE id=?", ('{}', identity))
+    with pytest.raises(sqlite3.ProgrammingError):
+        db.execute("SELECT 1")
     with pytest.raises(ValueError, match="changed"):
         s.manifest(identity)
 

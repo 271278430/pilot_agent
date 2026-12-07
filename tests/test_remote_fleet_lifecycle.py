@@ -2,17 +2,81 @@
 
 import copy
 import hashlib
+import json
 import os
 import subprocess
 import sys
 import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from pilot_infra import fleet_worker as worker
 from pilot_infra.remote_engine import RemoteEngine
+
+
+@pytest.mark.parametrize(("cores", "expected"), [(2, "1"), (8, "4")])
+def test_launch_bounds_each_rank_blas_threads_to_the_cpu_allocation(tmp_path, monkeypatch, cores, expected):
+    """The saved launch contract must constrain pools before any container is created."""
+    task, op = uuid.uuid4().hex, uuid.uuid4().hex
+    image_id = "sha256:" + "a" * 64
+    request = {
+        "task_id": task, "gpu_ids": [0, 1], "deadline": time.time() + 60,
+        "recipe": {"platform": "cuda", "engine": "sglang", "attention_backends": ["torch_native"]},
+        "candidate": {"id": "fixture", "digest": "candidate", "image_digest": image_id,
+                      "model_manifest_digest": "manifest", "serving": {"attention_backend": "torch_native",
+                      "context_length": 512, "mem_fraction_static": 0.2, "disable_cuda_graph": True}},
+        "image": {"digest": image_id, "environment": {}},
+        "model": {"id": "model", "path": "/fixture/model"},
+        "limits": {"cpu_cores": cores, "memory_gib": 8},
+    }
+    effects = []
+
+    def docker(args, **kwargs):
+        effects.append(args)
+        assert args[:2] == ["image", "inspect"]
+        return SimpleNamespace(stdout=json.dumps([{"Id": image_id}]))
+
+    def command(args, **kwargs):
+        if "--query-compute-apps=gpu_uuid,pid" in args:
+            return SimpleNamespace(stdout="")
+        if "--query-gpu=index,uuid,memory.free" in args:
+            return SimpleNamespace(stdout="0, GPU-0, 32000\n1, GPU-1, 32000\n")
+        return SimpleNamespace(stdout="0, GPU-0\n1, GPU-1\n")
+
+    class Captured(Exception):
+        pass
+
+    records = []
+
+    def capture(_path, value):
+        records.append(value)
+        raise Captured
+
+    def manifest(_path, *, check_cancelled):
+        assert callable(check_cancelled)
+        return {"digest": "manifest", "bytes": 1024}
+
+    monkeypatch.setattr(worker, "docker", docker)
+    monkeypatch.setattr(worker, "command", command)
+    monkeypatch.setattr(worker, "model_manifest", manifest)
+    monkeypatch.setattr(worker, "inspect", lambda _name: None)
+    monkeypatch.setattr(worker, "network_info", lambda _name: None)
+    monkeypatch.setattr(worker, "identity", lambda: "machine")
+    monkeypatch.setattr(worker, "boot", lambda: "boot")
+    monkeypatch.setattr(worker, "atomic", capture)
+    with pytest.raises(Captured):
+        worker.launch(tmp_path.resolve(), request, op)
+    assert {name: records[0]["environment"][name] for name in
+            ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")} == {
+                "OMP_NUM_THREADS": expected, "OPENBLAS_NUM_THREADS": expected, "MKL_NUM_THREADS": expected}
+    assert records[0]["environment"]["TORCH_EXTENSIONS_DIR"] == "/jit/torch_extensions"
+    assert records[0]["environment"]["HOME"] == "/jit"
+    assert records[0]["environment"]["XDG_CACHE_HOME"] == "/jit/cache"
+    assert records[0]["environment"]["MAX_JOBS"] == str(min(cores, 4))
+    assert len(effects) == 1
 
 
 def test_compensating_stop_uses_distinct_stable_id_and_original_deadline(monkeypatch):
@@ -34,7 +98,7 @@ def test_compensating_stop_uses_distinct_stable_id_and_original_deadline(monkeyp
 
     def call(action, payload):
         if action == "probe":
-            return {"boot_id": "boot"}
+            return {"boot_id": "boot", "worker_sha256": engine.executor["probe"]["worker_sha256"]}
         op = payload["operation_id"]
         if action == "lookup":
             return jobs.get(op)
@@ -49,10 +113,38 @@ def test_compensating_stop_uses_distinct_stable_id_and_original_deadline(monkeyp
 
     engine.call = call
     engine.operation("launch")
-    engine.operation("stop")
-    engine.operation("stop")
+    engine.operation("stop", extra={"expected_launch": "a" * 32})
+    engine.operation("stop", extra={"expected_launch": "a" * 32})
     assert len(submits) == 2 and submits[0]["operation_id"] != submits[1]["operation_id"]
     assert submits[1]["request"]["action"] == "stop"
+    assert submits[1]["request"]["expected_launch"] == "a" * 32
+
+
+def test_stop_binds_cleanup_to_the_observed_launch_and_checks_worker(monkeypatch):
+    engine = object.__new__(RemoteEngine)
+    old = uuid.uuid4().hex
+    engine.task = {"id": uuid.uuid4().hex}
+    engine.executor = {"probe": {"worker_sha256": hashlib.sha256(Path(worker.__file__).read_bytes()).hexdigest()}}
+    calls = []
+    def call(action, payload):
+        calls.append((action, payload))
+        if action == "probe":
+            return {"worker_sha256": engine.executor["probe"]["worker_sha256"]}
+        if action == "identity":
+            return {"passed": True, "launch_operation": old}
+        if action == "cancel":
+            return {}
+        raise AssertionError(action)
+    engine.call = call
+    engine.operation = lambda action, **kwargs: {"action": action, **kwargs}
+    assert engine.stop() == {"action": "stop", "extra": {"expected_launch": old}}
+    assert calls == [("probe", {}), ("identity", {"task_id": engine.task["id"]}),
+                     ("cancel", {"operation_id": old})]
+    calls.clear()
+    engine.call = lambda action, payload: (calls.append(action) or {"worker_sha256": "changed"})
+    with pytest.raises(ValueError, match="执行器身份变化"):
+        engine.stop()
+    assert calls == ["probe"]
 
 
 def contract(root, monkeypatch):
@@ -132,7 +224,7 @@ def contract(root, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "field", ["env", "security", "pids", "gpu", "mount", "network", "watchdog"]
+    "field", ["env", "security", "pids", "gpu", "groups", "mount", "network", "watchdog"]
 )
 def test_live_identity_rejects_contract_drift(tmp_path, monkeypatch, field):
     task, obj, record, network = contract(tmp_path, monkeypatch)
@@ -145,6 +237,8 @@ def test_live_identity_rejects_contract_drift(tmp_path, monkeypatch, field):
         obj["HostConfig"]["PidsLimit"] = -1
     elif field == "gpu":
         obj["HostConfig"]["DeviceRequests"][0]["DeviceIDs"] = ["GPU-0"]
+    elif field == "groups":
+        obj["HostConfig"]["GroupAdd"] = ["0"]
     elif field == "mount":
         obj["Mounts"].append(
             {"Type": "bind", "Source": "/etc", "Destination": "/foreign", "RW": False}
@@ -153,6 +247,21 @@ def test_live_identity_rejects_contract_drift(tmp_path, monkeypatch, field):
         network["Containers"]["foreign"] = {}
     else:
         monkeypatch.setattr(worker, "alive", lambda _: False)
+    assert not worker.service_identity(tmp_path, task)["passed"]
+
+
+def test_musa_container_identity_checks_render_device_and_group(tmp_path, monkeypatch):
+    task, obj, record, _ = contract(tmp_path, monkeypatch)
+    record.update(platform="musa", devices=["/dev/mtgpu.1", "/dev/dri/renderD129"], device_groups=[109])
+    worker.atomic(worker.state_path(tmp_path, task), record)
+    obj["HostConfig"]["DeviceRequests"] = []
+    obj["HostConfig"]["Devices"] = [
+        {"PathOnHost": path, "PathInContainer": path, "CgroupPermissions": "rw"}
+        for path in record["devices"]
+    ]
+    obj["HostConfig"]["GroupAdd"] = ["109"]
+    assert worker.service_identity(tmp_path, task)["passed"]
+    obj["HostConfig"]["Devices"].pop()
     assert not worker.service_identity(tmp_path, task)["passed"]
 
 

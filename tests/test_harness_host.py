@@ -1,14 +1,19 @@
 """Domain and real official Web behavior; scripted LLM is not a quality eval."""
 
 import hashlib
+import http.client
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
+import sys
 import time
 import uuid
+from http.server import ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 from types import SimpleNamespace
 
 import httpx
@@ -22,8 +27,104 @@ from pilot_host.cli import composition
 from pilot_projects.store import ProjectStore
 from repopilot.harness import dsh_executable
 from repopilot.mock_model import ScriptedModel
+from scripts.local_entry import Entry
 from tests.test_goal_applications import new, plan
 from tests.test_projects import machine
+
+
+def test_local_launcher_only_redirects_the_loopback_home(tmp_path):
+    with ThreadingHTTPServer(("127.0.0.1", 0), Entry) as server:
+        server.entry_file = tmp_path / "entry.json"
+        server.entry_file.write_text(json.dumps({"url": "http://127.0.0.1:18888/?entry=fixture"}))
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for host, path, expected in [
+                (f"localhost:{server.server_port}", "/", 302),
+                (f"127.0.0.1:{server.server_port}", "/", 302),
+                ("unregistered.invalid", "/", 403),
+                (f"localhost:{server.server_port}", "/favicon.ico", 404),
+            ]:
+                client = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                try:
+                    client.request("GET", path, headers={"Host": host})
+                    response = client.getresponse()
+                    assert response.status == expected
+                    assert bool(response.getheader("Location")) == (expected == 302)
+                    response.read()
+                finally:
+                    client.close()
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell process arguments")
+def test_windows_launcher_preserves_paths_with_spaces_without_binding_service_ports(tmp_path):
+    root = tmp_path / "Pilot 中文 & workspace"
+    scripts = root / "scripts"
+    package = root / "src/pilot_host"
+    scripts.mkdir(parents=True)
+    package.mkdir(parents=True)
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(root / ".venv")], check=True, timeout=40)
+    for name in ("start_local.ps1", "stop_local.ps1"):
+        shutil.copyfile(Path(__file__).resolve().parents[1] / "scripts" / name, scripts / name)
+    (package / "__init__.py").write_text("")
+    state = root / ".local/local-launch.json"
+    state.parent.mkdir()
+    state.write_text(json.dumps({"root": str(root), "host_pid": 999999}, ensure_ascii=False), encoding="utf-8")
+    capture = """import argparse,json,os,sys
+from pathlib import Path
+p=argparse.ArgumentParser()
+p.add_argument('--root',required=True)
+p.add_argument('--port',required=True)
+args=p.parse_args()
+assert Path(args.root)==Path.cwd()
+assert Path(os.environ['PILOT_HOST_ROOT'])==Path.cwd()
+(Path(args.root)/'.local'/('argv-'+args.port+'.json')).write_text(json.dumps(sys.argv),encoding='utf-8')
+"""
+    (package / "cli.py").write_text(capture)
+    (scripts / "local_entry.py").write_text(capture)
+    # The fake stale identity and port observations never inspect live services.
+    runner = "function Get-CimInstance { return }; function Get-NetTCPConnection { return }; & $env:PILOT_TEST_LAUNCHER"
+    run = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", runner],
+                         env={**os.environ, "PILOT_TEST_LAUNCHER": str(scripts / "start_local.ps1")},
+                         cwd=root, capture_output=True, timeout=40)
+    assert run.returncode == 0, run.stderr
+    for port, entry in [("18888", package / "cli.py"), ("18900", scripts / "local_entry.py")]:
+        receipt = root / ".local" / f"argv-{port}.json"
+        limit = time.monotonic() + 4
+        while not receipt.exists() and time.monotonic() < limit:
+            time.sleep(.05)
+        assert receipt.exists(), f"Isolated argument recorder for {port} did not receive its paths"
+        argv = json.loads(receipt.read_text(encoding="utf-8"))
+        assert (root / argv[0]).resolve() == entry
+        assert argv[1:] == ["--root", str(root), "--port", port]
+    saved = json.loads(state.read_text(encoding="utf-8"))
+    assert saved["root"] == str(root) and saved["host_pid"] != saved["entry_pid"]
+    assert not list(state.parent.glob("local-launch.json.*.tmp"))
+    stopped = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", runner],
+                             env={**os.environ, "PILOT_TEST_LAUNCHER": str(scripts / "stop_local.ps1")},
+                             cwd=root, capture_output=True, timeout=30)
+    assert stopped.returncode == 0, stopped.stderr
+
+
+def test_temporary_harness_home_cannot_replace_running_host_entry(tmp_path):
+    home = tmp_path / ".local" / "harness-web"
+    home.mkdir(parents=True)
+    primary_entry = home / "entry.json"
+    primary_entry.write_text('{"url":"primary"}', encoding="utf-8")
+    secondary = tmp_path / ".local" / "isolated-host"
+    secondary.mkdir()
+    module = (Path(__file__).resolve().parents[1] / "harness/runtime/plugins/delivery-ui/index.mjs").as_uri()
+    program = """const { apply } = await import(process.argv[1]);
+const ctx = {connection: {authenticatedUrl: () => 'http://127.0.0.1:12345/', rpc: {handle() {}}}, effect(fn) { fn() }};
+apply(ctx, {root: process.argv[2], clientUrl: 'http://127.0.0.1:12345/'});
+"""
+    subprocess.run(["node", "--input-type=module", "-e", program, module, str(tmp_path)], check=True,
+                   env={**os.environ, "DSH_HOME": str(secondary)}, capture_output=True, text=True, timeout=30)
+    assert json.loads(primary_entry.read_text()) == {"url": "primary"}
+    assert json.loads((secondary / "entry.json").read_text()) == {"url": "http://127.0.0.1:12345/"}
 
 
 def test_multifile_candidate_identity_and_protected_paths(tmp_path):
@@ -179,6 +280,8 @@ def test_official_web_plan_role_tools_workspace_and_cold_history(tmp_path, plan_
             "import importlib.util,json,sys\n"
             f"spec=importlib.util.spec_from_file_location('fixture_bridge',{str(project / 'src/pilot_host/bridge.py')!r})\n"
             "module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)\n"
+            "if len(sys.argv)==3 and sys.argv[2]=='--read-worker':\n"
+            " module.read_worker(sys.argv[1]);sys.exit(0)\n"
             "request=json.loads(sys.stdin.read());domain=module.HostDomain(sys.argv[1])\n"
             "if request['operation']=='tool' and request['arguments'].get('name')=='finish':\n"
             " row=domain.application(request['session_id']);domain.apps.update(row.id,status='completed',candidate={'id':'c1'},verification={'passed':True,'candidate':'c1','cases':[{},{}]})\n"

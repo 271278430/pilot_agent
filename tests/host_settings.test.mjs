@@ -18,7 +18,7 @@ async function fixture(){
  await ctx.plugin({apply(c){
   c.provide('connection',{rpc:{handle:(_p,fn)=>{rpc=fn;return()=>{}}}})
   c.provide('pilotWorkspace',{request:async()=>({idle})})
-  c.provide('settings',{describe:()=>[{ns:'llm-pi-ai',value:{providers},revision}],update:async(_n,v,r)=>{assert.equal(r,revision);providers=v.providers;revision++},replace:async(_n,v)=>{providers=v.providers;revision++}})
+  c.provide('settings',{describe:()=>[{ns:'llm-pi-ai',value:{providers},revision}],mutate:async(_n,ops,r)=>{if(r!==undefined)assert.equal(r,revision);assert.equal(ops.length,1);assert.equal(ops[0].op,'set');assert.deepEqual(ops[0].path,['providers']);providers=ops[0].value;revision++}})
   c.provide('credentials',{config:{path:join(root,'.local/.credentials.yaml')},describe:async ref=>({configured:keys.has(ref)}),resolve:async ref=>({value:keys.get(ref)}),set:async(ref,key)=>{keys.set(ref,key)}})
   c.provide('llm',{resolveCallConfig:async()=>{if(fail)throw new Error('fixture failure')}})
   c.provide('agents',{list:()=>[actor]});c.provide('agentPresets',{});c.provide('sessionController',{})
@@ -84,7 +84,7 @@ test('invalid official model IDs and thinking choices are rejected before reques
   assert.equal(requests,0);assert.equal(C.stored(f.root),null)
   assert.equal(C.configuredModel(model({model_id:'2',base_url:'http://127.0.0.1:8000/v1'})).model_id,'2')
   await f.call('save',{section:'model',add_new:true,model:model({api_key:'fixture-secret-2'}),expected_revision:0})
-  const saved=C.stored(f.root),m=saved.desired.models[1];m.model_id='2';m.base_url='https://open.bigmodel.cn/api/paas/v4';C.write(f.root,saved)
+  const saved=C.stored(f.root),m=saved.desired.models[1];m.model_id='2';m.base_url='https://open.bigmodel.cn/api/paas/v4';delete saved.desired.provider_groups;delete saved.applied.provider_groups;C.write(f.root,saved)
   assert.equal((await f.call('view')).ok,true)
   assert.equal((await f.call('sync',{expected_revision:1})).ok,false)
   assert.equal(C.stored(f.root).applied_revision,0)
@@ -133,6 +133,59 @@ test('legacy migration preserves Key references and has no silent vision assumpt
   assert.equal(v.version,2);assert.equal(v.applied.models[0].credential_ref,'REPOPILOT_API_KEY');assert.equal(v.applied.model.vision,false)
   assert.equal(JSON.parse(readFileSync(C.pathOf(f.root))).version,1)
  }finally{await f.close()}
+})
+test('one provider shares its connection across models while preserving applied sessions and secrets',async()=>{
+ const f=await fixture();try{
+  let r=await f.call('save',{section:'provider',add_new:true,provider:{display_name:'Fixture provider',base_url:'https://models.fixture.invalid/v1',auth_required:true,api_key:'fixture-provider-secret'},expected_revision:0})
+  assert(r.ok);const provider=r.value.desired.providers.find(p=>p.display_name==='Fixture provider');assert(provider.key_configured);assert.deepEqual(provider.model_ids,[])
+  for(const [index,id] of ['alpha','beta'].entries()){
+   r=await f.call('save',{section:'model',provider_id:provider.id,add_new:true,model:model({model_id:id,display_name:id,api_key:''}),expected_revision:1+index})
+   assert(r.ok)
+  }
+  let stored=C.stored(f.root),group=stored.desired.provider_groups.find(p=>p.id===provider.id),members=stored.desired.models.filter(m=>group.model_ids.includes(m.config_id))
+  assert.equal(members.length,2);assert(members.every(m=>m.credential_ref===group.credential_ref&&m.base_url===group.base_url))
+  assert.doesNotMatch(readFileSync(C.pathOf(f.root),'utf8'),/fixture-provider-secret/)
+  assert.equal((await f.call('sync',{expected_revision:3})).ok,true)
+  assert.equal(f.actor.model.current().provider,'apps')
+  const changed={id:provider.id,display_name:'Fixture provider',base_url:'https://other.fixture.invalid/v1',auth_required:true,api_key:''}
+  assert.equal((await f.call('save',{section:'provider',provider:changed,expected_revision:3})).ok,false)
+  r=await f.call('save',{section:'provider',provider:{...changed,confirm_saved_key:true},expected_revision:3});assert(r.ok)
+  stored=C.stored(f.root);group=stored.desired.provider_groups.find(p=>p.id===provider.id)
+  members=stored.desired.models.filter(m=>group.model_ids.includes(m.config_id))
+  assert(members.every(m=>m.base_url===changed.base_url));assert(stored.applied.models.filter(m=>group.model_ids.includes(m.config_id)).every(m=>m.base_url!==changed.base_url))
+  assert.equal((await f.call('save',{section:'default-model',config_id:members[0].config_id,expected_revision:4})).ok,true)
+  assert.equal((await f.call('save',{section:'remove-provider',provider_id:provider.id,expected_revision:5})).ok,false)
+ }finally{await f.close()}
+})
+test('provider discovery and model probe use the saved shared key without following redirects or exposing bodies',async()=>{
+ const f=await fixture(),original=globalThis.fetch;try{
+  let v=(await f.call('save',{section:'provider',add_new:true,provider:{display_name:'Shared',base_url:'https://fixture.invalid/v1',auth_required:true,api_key:'fixture-shared-secret'},expected_revision:0})).value
+  const id=v.desired.providers.find(p=>p.display_name==='Shared').id;let requests=[]
+  globalThis.fetch=async(url,options)=>{requests.push({url,options});return new Response(JSON.stringify({data:[{id:'alpha'},{id:'alpha'},{id:'beta'},{id:'bad name'},{id:'fixture-shared-secret'}]}))}
+  let r=await f.call('discover-models',{provider_id:id});assert(r.ok&&r.value.passed);assert.deepEqual(r.value.models.map(m=>m.id),['alpha','beta'])
+  assert.equal(requests[0].options.redirect,'manual');assert.equal(requests[0].options.headers.Authorization,'Bearer fixture-shared-secret')
+  globalThis.fetch=async(url,options)=>{requests.push({url,options});return new Response(JSON.stringify({choices:[{message:{content:'OK'}}]}))}
+  r=await f.call('test-model',{provider_id:id,add_new:true,model:model({model_id:'alpha',api_key:''})});assert(r.ok&&r.value.passed)
+  assert.equal(requests.at(-1).options.headers.Authorization,'Bearer fixture-shared-secret');assert.doesNotMatch(JSON.stringify(r),/fixture-shared-secret/)
+  globalThis.fetch=async()=>new Response('fixture-shared-secret',{status:302,headers:{location:'https://other.invalid'}})
+  r=await f.call('discover-models',{provider_id:id});assert.equal(r.value.passed,false);assert.doesNotMatch(JSON.stringify(r),/fixture-shared-secret/)
+ }finally{globalThis.fetch=original;await f.close()}
+})
+test('Anthropic provider uses Messages protocol for discovery, probing and native profiles',async()=>{
+ const f=await fixture(),original=globalThis.fetch;try{
+  let r=await f.call('save',{section:'provider',add_new:true,provider:{display_name:'Messages',base_url:'https://fixture.invalid/anthropic/v1/messages',protocol:'anthropic-messages',enabled:true,auth_required:true,api_key:'fixture-anthropic-secret'},expected_revision:0})
+  assert(r.ok);const group=r.value.desired.providers.find(p=>p.display_name==='Messages');assert.equal(group.base_url,'https://fixture.invalid/anthropic')
+  let requests=[];globalThis.fetch=async(url,options)=>{requests.push({url,options});return new Response(JSON.stringify(url.includes('/models')?{data:[{id:'alpha'}]}:{content:[{type:'text',text:'OK'}],usage:{input_tokens:4,output_tokens:1}}))}
+  r=await f.call('discover-models',{provider_id:group.id});assert(r.value.passed);assert.equal(requests[0].url,'https://fixture.invalid/anthropic/v1/models?limit=128');assert.equal(requests[0].options.headers['x-api-key'],'fixture-anthropic-secret')
+  const draft=model({model_id:'alpha',display_name:'Alpha',api_key:'',vision:true})
+  r=await f.call('test-model',{provider_id:group.id,model:draft,test_image:true});assert(r.value.passed);assert.equal(requests[1].url,'https://fixture.invalid/anthropic/v1/messages');assert.equal(requests[1].options.headers['anthropic-version'],'2023-06-01');assert.equal(JSON.parse(requests[1].options.body).messages[0].content[1].type,'image')
+  r=await f.call('save',{section:'model',provider_id:group.id,model:draft,add_new:true,expected_revision:1});assert(r.ok)
+  const stored=C.stored(f.root),entry=stored.desired.models.find(m=>m.model_id==='alpha'),profile=C.providers(stored.desired)[C.providerOf(entry)]
+  r=await f.call('test-model',{model:{...draft,config_id:entry.config_id,base_url:group.base_url}});assert(r.value.passed);assert.equal(requests.at(-1).url,'https://fixture.invalid/anthropic/v1/messages')
+  assert.equal(profile.api,'anthropic-messages');assert.equal(profile.displayName,'Messages');assert.equal((await f.call('sync',{expected_revision:2})).ok,true)
+  r=await f.call('save',{section:'provider',provider:{id:group.id,display_name:'Messages',base_url:group.base_url,protocol:'anthropic-messages',enabled:false,auth_required:true,api_key:''},expected_revision:2});assert(r.ok)
+  assert.equal((await f.call('sync',{expected_revision:3})).ok,true);assert.equal(C.providers(C.stored(f.root).applied)[C.providerOf(entry)],undefined)
+ }finally{globalThis.fetch=original;await f.close()}
 })
 test('native experts inherit the latest requested route, and plain models omit effort',()=>{
  const model={config_id:'a'.repeat(32),model_id:'vision',reasoning:'off'},selected=C.selection(model)

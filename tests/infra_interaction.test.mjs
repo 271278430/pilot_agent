@@ -35,6 +35,32 @@ test('architecture Owner read ignores stale selection and does not compete with 
   release();assert.equal((await pending).ok,true)
 })
 
+test('runtime diagnostics are owner-only and do not acquire a mutation claim',async()=>{
+  let release,started=false
+  const gate=new Promise(resolve=>{release=resolve})
+  const rpc=rpcFixture(async()=>{started=true;await gate;return {}},{pilotWorkspace:{
+    request:async()=>{started=true;await gate;return {}},runtimeDiagnostics:()=>({pool:{queued:0},stages:{}})}})
+  const pending=rpc('budget','root')
+  assert.equal(started,true)
+  const result=await rpc('runtime-diagnostics','root')
+  assert.equal(result.ok,true)
+  assert.equal(result.value.pool.queued,0)
+  assert.equal((await rpc('runtime-diagnostics','root',{},'agent')).ok,false)
+  release();assert.equal((await pending).ok,true)
+})
+
+test('a two-node settings preview uses the existing Owner read channel during another operation',async()=>{
+  let release
+  const gate=new Promise(resolve=>{release=resolve}),calls=[]
+  const rpc=rpcFixture(async(op,id,role,args)=>{calls.push({op,id,role,args});if(op==='infra-budget')await gate;return {}})
+  const mutation=rpc('budget','same-task'),input={task_id:'a'.repeat(32),run_id:'b'.repeat(32),duration_seconds:120}
+  assert.equal((await rpc('distributed-paired-settings','same-task',input,'agent')).ok,false)
+  assert.equal((await rpc('distributed-paired-settings','same-task',input)).ok,true)
+  assert.equal(calls.length,2);assert.equal(calls[1].id,'');assert.equal(calls[1].role,'owner')
+  assert.equal(calls[1].op,'infra-distributed-paired-settings');assert.deepEqual({...calls[1].args},input)
+  release();assert.equal((await mutation).ok,true)
+})
+
 test('network and distributed catalog reads can load concurrently without sharing a mutation claim',async()=>{
   let release
   const gate=new Promise(resolve=>{release=resolve}), calls=[]
@@ -74,6 +100,89 @@ test('native settlement notification contains only a Job reference and preserves
   assert.equal(event.data.result,raw)
   hooks.get('agent/status')({agent,status:'idle'});await new Promise(setImmediate)
   assert.equal(prompts.length,1)
+})
+
+test('view remains available while an expert is still settling', async () => {
+  let release, entered, timer
+  const waiting = new Promise(resolve => { release = resolve })
+  const started = new Promise(resolve => { entered = resolve })
+  const calls=[], agent={id:'root',status:'idle',session:{header:{}}}
+  const view={task:{state:{status:'running',notified_jobs:[],active_job:null}},events:[],actions:['pause']}
+  const rpc=rpcFixture(async operation=>{
+    calls.push(operation)
+    return operation==='infra-asset-monitor' ? [] : view
+  },{
+    agents:{get:()=>agent}, agentPresets:{composedPreset:()=> 'infra-lead'},
+    sandboxPolicy:{resolve:()=>({mode:'workspace-write'})},
+    pilotWorkspace:{request:async operation=>{
+      calls.push(operation)
+      return operation==='infra-asset-monitor' ? [] : view
+    },waitTree:async()=>{entered();await waiting}},
+  })
+  try {
+    const result=await Promise.race([rpc('view'),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),1000)})])
+    assert.equal(result?.ok,true)
+    await started
+    assert.equal(calls.includes('infra-idle'),false)
+  } finally { clearTimeout(timer);release() }
+  await new Promise(setImmediate)
+  await new Promise(setImmediate)
+  assert.equal(calls.filter(operation=>operation==='infra-idle').length,1)
+})
+
+test('a task switched to manual during settlement is not paused', async () => {
+  let release, entered
+  const waiting=new Promise(resolve=>{release=resolve}), started=new Promise(resolve=>{entered=resolve})
+  const calls=[], agent={id:'root',status:'idle',session:{header:{}}}
+  const view={task:{id:'task',revision:2,state:{status:'running',notified_jobs:[],active_job:null}},events:[],actions:[]}
+  const rpc=rpcFixture(async operation=>{
+    calls.push(operation)
+    return operation==='infra-asset-monitor' ? [] : view
+  },{
+    agents:{get:()=>agent}, agentPresets:{composedPreset:()=> 'infra-lead'},
+    sandboxPolicy:{resolve:()=>({mode:'workspace-write'})},
+    pilotWorkspace:{request:async operation=>{
+      calls.push(operation)
+      return operation==='infra-asset-monitor' ? [] : view
+    },waitTree:async()=>{entered();await waiting}},
+  })
+  assert.equal((await rpc('view')).ok,true)
+  await started
+  view.task.state.execution_mode='manual'
+  release()
+  await new Promise(setImmediate)
+  await new Promise(setImmediate)
+  assert.equal(calls.includes('infra-idle'),false)
+})
+
+test('a Job settled during tree waiting is notified before idle', async () => {
+  let release, entered
+  const waiting=new Promise(resolve=>{release=resolve}), started=new Promise(resolve=>{entered=resolve})
+  const calls=[], prompts=[], agent={id:'root',status:'idle',session:{header:{}}}
+  const view={task:{id:'task',revision:2,state:{status:'running',notified_jobs:[],active_job:null}},events:[],actions:[]}
+  const request=async operation=>{
+    calls.push(operation)
+    if(operation==='infra-asset-monitor')return []
+    if(operation==='infra-notified')view.task.state.notified_jobs=['job']
+    return view
+  }
+  const rpc=rpcFixture(request,{
+    agents:{get:()=>agent}, agentPresets:{composedPreset:()=> 'infra-lead'},
+    sandboxPolicy:{resolve:()=>({mode:'workspace-write'})},sessionController:{prompt:async value=>prompts.push(value)},
+    pilotWorkspace:{request,waitTree:async()=>{entered();await waiting}},
+  })
+  assert.equal((await rpc('view')).ok,true)
+  await started
+  view.events.push({seq:1,kind:'job_settled',data:{id:'job',action:'test',status:'completed'}})
+  release()
+  await new Promise(setImmediate)
+  await new Promise(setImmediate)
+  assert.equal(calls.includes('infra-idle'),false)
+  assert.equal((await rpc('view')).ok,true)
+  await new Promise(setImmediate)
+  await new Promise(setImmediate)
+  assert.equal(prompts.length,1)
+  assert.ok(calls.includes('infra-notified'))
 })
 
 test('deleted Session selection cannot block the Owner resource catalog or permit mutations', async () => {
@@ -166,7 +275,7 @@ test('new chat always creates a fresh native root and never offers a bound blank
   assert.ok(creates.every(request => request.workspaceId==='selected-workspace'))
 })
 
-function receiptFixture({ handler, selected = null, navigation = new AbortController() } = {}) {
+function receiptFixture({ handler, selected = null, navigation = new AbortController(), locale } = {}) {
   let plugin, definition, active
   const slots = new Map(), opened = [], listeners = new Map(), requests = []
   const storage = new Map(selected ? [['pilot-infra-selected', selected]] : [])
@@ -195,6 +304,7 @@ function receiptFixture({ handler, selected = null, navigation = new AbortContro
   })
   plugin.factory(() => React).apply({
     effect: fn => fn(),
+    locale,
     uiConversation: { events: { register: value => { definition = value } } },
     slots: { inject: (_name, fn) => fn(), register: (slot, component) => slots.set(['settings.section','main','sidebar.panellist','pilot.history.page'].includes(slot.name)?slot.name+':'+(slot.id??slot.key):slot.name, component) },
     sidebarRightTabs: { register() {} }, sidebarRight: { openTab: kind => opened.push(kind) },
@@ -333,6 +443,109 @@ test('matrix fields accept Chinese commas and submit current values without rely
   assert.equal(field().props.value,'128,')
 })
 
+async function mountNewEditor(assets) {
+  const ui=receiptFixture({handler:async()=>({assets:{...assets,ready:true},tasks:[]})})
+  const body=ui.mount(ui.main())
+  await settleUi()
+  nodes(body.render()).find(n=>n.type==='button'&&text(n)==='手动填写方案').props.onClick()
+  const element=nodes(body.render()).find(n=>n.type?.name==='Editor')
+  const saved=[]
+  const editor=ui.mount({...element,props:{...element.props,onSave:plan=>saved.push(plan)}})
+  const field=(label,type='select')=>nodes(nodes(editor.tree()).find(n=>n.type==='label'&&n.children[0]===label)).find(n=>n.type===type)
+  const change=(label,value)=>{field(label).props.onChange({target:{value}});editor.render()}
+  const submit=()=>editor.tree().props.onSubmit({preventDefault(){}})
+  return {editor,field,change,saved,submit}
+}
+
+test('deployment editor selects supported node-local images and updates memory, attention and source profile on switches',async()=>{
+  const machines=[{id:'unsupported',transport:'ssh'},{id:'host',transport:'local',allowed_gpu_ids:[1]},
+    {id:'peer',transport:'ssh',allowed_gpu_ids:[4]},{id:'empty',transport:'ssh',allowed_gpu_ids:[2]}]
+  const models=[{id:'qwen'},{id:'remote-model',server_id:'peer'},{id:'old-model',server_id:'unsupported'}]
+  const images=[{id:'old',server_id:'unsupported',engine:'other'},{id:'shared',engine:'sglang',serving_defaults:{mem_fraction_static:.22}},
+    {id:'process',server_id:'peer',backend:'process'},{id:'other-engine',server_id:'peer',engine:'other'},
+    {id:'remote-first',server_id:'peer',engine:'sglang',stack_recipe:{attention_backends:['torch_native']},serving_defaults:{mem_fraction_static:.31}},
+    {id:'shared',server_id:'peer',engine:'vllm',stack_recipe:{attention_backends:['flash_attn']},serving_defaults:{mem_fraction_static:.42}}]
+  const {editor,field,change,saved,submit}=await mountNewEditor({machines,models,images,engine_source_profiles:[{id:'source',image_id:'shared',label:'Baseline',version:'1'}]})
+  assert.equal(field('目标机器').props.value,'host')
+  assert.equal(field('静态显存比例','input').props.value,.22)
+  change('任务内引擎源码配方','source')
+  change('目标机器','peer')
+  assert.equal(field('模型资产').props.value,'remote-model')
+  assert.deepEqual(nodes(field('Docker引擎镜像')).filter(n=>n.type==='option').map(n=>n.props.value),['remote-first','shared'])
+  assert.equal(field('静态显存比例','input').props.value,.31)
+  assert.equal(field('注意力后端').props.value,'torch_native')
+  change('Docker引擎镜像','shared')
+  assert.equal(field('GPU显存利用率','input').props.value,.42)
+  assert.deepEqual(nodes(field('注意力后端')).filter(n=>n.type==='option').map(n=>n.props.value),['flash_attn'])
+  assert.doesNotMatch(text(editor.tree()),/任务内引擎源码配方/)
+  submit()
+  assert.equal(saved[0].serving.attention_backend,'flash_attn')
+  assert.equal(saved[0].engine_source_profile,null)
+  assert.deepEqual(Array.from(saved[0].gpu_ids),[4])
+  change('目标机器','unsupported')
+  assert.equal(field('Docker引擎镜像').props.value,'')
+  assert.match(text(editor.tree()),/此节点尚无可选的推理镜像/)
+  change('目标机器','empty')
+  assert.equal(field('模型资产').props.value,'')
+  assert.match(text(editor.tree()),/此节点尚无已核验的模型/)
+  submit()
+  assert.equal(saved.length,1)
+})
+
+test('an empty machine catalog cannot select legacy host assets or save a phantom machine',async()=>{
+  const {editor,field,saved,submit}=await mountNewEditor({machines:[],models:[{id:'local-model'}],images:[{id:'local-image'}]})
+  for(const label of ['目标机器','模型资产','Docker引擎镜像','注意力后端']){
+    assert.equal(field(label).props.value,'')
+    assert.equal(field(label).props.disabled,true)
+  }
+  const issue=nodes(editor.tree()).find(n=>n.props.role==='status').children[0]
+  const english=JSON.parse(readFileSync(new URL('../harness/runtime/plugins/brand/en.json',import.meta.url),'utf8'))
+  assert.match(issue,/登记目标机器/)
+  assert.match(english[issue],/Register a target machine/)
+  assert.equal(nodes(editor.tree()).find(n=>n.props.type==='submit').props.disabled,true)
+  submit()
+  assert.equal(saved.length,0)
+})
+
+test('resource approval initializes serving from the assessed machine and compatible image',async()=>{
+  const assets={machines:[{id:'host',transport:'local',allowed_gpu_ids:[0]},{id:'peer',transport:'ssh',allowed_gpu_ids:[]}],
+    models:[{id:'host-model'},{id:'peer-model',server_id:'peer'}],
+    images:[{id:'shared',engine:'sglang'},{id:'other',server_id:'peer',engine:'sglang'},
+      {id:'shared',server_id:'peer',engine:'vllm',stack_recipe:{attention_backends:['flash_attn']}}]}
+  const servers=assets.machines.map(m=>({id:m.id,label:m.id,connection:{transport:m.transport},revision:1,
+    enabled:true,executor_available:true,policy:{approvable_gpu_ids:[2],mode:'review'},
+    observation:{identity:{},cpu:{},memory:{},gpus:[]}}))
+  const assessment={server_id:'peer',suggested_gpu_ids:[2],suggested_serving:{mem_fraction_static:.391},
+    requirements:{},engines:[{id:'other',compatible:false},{id:'shared',compatible:true}],
+    limitations:[],recommendation_ready:true}
+  const ui=receiptFixture({handler:async(method,args)=>{
+    if(method==='catalog')return {assets:{...assets,ready:true},tasks:[]}
+    if(method==='resource-catalog')return {servers,assets,proposals:[],audit:[]}
+    assert.equal(method,'resource-assess')
+    assert.equal(args.server_id,'peer');assert.equal(args.model_asset,'peer-model')
+    return assessment
+  }})
+  const body=ui.mount(ui.main())
+  const button=(tree,title)=>nodes(tree).find(n=>n.type==='button'&&text(n)===title)
+  button(body.tree(),'服务器与权限').props.onClick()
+  const page=ui.mount(nodes(body.render()).find(n=>n.type?.name==='Resources'))
+  await settleUi();page.render();page.render()
+  button(page.tree(),'peer').props.onClick();page.render();page.render()
+  const selector=nodes(page.tree()).find(n=>n.type==='label'&&n.children[0]==='模型')
+  assert.deepEqual(nodes(selector).filter(n=>n.type==='option').map(n=>n.props.value),['peer-model'])
+  await button(page.tree(),'分析整机与适配方案').props.onClick();page.render()
+  button(page.tree(),'制定资源审批方案').props.onClick()
+  const entry=nodes(page.render()).find(n=>n.type?.name==='Editor')
+  const editor=ui.mount(entry)
+  assert.equal(entry.props.initial.image_asset,'shared')
+  assert.equal(entry.props.initial.serving.attention_backend,'flash_attn')
+  assert.equal(entry.props.initial.serving.mem_fraction_static,.391)
+  const fraction=nodes(editor.tree()).find(n=>n.type==='label'&&n.children[0]==='GPU显存利用率')
+  assert.equal(nodes(fraction).find(n=>n.type==='input').props.step,'any')
+  const images=nodes(editor.tree()).find(n=>n.type==='label'&&n.children[0]==='Docker引擎镜像')
+  assert.deepEqual(nodes(images).filter(n=>n.type==='option').map(n=>n.props.value),['shared'])
+})
+
 test('old acceptance after reloading the same candidate cannot show current gates or finish', async () => {
   const { taskUi, engineUi } = await mountEngineView({ current: false })
   assert.match(text(taskUi.tree()), /历史验收记录/)
@@ -456,6 +669,16 @@ test('global new-chat button uses fresh root RPC, coalesces clicks and leaves ot
   assert.equal(prevented, 2)
 })
 
+test('new-chat interception follows the active native locale label', async () => {
+  const locale={bind:namespace=>{assert.equal(namespace,'sidebar');return key=>{assert.equal(key,'session.new.label');return 'New session'}}}
+  const ui=receiptFixture({locale})
+  let observed
+  ui.listeners.get('click')({target:{closest:selector=>{observed=selector;return {}}},preventDefault(){},stopImmediatePropagation(){}})
+  await settleUi()
+  assert.equal(observed,'button[aria-label="New session"]')
+  assert.equal(ui.requests[0].method,'new-session')
+})
+
 test('new chat uses native mainView selection and cannot steal a later navigation',async()=>{
   let finish;const navigation=new AbortController(),ui=receiptFixture({selected:'current-root',navigation,handler:()=>new Promise(resolve=>finish=resolve)})
   ui.listeners.get('click')({target:{closest:()=>({})},preventDefault(){},stopImmediatePropagation(){}})
@@ -501,6 +724,24 @@ test('observation-only Session rejects domain mutations before reaching Python',
   assert.deepEqual(operations, [])
   await tools.get('pilot_infra_resource_observe').execute({}, { agent: { id: 'root' } })
   assert.deepEqual(operations, ['infra-tool'])
+})
+
+test('asset approval shows the exact source to the Owner but redacts the model result', async () => {
+  let tool,reason,ended=0
+  const review={id:'review',digest:'digest',decision:null,scope:{asset:{asset_id:'asset',server_id:'node',revision:1,source:{kind:'existing',location:'/private-model'},max_bytes:1024},
+    probe_model:{asset_id:'model-a',revision:3,architectures:['FixtureModel'],manifest_digest:'d'.repeat(64)},
+    image_probe_limits:{gpu_count:1,exclusive_gpu_id:0,cpu_cores:2,memory_gib:4,duration_seconds:150,network:'none'}}}
+  const decided={...review,decision:'allowed-once',job_id:'job',operation:{id:'job',asset_id:'asset',server_id:'node',status:'submitted',executor_snapshot:{server_snapshot:{connection:{host:'private-host'}}}}}
+  const ctx={effect:fn=>fn(),tools:{register:definition=>{tool=definition}},sandboxPolicy:{resolve:()=>({mode:'workspace-write'})},
+    approval:{request:async request=>{reason=request.displayReason;return 'allowed-once'}},pilotWorkspace:{rootId:()=> 'root',ensure:async()=>({}),intent:()=>Intent.classify('帮我部署Qwen3'),
+      request:async operation=>operation==='infra-tool'?review:decided}}
+  const code=readFileSync(new URL('../harness/runtime/plugins/workspace/index.mjs',import.meta.url),'utf8').replace(/^import .*$/gm,'').replaceAll('export ','')
+  vm.runInNewContext(code+'\nregisterTools(ctx,{role:"infra-lead",tools:[{name:"infra_asset_request_prepare"}]})',{ctx,Intent,Service:class {},defineTool:value=>value})
+  const result=await tool.execute({}, {agent:{id:'root'},callId:'call',concludeTurn:()=>ended++})
+  assert.match(reason,/private-model/);assert.equal(result.decision,'allowed-once');assert.equal(result.job_id,'job');assert.equal(ended,1)
+  assert.match(reason,/network none \/ exclusive GPU 0/)
+  assert.match(reason,/Model class check: model-a \/ revision 3 \/ FixtureModel \/ manifest SHA256 d{64}/)
+  assert.doesNotMatch(JSON.stringify(result),/private-model|private-host|executor_snapshot|FixtureModel/)
 })
 
 

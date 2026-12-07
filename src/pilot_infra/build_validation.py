@@ -1,19 +1,115 @@
 """Candidate-scoped evidence; build and restoration never attest service quality."""
 
+import hashlib
+import json
+import math
+import re
+import statistics
 
-def build_validation(task):
-    candidates = task.get("candidates", [])
-    candidate = candidates[-1] if candidates else None
+from .operator_trace import GPU_CATEGORIES, MAX_EVENTS, MAX_GROUPS
+from .software_templates import GPU_PROFILE_TEMPLATES, RMS_TEMPLATES
+
+
+def trusted_template(task, allowed):
+    """A custom check may run, but cannot claim a built-in template verdict."""
+    template = task.get("validation_template")
+    if template not in allowed or not isinstance(task.get("checks_manifest"), dict):
+        return False
+    from .build_worker import RUNNER
+    from .software_templates import material
+
+    python, timeout, gpu = task.get("validation_python"), task.get("validation_timeout"), task.get("gpu_execution")
+    if not isinstance(python, str) or type(timeout) is not int or type(gpu) is not bool:
+        return False
+    spec = material(template, python)
+    expected = {
+        **spec["checks"],
+        "runner.py": RUNNER,
+        "steps.json": json.dumps(spec["steps"], ensure_ascii=False),
+        "policy.json": json.dumps({"timeout": timeout, "gpu_execution": gpu}, ensure_ascii=False),
+    }
+    expected = {name: hashlib.sha256(value.encode("utf-8")).hexdigest() for name, value in expected.items()}
+    return (task["checks_manifest"] == expected
+            and task.get("pipeline_stages") == [spec["steps"][0]["stage"]])
+
+
+def gpu_profile_summary(evidence, platform):
+    if (evidence.get("platform") != platform or type(evidence.get("iterations")) is not int or evidence.get("iterations") != 4
+            or evidence.get("shape") != [256, 1024] or evidence.get("dtype") != "torch.float32"):
+        return None
+    value = evidence.get("summary")
+    if not isinstance(value, dict):
+        return None
+    operator = value.get("protocol") == "pilot-gpu-operator-events-v1"
+    if (not operator and (value.get("protocol") != "pilot-gpu-trace-summary-v1" or evidence.get("fallback_reason") is not None)
+            or operator and evidence.get("fallback_reason") not in ("no_device_activity", "no_kernel_events")):
+        return None
+    count_key = "operator_calls" if operator else "kernel_events"
+    total, groups, events, rows = (value.get(k) for k in ("event_duration_us", "distinct_groups", count_key, "top"))
+    max_events = 128 if operator else MAX_EVENTS
+    categories = {"operator"} if operator else GPU_CATEGORIES
+    if (type(total) not in (int, float) or not 0 < total <= MAX_EVENTS * 1e15
+            or type(groups) is not int or not 1 <= groups <= MAX_GROUPS
+            or type(events) is not int or not 1 <= events <= max_events
+            or not isinstance(rows, list) or len(rows) != min(6, groups)):
+        return None
+    previous, seen, durations = total, set(), []
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        name, count, duration = (row.get(k) for k in ("name", "count", "total_us"))
+        category = row.get("category")
+        if (not isinstance(category, str) or category not in categories or not isinstance(name, str)
+                or not name.strip() or len(name) > 512 or not name.isprintable() or (category, name) in seen
+                or type(count) is not int or not 1 <= count <= max_events
+                or type(duration) not in (int, float) or not 0 < duration <= previous):
+            return None
+        seen.add((category, name))
+        durations.append(duration)
+        previous = duration
+    covered = math.fsum(durations)
+    if covered > total and not math.isclose(covered, total):
+        return None
+    visible = sum(r["count"] for r in rows if operator or r["category"] == "kernel")
+    if visible > events or (len(rows) == groups and (not math.isclose(covered, total) or events != visible)):
+        return None
+    return {"platform": platform, "iterations": 4, "shape": evidence['shape'], "dtype": evidence['dtype'],
+            "method": "operator_events" if operator else "kernel_trace",
+            count_key: events, "event_duration_us": total,
+            "top": [{k: r[k] for k in ("name", "category", "count", "total_us")} for r in rows]}
+
+
+def hotspot_experiment(task, candidate_id, run, profile):
+    task_id, operation = task.get('id'), run.get('operation_id')
+    if not (isinstance(task_id, str) and re.fullmatch(r'[a-f0-9]{32}', task_id)
+            and isinstance(operation, str) and re.fullmatch(r'[a-f0-9]{32}', operation)
+            and isinstance(candidate_id, str) and re.fullmatch(r'c[1-9][0-9]*', candidate_id)):
+        return None
+    first = profile['top'][0]
+    experiment = {'task_id': task_id, 'candidate_id': candidate_id, 'operation_id': operation,
+                  'event': first['name'], 'category': first['category'], 'action': 'profile_one_change'}
+    # A reduction, a backward pass, and a fused residual operation each need a
+    # different correctness contract. Match reviewed forward labels exactly.
+    rms_events = {
+        'operator': {'aten.rms_norm.default', 'aten::rms_norm', 'aten._fused_rms_norm.default', 'aten::_fused_rms_norm'},
+        'kernel': {'rms_norm_forward_kernel', 'rmsnorm_forward_kernel', 'rms_norm_fwd_kernel'},
+    }
+    if first['category'] in {'gpu_memcpy', 'gpu_memset'}:
+        experiment['action'] = 'profile_transfer'
+    elif first['name'] in rms_events.get(first['category'], ()):
+        experiment.update(action='test_rmsnorm', template='rmsnorm_musa' if profile['platform'] == 'musa' else 'rmsnorm_torch')
+    return experiment
+
+
+def run_validation(task, candidate, run):
     candidate_id = candidate["candidate_id"] if candidate else None
-    runs = [r for r in task.get("results", []) if r.get("candidate_id") == candidate_id]
-    run = runs[-1] if runs else None
     state, reason = "not_run", "no_candidate_run"
     bound = None
     if task.get("active_operation") or task.get("status") == "unknown":
         state, reason = "unsettled", "original_operation_needs_review"
     elif run:
         bound = (
-            bool(candidate.get("files"))
+            bool(candidate and candidate.get("files"))
             and run.get("source_manifest") == candidate["files"]
             and run.get("frozen_source_unchanged") is True
             and (
@@ -38,19 +134,21 @@ def build_validation(task):
         else:
             state, reason = "unverified", "incomplete_pipeline_receipt"
     business, numerical, performance = "not_validated", "not_validated", "not_validated"
+    profile = None
     evidence = run.get("business_evidence", {}) if run else {}
     evidence = evidence if isinstance(evidence, dict) else {}
     if (
         state == "passed"
         and task.get("kind") == "operator"
         and run.get("gpu_execution") is True
-        and task.get("checks_manifest")
+        and trusted_template(task, RMS_TEMPLATES)
     ):
-        import math
-
         cases = evidence.get("cases", [])
+        musa = task.get("validation_template") == "rmsnorm_musa"
         if (
-            evidence.get("protocol") == "pilot-rmsnorm-cuda-v1"
+            evidence.get("protocol") == ("pilot-rmsnorm-musa-v1" if musa else "pilot-rmsnorm-cuda-v2")
+            and evidence.get("correctness_passed") is True
+            and evidence.get("extra_cases") == ["noncontiguous", "custom_eps"]
             and isinstance(cases, list)
             and len(cases) == 8
             and all(
@@ -81,24 +179,44 @@ def build_validation(task):
             numerical = "passed"
             speedup = evidence.get("speedup")
             times = [evidence.get("baseline_ms"), evidence.get("candidate_ms")]
+            pairs = evidence.get("timings_ms")
             if (
                 type(speedup) in {int, float}
                 and math.isfinite(speedup)
                 and speedup > 0
-                and evidence.get("timing_method") == "cuda_events_median_20"
+                and evidence.get("timing_method") == ("musa_events_alternating_20" if musa else "cuda_events_alternating_20")
+                and evidence.get("benchmark_shape") == [2048, 4096]
+                and evidence.get("benchmark_dtype") == "torch.float16"
+                and isinstance(pairs, list) and len(pairs) == 20
+                and all(isinstance(pair, list) and len(pair) == 2 and all(
+                    type(t) in {int, float} and math.isfinite(t) and t > 0 for t in pair
+                ) for pair in pairs)
                 and all(type(t) in {int, float} and math.isfinite(t) and t > 0 for t in times)
-                and math.isclose(speedup, times[0] / times[1], rel_tol=0.01)
+                and all(math.isclose(times[i], statistics.median(p[i] for p in pairs), rel_tol=1e-6)
+                        for i in (0, 1))
+                and math.isclose(speedup, times[0] / times[1], rel_tol=1e-6)
             ):
-                performance = "improved" if speedup >= 1.05 else "measured_no_improvement"
-                business = "passed" if performance == "improved" else "partial"
-    elif state == "passed" and task.get("checks_manifest") and evidence.get("passed") is True:
+                lower_quartile = sorted(b / c for b, c in pairs)[4]
+                performance = ("improved" if lower_quartile >= 1 else "inconclusive") if speedup >= 1.05 else "measured_no_improvement"
+                business = "partial"
+    elif state == "passed" and evidence.get("passed") is True:
         if (
             task.get("kind") == "script"
             and evidence.get("protocol") == "pilot-http-metrics-contract-v1"
+            and trusted_template(task, {"http_metrics"})
         ):
             business = "passed_script_contract"
-        elif task.get("kind") == "profile" and evidence.get("protocol") == "pilot-cpu-profile-v1":
+        elif (task.get("kind") == "profile" and evidence.get("protocol") == "pilot-cpu-profile-v1"
+              and trusted_template(task, {"cpu_profile"})):
             business = "passed_cpu_profile"
+        elif (task.get("kind") == "profile" and evidence.get("protocol") == "pilot-gpu-profile-v1"
+              and run.get("gpu_execution") is True and trusted_template(task, GPU_PROFILE_TEMPLATES)):
+            profile = gpu_profile_summary(evidence, GPU_PROFILE_TEMPLATES[task["validation_template"]])
+            if profile:
+                business = "passed_gpu_profile"
+                experiment = hotspot_experiment(task, candidate_id, run, profile)
+                if experiment:
+                    profile['next_experiment'] = experiment
         elif (
             task.get("kind") == "pd"
             and evidence.get("protocol") == "pilot-pd-shared-storage-v1"
@@ -106,6 +224,7 @@ def build_validation(task):
             and evidence.get("tokens_match") is True
             and evidence.get("external_cache_hit") is True
             and evidence.get("kv_files", 0) > 0
+            and trusted_template(task, {"pd_vllm_shared"})
         ):
             business = "passed_same_node_pd_debug"
     return {
@@ -121,6 +240,7 @@ def build_validation(task):
         "business_goal": business,
         "inference_service": "not_validated",
         "gpu_numerical": numerical,
+        "gpu_profile": profile,
         "operator_performance": performance,
         "restoration": (
             "passed"
@@ -128,6 +248,56 @@ def build_validation(task):
             else "pending"
         ),
     }
+
+
+def benchmark_environment(run, scope):
+    environment = run.get('benchmark_environment')
+    if not isinstance(environment, dict) or not isinstance(scope, dict):
+        return None
+    gpu = environment.get('gpu_id')
+    if (type(gpu) is not int or scope.get('gpu_ids') != [gpu]
+            or environment.get('image_digest') != scope.get('image_digest')
+            or not re.fullmatch(r'sha256:[a-f0-9]{64}', str(environment.get('image_digest', '')))
+            or environment.get('platform') not in ('musa', 'cuda') or environment['platform'] != scope.get('platform')
+            or not all(isinstance(environment.get(k), str) and environment[k].strip() for k in ('device', 'driver'))):
+        return None
+    return environment
+
+
+def build_validation(task):
+    candidates = task.get('candidates', [])
+    candidate = candidates[-1] if candidates else None
+    runs = [r for r in task.get('results', []) if candidate and r.get('candidate_id') == candidate['candidate_id']]
+    latest = runs[-1] if runs else None
+    verdict = run_validation(task, candidate, latest)
+    if task.get('kind') != 'operator' or task.get('validation_template') not in RMS_TEMPLATES:
+        return verdict
+
+    verdict['operator_retest'] = 'needs_measurement'
+    if verdict['operator_performance'] == 'not_validated':
+        return verdict
+    if verdict['operator_performance'] != 'improved':
+        verdict['operator_retest'] = 'no_reproducible_gain'
+        return verdict
+    scope = task.get('execution_scope')
+    environment = benchmark_environment(latest, scope)
+    if environment is None or not re.fullmatch(r'[a-f0-9]{32}', str(latest.get('operation_id', ''))):
+        verdict['operator_retest'] = 'missing_environment'
+        return verdict
+    verdict['operator_retest'] = 'needs_retest'
+    if len(runs) < 2:
+        return verdict
+    previous = runs[-2]
+    operation = previous.get('operation_id')
+    if not re.fullmatch(r'[a-f0-9]{32}', str(operation)) or operation == latest['operation_id']:
+        return verdict
+    if benchmark_environment(previous, scope) != environment:
+        verdict['operator_retest'] = 'different_conditions'
+    elif run_validation(task, candidate, previous)['operator_performance'] != 'improved':
+        verdict['operator_retest'] = 'no_reproducible_gain'
+    else:
+        verdict.update(operator_retest='reproduced', business_goal='passed')
+    return verdict
 
 
 def with_validation(task):

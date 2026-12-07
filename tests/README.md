@@ -14,6 +14,7 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [business_test_map.json](business_test_map.json) | 业务功能到测试文件的机器可读映射。 |
 | [BUSINESS_TEST_MATRIX.md](BUSINESS_TEST_MATRIX.md) | 业务功能与相关测试脚本的映射。 |
 | [conftest.py](conftest.py) | 为 pytest 提供共享配置和测试夹具。 |
+| [distributed_readiness_browser.mjs](distributed_readiness_browser.mjs) | 在真实浏览器核对两种屏宽下的当前准备项、历史镜像证据与授权缺口。 |
 | [domain_authorization.test.mjs](domain_authorization.test.mjs) | 验证领域 权限的交互或插件行为。 |
 | [execution_sandbox.test.mjs](execution_sandbox.test.mjs) | 验证执行 沙箱的交互或插件行为。 |
 | [expert_admission.test.mjs](expert_admission.test.mjs) | 验证专家 准入的交互或插件行为。 |
@@ -55,7 +56,10 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_deployment_scope.py](test_deployment_scope.py) | 验证部署 范围相关行为与边界。 |
 | [test_directory_readmes.py](test_directory_readmes.py) | 验证directory readmes相关行为与边界。 |
 | [test_distributed_cpu_relay.py](test_distributed_cpu_relay.py) | 验证跨节点 CPU 中继相关行为与边界。 |
+| [test_distributed_executor_epoch.py](test_distributed_executor_epoch.py) | 验证跨节点 executor epoch相关行为与边界。 |
+| [test_distributed_fencing.py](test_distributed_fencing.py) | 验证跨节点 fencing相关行为与边界。 |
 | [test_distributed_planning.py](test_distributed_planning.py) | 验证跨节点 规划相关行为与边界。 |
+| [test_distributed_recovery.py](test_distributed_recovery.py) | 验证跨节点 恢复相关行为与边界。 |
 | [test_domain_evaluation.py](test_domain_evaluation.py) | 验证领域 评测相关行为与边界。 |
 | [test_engine_lifecycle.py](test_engine_lifecycle.py) | 验证引擎 生命周期相关行为与边界。 |
 | [test_engine_official_approval.py](test_engine_official_approval.py) | 验证引擎 官方 审批相关行为与边界。 |
@@ -89,9 +93,32 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_mcp_official_host.py](test_mcp_official_host.py) | 验证MCP 官方 主控相关行为与边界。 |
 | [test_model_protocol.py](test_model_protocol.py) | 验证模型 协议相关行为与边界。 |
 | [test_multimodal_host.py](test_multimodal_host.py) | 验证多模态 主控相关行为与边界。 |
+| [test_musa_devices.py](test_musa_devices.py) | 验证MUSA 设备相关行为与边界。 |
+| [test_native_build.py](test_native_build.py) | 验证原生依赖的源码校验、离线容器、TCP 头布局、产物导出和任务回收。 |
 | [test_native_history_isolation.py](test_native_history_isolation.py) | 验证原生 历史记录 隔离相关行为与边界。 |
 | [test_node_business_management.py](test_node_business_management.py) | 验证节点 业务 管理相关行为与边界。 |
 | [test_node_registration.py](test_node_registration.py) | 验证节点 登记相关行为与边界。 |
+| [test_pd_baseline_report.py](test_pd_baseline_report.py) | 验证pd baseline report相关行为与边界。 |
+| [test_pd_batch_comparison.py](test_pd_batch_comparison.py) | 验证批宽归因需要完整引擎树和真实冻结条件，覆盖文件漂移、缺失回执与抽样不符。 |
+| [test_pd_container.py](test_pd_container.py) | 验证pd 容器相关行为与边界。 |
+| [test_pd_engine_inventory.py](test_pd_engine_inventory.py) | 验证节点独立采集器的清单编码，并覆盖文件替换、代次变化、别名与预算限制。 |
+| [test_pd_model_rank_residency.py](test_pd_model_rank_residency.py) | 验证多卡显存矩阵、设备归属、时钟区间和证据不足时的拒绝。 |
+| [test_pd_model_transport_ports.py](test_pd_model_transport_ports.py) | 验证模型传输端口与对应进程、设备及容器的归属，覆盖重绑和观测不完整的情形。 |
+| [test_pd_model_verification.py](test_pd_model_verification.py) | 验证两轮运行能共用一次权重核查，并覆盖额度、内容不符和权限撤回等情形。 |
+| [test_pd_node_submission.py](test_pd_node_submission.py) | 验证节点提交的参数限制、附件完整性、原程序行为和启动前拒绝。 |
+| [test_pd_owned_run.py](test_pd_owned_run.py) | 验证pd 自有 run相关行为与边界。 |
+| [test_pd_parallel_trace.py](test_pd_parallel_trace.py) | 验证pd parallel trace相关行为与边界。 |
+| [test_pd_peer_data.py](test_pd_peer_data.py) | 验证两端数据帧的授权、顺序、流量限制、到期关闭及冻结配方。 |
+| [test_pd_peer_report.py](test_pd_peer_report.py) | 验证两端计数的一致性、回执身份校验和未完成测量的保留。 |
+| [test_pd_rehearsal.py](test_pd_rehearsal.py) | 验证pd rehearsal相关行为与边界。 |
+| [test_pd_relay.py](test_pd_relay.py) | 验证pd 中继相关行为与边界。 |
+| [test_pd_runtime_recipe.py](test_pd_runtime_recipe.py) | 验证pd 运行时 recipe相关行为与边界。 |
+| [test_pd_staging_recovery.py](test_pd_staging_recovery.py) | 验证pd staging 恢复相关行为与边界。 |
+| [test_pd_state_batch_material.py](test_pd_state_batch_material.py) | 验证批量写入程序的导出内容、依赖摘要和运行回执。 |
+| [test_pd_transfer_probe.py](test_pd_transfer_probe.py) | 验证pd transfer 探测相关行为与边界。 |
+| [test_pd_transport_benchmark.py](test_pd_transport_benchmark.py) | 以固定缓冲验证批量写入回执对设备归属、内容、字节数和时序的要求。 |
+| [test_pd_workload.py](test_pd_workload.py) | 验证pd workload相关行为与边界。 |
+| [test_pd_workspace.py](test_pd_workspace.py) | 验证pd 工作区相关行为与边界。 |
 | [test_pilot_infra.py](test_pilot_infra.py) | 验证Pilot 基础设施相关行为与边界。 |
 | [test_plan_result_ui.py](test_plan_result_ui.py) | 验证方案 结果 界面相关行为与边界。 |
 | [test_plan_revision.py](test_plan_revision.py) | 验证方案 修订相关行为与边界。 |
@@ -101,6 +128,7 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_project_snapshot.py](test_project_snapshot.py) | 验证项目 快照相关行为与边界。 |
 | [test_projects.py](test_projects.py) | 验证项目相关行为与边界。 |
 | [test_publication_check.py](test_publication_check.py) | 验证publication 检查相关行为与边界。 |
+| [test_rdma_topology.py](test_rdma_topology.py) | 验证rdma topology相关行为与边界。 |
 | [test_recovery.py](test_recovery.py) | 验证恢复相关行为与边界。 |
 | [test_remote_fleet_lifecycle.py](test_remote_fleet_lifecycle.py) | 验证远端 远端节点 生命周期相关行为与边界。 |
 | [test_request_intent_host.py](test_request_intent_host.py) | 验证请求 意图 主控相关行为与边界。 |
@@ -110,10 +138,14 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_resource_probe_stream.py](test_resource_probe_stream.py) | 验证资源 探测 流式输出相关行为与边界。 |
 | [test_retrieval.py](test_retrieval.py) | 验证检索相关行为与边界。 |
 | [test_runtime_python.py](test_runtime_python.py) | 验证运行时 Python相关行为与边界。 |
+| [test_ssh_setup_recovery.py](test_ssh_setup_recovery.py) | 验证 SSH 跳板恢复、主机指纹、认证和总时限，确保已提交命令不会重放。 |
 | [test_storage.py](test_storage.py) | 验证存储相关行为与边界。 |
 | [test_tools.py](test_tools.py) | 验证工具相关行为与边界。 |
 | [test_usage_guide.py](test_usage_guide.py) | 验证使用说明 指南相关行为与边界。 |
 | [test_vllm_image_compat.py](test_vllm_image_compat.py) | 验证vLLM 镜像 兼容性相关行为与边界。 |
+| [test_wheel_abi.py](test_wheel_abi.py) | 验证wheel abi相关行为与边界。 |
+| [test_wheel_cache.py](test_wheel_cache.py) | 验证wheel cache相关行为与边界。 |
+| [test_workbench_profiling.py](test_workbench_profiling.py) | 验证工作台 profiling相关行为与边界。 |
 | [test_workspace_folders.py](test_workspace_folders.py) | 验证工作区 文件夹相关行为与边界。 |
 | [tool_system.test.mjs](tool_system.test.mjs) | 验证工具 系统的交互或插件行为。 |
 | [tool_system_ui.test.mjs](tool_system_ui.test.mjs) | 验证工具 系统 界面的交互或插件行为。 |

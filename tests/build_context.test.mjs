@@ -2,6 +2,24 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import vm from 'node:vm'
+import {apply} from '../harness/runtime/plugins/context/index.mjs'
+
+test('a frozen resource proposal remains visible on a business follow-up and absent from a local scope reply',async()=>{
+ const hooks={},view={resource_proposals:[{id:'frozen-id'}]},requests=[]
+ let contribution,route={managed:true,scope:'plan',source:'semantic',relevance:'related'}
+ const agent={id:'root',session:{header:{}},ctx:{effect:fn=>fn(),systemPrompt:{context:def=>{contribution=def}}}}
+ apply({on:(name,fn)=>{hooks[name]=fn},agentPresets:{composedPreset:()=> 'infra-lead'},pilotWorkspace:{
+  router:{},rootId:()=>agent.id,ensure:async()=>view,stepView:async()=>view,cachedView:()=>view,intent:()=>route,routing:()=>route,
+  request:async(name)=>{requests.push(name);return {text:'proposal frozen-id awaits owner approval'}},
+ }})
+ await hooks['agent/created']({agent})
+ assert.match(contribution.text(),/frozen-id awaits owner approval/)
+ assert.doesNotMatch(contribution.text(),/No task has been requested/)
+ route={managed:true,scope:'reply',source:'rules'}
+ await hooks['agent/pre-step']({agent},async()=>{})
+ assert.doesNotMatch(contribution.text(),/frozen-id/)
+ assert.deepEqual(requests,['context'])
+})
 
 test('official context includes prepared workbench verdict instead of unapproved application planning', async () => {
   const hooks = new Map(), requests = []
@@ -12,7 +30,7 @@ test('official context includes prepared workbench verdict instead of unapproved
   const ctx = {
     on: (event, fn) => hooks.set(event, fn), agentPresets: { composedPreset: () => 'infra-lead' },
     pilotWorkspace: {
-      rootId: () => 'root', ensure: async () => view,
+      rootId: () => 'root', ensure: async () => view, stepView: async () => view,
       request: async (...args) => { requests.push(args); return { text: 'candidate c2; business_goal=not_validated' } },
     },
   }
@@ -24,6 +42,10 @@ test('official context includes prepared workbench verdict instead of unapproved
   assert.doesNotMatch(projection.text(), /No task is approved|Planning only: propose/)
   assert.equal(requests[0][0], 'context')
   view = { build_task: { status: 'restored' } }
+  const beforeStep = { contexts: [{ name: 'pilot:delivery-facts', text: projection.text() }] }
+  const assembled = await hooks.get('system-prompt/assemble')(beforeStep, { agent }, async () => beforeStep)
+  assert.match(assembled.contexts[0].text, /Historical workbench review/)
+  assert.doesNotMatch(assembled.contexts[0].text, /Prepared node software workbench/)
   await hooks.get('agent/pre-step')({ agent }, async () => {})
   assert.match(projection.text(), /Historical workbench review/)
   assert.doesNotMatch(projection.text(), /Prepared node software workbench/)

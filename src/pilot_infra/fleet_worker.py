@@ -1,15 +1,21 @@
 """Portable, standard-library-only node worker. No LLM and no arbitrary shell."""
 
 import base64
+import csv
 import hashlib
 import http.client
+import io
 import ipaddress
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tarfile
+import tempfile
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -21,8 +27,173 @@ try:
 except ImportError:  # Metadata resolution is also used by the Windows Owner UI.
     fcntl = None
 
-SUFFIXES = {".json", ".safetensors", ".model", ".txt"}
-IMAGE_PROBE = "import importlib.metadata as m,importlib.util as u,json,platform,pathlib;names=['torch','torch_musa','torch_npu','sglang','vllm','ray','sglang_router','mooncake'];versions={d.metadata['Name'].lower().replace('-','_'):d.version for d in m.distributions()};modules={n:u.find_spec(n) is not None for n in names};spec=u.find_spec('sglang');dirs=list(spec.submodule_search_locations or []) if spec else [];modules['sglang_ray']=any((pathlib.Path(p)/'srt/ray/engine.py').is_file() for p in dirs);print(json.dumps({'architecture':platform.machine(),'packages':{n:versions.get(n) for n in names},'modules':modules}))"
+SUFFIXES = {".json", ".safetensors", ".model", ".txt", ".jinja", ".jinja2", ".tiktoken"}
+MAX_PACKAGE_BYTES = 2 * 1024**3
+MAX_PACKAGE_FILE_BYTES = 192 * 1024**2
+MAX_PACKAGE_FILES = 48_000
+MAX_PACKAGE_ENTRIES = 1024
+DEFAULT_PACKAGE_FILES = 12_000
+DEFAULT_PACKAGE_FILE_BYTES = 128 * 1024**2
+MODEL_CLASS_PROBE = """import ast
+import contextlib
+import importlib
+import importlib.util
+import json
+import os
+import pathlib
+import sys
+
+names = json.loads(sys.argv[1])
+try:
+    # Registry discovery may log missing optional imports for unrelated models.
+    with open(os.devnull, 'w') as quiet, contextlib.redirect_stderr(quiet):
+        from sglang.srt.models.registry import ModelRegistry
+        model, selected = ModelRegistry.resolve_model_cls(names)
+        if not isinstance(model, type) or selected not in names or not model.__module__.startswith('sglang.srt.models.'):
+            raise ValueError('No verified native model class')
+except Exception:
+    # Some image versions wrap the selected model's import error in a generic registry error.
+    # Look only at literal EntryClass declarations in the installed engine, never at model files.
+    spec = importlib.util.find_spec('sglang')
+    roots = list(spec.submodule_search_locations or []) if spec else []
+    if len(roots) == 1:
+        sources = sorted((pathlib.Path(roots[0]) / 'srt/models').glob('*.py'))
+        matches = {}
+        encoded_names = [name.encode('ascii') for name in names]
+        for source in sources[:512]:
+            if not source.stem.isidentifier() or source.is_symlink() or not source.is_file() or source.stat().st_size > 2_000_000:
+                continue
+            try:
+                raw = source.read_bytes()
+                if b'EntryClass' not in raw or not any(name in raw for name in encoded_names):
+                    continue
+                tree = ast.parse(raw)
+            except (SyntaxError, ValueError, OSError):
+                continue
+            for stmt in tree.body:
+                if not isinstance(stmt, ast.Assign) or not any(isinstance(t, ast.Name) and t.id == 'EntryClass' for t in stmt.targets):
+                    continue
+                values = stmt.value.elts if isinstance(stmt.value, (ast.Tuple, ast.List)) else [stmt.value]
+                for value in values:
+                    if isinstance(value, ast.Name) and value.id in names:
+                        matches.setdefault(value.id, []).append(source.stem)
+        for name in names:
+            candidates = matches.get(name, [])
+            if len(candidates) == 1:
+                # Preserve the decisive exception without chaining unrelated registry discovery errors.
+                try:
+                    importlib.import_module('sglang.srt.models.' + candidates[0])
+                except Exception as cause:
+                    raise cause from None
+                break
+    raise
+"""
+IMAGE_PROBE = """import importlib.metadata as m,importlib.util as u,json,os,platform,pathlib,re,subprocess,sys,tempfile,time
+names=['torch','torch_musa','torch_npu','sglang','vllm','ray','sglang_router','mooncake']
+versions={d.metadata['Name'].lower().replace('-','_'):d.version for d in m.distributions()}
+modules={n:u.find_spec(n) is not None for n in names}
+spec=u.find_spec('sglang');dirs=list(spec.submodule_search_locations or []) if spec else []
+modules['sglang_ray']=any((pathlib.Path(p)/'srt/ray/engine.py').is_file() for p in dirs)
+cold_import=os.environ.get('PILOT_PD_COLD_IMPORT')=='1'
+deadline=time.monotonic()+(390 if cold_import else 125)
+def check_command(argv,flags=(),timeout=8,collect_flags=False):
+ try:
+  remaining=deadline-time.monotonic()
+  if remaining<=0:return {'status':'timeout','exit_code':None,'missing_flags':[],'missing_modules':[]}
+  with tempfile.TemporaryFile() as output,tempfile.TemporaryFile() as error:
+   p=subprocess.run(argv,stdout=output,stderr=error,timeout=min(timeout,remaining))
+   output.seek(0);text=output.read(1024*1024).decode('utf-8',errors='replace')
+   error.seek(max(0,error.tell()-65536));detail=error.read(65536).decode('utf-8',errors='replace')
+  missing_flags=[f for f in flags if not re.search(r'(?<![A-Za-z0-9-])'+re.escape(f)+r'(?![A-Za-z0-9-])',text)] if p.returncode==0 else []
+  missing_modules=sorted(set(re.findall(r"ModuleNotFoundError: No module named ['\\\"]([A-Za-z0-9_.]{1,80})['\\\"]",detail)))[:3]
+  found=sorted(set(re.findall(r'(?<![A-Za-z0-9-])--[a-z][a-z0-9-]{0,79}(?![A-Za-z0-9-])',text))) if collect_flags and p.returncode==0 else []
+  result={'status':'ok' if p.returncode==0 and not missing_flags and len(found)<=1024 else 'failed',
+          'exit_code':p.returncode,'missing_flags':missing_flags,'missing_modules':missing_modules}
+  if p.returncode!=0:
+   exceptions=re.findall(r'^([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)):',detail,re.M)
+   result['exception']=exceptions[-1].rsplit('.',1)[-1][:80] if exceptions else None
+   missing_dist=re.findall(r'No package metadata was found for ([A-Za-z0-9_.-]{1,100})',detail)
+   imported=re.findall(r"cannot import name '([A-Za-z_][A-Za-z0-9_]*)' from '([A-Za-z0-9_.]+)'",detail)
+   libraries=re.findall(r'([A-Za-z0-9_+-]+\\.so(?:\\.[0-9]+)*): cannot open shared object',detail)
+   libraries+=re.findall(r'^RuntimeError: Cannot find library ([A-Za-z0-9_+-]+\\.so(?:\\.[0-9]+)*)[,; ]',detail,re.M)
+   result['missing_distributions']=missing_dist[-3:]
+   result['missing_libraries']=libraries[-3:]
+   result['incompatible_imports']=['.'.join((mod,name))[:160] for name,mod in imported[-3:]]
+   frames=re.findall(r'File "[^"\\n]*/([A-Za-z0-9_]+/[A-Za-z0-9_]+\\.py)", line ([0-9]+), in ([A-Za-z0-9_<>]+)',detail)
+   if frames:
+    file,line,fn=frames[-1];result['last_frame']={'file':file,'line':int(line),'function':fn}
+   if re.search(r'(?:no|cannot find|unavailable|not available|not found).{0,40}(?:MUSA|GPU|CUDA) device|(?:MUSA|GPU|CUDA) device.{0,40}(?:unavailable|not found|not available)|no accelerator|Failed to infer device',detail,re.I):
+    result['device_unavailable']=True
+   if ('torch_musa/core/_lazy_init.py' in detail and '._musa_init(' in detail
+       and result.get('exception')=='RuntimeError'):
+    result['device_initialization']='musa'
+  if collect_flags and result['status']=='ok':result['available_flags']=found
+  return result
+ except subprocess.TimeoutExpired:return {'status':'timeout','exit_code':None,'missing_flags':[],'missing_modules':[]}
+ except OSError:return {'status':'unavailable','exit_code':None,'missing_flags':[],'missing_modules':[]}
+not_checked={'status':'not_checked','exit_code':None,'missing_flags':[],'missing_modules':[]}
+router_detail=dict(not_checked);engine_detail=dict(not_checked);ray_detail=dict(not_checked);rdma_map_detail=dict(not_checked);rdma_import_detail=dict(not_checked);server_detail=dict(not_checked)
+config_detail=dict(not_checked);sampling_detail=dict(not_checked);grammar_detail=dict(not_checked)
+runtime_detail=dict(not_checked);model_detail=dict(not_checked)
+if modules['sglang_router']:
+ flags=['--pd-disaggregation','--prefill','--decode','--host','--port']
+ router_detail=check_command([sys.executable,'-B','-m','sglang_router.launch_router','--help'],flags,collect_flags=True)
+ if router_detail['status']=='ok':
+  engine_detail=check_command([sys.executable,'-B','-c','from sglang_router.router import Router; assert callable(Router)'])
+if modules['ray']:
+ flags=['--block','--head','--port','--address','--node-ip-address','--num-cpus','--num-gpus','--temp-dir',
+        '--node-manager-port','--object-manager-port','--dashboard-agent-listen-port','--dashboard-agent-grpc-port',
+        '--runtime-env-agent-port','--metrics-export-port','--worker-port-list','--include-dashboard',
+        '--dashboard-host','--dashboard-port','--ray-client-server-port']
+ ray_detail=check_command([sys.executable,'-B','-m','ray.scripts.scripts','start','--help'],flags)
+if modules['sglang']:
+ # SGLang's full import may initialize the accelerator, even for a CPU image
+ # check. Exercise only the two source functions in the isolated container;
+ # this does not establish that the engine can import or use the mapping.
+ code=("import ast,importlib.util,json,os,pathlib\\n"
+       "spec=importlib.util.find_spec('sglang'); roots=list(spec.submodule_search_locations or []); assert len(roots)==1\\n"
+       "path=pathlib.Path(roots[0])/'srt/distributed/device_communicators/mooncake_transfer_engine.py'\\n"
+       "raw=path.read_bytes(); assert len(raw)<=2000000; tree=ast.parse(raw)\\n"
+       "names={'parse_ib_device_config','get_ib_devices_for_gpu'}\\n"
+       "funcs=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names]\\n"
+       "assert len(funcs)==2 and {n.name for n in funcs}==names\\n"
+       "future=ast.ImportFrom(module='__future__',names=[ast.alias(name='annotations')],level=0)\\n"
+       "module=ast.fix_missing_locations(ast.Module(body=[future,*funcs],type_ignores=[])); ns={'json':json,'os':os}\\n"
+       "exec(compile(module,str(path),'exec'),ns); f=ns['get_ib_devices_for_gpu']\\n"
+       "p=__PILOT_MAP_LITERAL__\\nassert f(p,0)=='pilot_hca0' and f(p,1)=='pilot_hca1'\\n"
+       "try: f(p,2)\\nexcept ValueError: pass\\nelse: raise AssertionError('missing GPU accepted')\\n").replace('__PILOT_MAP_LITERAL__',repr(json.dumps({'0':'pilot_hca0','1':'pilot_hca1'},separators=(',',':'))))
+ rdma_map_detail=check_command([sys.executable,'-B','-c',code])
+ if os.environ.get('PILOT_IMAGE_PROBE_PROFILE')=='sglang_pd':
+  import_code=("import json; from sglang.srt.distributed.device_communicators.mooncake_transfer_engine "
+               "import get_ib_devices_for_gpu as f; "
+               "p=json.dumps({'0':'pilot_hca0','1':'pilot_hca1'}); "
+               "assert f(p,0)=='pilot_hca0' and f(p,1)=='pilot_hca1'")
+  rdma_import_detail=check_command([sys.executable,'-B','-c',import_code],timeout=270 if cold_import else 60)
+  server_flags=['--model-path','--served-model-name','--host','--port','--disaggregation-mode',
+                '--disaggregation-transfer-backend','--disaggregation-bootstrap-port','--tp-size',
+                '--context-length','--mem-fraction-static','--max-running-requests']
+  server_detail=check_command([sys.executable,'-B','-m','sglang.launch_server','--help'],server_flags,timeout=90 if cold_import else 45,collect_flags=True)
+  # GPU initialization can mask configuration imports further down the server's import chain.
+  config_detail=check_command([sys.executable,'-B','-c','from transformers import AutoConfig, PretrainedConfig'],timeout=20)
+  if any((pathlib.Path(p)/'srt/sampling/custom_logit_processor.py').is_file() for p in dirs):
+   sampling_detail=check_command([sys.executable,'-B','-c','import sglang.srt.sampling.custom_logit_processor'],timeout=20)
+  if u.find_spec('xgrammar') is not None:
+   grammar_detail=check_command([sys.executable,'-B','-c','import xgrammar'],timeout=25)
+  # The CLI can exit after parsing --help, before importing its HTTP runtime and scheduler.
+  runtime_code=('from sglang.srt.entrypoints.http_server import launch_server; '
+                'from sglang.srt.managers.scheduler import Scheduler; assert callable(launch_server) and isinstance(Scheduler,type)')
+  runtime_detail=check_command([sys.executable,'-B','-c',runtime_code],timeout=90 if cold_import else 45)
+  arches=json.loads(os.environ.get('PILOT_PD_MODEL_ARCHITECTURES','[]'))
+  if arches:
+   model_detail=check_command([sys.executable,'-B','-c',__PILOT_MODEL_CLASS_PROBE__,json.dumps(arches)],timeout=90 if cold_import else 45)
+details={'sglang_router_help':router_detail,'sglang_router_engine':engine_detail,'ray_start_help':ray_detail,
+         'sglang_rdma_map_source':rdma_map_detail,'sglang_rdma_map_import':rdma_import_detail,
+         'sglang_server_help':server_detail,'transformers_config_import':config_detail,
+         'sglang_sampling_import':sampling_detail,'xgrammar_import':grammar_detail,
+         'sglang_runtime_import':runtime_detail,'sglang_model_class_import':model_detail}
+print(json.dumps({'architecture':platform.machine(),'packages':{n:versions.get(n) for n in names},'modules':modules,
+                  'cli_checks':{k:v['status']=='ok' for k,v in details.items()},'cli_diagnostics':details}))""".replace(
+                      "__PILOT_MODEL_CLASS_PROBE__", repr(MODEL_CLASS_PROBE))
 
 # PID 1 enforces the absolute lease even if SSH/controller/node watchdog dies.
 # All model code stays in the container, with no privileged host supervisor.
@@ -40,6 +211,8 @@ finally:
  if p.poll() is None:os.killpg(p.pid,signal.SIGKILL)
 sys.exit(p.wait())
 """
+
+_ACTIVE_DISTRIBUTED = {}
 
 ADAPTER_RUNNER = """import importlib.util,json
 spec=importlib.util.spec_from_file_location('adapter','/source/adapter.py')
@@ -253,15 +426,23 @@ def owned_container(obj, receipt):
     )
 
 
-def watch_service(root, task_id):
+def watch_service(root, task_id, launch_id):
+    if not isinstance(launch_id, str) or not re.fullmatch(r"[a-f0-9]{32}", launch_id):
+        raise ValueError("Watchdog must identify its original launch")
     while state_path(root, task_id).is_file():
         record = json.loads(state_path(root, task_id).read_text())
-        if record.get("stopped"):
+        if record.get("stopped") or record.get("labels", {}).get("pilot.infra.launch") != launch_id:
             return
-        if cancelled(root, record["labels"]["pilot.infra.launch"], record["deadline"]):
+        if cancelled(root, launch_id, record["deadline"]):
             with path_in(root, "node-mutation.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                stop_service(root, task_id)
+                state = state_path(root, task_id)
+                if not state.is_file():
+                    return
+                current = json.loads(state.read_text())
+                if current.get("stopped") or current.get("labels", {}).get("pilot.infra.launch") != launch_id:
+                    return
+                stop_service(root, task_id, expected_launch=launch_id)
             return
         time.sleep(0.2)
 
@@ -272,14 +453,64 @@ def digest(value):
     ).hexdigest()
 
 
+def image_runtime_fingerprint(image):
+    """Hash immutable image layers and runtime defaults without returning config secrets.
+
+    Image IDs include build history and timestamps. This evidence only compares
+    the image filesystem and Docker defaults; it does not establish driver,
+    device, engine or network compatibility.
+    """
+    if not isinstance(image, dict):
+        return None
+    ident, rootfs, config = image.get("Id"), image.get("RootFS"), image.get("Config")
+    if (not isinstance(ident, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", ident)
+            or image.get("Os") != "linux" or image.get("Architecture") not in {"amd64", "arm64"}
+            or not isinstance(rootfs, dict) or set(rootfs) != {"Type", "Layers"}
+            or rootfs.get("Type") != "layers" or not isinstance(rootfs.get("Layers"), list)
+            or not 1 <= len(rootfs["Layers"]) <= 512
+            or any(not isinstance(layer, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", layer)
+                   for layer in rootfs["Layers"])
+            or not isinstance(config, dict) or len(config) > 256):
+        return None
+    optional = (image.get("Variant"), image.get("OsVersion"))
+    if any(value is not None and (not isinstance(value, str) or len(value) > 128) for value in optional):
+        return None
+    os_features = image.get("OsFeatures")
+    if os_features is not None and (
+        not isinstance(os_features, list) or len(os_features) > 128
+        or any(not isinstance(value, str) or len(value) > 128 for value in os_features)
+    ):
+        return None
+    material = {"schema_version": 1, "os": image["Os"], "architecture": image["Architecture"],
+                "variant": optional[0], "os_version": optional[1], "os_features": os_features,
+                "rootfs": rootfs, "config": config}
+    try:
+        raw = json.dumps(material, sort_keys=True, ensure_ascii=False, allow_nan=False,
+                         separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError, OverflowError, RecursionError, UnicodeError):
+        return None
+    if len(raw) > 2 * 1024**2:
+        return None
+    return {"schema_version": 1, "image_digest": ident, "runtime_sha256": hashlib.sha256(raw).hexdigest()}
+
+
 def atomic(path, value):
+    missing, parent = [], path.parent
+    while not parent.exists():
+        missing.append(parent)
+        parent = parent.parent
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name == "posix":
+        for directory in reversed(missing):
+            sync_directory(directory.parent)
     temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
     with temporary.open("w") as stream:
         json.dump(value, stream)
         stream.flush()
         os.fsync(stream.fileno())
     temporary.replace(path)
+    if os.name == "posix":
+        sync_directory(path.parent)
 
 
 def identity():
@@ -359,6 +590,87 @@ def musa_busy_devices(text, gpu_indices):
     return busy
 
 
+def musa_capacity():
+    text = command(["mthreads-gmi"]).stdout
+    free = {int(r[1]): int(r[3]) - int(r[2]) for r in re.finditer(
+        r"^\s*(\d+)\s+[^|]+\|[^|]+\|\s*\d+%\s+(\d+)MiB\((\d+)MiB\)", text, re.M)}
+    return free, musa_busy_devices(text, free)
+
+
+def _musa_pci(device, sys_root):
+    resolved = device.resolve(strict=True)
+    if not resolved.is_relative_to((sys_root / "devices").resolve(strict=True)):
+        raise ValueError("MUSA device identity escaped sysfs")
+    return resolved
+
+
+def _musa_group(device, sysdev):
+    info = device.lstat()
+    if not stat.S_ISCHR(info.st_mode):
+        raise ValueError("MUSA device node is not a character device")
+    if sysdev is not None:
+        major_minor = sysdev.read_text().strip()
+        if major_minor != f"{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}":
+            raise ValueError("MUSA device node differs from sysfs")
+    if info.st_mode & 0o006 == 0o006:
+        return None
+    if info.st_mode & 0o060 == 0o060 and info.st_gid > 0:
+        return info.st_gid
+    raise ValueError("MUSA device is not accessible to a non-root container")
+
+
+def musa_device_bindings(gpu_ids, templates, shared=(), *, sys_root=Path("/sys"), dev_root=Path("/dev"),
+                         pci_resolver=None, group_resolver=None):
+    """Bind only the requested compute nodes and their matching DRM render nodes."""
+    allowed = {"/dev/musa{index}", "/dev/mtgpu{index}", "/dev/mtgpu.{index}"}
+    controls = {"/dev/musa_ctl", "/dev/mtgpu_ctl"}
+    if (not gpu_ids or len(set(gpu_ids)) != len(gpu_ids)
+            or any(type(i) is not int or not 0 <= i <= 127 for i in gpu_ids)
+            or not templates or len(set(templates)) != len(templates) or not set(templates) <= allowed
+            or len(set(shared)) != len(shared) or not set(shared) <= controls):
+        raise ValueError("Invalid MUSA device scope")
+    pci_resolver = pci_resolver or _musa_pci
+    group_resolver = group_resolver or _musa_group
+    devices, groups, identities = [], set(), set()
+    drm_root = sys_root / "class/drm"
+
+    def add(path, sysdev):
+        group = group_resolver(path, sysdev)
+        if group is not None:
+            groups.add(group)
+        if str(path) not in devices:
+            devices.append(str(path))
+
+    for index in sorted(gpu_ids):
+        gpu_pci = None
+        for template in templates:
+            name = Path(template.format(index=index)).name
+            sysdev = sys_root / "class/misc" / name
+            pci = pci_resolver(sysdev / "device", sys_root)
+            if gpu_pci is not None and gpu_pci != pci:
+                raise ValueError("MUSA device templates refer to different GPUs")
+            gpu_pci = pci
+            add(dev_root / name, sysdev / "dev")
+        if gpu_pci in identities:
+            raise ValueError("MUSA GPU identities are not distinct")
+        identities.add(gpu_pci)
+        renders = []
+        for entry in drm_root.glob("renderD*"):
+            if not re.fullmatch(r"renderD\d+", entry.name):
+                continue
+            try:
+                if pci_resolver(entry / "device", sys_root) == gpu_pci:
+                    renders.append(entry)
+            except (OSError, ValueError):
+                continue
+        if len(renders) != 1:
+            raise ValueError("Cannot uniquely match MUSA GPU to a DRM render device")
+        add(dev_root / "dri" / renders[0].name, renders[0] / "dev")
+    for shared_path in shared:
+        add(dev_root / Path(shared_path).name, None)
+    return {"devices": devices, "groups": sorted(groups), "visible_ids": [str(i) for i in range(len(gpu_ids))]}
+
+
 def docker(args, **kwargs):
     prefix, password = docker_access()
     check = kwargs.pop("check", True)
@@ -415,30 +727,85 @@ def inspect(name):
     return json.loads(result.stdout)[0]
 
 
-def sha(path):
+def sha(path, check_cancelled=None, *, max_bytes=None):
     h = hashlib.sha256()
+    size = 0
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(4 * 1024**2), b""):
+            size += len(chunk)
+            if max_bytes is not None and size > max_bytes:
+                raise AssetIntegrityError("File grew beyond its reviewed size")
+            if check_cancelled and check_cancelled():
+                raise InterruptedError("Model manifest cancelled or expired")
             h.update(chunk)
+    if check_cancelled and check_cancelled():
+        raise InterruptedError("Model manifest cancelled or expired")
     return h.hexdigest()
 
 
-def model_manifest(directory):
+def model_file_signature(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def model_tree_snapshot(base, *, max_entries=None):
+    """Capture names and identities without assuming the directory is immutable."""
+    result = {}
+    pending = [base]
+    try:
+        while pending:
+            path = pending.pop()
+            if path.is_symlink() or not path.resolve().is_relative_to(base):
+                raise ValueError("Model symlink denied")
+            info = path.stat()
+            if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+                raise ValueError("Model contains a non-regular file")
+            result[path.relative_to(base).as_posix()] = model_file_signature(info)
+            if stat.S_ISDIR(info.st_mode):
+                # pathlib's recursive glob may silently skip unreadable
+                # directories; a manifest must fail if traversal is incomplete.
+                with os.scandir(path) as entries:
+                    for entry in entries:
+                        if max_entries is not None and len(result) + len(pending) >= max_entries:
+                            raise ValueError("Tree exceeds its reviewed entry budget")
+                        pending.append(Path(entry.path))
+    except OSError as exc:
+        raise ValueError("Model tree could not be completely inspected") from exc
+    return result
+
+
+def model_manifest(directory, *, max_bytes=None, check_cancelled=None, on_progress=None):
     base = Path(directory)
     if base.is_symlink() or not base.is_dir():
         raise ValueError("Model directory unavailable")
+    base = base.resolve()
+    initial = model_tree_snapshot(base)
+    if max_bytes is not None and (type(max_bytes) is not int or max_bytes <= 0):
+        raise ValueError("Model manifest size limit is invalid")
+    total = sum(info[3] for info in initial.values() if stat.S_ISREG(info[2]))
+    if max_bytes is not None and total > max_bytes:
+        raise ValueError("Existing model exceeds the reviewed size limit")
+    if check_cancelled and check_cancelled():
+        raise InterruptedError("Model manifest cancelled or expired")
     files = []
-    for p in sorted(base.rglob("*")):
-        if p.is_file() and p.suffix in {".json", ".safetensors", ".model", ".txt"}:
-            if p.is_symlink() or not p.resolve().is_relative_to(base.resolve()):
-                raise ValueError("Model symlink denied")
-            files.append(
-                {
-                    "path": p.relative_to(base).as_posix(),
-                    "bytes": p.stat().st_size,
-                    "sha256": sha(p),
-                }
-            )
+    scanned = 0
+    for p in sorted(base / name for name in initial if name != "."):
+        if p.is_symlink() or not p.resolve().is_relative_to(base):
+            raise ValueError("Model symlink denied")
+        if p.is_dir():
+            continue
+        if not p.is_file():
+            raise ValueError("Model contains a non-regular file")
+        before = p.stat()
+        if model_file_signature(before) != initial.get(p.relative_to(base).as_posix()):
+            raise ValueError("Model changed while computing its manifest")
+        hashed = sha(p, check_cancelled) if check_cancelled else sha(p)
+        after = p.stat()
+        if model_file_signature(before) != model_file_signature(after):
+            raise ValueError("Model changed while computing its manifest")
+        files.append({"path": p.relative_to(base).as_posix(), "bytes": after.st_size, "sha256": hashed})
+        scanned += after.st_size
+        if on_progress:
+            on_progress(scanned, total)
     if not any(f["path"].endswith(".safetensors") for f in files):
         raise ValueError("Full safetensors weights missing")
     config = json.loads((base / "config.json").read_text())
@@ -450,6 +817,10 @@ def model_manifest(directory):
             raise ValueError("Indexed model shards are missing")
     if not (base / "tokenizer.json").is_file() and not any(base.glob("*.model")):
         raise ValueError("Tokenizer missing")
+    if model_tree_snapshot(base) != initial:
+        raise ValueError("Model changed while computing its manifest")
+    if check_cancelled and check_cancelled():
+        raise InterruptedError("Model manifest cancelled or expired")
     return {
         "files": files,
         "digest": digest(files),
@@ -536,9 +907,179 @@ def journal(root, operation_id):
     return path_in(root, "operations/" + operation_id + ".json")
 
 
+def distributed_scope(root, value):
+    if not isinstance(value, dict) or set(value) != {"run_id", "task_id", "executor_epoch", "scope_digest"}:
+        raise ValueError("Invalid distributed run scope")
+    for key in ("run_id", "task_id", "executor_epoch"):
+        if not isinstance(value[key], str) or not re.fullmatch(r"[a-f0-9]{32}", value[key]):
+            raise ValueError("Invalid distributed run identity")
+    if not isinstance(value["scope_digest"], str) or not re.fullmatch(r"[a-f0-9]{64}", value["scope_digest"]):
+        raise ValueError("Invalid distributed run digest")
+    lease = json.loads((root / "pilot-executor.json").read_text())
+    if lease.get("executor_epoch") != value["executor_epoch"]:
+        raise ValueError("Executor epoch changed; original operation cannot be replayed")
+    return value
+
+
+def distributed_marker(root, scope):
+    return path_in(root, "distributed-fences/" + scope["run_id"] + ".json")
+
+
+def distributed_fenced(root, scope):
+    marker = distributed_marker(root, scope)
+    if not marker.exists():
+        return False
+    if not marker.is_file():
+        raise ValueError("Distributed fence is not a regular file")
+    if json.loads(marker.read_text()) != scope:
+        raise ValueError("Distributed run identity conflicts with its fence")
+    return True
+
+
+def sync_directory(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def fence_distributed(root, scope):
+    scope = distributed_scope(root, scope)
+    marker = distributed_marker(root, scope)
+    if marker.parent.exists():
+        if not marker.parent.is_dir():
+            raise ValueError("Distributed fence directory is invalid")
+    else:
+        marker.parent.mkdir(mode=0o700)
+        sync_directory(root)
+    if not distributed_fenced(root, scope):
+        atomic(marker, scope)
+    # A previous attempt may have replaced the file but failed to sync its
+    # directory. Even a repeated request must establish durable publication.
+    sync_directory(marker.parent)
+    # Fencing does not certify that a running operation has stopped or that
+    # its container/network has been removed. A separate recovery check must.
+    return {"fenced": True, "restored": False, "run_id": scope["run_id"], "task_id": scope["task_id"]}
+
+
+def fenced_empty(root, scope):
+    scope = distributed_scope(root, scope)
+    if not distributed_fenced(root, scope):
+        raise ValueError("Original distributed run has not been fenced")
+    sync_directory(distributed_marker(root, scope).parent)
+    # This provisional reconciliation only proves that this run never had a
+    # submitted operation or task-owned resources. Any existing operation or
+    # ambiguous record stays unknown; it does not stop Docker or claim cleanup.
+    with path_in(root, "node-mutation.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"fenced": True, "restored": False, "run_id": scope["run_id"], "task_id": scope["task_id"]}
+        for path in (root / "operations").glob("*.json") if (root / "operations").exists() else []:
+            row = json.loads(path.read_text())
+            previous_scope = row.get("request", {}).get("distributed_run")
+            if previous_scope and previous_scope.get("run_id") == scope["run_id"]:
+                if previous_scope != scope:
+                    raise ValueError("Distributed run identity conflicts with operation")
+                return {"fenced": True, "restored": False, "run_id": scope["run_id"], "task_id": scope["task_id"]}
+        if state_path(root, scope["task_id"]).exists():
+            return {"fenced": True, "restored": False, "run_id": scope["run_id"], "task_id": scope["task_id"]}
+        for path in (root / "locks").glob("*.json") if (root / "locks").exists() else []:
+            if json.loads(path.read_text()).get("task_id") == scope["task_id"]:
+                return {"fenced": True, "restored": False, "run_id": scope["run_id"], "task_id": scope["task_id"]}
+        return {"fenced": True, "restored": True, "run_id": scope["run_id"], "task_id": scope["task_id"]}
+
+
+def recorded_process_state(record):
+    """Return ended/alive/unknown without treating unreadable proc data as absence."""
+    if (not isinstance(record, dict) or type(record.get("pid")) is not int or record["pid"] <= 0
+            or not isinstance(record.get("start_ticks"), str) or not record["start_ticks"].isdigit()
+            or record.get("boot_id") != boot()):
+        return "unknown"
+    try:
+        fields = Path("/proc/" + str(record["pid"]) + "/stat").read_text().rsplit(")", 1)[1].split()
+        if len(fields) <= 19:
+            return "unknown"
+        return "ended" if fields[19] != record["start_ticks"] or fields[0] == "Z" else "alive"
+    except FileNotFoundError:
+        return "ended"
+    except (OSError, IndexError):
+        return "unknown"
+
+
+def fenced_settle(root, scope):
+    """Experimental: settle only a completed, identified launch with no pending daemon call."""
+    scope = distributed_scope(root, scope)
+    if not distributed_fenced(root, scope):
+        raise ValueError("Original distributed run has not been fenced")
+    sync_directory(distributed_marker(root, scope).parent)
+    receipt = {"fenced": True, "restored": False, "run_id": scope["run_id"], "task_id": scope["task_id"]}
+    with path_in(root, "node-mutation.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return receipt
+        matching = []
+        for path in (root / "operations").glob("*.json") if (root / "operations").exists() else []:
+            row = json.loads(path.read_text())
+            previous = row.get("request", {}).get("distributed_run")
+            if previous and previous.get("run_id") == scope["run_id"]:
+                if previous != scope:
+                    raise ValueError("Distributed run identity conflicts with operation")
+                matching.append((path, row))
+        if len(matching) != 1:
+            return receipt
+        operation_path, row = matching[0]
+        request = row.get("request", {})
+        operation_id = row.get("operation_id")
+        if (not isinstance(operation_id, str) or not re.fullmatch(r"[a-f0-9]{32}", operation_id)
+                or operation_path.stem != operation_id or row.get("request_digest") != digest(request)
+                or row.get("status") != "completed" or recorded_process_state(row) != "ended"
+                or request.get("action") != "launch" or request.get("task_id") != scope["task_id"]
+                or request.get("machine_identity") != identity() or request.get("boot_id") != boot()):
+            return receipt
+        state = state_path(root, scope["task_id"])
+        if not state.is_file():
+            return receipt
+        service = json.loads(state.read_text())
+        labels = service.get("labels") or {}
+        watcher = service.get("watchdog")
+        if (labels.get("pilot.infra.task") != scope["task_id"] or labels.get("pilot.infra.launch") != operation_id
+                or service.get("machine_identity") != identity() or service.get("boot_id") != boot()
+                or not service.get("container_id") or not service.get("network_id")
+                or recorded_process_state(watcher) == "unknown"):
+            return receipt
+        stop_service(root, scope["task_id"], expected_launch=operation_id)
+    # The watchdog may be waiting on the mutation lock, so never wait for it
+    # while holding that lock. Its launch binding prevents stopping a successor.
+    until = time.monotonic() + 3
+    while time.monotonic() < until and recorded_process_state(watcher) == "alive":
+        time.sleep(.02)
+    if recorded_process_state(watcher) != "ended":
+        return receipt
+    with path_in(root, "node-mutation.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return receipt
+        current = json.loads(state.read_text()) if state.is_file() else None
+        if (not current or current.get("labels") != labels or current.get("stopped") is not True
+                or inspect(current["name"]) is not None or network_info(current["network"]) is not None):
+            return receipt
+        for path in (root / "locks").glob("*.json") if (root / "locks").exists() else []:
+            if json.loads(path.read_text()).get("task_id") == scope["task_id"]:
+                return receipt
+        sync_directory(distributed_marker(root, scope).parent)
+        receipt["restored"] = True
+        return receipt
+
+
 def cancelled(root, operation_id, deadline):
+    scope = _ACTIVE_DISTRIBUTED.get(operation_id)
     return (
         time.time() >= deadline or path_in(root, "operations/" + operation_id + ".cancel").exists()
+        or bool(scope and distributed_fenced(root, scope))
     )
 
 
@@ -564,101 +1105,475 @@ def checked_asset_root(root, request):
     return base
 
 
+class AssetUnavailable(ValueError):
+    """The requested fixed asset is absent within the permitted acquisition scope."""
+
+
+class AssetIntegrityError(ValueError):
+    """Local content differs from its recorded immutable identity."""
+
+
+class AssetInventoryUnavailable(ValueError):
+    """The node could not establish whether the asset exists."""
+
+
+def upstream_hasher(file):
+    if len(file["hash"]) == 64:
+        return hashlib.sha256()
+    return hashlib.sha1(b"blob " + str(file["bytes"]).encode() + b"\0")
+
+
+def cached_file_hash(path, file, check):
+    if not path.is_file() or path.stat().st_size != file["bytes"]:
+        return None
+    upstream = upstream_hasher(file)
+    sha256 = upstream if len(file["hash"]) == 64 else hashlib.sha256()
+    with path.open("rb") as stream:
+        for data in iter(lambda: stream.read(4 * 1024**2), b""):
+            check()
+            upstream.update(data)
+            if sha256 is not upstream:
+                sha256.update(data)
+    return sha256.hexdigest() if upstream.hexdigest() == file["hash"] else None
+
+
 def download_model(root, request, operation_id):
     source = request["source"]
     if source["kind"] == "existing":
+        def progress(scanned, total):
+            row = json.loads(journal(root, operation_id).read_text())
+            row["progress"] = {"scanned_bytes": scanned, "expected_bytes": total}
+            atomic(journal(root, operation_id), row)
+
         return {
             "path": source["location"],
-            "manifest": model_manifest(source["location"]),
+            "manifest": model_manifest(source["location"], max_bytes=request["max_bytes"],
+                                       check_cancelled=lambda: cancelled(root, operation_id, request["deadline"]),
+                                       on_progress=progress),
             "owned": False,
+            "acquisition": "reused",
         }
-    manifest = resolve_model(source["endpoint"], source["location"], source["revision"])
-    if manifest["revision"] != source["revision"] or manifest["bytes"] > request["max_bytes"]:
-        raise ValueError("Model identity/size exceeds the reviewed download")
     asset_root = checked_asset_root(root, request)
-    base = path_in(asset_root, "models/" + request["asset_id"] + "/" + source["revision"])
-    base.mkdir(parents=True, exist_ok=True, mode=0o755)
-    base.chmod(0o755)
-    if shutil.disk_usage(base).free < manifest["bytes"] + 512 * 1024**2:
-        raise ValueError("Node disk insufficient")
-    for f in manifest["files"]:
-        p = path_in(base, f["path"])
-        p.parent.mkdir(parents=True, exist_ok=True)
+    origin = {k: source[k] for k in ("endpoint", "location", "revision")}
+    cache = path_in(asset_root, "model-cache/" + digest(origin))
+    metadata = path_in(cache, "source.json")
+    allow_download = request.get("allow_download") is True
+
+    def check():
         if cancelled(root, operation_id, request["deadline"]):
-            raise InterruptedError("Download cancelled/expired")
-        url = (
-            source["endpoint"]
-            + "/"
-            + source["location"]
-            + "/resolve/"
-            + source["revision"]
-            + "/"
-            + urllib.parse.quote(f["path"], safe="/")
-        )
-        temporary = p.with_name(p.name + ".part")
-        if p.is_file() and p.stat().st_size == f["bytes"]:
-            cached = (
-                hashlib.sha256()
-                if len(f["hash"]) == 64
-                else hashlib.sha1(b"blob " + str(f["bytes"]).encode() + b"\0")
-            )
-            with p.open("rb") as stream:
-                for chunk in iter(lambda: stream.read(1024**2), b""):
-                    cached.update(chunk)
-            if cached.hexdigest() == f["hash"]:
+            raise InterruptedError("Model preparation cancelled/expired")
+
+    check()
+    if not metadata.exists() and not allow_download:
+        raise AssetUnavailable("No verified source index on node; register an existing model path or approve download")
+    cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # Two execution roots can share the same owned asset root.
+    with path_in(cache, "cache.lock").open("a") as lock:
+        if fcntl is not None:
+            while True:
+                check()
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(0.2)
+        if metadata.is_file():
+            record = json.loads(metadata.read_text())
+            manifest = record["manifest"]
+            if record.get("source") != origin or record.get("digest") != digest(manifest):
+                raise AssetIntegrityError("Cached model source index changed")
+        else:
+            if not allow_download:
+                raise AssetUnavailable("Pinned model source index absent")
+            manifest = resolve_model(origin["endpoint"], origin["location"], origin["revision"])
+            record = {"source": origin, "manifest": manifest, "digest": digest(manifest)}
+        files = manifest["files"]
+        if (manifest["revision"] != origin["revision"] or not files
+                or manifest["bytes"] != sum(f["bytes"] for f in files)
+                or manifest["bytes"] > request["max_bytes"]
+                or len({f["path"] for f in files}) != len(files)):
+            raise ValueError("Model identity/size exceeds the reviewed scope")
+        if not metadata.exists():
+            atomic(metadata, record)
+        legacy_id = record.get("legacy_asset_id", request["asset_id"])
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", legacy_id):
+            raise AssetIntegrityError("Invalid legacy cache identity")
+        legacy = path_in(asset_root, "models/" + legacy_id + "/" + origin["revision"])
+        base = path_in(cache, "files")
+        if not base.exists() and legacy.is_dir():
+            layout = model_tree_snapshot(legacy)
+            names = {name for name, info in layout.items() if stat.S_ISREG(info[2])}
+            if names == {f["path"] for f in files}:
+                base = legacy
+        if "legacy_asset_id" in record and base != legacy:
+            raise AssetIntegrityError("Previously verified legacy model changed")
+        def inspect_model():
+            return model_manifest(base, max_bytes=request["max_bytes"],
+                                  check_cancelled=lambda: cancelled(root, operation_id, request["deadline"]))
+
+        def result(local, downloaded, acquisition):
+            return {"path": str(base), "manifest": local, "owned": True, "source_revision": origin["revision"],
+                    "acquisition": acquisition, "downloaded_bytes": downloaded}
+
+        # The first successful preparation bound the upstream blobs to the complete
+        # SHA-256 manifest. A local hit needs one fresh pass over the weights.
+        if record.get("verified_digest") and all(path_in(base, f["path"]).is_file() for f in files):
+            local = inspect_model()
+            if local["digest"] != record["verified_digest"]:
+                raise AssetIntegrityError("Cached model manifest changed")
+            return result(local, 0, "reused")
+        expected = {}
+        missing = []
+        for file in files:
+            check()
+            path = path_in(base, file["path"])
+            if not path.exists():
+                missing.append(file)
                 continue
-        total = 0
-        h = (
-            hashlib.sha256()
-            if len(f["hash"]) == 64
-            else hashlib.sha1(b"blob " + str(f["bytes"]).encode() + b"\0")
-        )
-        with (
-            urllib.request.urlopen(
-                urllib.request.Request(url, headers={"User-Agent": "Pilot/0.8"}), timeout=30
-            ) as response,
-            temporary.open("wb") as stream,
-        ):
-            for chunk in iter(lambda: response.read(1024**2), b""):
-                if cancelled(root, operation_id, request["deadline"]):
-                    raise InterruptedError("Download cancelled/expired")
-                if shutil.disk_usage(base).free < 512 * 1024**2 + len(chunk):
-                    raise ValueError("Node disk reserve exhausted; partial file retained")
-                total += len(chunk)
-                if total > f["bytes"]:
-                    raise ValueError("Download exceeds frozen file size")
-                stream.write(chunk)
-                h.update(chunk)
-        if total != f["bytes"] or h.hexdigest() != f["hash"]:
-            raise ValueError("Downloaded file hash mismatch")
-        temporary.replace(p)
-        p.chmod(0o444)
-        row = json.loads(journal(root, operation_id).read_text())
-        row.update(
-            progress={
-                "file": f["path"],
-                "downloaded_bytes": sum(
-                    x.stat().st_size
-                    for x in base.rglob("*")
-                    if x.is_file() and not x.name.endswith(".part")
-                ),
-                "expected_bytes": manifest["bytes"],
-            }
-        )
-        atomic(journal(root, operation_id), row)
-    return {
-        "path": str(base),
-        "manifest": model_manifest(base),
-        "owned": True,
-        "source_revision": source["revision"],
-    }
+            hashed = cached_file_hash(path, file, check)
+            if hashed is None:
+                raise AssetIntegrityError("Cached model file hash mismatch")
+            expected[file["path"]] = hashed
+        required = sum(f["bytes"] for f in missing)
+        if missing:
+            if not allow_download:
+                raise AssetUnavailable("Pinned model files absent; downloading requires node approval")
+            if shutil.disk_usage(cache).free < required + 512 * 1024**2:
+                raise ValueError("Node disk insufficient for missing model files")
+            base.mkdir(parents=True, exist_ok=True, mode=0o755)
+        downloaded = 0
+        for file in missing:
+            check()
+            path = path_in(base, file["path"])
+            path.parent.mkdir(parents=True, exist_ok=True)
+            url = (origin["endpoint"] + "/" + origin["location"] + "/resolve/" + origin["revision"]
+                   + "/" + urllib.parse.quote(file["path"], safe="/"))
+            upstream = upstream_hasher(file)
+            sha256 = upstream if len(file["hash"]) == 64 else hashlib.sha256()
+            count = 0
+            # Staging is outside the mounted model tree, under the cache lock.
+            temporary = path_in(cache, "transfer.part")
+            try:
+                with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Pilot/0.8"}),
+                                            timeout=30) as response, temporary.open("wb") as stream:
+                    for chunk in iter(lambda: response.read(1024**2), b""):
+                        check()
+                        if shutil.disk_usage(cache).free < 512 * 1024**2 + len(chunk):
+                            raise ValueError("Node disk reserve exhausted")
+                        count += len(chunk)
+                        if count > file["bytes"]:
+                            raise ValueError("Download exceeds frozen file size")
+                        stream.write(chunk)
+                        upstream.update(chunk)
+                        if sha256 is not upstream:
+                            sha256.update(chunk)
+                if count != file["bytes"] or upstream.hexdigest() != file["hash"]:
+                    raise AssetIntegrityError("Downloaded file hash mismatch")
+                temporary.replace(path)
+                path.chmod(0o444)
+            finally:
+                temporary.unlink(missing_ok=True)
+            expected[file["path"]] = sha256.hexdigest()
+            downloaded += count
+            row = json.loads(journal(root, operation_id).read_text())
+            row["progress"] = {"downloaded_bytes": downloaded, "expected_bytes": required}
+            atomic(journal(root, operation_id), row)
+        local = inspect_model()
+        if {f["path"]: f["sha256"] for f in local["files"]} != expected:
+            raise AssetIntegrityError("Model tree differs from fixed source manifest")
+        if base == legacy:
+            record["legacy_asset_id"] = legacy_id
+        atomic(metadata, {**record, "verified_digest": local["digest"]})
+        return result(local, downloaded, "downloaded" if missing else "reused")
+
+
+def validate_image_python_path(path):
+    """Allow an ordered set of fixed image directories, never task mounts."""
+    if path is None:
+        return None
+    reserved = {"dev", "jit", "model", "pilot-driver", "pilot-packages", "proc", "runtime", "sys", "tmp"}
+    if not isinstance(path, str) or len(path) > 240:
+        raise ValueError("Python paths must be fixed image directories")
+    paths = path.split(":")
+    if (len(paths) > 4 or len(set(paths)) != len(paths)
+            or any(not re.fullmatch(r"/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", item)
+                   or any(part in {".", ".."} for part in item.split("/"))
+                   or item.split("/")[1] in reserved for item in paths)):
+        raise ValueError("Python paths must be fixed image directories")
+    return path
+
+
+def require_extended_image_probe_resources(deadline, minimum_remaining=155):
+    """Reserve headroom before the bounded CPU-only import/JIT check."""
+    import math
+
+    if type(deadline) not in (int, float) or not math.isfinite(deadline) or deadline - time.time() < minimum_remaining:
+        raise ValueError(f"Extended image probe needs at least {minimum_remaining} seconds remaining")
+    try:
+        text = Path("/proc/meminfo").read_text()
+        match = re.search(r"^MemAvailable:\s+(\d+)\s+kB\s*$", text, re.M)
+        available = int(match.group(1)) * 1024 if match else 0
+        cpus = len(os.sched_getaffinity(0))
+    except (OSError, ValueError, AttributeError):
+        raise ValueError("Extended image probe host capacity is unknown") from None
+    if available < 6 * 1024**3 or cpus < 2:
+        raise ValueError("Extended image probe needs 2 available CPU cores and 6 GiB host memory")
+
+
+def package_bounds(material):
+    limits = (material["max_bytes"], material.get("max_files", DEFAULT_PACKAGE_FILES),
+              material.get("max_file_bytes", DEFAULT_PACKAGE_FILE_BYTES))
+    caps = (MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES, MAX_PACKAGE_FILE_BYTES)
+    if any(type(value) is not int or not 0 < value <= caps[index] for index, value in enumerate(limits)):
+        raise ValueError("Invalid runtime package budgets")
+    return limits
+
+
+def package_entries(material):
+    names = material.get("entries")
+    if (not isinstance(names, list) or not 1 <= len(names) <= MAX_PACKAGE_ENTRIES or
+            any(not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]{0,149}", name) for name in names)
+            or len(set(names)) != len(names)):
+        raise ValueError("Invalid runtime package allowlist")
+    return names
+
+
+def package_preview_seconds(material):
+    cap, files, file_bytes = package_bounds(material)
+    return 600 if (cap > 512 * 1024**2 or files > DEFAULT_PACKAGE_FILES
+                   or file_bytes > DEFAULT_PACKAGE_FILE_BYTES or len(material["entries"]) > 256) else 180
+
+
+def package_manifest(directory, *, max_bytes=MAX_PACKAGE_BYTES, max_files=MAX_PACKAGE_FILES,
+                     max_file_bytes=MAX_PACKAGE_FILE_BYTES, allowed_entries=None, check_cancelled=None):
+    tree_limit = max(30_000, 2 * max_files)
+    snapshot = model_tree_snapshot(directory, max_entries=tree_limit)
+    if allowed_entries is not None:
+        selected = set(allowed_entries)
+        if any(name != "." and name.split("/", 1)[0] not in selected for name in snapshot):
+            raise AssetIntegrityError("Runtime package cache contains an unselected entry")
+    files = {name: sig for name, sig in snapshot.items() if stat.S_ISREG(sig[2])}
+    if (not files or len(files) > max_files or sum(value[3] for value in files.values()) > max_bytes
+            or any(value[3] > max_file_bytes for value in files.values())):
+        raise AssetIntegrityError("Runtime package tree exceeds its reviewed budget or is empty")
+    rows = []
+    for name, signature in sorted(files.items()):
+        hashed = sha(directory / name, check_cancelled, max_bytes=signature[3])
+        rows.append({"path": name, "bytes": signature[3], "sha256": hashed})
+    if model_tree_snapshot(directory, max_entries=tree_limit) != snapshot:
+        raise AssetIntegrityError("Runtime package tree is empty or changed")
+    encoded = json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest(), sum(row["bytes"] for row in rows)
+
+
+def copy_package_archive(container, location, output, limit, timeout):
+    """Read a Docker archive without running a process in the source container."""
+    prefix, password = docker_access()
+    with subprocess.Popen([*prefix, "cp", container + ":" + location, "-"], stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, stdin=subprocess.PIPE if password else subprocess.DEVNULL,
+                          env=docker_environment()) as process:
+        timer = threading.Timer(timeout, process.kill)
+        timer.start()
+        try:
+            if password:
+                process.stdin.write((password + "\n").encode())
+                process.stdin.close()
+            for block in iter(lambda: process.stdout.read(1024**2), b""):
+                if output.tell() + len(block) > limit:
+                    raise ValueError("Runtime package archive exceeds the reviewed budget")
+                output.write(block)
+            if process.wait() != 0:
+                raise ValueError("Runtime package archive unavailable")
+        finally:
+            if process.poll() is None:
+                process.kill()
+            timer.cancel()
+            timer.join()
+    output.seek(0)
+
+
+def unpack_package(archive, entry, directory, budget, records=None, check_cancelled=None):
+    metadata = {"METADATA", "WHEEL", "entry_points.txt", "top_level.txt"}
+    with tarfile.open(fileobj=archive, mode="r:") as bundle:
+        for member in bundle:
+            if check_cancelled and check_cancelled():
+                raise InterruptedError("Runtime package preparation expired")
+            if budget["members"] <= 0:
+                raise AssetIntegrityError("Runtime package archive exceeds the member budget")
+            budget["members"] -= 1
+            relative = Path(member.name)
+            if (not relative.parts or relative.parts[0] != entry or ".." in relative.parts
+                    or "\\" in member.name or relative.is_absolute()):
+                raise AssetIntegrityError("Unexpected runtime package archive path")
+            if member.isdir() or "__pycache__" in relative.parts:
+                continue
+            if records is not None and entry.endswith(".dist-info") and relative.as_posix() == entry + "/RECORD":
+                if not member.isfile() or not 0 <= member.size <= min(budget["record_input"], 4 * 1024**2):
+                    raise AssetIntegrityError("Invalid wheel file list or size")
+                with bundle.extractfile(member) as source, (records / entry).open("xb") as target:
+                    shutil.copyfileobj(source, target)
+                budget["record_input"] -= member.size
+                continue
+            if entry.endswith(".dist-info") and relative.as_posix() not in {entry + "/" + m for m in metadata}:
+                continue
+            if (not member.isfile() or member.size > min(budget["bytes"], budget["file_bytes"])
+                    or member.size < 0 or budget["files"] <= 0):
+                raise AssetIntegrityError("Invalid runtime package entry or size")
+            path = directory / relative
+            path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            with bundle.extractfile(member) as source, path.open("xb") as target:
+                shutil.copyfileobj(source, target)
+            path.chmod(0o444)
+            budget["bytes"] -= member.size
+            budget["files"] -= 1
+
+
+def write_wheel_records(staged, records, budget):
+    # Installed distributions may omit per-file hashes. The reviewed Pilot
+    # manifest hashes the final bytes of every file, including these indexes.
+    files = {name: info[3] for name, info in model_tree_snapshot(staged).items() if stat.S_ISREG(info[2])}
+    for raw in records.iterdir():
+        names = set()
+        with raw.open(encoding="utf-8", newline="") as stream:
+            for row in csv.reader(stream, strict=True):
+                if len(row) != 3:
+                    raise AssetIntegrityError("Invalid installed wheel file list")
+                if row[0] in files and row[0].isprintable():
+                    names.add(row[0])
+        relative = raw.name + "/RECORD"
+        out = io.StringIO(newline="")
+        writer = csv.writer(out, lineterminator="\n")
+        writer.writerows((name, "", files[name]) for name in sorted(names))
+        writer.writerow((relative, "", ""))
+        data = out.getvalue().encode("utf-8")
+        if len(data) > min(budget["bytes"], budget["file_bytes"]) or budget["files"] <= 0:
+            raise AssetIntegrityError("Generated wheel file list exceeds the reviewed budget")
+        path = staged / relative
+        path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        with path.open("xb") as target:
+            target.write(data)
+        path.chmod(0o444)
+        budget["bytes"] -= len(data)
+        budget["files"] -= 1
+
+
+def prepare_packages(root, material, image_id, deadline, *, preview=False, stop=None):
+    signature = None if preview else material["manifest_sha256"]
+    entries = package_entries(material)
+    cap, file_limit, member_bytes = package_bounds(material)
+    bounds = {"max_bytes": cap, "max_files": file_limit, "max_file_bytes": member_bytes, "allowed_entries":entries}
+    next_stop_check = 0
+    def expired():
+        nonlocal next_stop_check
+        if time.time() >= deadline:
+            return True
+        now = time.monotonic()
+        if stop and now >= next_stop_check:
+            next_stop_check = now + 0.25
+            return stop()
+        return False
+    include_records = material.get("include_wheel_records", False)
+    if ((not preview and not re.fullmatch(r"[a-f0-9]{64}", signature)) or material["image_id"] != image_id
+            or not re.fullmatch(r"[a-f0-9]{64}", material["container_id"])
+            or not re.fullmatch(r"/(?:\.?[A-Za-z0-9_-][A-Za-z0-9_.-]*/)+(?:site|dist)-packages", material["site_packages"])
+            or type(include_records) is not bool):
+        raise ValueError("Invalid reviewed runtime package source")
+    target = None if preview else path_in(root, "runtime-packages/" + signature)
+    if preview or not target.exists():
+        origin = inspect(material["container_id"])
+        if not origin or origin["Id"] != material["container_id"] or origin["Image"] != image_id:
+            raise AssetIntegrityError("Runtime package source container or base image changed")
+        site = Path(material["site_packages"])
+        for m in origin.get("Mounts") or []:
+            mount = Path(m["Destination"])
+            if any((site / entry).is_relative_to(mount) or mount.is_relative_to(site / entry) for entry in entries):
+                raise ValueError("Runtime packages must belong to the container filesystem")
+        if shutil.disk_usage(root).free < 3 * cap + 128 * 1024**2:
+            raise ValueError("Insufficient disk space for runtime package staging")
+        if target:
+            target.parent.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=target.parent if target else root) as temporary:
+            staged = Path(temporary) / "files"
+            staged.mkdir(mode=0o755)
+            budget = {"bytes": cap, "files": file_limit, "file_bytes": member_bytes,
+                      "members": max(30_000, 4 * file_limit)}
+            archive_bytes = 2 * cap + 32 * 1024**2
+            records = None
+            if include_records:
+                records = Path(temporary) / "records"
+                records.mkdir(mode=0o700)
+                budget["record_input"] = 32 * 1024**2
+            for entry in entries:
+                remaining = deadline - time.time()
+                if remaining <= 0 or (stop and stop()):
+                    raise InterruptedError("Runtime package preparation expired")
+                with tempfile.TemporaryFile(dir=temporary) as archive:
+                    copy_package_archive(origin["Id"], str(site / entry), archive,
+                                         archive_bytes, min(120 if cap > 512 * 1024**2 else 30, remaining))
+                    archive.seek(0, os.SEEK_END)
+                    archive_bytes -= archive.tell()
+                    archive.seek(0)
+                    unpack_package(archive, entry, staged, budget, records, expired)
+            if records is not None:
+                write_wheel_records(staged, records, budget)
+            calculated, size = package_manifest(staged, **bounds, check_cancelled=expired)
+            if time.time() >= deadline or (stop and stop()):
+                raise InterruptedError("Runtime package preparation expired")
+            if preview:
+                return {"manifest_sha256": calculated, "bytes": size, "files": file_limit - budget["files"]}
+            if calculated != signature:
+                raise AssetIntegrityError("Runtime package manifest differs from approval")
+            staged.replace(target)
+    calculated, size = package_manifest(target, **bounds, check_cancelled=expired)
+    if calculated != signature or size > cap:
+        raise AssetIntegrityError("Cached runtime packages differ from approval")
+    return target
+
+
+def local_image(reference):
+    lookup = docker(["image", "inspect", reference], check=False)
+    if lookup.returncode == 0:
+        return json.loads(lookup.stdout)[0]
+    missing = r"(?:error(?: response from daemon)?:\s*)?no such (?:image|object):\s*"
+    if re.fullmatch(missing + re.escape(reference), lookup.stderr.strip(), re.I):
+        return None
+    raise AssetInventoryUnavailable("Local Docker image inventory unavailable")
+
+
+def normalized_reference(value):
+    value = value.removeprefix("docker.io/").removeprefix("registry-1.docker.io/")
+    return value if "/" in value else "library/" + value
 
 
 def image_asset(root, request, operation_id):
     source = request["source"]
+    python_path = validate_image_python_path(request.get("probe_python_path"))
+    probe_profile = request.get("probe_profile", "standard")
+    if probe_profile not in {"standard", "sglang_pd"}:
+        raise ValueError("Unsupported image probe profile")
+    model_target = request.get("probe_model")
+    if model_target is not None:
+        arches = model_target.get("architectures") if isinstance(model_target, dict) else None
+        if (probe_profile != "sglang_pd" or not isinstance(arches, list) or not 1 <= len(arches) <= 8
+                or any(not isinstance(name, str) or not re.fullmatch("[A-Za-z][A-Za-z0-9_]{0,119}", name)
+                       for name in arches) or len(set(arches)) != len(arches)
+                or not re.fullmatch("[a-f0-9]{64}", str(model_target.get("manifest_digest")))):
+            raise ValueError("Invalid image probe model")
+    gpu = request.get("probe_gpu")
+    if gpu is not None and (not isinstance(gpu, dict) or type(gpu.get("id")) is not int
+                            or not 0 <= gpu["id"] <= 127 or probe_profile != "sglang_pd"
+                            or request.get("allow_download") is not False):
+        raise ValueError("Device probe needs a local-only PD image and one reviewed GPU")
+    if probe_profile == "sglang_pd":
+        require_extended_image_probe_resources(request.get("deadline"))
     existing = source["kind"] == "existing"
-    prior = docker(["image", "inspect", source["location"]], check=False)
-    if not existing:
+    image = local_image(source["location"])
+    pulled = image is None
+    if pulled:
+        if existing:
+            raise AssetUnavailable("Registered image ID absent on this node")
+        if request.get("allow_download") is not True:
+            raise AssetUnavailable("Pinned image absent; downloading requires node approval")
         manifest = json.loads(
             docker(["manifest", "inspect", source["location"]], timeout=45).stdout
         )
@@ -688,11 +1603,10 @@ def image_asset(root, request, operation_id):
                 ).stdout
             )
         layers = manifest.get("layers", [])
-        if (
-            not layers
-            or sum(layer.get("size", request["max_bytes"] + 1) for layer in layers)
-            > request["max_bytes"]
-        ):
+        if (not isinstance(layers, list) or not layers
+                or any(not isinstance(layer, dict) or type(layer.get("size")) is not int
+                       or layer["size"] < 0 for layer in layers)
+                or sum(layer["size"] for layer in layers) > request["max_bytes"]):
             raise ValueError("OCI transfer size unknown or exceeds reviewed budget")
         storage = Path(docker(["info", "--format", "{{.DockerRootDir}}"]).stdout.strip())
         available = shutil.disk_usage(storage).free
@@ -736,7 +1650,9 @@ def image_asset(root, request, operation_id):
         row = json.loads(journal(root, operation_id).read_text())
         row["pull_completed"] = True
         atomic(journal(root, operation_id), row)
-    image = json.loads(docker(["image", "inspect", source["location"]]).stdout)[0]
+        image = local_image(source["location"])
+        if image is None:
+            raise AssetUnavailable("Pulled image absent from node inventory")
     if image["Size"] > request["max_bytes"]:
         raise ValueError(
             "Image exceeds reviewed storage limit; inspect retained pull before cleanup"
@@ -744,22 +1660,60 @@ def image_asset(root, request, operation_id):
     if existing and image["Id"] != source["location"]:
         raise ValueError("Existing image ID changed")
 
-    def normalized(value):
-        value = value.removeprefix("docker.io/").removeprefix("registry-1.docker.io/")
-        return value if "/" in value else "library/" + value
-
-    if not existing and normalized(source["location"]) not in [
-        normalized(v) for v in image.get("RepoDigests", [])
+    if not existing and normalized_reference(source["location"]) not in [
+        normalized_reference(v) for v in image.get("RepoDigests") or []
     ]:
-        raise ValueError("Pulled OCI manifest not confirmed")
+        raise AssetIntegrityError("OCI manifest not confirmed on node")
+    material = request.get("runtime_packages")
+    package_args = []
+    runtime_path = python_path
+    if material:
+        folder = prepare_packages(root, material, image["Id"], request["deadline"],
+                                  stop=lambda: cancelled(root, operation_id, request["deadline"]))
+        package_args = ["--mount", "type=bind,src=" + str(folder) + ",dst=/pilot-packages,readonly"]
+        runtime_path = "/pilot-packages" + (":" + python_path if python_path else "")
     probe_name = "pilot-image-check-" + operation_id[:16]
     row = json.loads(journal(root, operation_id).read_text())
     row["probe_name"] = probe_name
     atomic(journal(root, operation_id), row)
     code = IMAGE_PROBE
+    if python_path:
+        # Probe each immutable, non-symlink directory in the runtime order.
+        code = ("import pathlib\nfor item in " + repr(python_path.split(":")) + ":\n"
+                " p=pathlib.Path(item)\n"
+                " assert p.is_dir() and p.resolve()==p, 'Image Python path unavailable or symbolic'\n" + code)
+    extended = probe_profile == "sglang_pd"
+    if extended:
+        # Pulling may have consumed part of the approved deadline.
+        if material:
+            require_extended_image_probe_resources(request.get("deadline"), 425)
+        else:
+            require_extended_image_probe_resources(request.get("deadline"))
+    device_args = ["-e", "MUSA_VISIBLE_DEVICES=-1"]
+    probe_command = ["-c", code]
+    if gpu is not None:
+        index = gpu["id"]
+        free, busy = musa_capacity()
+        if index in busy or free.get(index, 0) < 512 or path_in(root, f"locks/musa-{index}.json").exists():
+            raise ValueError("Reviewed GPU is occupied, reserved or unavailable")
+        bindings = musa_device_bindings([index], gpu["device_templates"], gpu["shared_devices"])
+        device_args = ["-e", "MUSA_VISIBLE_DEVICES=" + ",".join(bindings["visible_ids"])]
+        for group in bindings["groups"]:
+            device_args += ["--group-add", str(group)]
+        for device in bindings["devices"]:
+            device_args += ["--device", device + ":" + device + ":rw"]
+        # Device initialization and a tiny computation must succeed inside the
+        # same sandbox and visibility scope as the subsequent CLI checks.
+        code = ("import torch,torch_musa\n"
+                "assert torch.musa.device_count()==1, 'Expected one visible MUSA device'\n"
+                "assert torch.ones(1, device='musa:0').cpu().item()==1\n" + code)
+        probe_deadline = min(request["deadline"], time.time() + (420 if material else 150))
+        probe_command = ["-c", LEASE_SUPERVISOR, str(probe_deadline), "python3", "-B", "-c", code]
     environment = docker(
         [
             "run",
+            "--pull",
+            "never",
             "--rm",
             "--name",
             probe_name,
@@ -777,29 +1731,68 @@ def image_asset(root, request, operation_id):
             "--user",
             "65534:65534",
             "--memory",
-            "512m",
+            "4g" if extended else "512m",
+            "--memory-swap",
+            "4g" if extended else "512m",
             "--cpus",
-            "1",
+            "2" if extended else "1",
             "--pids-limit",
-            "32",
+            "128" if extended else "32",
             "--tmpfs",
-            "/tmp:rw,nosuid,nodev,size=16m",
+            "/tmp:rw,nosuid,nodev,size=64m" if extended else "/tmp:rw,nosuid,nodev,size=16m",
+            *(["--tmpfs", "/jit:rw,nosuid,nodev,exec,size=" + ("2g" if material else "1g") + ",mode=1777"] if extended else []),
+            "-e",
+            "HOME=/jit" if extended else "HOME=/tmp",
+            "-e",
+            "PYTHONDONTWRITEBYTECODE=1",
+            "-e",
+            "OMP_NUM_THREADS=1",
+            "-e",
+            "OPENBLAS_NUM_THREADS=1",
+            "-e",
+            "MKL_NUM_THREADS=1",
+            "-e",
+            "CUDA_VISIBLE_DEVICES=",
+            *device_args,
+            "-e",
+            "PILOT_IMAGE_PROBE_PROFILE=" + probe_profile,
+            "-e", "PILOT_PD_MODEL_ARCHITECTURES=" + json.dumps(arches if model_target else [], separators=(",", ":")),
+            *(["-e", "PILOT_PD_COLD_IMPORT=1"] if material and extended else []),
+            *package_args,
+            *(["-e", "MAX_JOBS=2",
+               "-e", "TMPDIR=/jit", "-e", "XDG_CACHE_HOME=/jit/cache",
+               "-e", "TORCH_EXTENSIONS_DIR=/jit/torch_extensions",
+               "-e", "TORCHINDUCTOR_CACHE_DIR=/jit/inductor", "-e", "TRITON_CACHE_DIR=/jit/triton"]
+              if extended else []),
+            *(["-e", "PYTHONPATH=" + runtime_path] if runtime_path else []),
             "--entrypoint",
             "python3",
             image["Id"],
-            "-c",
-            code,
+            *probe_command,
         ],
-        timeout=30,
+        timeout=(420 if material else 150) if extended else 45,
     )
     facts = json.loads(environment.stdout)
+    facts["python_path"] = python_path
+    facts["probe_profile"] = probe_profile
+    if model_target:
+        facts["probe_model"] = {"manifest_digest": model_target["manifest_digest"], "architectures": arches}
+    if gpu is not None:
+        if inspect(probe_name):
+            raise ValueError("Device probe container still present")
+        facts["probe_accelerator"] = "musa"
+    if material:
+        facts["runtime_packages_sha256"] = material["manifest_sha256"]
     return {
         "digest": image["Id"],
         "repository_digests": image.get("RepoDigests", []),
         "architecture": image["Architecture"],
         "bytes": image["Size"],
-        "owned": not existing and prior.returncode != 0,
+        "owned": pulled,
+        "acquisition": "downloaded" if pulled else "reused",
+        "runtime_fingerprint": image_runtime_fingerprint(image),
         "environment": facts,
+        **({"probe_gpu_id": gpu["id"]} if gpu is not None else {}),
     }
 
 
@@ -836,6 +1829,7 @@ def service_identity(root, task_id):
         and host.get("IpcMode", "") != "host"
         and host.get("PidsLimit") == 512,
         "user": cfg["User"] == "65534:65534",
+        "device_groups": sorted(host.get("GroupAdd") or []) == sorted(str(g) for g in receipt.get("device_groups", [])),
         "command": cfg.get("Entrypoint") == ["python3"]
         and cfg.get("Cmd") == receipt["command"][1:],
         "memory": host["Memory"] == receipt["memory_bytes"]
@@ -849,6 +1843,7 @@ def service_identity(root, task_id):
         }
         == {
             "/model": (receipt["model_path"], False),
+            **({"/pilot-packages": (receipt["runtime_packages_path"], False)} if receipt.get("runtime_packages_path") else {}),
             **{m["target"]: (m["source"], False) for m in receipt.get("driver_mounts", [])},
         },
         "environment": all(
@@ -916,11 +1911,13 @@ def service_identity(root, task_id):
     }
 
 
-def stop_service(root, task_id):
+def stop_service(root, task_id, expected_launch=None):
     p = state_path(root, task_id)
     if not p.is_file():
         return {"passed": True, "absent": True}
     record = json.loads(p.read_text())
+    if expected_launch is not None and record.get("labels", {}).get("pilot.infra.launch") != expected_launch:
+        raise ValueError("Service launch changed; stop denied")
     obj = inspect(record["name"])
     if obj:
         if not owned_container(obj, record):
@@ -952,13 +1949,28 @@ def launch(root, request, operation_id):
     task_id = request["task_id"]
     recipe = request["recipe"]
     candidate = request["candidate"]
+    python_path = validate_image_python_path(recipe.get("python_path"))
+    if request["image"].get("environment", {}).get("python_path") != python_path:
+        raise ValueError("Image Python path differs from its non-root probe")
     s = candidate["serving"]
     if candidate.get("engine_source"):
         raise ValueError("Remote engine-source loading needs a separately admitted recipe")
     image = json.loads(docker(["image", "inspect", request["image"]["digest"]]).stdout)[0]
     if image["Id"] != candidate["image_digest"]:
         raise ValueError("Frozen node image changed")
-    manifest = model_manifest(request["model"]["path"])
+    signature = request["image"].get("environment", {}).get("runtime_packages_sha256")
+    if signature != candidate.get("runtime_packages_sha256"):
+        raise AssetIntegrityError("Frozen runtime packages changed")
+    packages = None
+    if signature is not None:
+        if not re.fullmatch(r"[a-f0-9]{64}", signature):
+            raise AssetIntegrityError("Invalid runtime package digest")
+        packages = path_in(root, "runtime-packages/" + signature)
+        if package_manifest(packages)[0] != signature:
+            raise AssetIntegrityError("Runtime package manifest changed before launch")
+        python_path = "/pilot-packages" + (":" + python_path if python_path else "")
+    manifest = model_manifest(request["model"]["path"],
+                              check_cancelled=lambda: cancelled(root, operation_id, request["deadline"]))
     if manifest["digest"] != candidate["model_manifest_digest"]:
         raise ValueError("Frozen node model changed")
     if s["attention_backend"] not in recipe["attention_backends"]:
@@ -976,14 +1988,7 @@ def launch(root, request, operation_id):
         ).stdout.splitlines()
         busy = cuda_busy_devices("\n".join(processes), gpu_map)
     elif recipe["platform"] == "musa":
-        text = command(["mthreads-gmi"]).stdout
-        free = {
-            int(r.group(1)): float(r.group(3)) - float(r.group(2))
-            for r in re.finditer(
-                r"^\s*(\d+)\s+[^|]+\|[^|]+\|\s*\d+%\s+(\d+)MiB\((\d+)MiB\)", text, re.M
-            )
-        }
-        busy = musa_busy_devices(text, free)
+        free, busy = musa_capacity()
     else:
         raise ValueError("This platform still requires a verified capacity/occupancy adapter")
     needed = manifest["bytes"] / 1024**2 / len(request["gpu_ids"]) + 2048
@@ -1005,6 +2010,7 @@ def launch(root, request, operation_id):
         raise ValueError("Existing network must be reconciled, never adopted/replayed")
     devices = []
     args = []
+    device_groups = []
     platform = recipe["platform"]
     gpu_ids = request["gpu_ids"]
     driver_mounts = []
@@ -1068,6 +2074,14 @@ def launch(root, request, operation_id):
                 ]
         elif cuda_mode != "nvidia":
             raise ValueError("Unsupported CUDA container binding")
+    elif platform == "musa":
+        bindings = musa_device_bindings(gpu_ids, recipe["device_templates"], recipe["shared_devices"])
+        devices, device_groups = bindings["devices"], bindings["groups"]
+        for group in device_groups:
+            args += ["--group-add", str(group)]
+        for device in devices:
+            args += ["--device", device + ":" + device + ":rw"]
+        visible, visible_ids = "MUSA_VISIBLE_DEVICES", bindings["visible_ids"]
     else:
         devices = [t.format(index=g) for g in gpu_ids for t in recipe["device_templates"]] + recipe[
             "shared_devices"
@@ -1076,7 +2090,7 @@ def launch(root, request, operation_id):
             if not Path(d).exists():
                 raise ValueError("Declared accelerator device missing")
             args += ["--device", d + ":" + d + ":rw"]
-        visible = "MUSA_VISIBLE_DEVICES" if platform == "musa" else "ASCEND_RT_VISIBLE_DEVICES"
+        visible = "ASCEND_RT_VISIBLE_DEVICES"
         visible_ids = [str(g) for g in gpu_ids]
     resources = [platform + "-" + str(g) for g in gpu_ids]
     for resource in resources:
@@ -1131,17 +2145,28 @@ def launch(root, request, operation_id):
         cmd.append("--enforce-eager")
     memory = int(limits["memory_gib"] * 1024**3)
     cpu = int(limits["cpu_cores"] * 1e9)
+    # Each tensor-parallel rank may initialize its own BLAS/OpenMP pool.  Keep
+    # the default per-rank pool inside the admitted container CPU budget.
+    cpu_threads = str(max(1, min(4, int(limits["cpu_cores"]) // len(gpu_ids))))
     environment = {
         visible: ",".join(visible_ids),
         "HF_HUB_OFFLINE": "1",
         "TRANSFORMERS_OFFLINE": "1",
-        "HOME": "/tmp",
+        "OMP_NUM_THREADS": cpu_threads,
+        "OPENBLAS_NUM_THREADS": cpu_threads,
+        "MKL_NUM_THREADS": cpu_threads,
+        "MAX_JOBS": str(min(4, int(limits["cpu_cores"]))),
+        "HOME": "/jit",
+        "XDG_CACHE_HOME": "/jit/cache",
         "USER": "pilot",
         "LOGNAME": "pilot",
         "TORCHINDUCTOR_CACHE_DIR": "/jit/inductor",
         "TRITON_CACHE_DIR": "/jit/triton",
+        "TORCH_EXTENSIONS_DIR": "/jit/torch_extensions",
         "TMPDIR": "/jit",
     }
+    if python_path:
+        environment["PYTHONPATH"] = python_path
     if platform == "cuda" and cuda_mode == "device-bind":
         environment.update(
             LD_LIBRARY_PATH="/pilot-driver:/usr/local/cuda/lib64",
@@ -1158,6 +2183,7 @@ def launch(root, request, operation_id):
         "resources": resources,
         "image": image["Id"],
         "model_path": request["model"]["path"],
+        "runtime_packages_path": str(packages) if packages else None,
         "model_manifest": manifest["digest"],
         "candidate_digest": candidate["digest"],
         "machine_identity": identity(),
@@ -1165,6 +2191,7 @@ def launch(root, request, operation_id):
         "platform": platform,
         "engine": recipe["engine"],
         "devices": devices,
+        "device_groups": device_groups,
         "cuda_mode": cuda_mode,
         "driver_mounts": driver_mounts,
         "gpu_ids": gpu_ids,
@@ -1187,7 +2214,7 @@ def launch(root, request, operation_id):
     record["network_id"] = docker([*network_args, network_name]).stdout.strip()
     atomic(state_path(root, task_id), record)
     watcher = subprocess.Popen(
-        [sys.executable, __file__, "watch", str(root), task_id],
+        [sys.executable, __file__, "watch", str(root), task_id, operation_id],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
@@ -1234,6 +2261,7 @@ def launch(root, request, operation_id):
         "/jit:rw,exec,nosuid,nodev,size=1g,mode=1777",
         "--mount",
         "type=bind,src=" + record["model_path"] + ",dst=/model,readonly",
+        *(["--mount", "type=bind,src=" + str(packages) + ",dst=/pilot-packages,readonly"] if packages else []),
         "--entrypoint",
         "python3",
         *args,
@@ -1276,7 +2304,10 @@ def perform(root, request, operation_id):
     if action == "launch":
         return launch(root, request, operation_id)
     if action == "stop":
-        return stop_service(root, request["task_id"])
+        expected = request.get("expected_launch")
+        if not isinstance(expected, str) or (expected and not re.fullmatch(r"[a-f0-9]{32}", expected)):
+            raise ValueError("Stop must identify the original launch")
+        return stop_service(root, request["task_id"], expected_launch=expected)
     if action == "adapter_check":
         return check_adapter(root, request, operation_id)
     raise ValueError("Unsupported persistent node action")
@@ -1287,7 +2318,17 @@ def run_operation(root, operation_id):
     row = json.loads(p.read_text())
     request = row["request"]
     try:
+        scope = request.get("distributed_run")
+        if scope is not None:
+            scope = distributed_scope(root, scope)
+            if request.get("action") != "launch" or request.get("task_id") != scope["task_id"]:
+                raise ValueError("Distributed run scope does not match launch")
+            _ACTIVE_DISTRIBUTED[operation_id] = scope
         while "pid" not in row:
+            if row["status"] != "submitted":
+                raise ValueError("Operation claim unavailable")
+            if cancelled(root, operation_id, request["deadline"]):
+                raise InterruptedError("Operation cancelled/expired before claim")
             time.sleep(0.02)
             row = json.loads(p.read_text())
         if row["status"] != "submitted" or not alive(row):
@@ -1321,17 +2362,20 @@ def run_operation(root, operation_id):
             try:
                 intent = state_path(root, request["task_id"])
                 if intent.is_file():
-                    receipt = json.loads(intent.read_text())
-                    if receipt["labels"]["pilot.infra.launch"] != operation_id:
-                        raise ValueError("Original launch has different ownership")
-                    obj = inspect(receipt["name"])
-                    if obj:
-                        if not owned_container(obj, receipt):
-                            raise ValueError("Foreign launch logs/cleanup denied")
-                        row["engine_log"] = docker(
-                            ["logs", "--tail", "200", obj["Id"]], check=False
-                        ).stdout[-20000:]
-                    stop_service(root, request["task_id"])
+                    with path_in(root, "node-mutation.lock").open("a") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+                        if intent.is_file():
+                            receipt = json.loads(intent.read_text())
+                            if receipt["labels"]["pilot.infra.launch"] != operation_id:
+                                raise ValueError("Original launch has different ownership")
+                            obj = inspect(receipt["name"])
+                            if obj:
+                                if not owned_container(obj, receipt):
+                                    raise ValueError("Foreign launch logs/cleanup denied")
+                                row["engine_log"] = docker(
+                                    ["logs", "--tail", "200", obj["Id"]], check=False
+                                ).stdout[-20000:]
+                            stop_service(root, request["task_id"], expected_launch=operation_id)
             except Exception as cleanup:
                 row.update(status="unknown", cleanup_error=type(cleanup).__name__)
         elif request["action"] == "adapter_check":
@@ -1353,13 +2397,24 @@ def run_operation(root, operation_id):
                             raise ValueError("Image check ownership differs")
                         docker(["stop", "--time", "5", obj["Id"]], timeout=15)
                         docker(["rm", obj["Id"]], check=False)
+                        if inspect(row["probe_name"]):
+                            raise ValueError("Original image probe cleanup is unconfirmed")
                 except Exception:
                     row["status"] = "unknown"
     row.update(ended_at=time.time())
     atomic(p, row)
+    _ACTIVE_DISTRIBUTED.pop(operation_id, None)
 
 
 def dispatch(root, action, request):
+    if action in {"fence_distributed", "fenced_empty", "fenced_settle"}:
+        with path_in(root, "submission.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if action == "fence_distributed":
+                return fence_distributed(root, request["scope"])
+            if action == "fenced_settle":
+                return fenced_settle(root, request["scope"])
+            return fenced_empty(root, request["scope"])
     if action == "lookup":
         p = journal(root, request["operation_id"])
         return json.loads(p.read_text()) if p.is_file() else None
@@ -1395,6 +2450,19 @@ def dispatch(root, action, request):
         payload = request["request"]
         with path_in(root, "submission.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            scope = payload.get("distributed_run")
+            if scope is not None:
+                scope = distributed_scope(root, scope)
+                if payload.get("action") != "launch" or payload.get("task_id") != scope["task_id"]:
+                    raise ValueError("Distributed run scope does not match launch")
+                if distributed_fenced(root, scope):
+                    raise ValueError("Original distributed run is fenced")
+                for previous_path in (root / "operations").glob("*.json") if (root / "operations").exists() else []:
+                    previous = json.loads(previous_path.read_text())
+                    previous_scope = previous.get("request", {}).get("distributed_run")
+                    if previous_scope and previous_scope.get("run_id") == scope["run_id"]:
+                        if previous_scope != scope or previous.get("operation_id") != op:
+                            raise ValueError("Distributed run already owns a different operation")
             if p.exists():
                 previous = json.loads(p.read_text())
                 if previous["request_digest"] != digest(payload):
@@ -1457,6 +2525,9 @@ def dispatch(root, action, request):
         return {"text": (result.stdout + result.stderr)[-100000:]}
     if action == "probe":
         verify_storage(root)
+        executor_epoch = json.loads((root / "pilot-executor.json").read_text()).get("executor_epoch")
+        if not isinstance(executor_epoch, str) or not re.fullmatch(r"[a-f0-9]{32}", executor_epoch):
+            raise ValueError("Executor epoch unavailable")
         return {
             "machine_identity": identity(),
             "node_identity": node_identity(),
@@ -1466,6 +2537,14 @@ def dispatch(root, action, request):
             "asset_root": str(checked_asset_root(root, {})),
             "disk_free": shutil.disk_usage(root).free,
             "worker_sha256": sha(Path(__file__)),
+            "local_asset_reuse": 1,
+            "fixed_runtime_packages": 1,
+            "filtered_wheel_records": 1,
+            "runtime_package_limits": {"bytes": MAX_PACKAGE_BYTES, "entries": MAX_PACKAGE_ENTRIES,
+                                       "files": MAX_PACKAGE_FILES, "file_bytes": MAX_PACKAGE_FILE_BYTES},
+            "musa_pd_device_probe": 1,
+            "sglang_model_import_probe": 1,
+            "executor_epoch": executor_epoch,
         }
     if action == "export":
         return {
@@ -1482,35 +2561,53 @@ def dispatch(root, action, request):
             "lease": json.loads((root / "pilot-executor.json").read_text()),
         }
     if action == "cleanup_executor":
-        marker = json.loads((root / "pilot-executor.json").read_text())
-        if request["owner_namespace"] != marker["owner_namespace"] or not root.name.startswith(
-            "pilot-"
-        ):
-            raise ValueError("Executor cleanup namespace mismatch")
-        for p in (root / "operations").glob("*.json") if (root / "operations").exists() else []:
-            row = json.loads(p.read_text())
-            if row["status"] in {"submitted", "running", "unknown"} or alive(row):
-                raise ValueError("Original node operation still unsettled")
-            if inspect("pilot-image-check-" + row["operation_id"][:16]):
-                raise ValueError("Original CPU check container still present")
-        for p in (root / "services").glob("*.json") if (root / "services").exists() else []:
-            row = json.loads(p.read_text())
-            if not row.get("stopped") or inspect(row["name"]):
-                raise ValueError("Node service still present")
-        target = root.resolve()
-        if target != root or not target.name.startswith("pilot-") or len(target.parts) < 3:
-            raise ValueError("Unsafe executor cleanup target")
-        shutil.rmtree(target)
-        return {
-            "restored": True,
-            "root_removed": True,
-            "shared_images_preserved": True,
-            "external_asset_roots_preserved": True,
-        }
+        # A package manifest preview has no job journal but holds this lock.
+        # Keep the staging directory alive until the reader has released it.
+        with path_in(root, "asset-preparation.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            marker = json.loads((root / "pilot-executor.json").read_text())
+            if request["owner_namespace"] != marker["owner_namespace"] or not root.name.startswith(
+                "pilot-"
+            ):
+                raise ValueError("Executor cleanup namespace mismatch")
+            for p in (root / "operations").glob("*.json") if (root / "operations").exists() else []:
+                row = json.loads(p.read_text())
+                if row["status"] in {"submitted", "running", "unknown"} or alive(row):
+                    raise ValueError("Original node operation still unsettled")
+                if inspect("pilot-image-check-" + row["operation_id"][:16]):
+                    raise ValueError("Original CPU check container still present")
+            for p in (root / "services").glob("*.json") if (root / "services").exists() else []:
+                row = json.loads(p.read_text())
+                if not row.get("stopped") or inspect(row["name"]):
+                    raise ValueError("Node service still present")
+            target = root.resolve()
+            if target != root or not target.name.startswith("pilot-") or len(target.parts) < 3:
+                raise ValueError("Unsafe executor cleanup target")
+            shutil.rmtree(target)
+            return {
+                "restored": True,
+                "root_removed": True,
+                "shared_images_preserved": True,
+                "external_asset_roots_preserved": True,
+            }
     if action == "resolve_image":
         reference = request["reference"]
         if not re.fullmatch(r"[A-Za-z0-9./:_@-]{3,400}", reference) or reference.startswith("-"):
             raise ValueError("Invalid registry reference")
+        image = local_image(reference)
+        if image is not None:
+            repository = reference.split("@")[0]
+            if ":" in repository.rsplit("/", 1)[-1]:
+                repository = repository.rsplit(":", 1)[0]
+            candidates = []
+            for pinned in (image.get("RepoDigests") or []):
+                repo, sep, sha256 = pinned.partition("@")
+                if (sep and normalized_reference(repo) == normalized_reference(repository)
+                        and re.fullmatch(r"sha256:[a-f0-9]{64}", sha256)
+                        and ("@" not in reference or reference.split("@")[1] == sha256)):
+                    candidates.append({"location": pinned, "architecture": image["Architecture"],
+                                       "digest": sha256})
+            return {"candidates": candidates, "image_id": image["Id"], "source": "local"}
         value = json.loads(
             docker(["manifest", "inspect", "--verbose", reference], timeout=45).stdout
         )
@@ -1538,6 +2635,13 @@ def dispatch(root, action, request):
         if not candidates:
             raise ValueError("Registry did not provide a verifiable matching image digest")
         return {"candidates": candidates}
+    if action == "preview_packages":
+        verify_storage(root)
+        with path_in(root, "asset-preparation.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            material = request["selection"]
+            return prepare_packages(root, material, material["image_id"],
+                                    min(request["deadline"], time.time() + package_preview_seconds(material)), preview=True)
     raise ValueError("Unsupported node request")
 
 
@@ -1568,7 +2672,7 @@ def main():
         run_operation(root, sys.argv[3])
         return
     if action == "watch":
-        watch_service(root, sys.argv[3])
+        watch_service(root, sys.argv[3], sys.argv[4])
         return
     request = json.load(sys.stdin)
     try:

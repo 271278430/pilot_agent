@@ -78,7 +78,8 @@ class SoftwareRecipe(Contract):
     platform: Literal["cpu", "cuda", "musa"] = "cpu"
     kind: Literal["script", "build", "operator", "profile", "pd"] = "build"
     minimum_gpu_mib: int = Field(default=512, ge=128, le=32768)
-    template: Literal["http_metrics", "rmsnorm_cuda", "cpu_profile", "pd_vllm_shared"] | None = None
+    template: Literal["http_metrics", "rmsnorm_cuda", "rmsnorm_torch", "rmsnorm_musa", "cpu_profile",
+                      "gpu_profile_cuda", "gpu_profile_musa", "pd_vllm_shared"] | None = None
     model_asset_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,80}$")
     steps: list[RecipeStep] = Field(default_factory=list, max_length=8)
     files: dict[str, str] = Field(default_factory=dict, max_length=64)

@@ -51,6 +51,16 @@ class InfraStore:
         finally:
             connection.close()
 
+    @staticmethod
+    def unsettled_rehearsal_tasks(db):
+        """Return drafts whose trial still owns resources or lacks verified container removal."""
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pd_rehearsal_runs'").fetchone():
+            return set()
+        return {row[0] for row in db.execute(
+            """SELECT DISTINCT r.task_id FROM pd_rehearsal_runs r
+               WHERE json_type(r.receipt, '$.container_cleanup_confirmed') IS NOT 'true'
+                  OR EXISTS (SELECT 1 FROM locks WHERE task_id = 'pd-rehearsal-' || r.id)""")}
+
     def directory(self, task_id):
         if not re.fullmatch(r"[a-f0-9]{32}", task_id):
             raise ValueError("Invalid task identity")
@@ -289,6 +299,15 @@ class InfraStore:
             ]
         return [self.operation(i) for i in ids]
 
+    def latest_test(self, owner_id, consumer_id, candidate_id):
+        with self.db() as db:
+            row = db.execute(
+                "SELECT id FROM operations WHERE task_id=? AND action='test' "
+                "AND json_extract(data,'$.consumer_task_id')=? AND json_extract(data,'$.candidate_id')=? "
+                "ORDER BY rowid DESC LIMIT 1", (owner_id, consumer_id, candidate_id),
+            ).fetchone()
+        return self.operation(row[0]) if row else None
+
     def start_operation(self, operation_id):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -303,6 +322,43 @@ class InfraStore:
                 ("running", json.dumps(data), operation_id),
             )
         return self.operation(operation_id)
+
+    def settle_operation(self, operation_id, owner_id, task_id, status, result, action, candidate_id):
+        """Publish the terminal Job state, ownership changes and event together."""
+        if status not in {"completed", "failed", "cancelled", "unknown"}:
+            raise ValueError("Invalid Job settlement state")
+        event = {"id": operation_id, "action": action, "candidate_id": candidate_id,
+                 "status": status, "result": result, "evidence": f"jobs/{operation_id}/result.json"}
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            operation = db.execute("SELECT * FROM operations WHERE id=?", (operation_id,)).fetchone()
+            if not operation or operation["task_id"] != owner_id or operation["status"] != "running":
+                raise ValueError("Original Job is not running under the expected owner")
+            data = json.loads(operation["data"])
+            if (data.get("consumer_task_id") != task_id or operation["action"] != action
+                    or data.get("candidate_id") != candidate_id):
+                raise ValueError("Original Job scope changed before settlement")
+            data.update(result=result, ended_epoch=time.time())
+            db.execute("UPDATE operations SET status=?,data=? WHERE id=?",
+                       (status, json.dumps(data), operation_id))
+            states = {}
+            for identity in {owner_id, task_id}:
+                row = db.execute("SELECT state FROM tasks WHERE id=?", (identity,)).fetchone()
+                if not row:
+                    raise ValueError("Job task disappeared before settlement")
+                state = json.loads(row["state"])
+                if status != "unknown" and state.get("active_job") == operation_id:
+                    state["active_job"] = None
+                states[identity] = state
+                db.execute("UPDATE tasks SET state=? WHERE id=?", (json.dumps(state), identity))
+            owner_state = states[owner_id]
+            if status != "unknown" and not owner_state.get("service_candidate") and not owner_state.get("active_job"):
+                db.execute("DELETE FROM locks WHERE task_id=?", (owner_id,))
+            db.execute("INSERT INTO events(task_id,kind,data,created) VALUES(?,?,?,?)",
+                       (task_id, "job_settled", json.dumps(event, ensure_ascii=False), now()))
+        self.sync({"id": owner_id})
+        if task_id != owner_id:
+            self.sync({"id": task_id})
 
     def operation(self, operation_id, status=None, **values):
         with self.db() as c:
@@ -324,11 +380,60 @@ class InfraStore:
         }
 
 
+def asset_on_machine(asset, machine):
+    if asset.get("server_id"):
+        return asset["server_id"] == machine["id"]
+    return machine.get("transport", "local") == "local"
+
+
+def deployment_assets(catalog, machine_id, model_id, image_id):
+    machine = next((m for m in catalog["machines"] if m["id"] == machine_id), None)
+    if machine is None:
+        return None, None, None
+    model = next((row for row in catalog["models"]
+                  if row["id"] == model_id and asset_on_machine(row, machine)), None)
+    image = next((row for row in catalog["images"]
+                  if row["id"] == image_id and asset_on_machine(row, machine)), None)
+    return machine, model, image
+
+
 class AssetRegistry:
     def __init__(self, root):
         self.root = Path(root).resolve()
         self.path = self.root / ".local/infra-assets.json"
         self.authority_validator = None
+
+    def place_plan(self, plan, previous=None):
+        """Fill omitted placement only from a saved plan or an unambiguous asset registration."""
+        if (not isinstance(plan, dict) or not {"model_asset", "image_asset"} <= plan.keys()
+                or {"machine_id", "gpu_ids"} <= plan.keys()):
+            return plan
+        plan = dict(plan)
+        if (previous and {"machine_id", "gpu_ids"} <= previous.keys()
+                and plan.get("machine_id", previous["machine_id"]) == previous["machine_id"]):
+            plan.setdefault("machine_id", previous["machine_id"])
+            plan.setdefault("gpu_ids", previous["gpu_ids"])
+            return plan
+        catalog = self.read()
+        candidates = []
+        for machine in catalog["machines"]:
+            if "machine_id" in plan and machine["id"] != plan["machine_id"]:
+                continue
+            if not machine.get("enabled", True) or not machine.get("executor_available", True):
+                continue
+            _, model, image = deployment_assets(catalog, machine["id"], plan.get("model_asset"), plan.get("image_asset"))
+            if model and image:
+                candidates.append(machine)
+        if len(candidates) != 1:
+            raise ValueError("请选择同时登记了目标模型和镜像的节点（machine_id）")
+        machine = candidates[0]
+        plan["machine_id"] = machine["id"]
+        if "gpu_ids" not in plan:
+            devices = machine.get("allowed_gpu_ids", [])
+            if len(devices) != 1:
+                raise ValueError("请明确选择目标节点上的设备（gpu_ids）")
+            plan["gpu_ids"] = list(devices)
+        return plan
 
     def read(self):
         from .resource_registry import ResourceRegistry
@@ -347,13 +452,6 @@ class AssetRegistry:
         models, images = AssetService(self.root).projected()
         value["models"] += models
         value["images"] += images
-        def on_node(asset, machine):
-            return (
-                asset.get("server_id") == machine["id"]
-                if asset.get("server_id")
-                else machine.get("transport", "local") == "local"
-            )
-
         value["ready"] = any(
             m.get("executor_available")
             and m.get("enabled", True)
@@ -363,9 +461,9 @@ class AssetRegistry:
                 m.get("permitted_operations", ["inference", "containers"])
             )
             and (m.get("allowed_gpu_ids") or m.get("approvable_gpu_ids"))
-            and any(on_node(a, m) for a in value["models"])
+            and any(asset_on_machine(a, m) for a in value["models"])
             and any(
-                on_node(a, m)
+                asset_on_machine(a, m)
                 and a.get("backend", "docker") == "docker"
                 and a.get("engine", "sglang") in {"sglang", "vllm"}
                 for a in value["images"]
@@ -376,25 +474,8 @@ class AssetRegistry:
 
     def validate(self, plan, cleanup=False):
         plan = InfraPlan.model_validate(plan)
-        data = self.read()
-        machine = next((m for m in data["machines"] if m["id"] == plan.machine_id), None)
-        model = next(
-            (
-                m
-                for m in data["models"]
-                if m["id"] == plan.model_asset
-                and m.get("server_id", plan.machine_id) == plan.machine_id
-            ),
-            None,
-        )
-        image = next(
-            (
-                m
-                for m in data["images"]
-                if m["id"] == plan.image_asset
-                and m.get("server_id", plan.machine_id) == plan.machine_id
-            ),
-            None,
+        machine, model, image = deployment_assets(
+            self.read(), plan.machine_id, plan.model_asset, plan.image_asset
         )
         if not machine or not model or not image:
             raise ValueError("Machine, model and image must be registered before execution")

@@ -40,6 +40,25 @@ def test_github_readme_keeps_homepage_and_directory_index(tmp_path, monkeypatch)
     assert "[workflows](workflows/README.md)" in result
 
 
+def test_ignored_notes_do_not_leak_names_or_headings_into_indexes(tmp_path, monkeypatch):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / ".gitignore").write_text("docs/local-notes/\ndocs/site-private.md\n")
+    docs = tmp_path / "docs"
+    notes = docs / "local-notes"
+    notes.mkdir(parents=True)
+    (notes / "field.md").write_text("# Private site title\n")
+    (docs / "site-private.md").write_text("# Private heading\n")
+    (docs / "guide.md").write_text("# Public guide\n")
+    monkeypatch.setattr(indexes, "ROOT", tmp_path)
+    monkeypatch.setattr(indexes, "TOP", ("docs",))
+    monkeypatch.setattr(sys, "argv", ["index"])
+    assert indexes.main() == 0
+    index = (docs / "README.md").read_text(encoding="utf-8")
+    assert "guide.md" in index
+    assert all(name not in index for name in ("Private", "site-private", "local-notes"))
+    assert not (notes / "README.md").exists()
+
+
 @pytest.mark.skipif(shutil.which("git") is None, reason="Git is required")
 def test_ignore_private_state_without_ignoring_workspace_plugin(tmp_path):
     root = Path(__file__).resolve().parents[1]

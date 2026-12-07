@@ -5,11 +5,13 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from pilot_core import execution_sandbox
 from repopilot import storage
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows file-sharing semantics")
-def test_atomic_json_retries_while_destination_is_open(tmp_path, monkeypatch):
+@pytest.mark.parametrize("writer", [storage.atomic_json, execution_sandbox.atomic])
+def test_atomic_json_retries_while_destination_is_open(tmp_path, monkeypatch, writer):
     path = tmp_path / "budget-policy.json"
     path.write_text('{"revision": 1}', encoding="utf-8")
     blocked = threading.Event()
@@ -25,7 +27,7 @@ def test_atomic_json_retries_while_destination_is_open(tmp_path, monkeypatch):
     monkeypatch.setattr(storage.os, "replace", observed_replace)
     with ThreadPoolExecutor(max_workers=1) as pool:
         with path.open(encoding="utf-8"):
-            future = pool.submit(storage.atomic_json, path, {"revision": 2})
+            future = pool.submit(writer, path, {"revision": 2})
             assert blocked.wait(timeout=2), "the open file should block replacement on Windows"
         future.result(timeout=3)
     assert json.loads(path.read_text(encoding="utf-8")) == {"revision": 2}

@@ -1,0 +1,148 @@
+"""Role-specific PD planning from a registered model and current device observations."""
+
+import math
+import re
+
+from .resource_assessment import gpu_occupancy_known, model_requirements
+
+
+def frozen_fractions(receipt, task_id, plan_digest):
+    """Report only the fractions recorded by the owner driver for this exact run."""
+    scope = receipt.get("workload_scope")
+    if (receipt.get("execution_mode") == "single_node_baseline" or receipt.get("task_id") != task_id
+            or receipt.get("plan_digest") != plan_digest or not isinstance(scope, dict)
+            or scope.get("plan_digest") != plan_digest or not re.fullmatch("[a-f0-9]{64}", str(scope.get("environment_sha256")))
+            or not re.fullmatch("[a-f0-9]{32}", str(receipt.get("run_id")))):
+        return None
+    settings = scope.get("settings")
+    if not isinstance(settings, dict):
+        return None
+    shared = settings.get("memory_fraction")
+    fractions = {role: settings.get(role + "_memory_fraction", shared) for role in ("prefill", "decode")}
+    if not all(type(n) in (int, float) and 0 < n < 1 for n in fractions.values()):
+        return None
+    if "memory_fraction" in settings and any(n != shared for n in fractions.values()):
+        return None
+    return {"run_id": receipt["run_id"], **fractions}
+
+
+def role_capacity_inputs(plan, node):
+    parallel = plan.pd_parallel if plan.pd_runtime else None
+    prefill = node.role == "prefill"
+    fraction = (parallel.prefill_memory_fraction if prefill else parallel.decode_memory_fraction) if parallel else (plan.pd_memory_fraction or 0.18)
+    requests = (parallel.prefill_max_running_requests if prefill else parallel.decode_max_running_requests) if parallel else plan.max_concurrency
+    return {"context_length": plan.context_length, "mem_fraction_static": fraction, "max_running_requests": requests,
+            "attention_tp_size": len(node.gpu_ids) // (parallel.dp_size if parallel and parallel.dp_attention else 1)}
+
+
+def _device_budget(observation, gpu_ids, fraction):
+    if not observation or not gpu_occupancy_known(observation):
+        return None, "refresh_observation"
+    devices = {row["index"]: row for row in observation["gpus"]}
+    occupied = {p["gpu_uuid"] for p in observation["gpu_processes"]}
+    free = []
+    for index in gpu_ids:
+        row = devices.get(index, {})
+        if row.get("uuid") in occupied:
+            return None, "wait_for_idle_gpus"
+        available, total = row.get("free_mib"), row.get("total_mib")
+        if (row.get("platform") not in {"cuda", "musa"}
+                or not all(type(n) in (int, float) and math.isfinite(n) for n in (available, total))
+                or not 0 <= available <= total or total <= 0):
+            return None, "refresh_observation"
+        free.append((available, index))
+    minimum, index = min(free)
+    return {"limiting_gpu_id": index, "observed_min_free_mib": minimum,
+            "static_budget_bytes": int(minimum * 1024**2 * fraction)}, None
+
+
+def _linear_state(config, geometry, attention_tp, runtime):
+    # These Gated DeltaNet layouts shard Q/K/V channels over attention TP.
+    # Other hybrid architectures can have different state layouts.
+    if config.get("model_type") not in {"qwen3_next", "qwen3_5_text", "qwen3_5_moe_text"} or not runtime:
+        return None
+    fields = [config.get(name) for name in ("linear_num_key_heads", "linear_num_value_heads", "linear_key_head_dim",
+                                            "linear_value_head_dim", "linear_conv_kernel_dim")]
+    if not all(type(n) is int and 1 <= n <= 65536 for n in fields):
+        return None
+    key_heads, value_heads, key_dim, value_dim, kernel = fields
+    if key_heads % attention_tp or value_heads % attention_tp or kernel < 2:
+        return None
+    layers = geometry["linear_attention_layers"]
+    conv = layers * ((2 * key_heads * key_dim + value_heads * value_dim) // attention_tp) * (kernel - 1)
+    temporal = layers * (value_heads // attention_tp) * key_dim * value_dim
+    dtype = runtime.mamba_ssm_dtype
+    return {"conv_dtype_assumption": "bfloat16", "temporal_dtype_requested": dtype,
+            "estimated_bytes_per_rank_per_slot": conv * 2 + temporal * (4 if dtype == "float32" else 2)}
+
+
+def pd_capacity_advice(plan, node, model, observation):
+    """Explain a single-request sizing estimate; no result grants admission."""
+    if plan.mode != "sglang_pd":
+        return None
+    if plan.pd_parallel and not plan.pd_runtime:
+        return {"basis": "planning_estimate", "next_checks": ["complete_runtime_recipe"]}
+    if not model:
+        return {"basis": "planning_estimate", "next_checks": ["verify_local_asset"]}
+    inputs = role_capacity_inputs(plan, node)
+    attn_tp = inputs["attention_tp_size"]
+    config = (model.get("manifest") or {}).get("config") or {}
+    text_config = config.get("text_config") if isinstance(config, dict) else None
+    requirements = model_requirements(model, plan.context_length, 1)
+    geometry = requirements.get("attention_geometry")
+    report = {"basis": "planning_estimate", **inputs, "tensor_ranks": len(node.gpu_ids),
+              "fraction_source": "structured_runtime" if plan.pd_runtime or plan.pd_memory_fraction is not None else "static_recipe_default",
+              "dp_groups": plan.pd_parallel.dp_size if plan.pd_parallel else 1,
+              "ep_size": plan.pd_parallel.ep_size if plan.pd_parallel else 1}
+    budget, issue = _device_budget(observation, node.gpu_ids, inputs["mem_fraction_static"])
+    checks = [issue] if issue else []
+    if budget:
+        report.update(budget)
+    weights = requirements.get("weights_bytes")
+    if type(weights) is int and weights > 0:
+        report["even_shard_weight_bytes"] = (weights + len(node.gpu_ids) - 1) // len(node.gpu_ids)
+    kv_heads = requirements.get("kv_heads")
+    query_heads = requirements.get("query_heads")
+    if geometry:
+        report["full_attention_layers"] = geometry["full_attention_layers"]
+        report["linear_attention_layers"] = geometry["linear_attention_layers"]
+        config = text_config if isinstance(text_config, dict) else config
+        kv_heads = config["num_key_value_heads"]
+        query_heads = config["num_attention_heads"]
+        kv = geometry["full_attention_kv_bytes_per_token_fp16"]
+        state = _linear_state(config, geometry, attn_tp, plan.pd_runtime)
+        if state:
+            report["linear_state"] = state
+        checks.append("measure_state_pool")
+        if node.role == "decode" and plan.pd_runtime and plan.pd_runtime.nextn:
+            report["draft_tokens"] = plan.pd_runtime.nextn.draft_tokens
+            checks.append("measure_draft_buffers")
+    elif requirements["known"]:
+        kv = requirements["kv_bytes"] // plan.context_length
+    else:
+        kv = None
+        checks.append("inspect_cache_layout")
+    if kv and kv_heads and query_heads % attn_tp == 0 and (kv_heads % attn_tp == 0 or attn_tp % kv_heads == 0):
+        per_token = kv // kv_heads * max(1, kv_heads // attn_tp)
+        report["full_kv_bytes_per_token_per_rank_fp16"] = per_token
+        report["single_request_full_kv_bytes_per_rank_fp16"] = plan.context_length * per_token
+        if budget and "even_shard_weight_bytes" in report:
+            # Same 10% planning margin as the SGLang admission estimator.
+            # The unused static budget excludes extra state, fragmentation,
+            # unequal weight placement, allocator pools and runtime workspaces.
+            room = budget["static_budget_bytes"] * 10 // 11 - report["even_shard_weight_bytes"]
+            if room < plan.context_length * per_token:
+                context = min(plan.context_length, max(0, room) // per_token)
+                if context >= 512:
+                    report["suggested_probe_context_length"] = context
+                    checks.append("test_shorter_context")
+                else:
+                    checks.append("review_weight_placement")
+            elif requirements["known"] and room < plan.context_length * per_token * inputs["max_running_requests"]:
+                report["suggested_probe_request_cap"] = room // (plan.context_length * per_token)
+                checks.append("test_lower_concurrency")
+    elif kv:
+        checks.append("inspect_attention_sharding")
+    checks.append("measure_rank_peaks")
+    report["next_checks"] = checks
+    return report

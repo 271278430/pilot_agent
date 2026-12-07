@@ -34,6 +34,7 @@ export function apply(ctx) {
   async function work(endpoint, payload, signal) {
     let { session_id: id = '', ...args } = payload
     if (endpoint==='workspace-catalog') return ctx.pilotWorkspace.workspaceCatalog()
+    if (endpoint==='runtime-diagnostics') return ctx.pilotWorkspace.runtimeDiagnostics()
     if (endpoint==='workspace-create') return ctx.pilotWorkspace.createWorkspace(args)
     if (endpoint==='workspace-session') return ctx.pilotWorkspace.newWorkspaceSession(args)
     if (endpoint.startsWith('asset-') || endpoint==='resource-executor') {
@@ -150,7 +151,11 @@ export function apply(ctx) {
     if (endpoint === 'open') return { sessionId: await open(args.task_id, signal) }
     if (endpoint === 'view') {
       const agent = ctx.agents.get(SessionId(id))
-      if (agent && agent.status === 'idle' && !pending.has(id)) await check(agent, true)
+      // Settling a native child can take longer than a read request. Keep the
+      // tree check in the background; it still waits before marking idle.
+      if (agent && agent.status === 'idle' && !pending.has(id)) check(agent, true).catch(error => {
+        if (!abort.signal.aborted) ctx.logger.warn('Infra settlement check: ' + String(error.message).slice(0,200))
+      })
       const view = await bridge(endpoint, id, args, signal)
       if(agent){const routing=ctx.pilotWorkspace.routing?.(agent);if(routing)view.request_routing=routing}
       if (view.task && agent && ctx.sandboxPolicy.resolve({session:agent.session}).mode === 'read-only') {
@@ -192,7 +197,7 @@ export function apply(ctx) {
   ctx.effect(() => ctx.connection.rpc.handle('/pilot-infra-api', async (endpoint, payload, signal, peer) => {
     if (peer.principal.kind !== 'owner') return { ok: false, error: { code: 'pilot/forbidden', message: 'Owner required', details: {} } }
     const key = endpoint.startsWith('workspace-') ? 'workspace-'+payload?.request_id : payload?.session_id ?? payload?.task_id ?? 'new-task'
-    const mutation = !['workspace-catalog','catalog', 'view', 'evidence', 'evidence-download', 'report', 'probe', 'guide', 'architecture', 'evaluation-catalog', 'resource-catalog', 'resource-review', 'resource-assess','asset-catalog','asset-match','asset-refresh','network-catalog','network-view','distributed-catalog','distributed-preflight'].includes(endpoint)
+    const mutation = !['workspace-catalog','runtime-diagnostics','catalog', 'view', 'evidence', 'evidence-download', 'report', 'probe', 'guide', 'architecture', 'evaluation-catalog', 'resource-catalog', 'resource-review', 'resource-assess','asset-catalog','asset-match','asset-refresh','network-catalog','network-view','distributed-catalog','distributed-readiness','distributed-preflight','distributed-inspect','distributed-probe','distributed-workload-result','distributed-paired-settings'].includes(endpoint)
     let claimed = false
     try {
       if (mutation && pending.has(key)) throw new Error('A task operation is still being settled')
@@ -232,13 +237,21 @@ export function apply(ctx) {
         // again so that an active child cannot be mistaken for abandonment.
         await ctx.pilotWorkspace.waitTree(agent, abort.signal)
         const current = await bridge('view', String(agent.id), {}, abort.signal)
-        if (current.task.state.active_job || agent.status !== 'idle') return
-        await bridge('idle', String(agent.id), {}, abort.signal)
+        const state = current.task?.state
+        if (!state || current.task.id !== view.task.id || state.status !== 'running'
+          || state.execution_mode === 'manual' || state.active_job || agent.status !== 'idle') return
+        // A Job can finish while waitTree is waiting for the expert. Let the
+        // next settlement pass notify the root before declaring it idle.
+        if (current.events.some(e => e.kind === 'job_settled' && !(state.notified_jobs ?? []).includes(e.data.id))) return
+        await bridge('idle', String(agent.id), {expected_revision: current.task.revision}, abort.signal)
       }
     } finally { checking.delete(agent.id) }
   }
   ctx.on('agent/status', ({ agent, status }) => {
     if (status !== 'idle' || !roots.has(agent.id)) return
+    // A local notice cannot settle a job. Running jobs and expired grants
+    // still have their independent periodic reconciliation below.
+    if (ctx.pilotWorkspace.router?.localBoundary?.(agent)) return
     ctx.pilotWorkspace.waitTree(agent, abort.signal).then(() => check(agent, true)).catch(() => {})
   })
   ctx.effect(() => {

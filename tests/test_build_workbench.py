@@ -50,6 +50,30 @@ def test_guest_cannot_mount_host_control_or_gpu_devices(tmp_path):
     assert args[args.index("--runtime") + 1] == "runc"
 
 
+def test_operator_worker_records_admitted_device_and_halts_on_changed_gpu(tmp_path, monkeypatch):
+    root, identity, profile = owned(tmp_path)
+    uuid = 'GPU-' + 'a' * 36
+    profile.update(kind='operator', platform='cuda', gpu_ids=[3], gpu_uuids=[uuid])
+    (root / 'profile.json').write_text(json.dumps(profile), encoding='utf-8')
+    worker.perform('freeze', root, identity, {'candidate_id': 'c1'})
+    launches = []
+
+    def docker(argv, **kwargs):
+        launches.append(argv)
+        return SimpleNamespace(returncode=0, stdout='{"passed":true,"steps":[]}', stderr='')
+
+    monkeypatch.setattr(worker, 'docker_run', docker)
+    device = {'index': 3, 'uuid': uuid, 'driver': 'fixture-version'}
+    request = {'candidate_id': 'c1', 'operation_id': 'c' * 32, 'observed_devices': [device]}
+    result = worker.perform('run', root, identity, request)
+    assert result['benchmark_environment'] == {'image_digest': profile['image_digest'], 'platform': 'cuda',
+                                                'gpu_id': 3, 'device': uuid, 'driver': 'fixture-version'}
+    assert worker.perform('inspect', root, identity, {'operation_id': request['operation_id']}) == result
+    request.update(operation_id='d' * 32, observed_devices=[{**device, 'uuid': 'different'}])
+    assert worker.perform('run', root, identity, request)['status'] == 'failed'
+    assert len(launches) == 1
+
+
 @pytest.mark.parametrize(
     "relative", ["../lease.json", "/etc/passwd", "C:\\data\\secret", "../checks/verify.py"]
 )
@@ -339,6 +363,82 @@ def test_reviewed_executor_and_materials_survive_registry_changes(tmp_path):
     assert s.cleanup(t["id"])["restored"]
 
 
+def test_musa_resource_limits_are_reviewed_and_not_silently_escalated(tmp_path, monkeypatch):
+    from pilot_infra.resource_contracts import Authority
+    from pilot_infra.resource_registry import ResourceRegistry
+
+    s = service(tmp_path)
+    s.save_profile({"recipe": {"id": "musa-rms", "label": "MUSA RMS",
+        "server_id": "fixture-server", "image_digest": "sha256:" + "d" * 64,
+        "template": "rmsnorm_musa"}})
+    registry = ResourceRegistry(tmp_path)
+    registry.policy({"server_id": "fixture-server", "expected_revision": 1,
+        "policy": Authority(mode="review", approvable_gpu_ids=[1], max_memory_gib=2).model_dump()})
+    request = {**plan(), "profile_id": "musa-rms", "gpu_ids": [1]}
+    # Keep the executor registered for the current revision, as in a normal re-review.
+    with registry.db() as db:
+        executor = json.loads(db.execute("SELECT data FROM fleet_executors").fetchone()[0])
+        executor["server_revision"] = 2
+        db.execute("UPDATE fleet_executors SET data=?", (json.dumps(executor),))
+    observation = {"accelerator_platform": "musa", "gpus": [{"index": 1, "uuid": "free", "free_mib": 8000}],
+                   "gpu_processes": [], "gpu_processes_known": True}
+    monkeypatch.setattr("pilot_infra.fleet_transport.FleetTransport",
+                        lambda _: SimpleNamespace(transport=SimpleNamespace(observe=lambda _: observation)))
+    recommendation = s.recommend({"profile_id": "musa-rms"})
+    assert not recommendation["available"] and recommendation["limits"]["memory_gib"] == 4
+    assert any("内存限额不足" in reason for reason in recommendation["reasons"])
+    with pytest.raises(ValueError, match="内存限额不足"):
+        s.create(request)
+    with pytest.raises(ValueError, match='RMSNorm 基准需要选择一张卡'):
+        s.create({**request, 'gpu_ids': [0, 1]})
+    registry.policy({"server_id": "fixture-server", "expected_revision": 2,
+        "policy": Authority(mode="review", approvable_gpu_ids=[1], max_memory_gib=4).model_dump()})
+    with registry.db() as db:
+        executor["server_revision"] = 3
+        db.execute("UPDATE fleet_executors SET data=?", (json.dumps(executor),))
+    task = s.create(request)
+    snapshot = json.loads((tmp_path / ".local/build-executors" / (task["id"] + ".json")).read_text())
+    assert snapshot["node_scope"]["limits"] == {"cpu_cores": 1, "memory_gib": 4}
+    assert snapshot["materials"]["profile"]["memory_gib"] == 4
+    assert task["execution_scope"]["memory_gib"] == 4
+
+
+def test_workbench_container_enforces_frozen_limits(tmp_path):
+    root, identity, profile = owned(tmp_path)
+    profile.update(cpu_cores=1, memory_gib=4)
+    args = worker.container_args(root, identity, "c" * 32, profile, root / "jobs/work")
+    assert args[args.index("--memory") + 1] == args[args.index("--memory-swap") + 1] == "4g"
+    for invalid in (True, 8, -1):
+        with pytest.raises(ValueError, match="resource limits"):
+            worker.container_args(root, identity, "c" * 32, {**profile, "memory_gib": invalid}, root / "jobs/work")
+
+
+def test_workbench_rechecks_authorization_and_material_limits(tmp_path, monkeypatch):
+    from pilot_infra.registered_workbench import RegisteredWorkbench
+    from pilot_infra.resource_contracts import Authority
+
+    server = {"id": "node", "revision": 1, "enabled": True,
+              "policy": Authority(mode="review", max_memory_gib=2).model_dump()}
+    scope = {"server": server, "executor": {"root": "/data/pilot"}, "gpu_ids": [],
+             "limits": {"cpu_cores": 1, "memory_gib": 4}}
+    remote = RegisteredWorkbench(tmp_path, {"node_scope": scope, "template": "rmsnorm_musa",
+                                             "timeout": 30}, "a" * 32)
+    monkeypatch.setattr("pilot_infra.registered_workbench.ResourceRegistry",
+                        lambda _: SimpleNamespace(get=lambda _id: server))
+    with pytest.raises(ValueError, match="内存限额不足"):
+        remote.admit()
+    server["policy"]["max_memory_gib"] = 4
+    assert remote.admit() == []
+    with pytest.raises(ValueError, match="资源限额不一致"):
+        remote.call("prepare", {"profile": {"cpu_cores": 1, "memory_gib": 2}})
+    for bad in ({"cpu_cores": 1}, {"cpu_cores": True, "memory_gib": 4}):
+        with pytest.raises(ValueError, match="资源限额不一致"):
+            remote.call("prepare", {"profile": bad})
+    scope.pop("limits")
+    with pytest.raises(ValueError, match="重新审阅"):
+        remote.admit()
+
+
 def test_old_tasks_derive_scope_from_original_snapshot_without_rewriting_history(tmp_path):
     s = service(tmp_path)
     t = s.create(plan(), "root-one")
@@ -364,5 +464,32 @@ def test_late_build_receipt_cannot_reopen_a_cleaned_workspace(tmp_path):
     s.cleanup(t["id"])
     s.settle(t["id"], result["operation_id"], result)
     assert s.task(t["id"])["status"] == "restored"
+    assert len(s.task(t["id"])["results"]) == 1
     with pytest.raises(ValueError, match="not prepared"):
         s.freeze(t["id"])
+
+
+def test_old_build_recovery_cannot_settle_the_next_gpu_operation(tmp_path):
+    builds = service(tmp_path)
+    tid = builds.create(plan())["id"]
+    builds.prepare(tid)
+    builds.freeze(tid)
+    request = {"task_id": tid, "candidate_id": "c1", "request_id": "first-build"}
+    first = builds.run(request)
+    FakeRemote.fail = True
+    with pytest.raises(TimeoutError):
+        builds.run({**request, "request_id": "second-build"})
+    active = builds.task(tid)["active_operation"]
+    with builds.store.db() as db:
+        db.execute("INSERT INTO locks VALUES(?,?)", ("fixture:gpu:0", tid))
+    builds.settle(tid, first["operation_id"], first)
+    builds.settle(tid, first["operation_id"], {"operation_id": first["operation_id"], "status": "running"})
+    assert builds.task(tid)["active_operation"] == active
+    assert len(builds.task(tid)["results"]) == 1
+    with builds.store.db() as db:
+        assert db.execute("SELECT task_id FROM locks WHERE resource='fixture:gpu:0'").fetchone()[0] == tid
+    with pytest.raises(ValueError, match="Unexpected build receipt"):
+        builds.settle(tid, active, first)
+    builds.recover(tid)
+    with builds.store.db() as db:
+        assert db.execute("SELECT 1 FROM locks WHERE task_id=?", (tid,)).fetchone() is None

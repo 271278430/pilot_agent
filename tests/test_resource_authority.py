@@ -90,6 +90,26 @@ def approved(resources, value):
     return resources.activate(target(value), owner=True)["task"]
 
 
+def test_model_resource_catalog_omits_connection_and_docker_configuration(tmp_path):
+    _, resources, _ = fixture(tmp_path)
+    resources.registry.save({
+        "request_id": "private-connection-fixture", "server_id": "private-node",
+        "label": "Private node", "enabled": True,
+        "connection": {"transport": "ssh", "target": {
+            "host": "private-host.invalid", "username": "private-user", "auth": "agent"},
+            "prerequisite": "private-prerequisite"},
+    })
+    owner = resources.catalog(owner=True)
+    model = resources.catalog("model-session", owner=False)
+    original = next(row for row in owner["servers"] if row["id"] == "private-node")
+    projected = next(row for row in model["servers"] if row["id"] == "private-node")
+    assert original["connection"]["target"]["host"] == "private-host.invalid"
+    assert "connection" not in projected and "docker" not in projected
+    assert "distributed_networks" not in projected["policy"]
+    encoded = json.dumps(model)
+    assert all(secret not in encoded for secret in ("private-host.invalid", "private-user", "private-prerequisite"))
+
+
 def test_observation_all_devices_does_not_grant_other_cards(tmp_path):
     infra, r, _ = fixture(tmp_path)
     analysis = r.assessment({"server_id": "a100-server", "model_asset": "fixture"})
@@ -114,6 +134,185 @@ def test_capacity_recommendation_stays_within_policy_and_reports_whole_host_pres
     observation['gpus'][7]['free_mib'] = None
     resources.observe({'server_id': 'a100-server'})
     assert not resources.assessment({'server_id': 'a100-server', 'model_asset': 'fixture'})['recommendation_ready']
+
+
+def test_hybrid_attention_does_not_turn_unknown_extra_state_into_capacity_approval(tmp_path):
+    from pilot_infra.resource_assessment import model_requirements
+
+    directory = tmp_path / "hybrid"
+    directory.mkdir()
+    (directory / "model.safetensors").write_bytes(b"fixture")
+    (directory / "config.json").write_text(json.dumps({"model_type": "hybrid", "num_hidden_layers": 4,
+        "num_key_value_heads": 2, "hidden_size": 64, "num_attention_heads": 4, "text_config": {
+        "num_hidden_layers": 4, "num_key_value_heads": 2, "hidden_size": 64,
+        "num_attention_heads": 4, "layer_types": ["linear_attention", "full_attention"]}}))
+    result = model_requirements({"path": str(directory)}, 1024, 1)
+    assert result["known"] is False and result["minimum_gpu_gib"] is None and "额外状态" in result["reason"]
+    (directory / "config.json").write_text("[]")
+    assert model_requirements({"path": str(directory)}, 1024, 1)["known"] is False
+
+
+def _sglang_capacity_case(*, weight_gib=8, gpu_gib=24, count=1, fraction=0.6,
+                          kv_heads=2, context=512, concurrency=1):
+    model = {"server_id": "node", "path": "/model", "manifest": {
+        "config": {"num_hidden_layers": 32, "num_key_value_heads": kv_heads, "hidden_size": 1024,
+                   "num_attention_heads": 8, "head_dim": 128},
+        "files": [{"path": "model.safetensors", "bytes": weight_gib * 1024**3}]}}
+    gpu = {"platform": "cuda", "total_mib": gpu_gib * 1024, "free_mib": gpu_gib * 1024}
+    observation = {"gpus": [{**gpu, "index": index} for index in range(count)],
+                   "cpu": {"affinity_cores": 8}, "memory": {"available_bytes": 16 * 1024**3},
+                   "disks": [{"mount": "/data", "available_bytes": 16 * 1024**3}]}
+    plan = {"gpu_ids": list(range(count)), "serving": {"context_length": context, "mem_fraction_static": fraction},
+            "workload": {"concurrency": [concurrency]}}
+    limits = {"cpu_cores": 2, "memory_gib": 2, "disk_gib": 2}
+    return observation, plan, limits, model
+
+
+def test_hybrid_kv_geometry_is_partial_and_not_a_deployment_estimate():
+    from pilot_infra.resource_assessment import model_requirements
+
+    _, _, _, model = _sglang_capacity_case()
+    geometry = dict(num_hidden_layers=60, num_attention_heads=32, num_key_value_heads=2,
+                    hidden_size=4096, head_dim=256, layer_types=45 * ["linear_attention"] + 15 * ["full_attention"])
+    model["manifest"]["config"] = {"text_config": geometry}
+    result = model_requirements(model, 262144, 4)
+    assert result["attention_geometry"] == {"full_attention_layers": 15, "linear_attention_layers": 45,
+                                            "full_attention_kv_bytes_per_token_fp16": 30720}
+    assert not result["known"] and result["kv_bytes"] is None and result["minimum_gpu_gib"] is None
+    geometry["layer_types"].pop()
+    assert "attention_geometry" not in model_requirements(model, 262144, 1)
+
+
+def test_latent_cache_and_ambiguous_head_dimensions_do_not_use_dense_kv_formula():
+    from pilot_infra.resource_assessment import model_requirements
+
+    _, _, _, model = _sglang_capacity_case()
+    config = model["manifest"]["config"]
+    config["kv_lora_rank"] = 512
+    result = model_requirements(model, 512, 1)
+    assert not result["known"] and "MLA" in result["reason"]
+    del config["kv_lora_rank"], config["head_dim"]
+    config["hidden_size"] += 1
+    assert not model_requirements(model, 512, 1)["known"]
+
+
+def test_sglang_static_fraction_includes_weight_and_kv_without_double_counting():
+    from pilot_infra.resource_assessment import check_capacity
+
+    observation, plan, limits, model = _sglang_capacity_case()
+    assert check_capacity(observation, plan, limits, model, "/data/pilot", "sglang")["known"]
+    # Do not apply the newly verified semantics to other engines implicitly.
+    with pytest.raises(ValueError, match="可用显存不足"):
+        check_capacity(observation, plan, limits, model, "/data/pilot", "vllm")
+
+
+@pytest.mark.parametrize(("query_heads", "kv_heads"), [(6, 2), (12, 3)])
+def test_sglang_estimate_rejects_attention_heads_that_do_not_fit_the_tp_group(query_heads, kv_heads):
+    from pilot_infra.resource_assessment import check_capacity
+
+    observation, plan, limits, model = _sglang_capacity_case(count=4, kv_heads=kv_heads)
+    model["manifest"]["config"]["num_attention_heads"] = query_heads
+    with pytest.raises(ValueError, match="查询头或 KV 头"):
+        check_capacity(observation, plan, limits, model, "/data/pilot", "sglang")
+
+
+def test_sglang_rejects_too_small_static_budget_or_dynamic_headroom():
+    from pilot_infra.resource_assessment import check_capacity
+
+    observation, plan, limits, model = _sglang_capacity_case(fraction=0.25)
+    with pytest.raises(ValueError, match="静态显存预算不足"):
+        check_capacity(observation, plan, limits, model, "/data/pilot", "sglang")
+    plan["serving"]["mem_fraction_static"] = 0.95
+    with pytest.raises(ValueError, match="动态显存余量不足"):
+        check_capacity(observation, plan, limits, model, "/data/pilot", "sglang")
+
+
+def test_resource_proposal_uses_the_selected_sglang_static_budget(tmp_path, monkeypatch):
+    infra, resources, _ = fixture(tmp_path)
+    _, _, _, model = _sglang_capacity_case()
+    monkeypatch.setattr(resources, "snapshot_assets", lambda _: {"model": model, "image": {"engine": "sglang"}})
+    value = plan()
+    value["serving"]["mem_fraction_static"] = 0.05
+    with pytest.raises(ValueError, match="静态显存预算不足"):
+        proposal(resources, plan=value)
+    assert not infra.store.list()
+
+
+@pytest.mark.parametrize("fraction", [True, 0, 1, -0.1, float("nan")])
+def test_sglang_rejects_invalid_static_fraction(fraction):
+    from pilot_infra.resource_assessment import check_capacity
+
+    observation, plan, limits, model = _sglang_capacity_case(fraction=fraction)
+    with pytest.raises(ValueError, match="比例无效"):
+        check_capacity(observation, plan, limits, model, "/data/pilot", "sglang")
+
+
+def test_sglang_counts_replicated_kv_heads_on_each_device():
+    from pilot_infra.resource_assessment import check_capacity
+
+    observation, plan, limits, model = _sglang_capacity_case(weight_gib=4, gpu_gib=8, count=4,
+        fraction=0.25, kv_heads=1, context=65536, concurrency=2)
+    with pytest.raises(ValueError, match="静态显存预算不足"):
+        check_capacity(observation, plan, limits, model, "/data/pilot", "sglang")
+
+
+def test_dp_attention_does_not_shard_a_requests_kv_across_other_dp_groups():
+    from pilot_infra.resource_assessment import check_capacity
+
+    observation, plan, limits, model = _sglang_capacity_case(weight_gib=4, gpu_gib=8, count=4,
+        fraction=0.55, kv_heads=4, context=65536, concurrency=2)
+    assert check_capacity(observation, plan, limits, model, "/data/pilot", "sglang")["known"]
+    with pytest.raises(ValueError, match="静态显存预算不足"):
+        check_capacity(observation, plan, limits, model, "/data/pilot", "sglang", attention_tp_size=2)
+    for invalid in (True, 0, 3, 8):
+        with pytest.raises(ValueError, match="整除"):
+            check_capacity(observation, plan, limits, model, "/data/pilot", "sglang", attention_tp_size=invalid)
+
+
+def test_sglang_recommendation_accounts_for_weight_inside_static_budget():
+    from pilot_infra.resource_assessment import assess, check_capacity
+
+    observation, plan, limits, model = _sglang_capacity_case(weight_gib=6)
+    observation.update(id="fixture-observation", gpu_processes_known=True, gpu_processes=[],
+                       accelerator_platform="cuda")
+    observation["gpus"][0]["uuid"] = "gpu-0"
+    server = {"id": "node", "enabled": True, "connection": {"transport": "ssh"},
+              "policy": {"mode": "review", "approvable_gpu_ids": [0], "operations": ["inference", "containers"],
+                         "max_cpu_cores": 8, "max_memory_gib": 8, "max_disk_gib": 8, "max_duration_seconds": 3600}}
+    model["id"] = "model"
+    assets = {"models": [model], "images": [{"id": "image", "server_id": "node",
+               "engine": "sglang", "platform": "cuda"}]}
+    recommendation = assess(server, observation, assets, model_id="model", context=512, concurrency=1, root="/data/pilot")
+    assert recommendation["recommendation_ready"]
+    fraction = recommendation["suggested_serving"]["mem_fraction_static"]
+    assert 0.18 < fraction <= 0.6
+    plan["serving"]["mem_fraction_static"] = fraction
+    assert check_capacity(observation, plan, limits, model, "/data/pilot", "sglang")["known"]
+    assets["images"].append({"id": "vllm", "server_id": "node", "engine": "vllm", "platform": "cuda"})
+    mixed = assess(server, observation, assets, model_id="model", context=512, concurrency=1, root="/data/pilot")
+    assert mixed["recommendation_ready"]
+    plan["serving"]["mem_fraction_static"] = mixed["suggested_serving"]["mem_fraction_static"]
+    assert check_capacity(observation, plan, limits, model, "/data/pilot", "sglang")["known"]
+    assert check_capacity(observation, plan, limits, model, "/data/pilot", "vllm")["known"]
+
+
+@pytest.mark.parametrize("approved_first", [False, True])
+def test_old_sglang_capacity_review_cannot_authorize_new_execution(tmp_path, approved_first):
+    _, resources, _ = fixture(tmp_path)
+    value = proposal(resources)
+    if approved_first:
+        resources.decide({**target(value), "decision": "allowed-once"}, owner=True)
+    with resources.store.db() as db:
+        row = db.execute("SELECT data FROM resource_proposals WHERE id=?", (value["id"],)).fetchone()
+        old = json.loads(row[0])
+        old.pop("capacity_rule")
+        db.execute("UPDATE resource_proposals SET data=? WHERE id=?", (json.dumps(old), value["id"]))
+    with pytest.raises(ValueError, match="容量预检规则已变化"):
+        if approved_first:
+            resources.activate(target(value), owner=True)
+        else:
+            resources.decide({**target(value), "decision": "allowed-once"}, owner=True)
+    assert not resources.infra.store.list()
 
 
 def test_stale_observation_cannot_be_used_as_an_actionable_recommendation(tmp_path):

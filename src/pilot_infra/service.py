@@ -55,6 +55,7 @@ READ_ONLY = {
     "source_read",
     "strategy",
     "asset_catalog",
+    "asset_discover",
     "asset_status",
     "stack_candidates",
     "model_metadata",
@@ -63,6 +64,9 @@ READ_ONLY = {
     "workbench_recommend",
     "network_recommend",
     "network_status",
+    "distributed_readiness",
+    "distributed_inspect",
+    "distributed_probe",
     "workbench_status",
     "workbench_read",
     "engine_source_status",
@@ -87,6 +91,7 @@ ROLES = {
         "finish",
         "workbench_plan",
         "network_plan",
+        "distributed_plan",
         "network_cleanup",
         "workbench_write",
         "workbench_patch",
@@ -366,6 +371,7 @@ class InfraService:
                 "current_candidate",
                 "completed_at",
                 "diagnosis",
+                "comparison",
                 "engine_repair",
                 "rollback",
                 "limits",
@@ -385,8 +391,20 @@ class InfraService:
         }
 
     def create(self, args, session_id=""):
-        if isinstance(args.get("plan"), str):
-            args = {**args, "plan": InfraPlan.model_validate_json(args["plan"]).model_dump()}
+        plan = args.get("plan")
+        if isinstance(plan, str):
+            plan = json.loads(plan)
+        if isinstance(plan, dict) and not {"machine_id", "gpu_ids"} <= plan.keys():
+            with self.store.db() as db:
+                request_id = args.get("request_id")
+                saved = db.execute("SELECT plan FROM tasks WHERE request_id=?",
+                                   (request_id if isinstance(request_id, str) else None,)).fetchone()
+            previous = json.loads(saved["plan"]) if saved else None
+            target = plan.get("target_task_id")
+            if previous is None and isinstance(target, str) and re.fullmatch(r"[a-f0-9]{32}", target):
+                previous = self.store.get(target)["plan"]
+            plan = self.assets.place_plan(plan, previous)
+        args = {**args, "plan": plan}
         request = CreateTask.model_validate(args)
         if request.plan.authorization_id:
             raise ValueError(
@@ -628,6 +646,8 @@ class InfraService:
             "image_asset": owner["plan"]["image_asset"],
             "model_manifest_digest": model["manifest_digest"],
             "image_digest": image["digest"],
+            **({"runtime_packages_sha256": image["environment"]["runtime_packages_sha256"]}
+               if (image.get("environment") or {}).get("runtime_packages_sha256") else {}),
             "runtime_digest": runtime_digest(image),
         }
         engine_source = None
@@ -673,6 +693,9 @@ class InfraService:
             self.running(task)
         if candidate_id not in {c["id"] for c in owner["state"]["candidates"]}:
             raise ValueError("Unknown candidate")
+        if (task["plan"]["kind"] == "compare" and action in {"launch", "test"}
+                and candidate_id not in task["plan"]["candidate_ids"]):
+            raise ValueError("Comparison can only run its two selected candidates")
         candidate = next(c for c in owner["state"]["candidates"] if c["id"] == candidate_id)
         self.resources.check_task(owner, action, candidate)
         if action in {"launch", "test", "rollback"} and candidate.get("engine_source"):
@@ -856,6 +879,22 @@ class InfraService:
     def call_tool(self, name, session_id, role, args):
         if name not in ROLES.get(role, set()):
             raise ValueError("Tool outside this Infra role")
+        if name in {"distributed_readiness", "distributed_inspect", "distributed_probe"}:
+            from .distributed_service import DistributedService
+
+            distributed = DistributedService(self)
+            return {"distributed_readiness": distributed.readiness,
+                    "distributed_inspect": lambda query: distributed.inspect_for_agent(query, session_id=session_id),
+                    "distributed_probe": distributed.probe}[name](args)
+        if name == "distributed_plan":
+            from .distributed_service import DistributedService
+
+            if not isinstance(session_id, str) or not session_id:
+                raise ValueError("跨机草稿需要当前根会话")
+            distributed = DistributedService(self)
+            task = distributed.copy_for_agent(args, session_id=session_id)
+            return {"distributed_task": distributed.inspect_for_agent({"task_id": task["id"]}),
+                    "requires_start": True, "execution_available": False}
         if name.startswith("network_"):
             from .network_service import NetworkService
 
@@ -865,24 +904,20 @@ class InfraService:
             from .fleet_contracts import AssetStatus, StackMatch
 
             fleet = AssetService(self.root)
+            if name == "asset_discover":
+                return fleet.discover_assets(args)
             if name == "asset_request_prepare":
                 return fleet.request_prepare(args, session_id)
             if name == "asset_propose":
-                return fleet.propose("asset", args, session_id)
+                proposal = fleet.propose("asset", args, session_id)
+                return {k: proposal[k] for k in ("id", "kind", "digest", "status")}
             if name == "asset_catalog":
-                value = fleet.catalog()
-                value["operations"] = [
-                    o for o in value["operations"] if o.get("root_session") == session_id
-                ]
-                value["proposals"] = [
-                    p for p in value["proposals"] if p["root_session"] == session_id
-                ]
-                return value
+                return fleet.agent_catalog(session_id)
             if name == "asset_status":
                 operation = fleet.operation(AssetStatus.model_validate(args).operation_id)
                 if operation.get("root_session") != session_id:
                     raise ValueError("资产操作不属于当前根会话")
-                return fleet.refresh(operation["id"])
+                return fleet.agent_operation(fleet.refresh(operation["id"]))
             request = StackMatch.model_validate(args)
             return fleet.match(request.server_id, request.asset_id, request.capabilities)
         if name == "stack_propose":
@@ -943,7 +978,7 @@ class InfraService:
         if name == "status":
             return self.model_view(task, role)
         if name == "revise":
-            request = ReviseTask.model_validate(args)
+            request = ReviseTask.model_validate({**args, "plan": self.assets.place_plan(args.get("plan"), task["plan"])})
             if task["plan"].get("authorization_id"):
                 raise ValueError("获批方案不能修改或移除授权；请在新会话重新申请方案")
             self.validate(request.plan)
@@ -1162,35 +1197,42 @@ class InfraService:
         self.running(task)
         owner, current, result, candidate, engine = self.verified_acceptance(task)
         results = task["state"]["experiments"]
+        comparison = None
         if task["plan"]["kind"] == "compare":
-            if len(task["plan"]["candidate_ids"]) != 2 or len(set(task["plan"]["candidate_ids"])) != 2:
-                raise ValueError("Comparison requires exactly two distinct candidate IDs")
-            relevant = [r for r in results if r["candidate_id"] in task["plan"]["candidate_ids"]]
-            for measured in relevant:
-                operation = self.store.operation(measured["job_id"])
-                raw = self.store.path(task["id"], f"jobs/{operation['id']}/result.json")
-                if (
-                    operation["status"] != "completed"
-                    or operation["action"] != "test"
-                    or operation["data"]["consumer_task_id"] != task["id"]
-                    or not raw.is_file()
-                    or hashlib.sha256(raw.read_bytes()).hexdigest() != measured["evidence_sha256"]
-                ):
-                    raise ValueError("Comparison evidence is incomplete or changed")
-            ids = {
-                r["candidate_id"]
-                for r in relevant
-                if r["gates"]["identity"] and r["gates"]["test_complete"]
-            }
-            if ids != set(task["plan"]["candidate_ids"]):
-                raise ValueError("Both comparison candidates need complete measurements")
-            if "cache_mode" in task["plan"]["workload"]:
-                from .benchmark import identity
+            from . import benchmark
+            from .metrics import compare_measurements
 
-                latest = {r["candidate_id"]: r for r in relevant}
-                if any(r.get("protocol_digest") != identity(task["plan"]["workload"])
-                       for r in latest.values()):
+            ids = task["plan"]["candidate_ids"]
+            if len(ids) != 2 or len(set(ids)) != 2:
+                raise ValueError("Comparison requires exactly two distinct candidate IDs")
+            if current not in ids:
+                raise ValueError("Current service is outside this comparison")
+            measurements = []
+            frozen = {c["id"]: c["digest"] for c in owner["state"]["candidates"]}
+            workload = task["plan"]["workload"]
+            for cid in ids:
+                operation = self.store.latest_test(owner["id"], task["id"], cid)
+                if not operation or operation["status"] != "completed":
+                    raise ValueError("Both comparison candidates need complete latest measurements")
+                raw = self.store.path(task["id"], f"jobs/{operation['id']}/result.json")
+                stored = operation["data"].get("result") or {}
+                if not raw.is_file():
+                    raise ValueError("Comparison evidence is incomplete or changed")
+                content = raw.read_bytes()
+                if hashlib.sha256(content).hexdigest() != stored.get("evidence_sha256"):
+                    raise ValueError("Comparison evidence is incomplete or changed")
+                measured = json.loads(content)
+                gates = measured.get("gates") or {}
+                if (measured.get("candidate_id") != cid or cid not in frozen or measured.get("candidate_digest") != frozen[cid]
+                        or measured.get("job_id") != operation["id"] or gates.get("identity") is not True
+                        or gates.get("test_complete") is not True):
+                    raise ValueError("Both comparison candidates need complete latest measurements of the frozen version")
+                if "cache_mode" in workload and measured.get("protocol_digest") != benchmark.identity(workload):
                     raise ValueError("Comparison measurement protocols differ; retest both candidates")
+                measurements.append(measured)
+            comparison = {"candidate_ids": ids, "workload": workload,
+                          **compare_measurements(*measurements, workload),
+                          "policy": "Sequential paired observations on a shared machine; short samples do not establish significance"}
         diagnosis = None
         if task["plan"]["kind"] == "diagnose_repair":
             failures = [r for r in results[:-1] if not r.get("passed")]
@@ -1236,13 +1278,7 @@ class InfraService:
             "engine_source": self.engine_source_view(owner),
             "rollback": result.get("rollback"),
             "outcome_history": task["state"].get("outcome_history", []),
-            "comparison": {
-                "candidate_ids": task["plan"]["candidate_ids"],
-                "workload": task["plan"]["workload"],
-                "policy": "Sequential A/B on the same registered model, image and GPUs; shared load and short samples prevent significance claims",
-            }
-            if task["plan"]["kind"] == "compare"
-            else None,
+            "comparison": comparison,
         }
         atomic_json(self.store.path(task["id"], "report.json"), report)
         self.store.update(task["id"], status="completed", phase="done", outcome=report)
@@ -1306,14 +1342,44 @@ class InfraService:
             action = endpoint.removeprefix("distributed-")
             if action == "catalog":
                 return distributed.list()
+            if action == "readiness":
+                return distributed.readiness(args)
             if action == "preflight":
                 return distributed.preflight(args)
             if action == "create":
                 return distributed.create(args)
             if action == "view":
                 return distributed.get(args["task_id"])
+            if action == "inspect":
+                return distributed.inspect_for_agent(args)
+            if action == "paired-settings":
+                from .distributed_contracts import DistributedPairRetest
+                from .pd_pair_retest import paired_settings
+
+                request = DistributedPairRetest.model_validate(args)
+                return paired_settings(distributed, request.task_id, request.run_id, request.duration_seconds)
+            if action == "record-trial":
+                from .pd_trial import followup, record
+                from .pd_workload import attach_recorded
+
+                summary = followup(record(distributed, args))
+                workload = attach_recorded(distributed, args["task_id"], summary["run_id"])
+                return {**summary, "workload": workload} if workload is not None else summary
+            if action in {"record-workload", "workload-result"}:
+                from . import pd_workload
+
+                return (pd_workload.record if action == "record-workload" else pd_workload.details)(distributed, args)
+            if action == "probe":
+                return distributed.probe(args)
             if action == "review":
                 return distributed.review(args["task_id"])
+            if action in {"stop", "recover"}:
+                from .distributed_contracts import DistributedInspect
+                from .distributed_recovery import DistributedRecoveryAdapter
+
+                target = DistributedInspect.model_validate(args)
+                distributed.adapter = DistributedRecoveryAdapter(self.root)
+                return {"stop": distributed.stop, "recover": distributed.recover}[action](target.task_id)
             raise ValueError("跨机执行器尚未开放；当前只能保存并预检方案")
         if endpoint.startswith("network-"):
             if role != "owner":
@@ -1358,6 +1424,7 @@ class InfraService:
                 "asset-notified": lambda a: fleet.notified(a["operation_id"], session_id),
                 "asset-register-proposal": fleet.register_proposal,
                 "asset-resolve-image": fleet.resolve_image,
+                "asset-preview-packages": fleet.preview_packages,
                 "resource-executor": fleet.configure_executor,
                 "asset-executor-check": fleet.inspect_executor,
                 "asset-docker-inventory": fleet.docker_inventory,
@@ -1407,18 +1474,10 @@ class InfraService:
             from pilot_eval.report import current
 
             return current(self.root, args.get("report_id"))
-        if endpoint == "architecture":
-            if role != "owner":
-                raise ValueError("Architecture requires authenticated Owner")
-            from .architecture import current_architecture
+        if endpoint in {"architecture", "guide"}:
+            from .usage_guide import settings_page
 
-            return current_architecture(self)
-        if endpoint == "guide":
-            if role != "owner":
-                raise ValueError("Usage guide requires authenticated Owner")
-            from .usage_guide import current_guide
-
-            return current_guide(self)
+            return settings_page(self.root, endpoint, role, args.get("locale", "zh"), read_assets=self.assets.read)
         if endpoint == "engine-native-decision":
             if role != "native-approval":
                 raise ValueError("Only the native approval bridge can submit this outcome")
@@ -1598,8 +1657,9 @@ class InfraService:
         if endpoint == "revise":
             if task["plan"].get("authorization_id"):
                 raise ValueError("获批方案不能修改或移除授权；请在新会话重新申请方案")
-            self.validate(args["plan"])
-            return self.view(self.store.revise(task["id"], ReviseTask.model_validate(args)))
+            request = ReviseTask.model_validate({**args, "plan": self.assets.place_plan(args.get("plan"), task["plan"])})
+            self.validate(request.plan)
+            return self.view(self.store.revise(task["id"], request))
         if endpoint in {"start", "pause", "cancel", "resume", "stop_service", "recover"}:
             return self.control(task["id"], endpoint, args, role)
         if endpoint == "evidence":
@@ -1629,10 +1689,41 @@ class InfraService:
             return task["state"]["outcome"]
         if endpoint == "idle":
             task = self.reconcile(task["id"])
-            if task["state"]["status"] == "running" and not task["state"]["active_job"]:
-                self.store.update(
-                    task["id"], status="paused", error="本轮结束但尚未交付；已保留证据，可继续。"
-                )
+            expected = args.get("expected_revision")
+            if expected is not None and type(expected) is not int:
+                raise ValueError("Invalid idle settlement revision")
+            changed = False
+            with self.store.db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT revision,state FROM tasks WHERE id=?", (task["id"],)).fetchone()
+                state = json.loads(row["state"])
+                owner_id = task["plan"].get("target_task_id") or task["id"]
+                operations = db.execute(
+                    "SELECT id,status,data FROM operations WHERE task_id=?",
+                    (owner_id,),
+                ).fetchall()
+                settled = {json.loads(item[0]).get("id") for item in db.execute(
+                    "SELECT data FROM events WHERE task_id=? AND kind='job_settled'", (task["id"],)
+                )}
+                notified = set(state.get("notified_jobs") or [])
+                unreported = bool(settled - notified)
+                for operation in operations:
+                    data = json.loads(operation["data"])
+                    if data.get("consumer_task_id", owner_id) != task["id"]:
+                        continue
+                    if operation["status"] in {"submitted", "running", "unknown"} or (
+                        data.get("started_epoch") and operation["id"] not in settled
+                    ):
+                        unreported = True
+                        break
+                if ((expected is None or row["revision"] == expected) and state["status"] == "running"
+                        and state.get("execution_mode") != "manual" and not state.get("active_job")
+                        and not unreported):
+                    state.update(status="paused", error="本轮结束但尚未交付；已保留证据，可继续。")
+                    db.execute("UPDATE tasks SET state=? WHERE id=?", (json.dumps(state), task["id"]))
+                    changed = True
+            if changed:
+                self.store.sync(task)
             return self.view(self.store.get(task["id"]))
         if endpoint == "notified":
             ids = task["state"].get("notified_jobs", [])

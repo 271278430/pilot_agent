@@ -7,10 +7,65 @@ import { resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import * as Intent from '../../../plugin/intent.mjs'
 import { ManagedWorkspaces } from './managed-workspaces.mjs'
+import { ReadPool, READ_OPERATIONS } from './read-pool.mjs'
+import { RuntimeDiagnostics } from './diagnostics.mjs'
 import { appliedRoot } from '../host-settings/config.mjs'
 
 export const name = 'pilot-workspace'
 export const inject = ['agents', 'sessions', 'workingDirectory', 'workspaceRegistry', 'subagents', 'sessionController']
+
+// A cached read belongs to all of its consumers, not the first one's signal.
+// Once the last waiter leaves, abandon it and do not publish a late result.
+function waitShared(cache,key,entry,signal) {
+  signal?.throwIfAborted()
+  entry.waiters++
+  return new Promise((resolve,reject)=>{
+    let done=false
+    const finish=(ok,value)=>{
+      if(done)return
+      done=true
+      signal?.removeEventListener('abort',cancel)
+      entry.controller.signal.removeEventListener('abort',stopped)
+      entry.waiters--
+      if(!entry.waiters&&!entry.settled){
+        if(cache.get(key)===entry)cache.delete(key)
+        entry.controller.abort(new Error('No read consumers remain'))
+      }
+      if(ok)resolve(value);else reject(value)
+    }
+    const cancel=()=>finish(false,signal.reason)
+    const stopped=()=>finish(false,entry.controller.signal.reason)
+    entry.promise.then(value=>finish(true,value),error=>finish(false,error))
+    if(entry.controller.signal.aborted){stopped();return}
+    entry.controller.signal.addEventListener('abort',stopped,{once:true})
+    if(signal?.aborted){cancel();return}
+    signal?.addEventListener('abort',cancel,{once:true})
+  })
+}
+function sharedRead(cache,key,start,signal,onValue) {
+  signal?.throwIfAborted()
+  let entry=cache.get(key)
+  if(!entry){
+    entry={controller:new AbortController(),waiters:0,settled:false,promise:null}
+    cache.set(key,entry)
+    let work
+    try{work=start(entry.controller.signal)}catch(error){work=Promise.reject(error)}
+    const current=entry
+    current.promise=Promise.resolve(work).then(value=>{
+      current.settled=true
+      if(cache.get(key)===current&&!current.controller.signal.aborted)onValue?.(value,current)
+      return value
+    },error=>{
+      current.settled=true
+      if(cache.get(key)===current)cache.delete(key)
+      throw error
+    })
+  }
+  return waitShared(cache,key,entry,signal)
+}
+function resolvedRead(value) {
+  return {controller:new AbortController(),waiters:0,settled:true,promise:Promise.resolve(value)}
+}
 
 export class PilotWorkspace extends Service {
   constructor(ctx, config) {
@@ -20,8 +75,12 @@ export class PilotWorkspace extends Service {
     this.domainViews = new Map()
     this.available = new Map()
     this.hints = new Map()
+    this.rootEpochs = new Map()
+    this.stepViews = new WeakMap()
     this.managedWorkspaces = new ManagedWorkspaces(ctx, config.root)
     this.managedWorkspaces.base()
+    this.diagnostics = new RuntimeDiagnostics()
+    this.readPool = new ReadPool(config, {diagnostics:this.diagnostics})
   }
   rootId(agent) {
     let session = agent.session
@@ -47,6 +106,7 @@ export class PilotWorkspace extends Service {
   newWorkspaceSession(args) { return this.managedWorkspaces.session(args) }
   async request(operation, sessionId, role, arguments_ = {}, signal) {
     signal?.throwIfAborted()
+    if (READ_OPERATIONS.has(operation)) return this.readPool.request(operation, sessionId, role, arguments_, signal)
     return await new Promise((done, fail) => {
       const child = spawn(this.config.python, ['-m', 'pilot_host.bridge', this.config.root], {
         cwd: this.config.root, windowsHide: true,
@@ -81,17 +141,36 @@ export class PilotWorkspace extends Service {
   latestInput(agent) { return this.userInputs.get(agent?.id)?.message }
   attachRouter(router) { this.router = router }
   routing(agent) { return this.router?.current(agent) }
-  routingDenial(agent,name) { return this.router?.guard(agent,name) }
+  routingDenial(agent,name,args) { return this.router?.guard(agent,name,args) }
+  runtimeDiagnostics() {
+    return {...this.diagnostics.snapshot(),pool:{workers:this.readPool.slots.length,
+      active:this.readPool.slots.filter(slot=>slot.job).length,queued:this.readPool.queue.length,
+      queue_limit:this.readPool.maxQueue}}
+  }
   cachedView(agent) { return agent ? this.domainViews.get(this.rootId(agent)) ?? {} : {} }
+  rootEpoch(id) {
+    if (!this.rootEpochs.has(id)) this.rootEpochs.set(id, {issued: 0, published: 0})
+    return this.rootEpochs.get(id)
+  }
+  forgetRoot(id) {
+    this.rootEpochs.delete(id)
+    this.domainViews.delete(id)
+    this.available.delete(id)
+    this.hints.delete(id)
+  }
+  releaseAgent(agent) {
+    this.userInputs.delete(agent.id)
+    if(!agent.session.header.parentSession)this.forgetRoot(String(agent.session.id))
+  }
   availability(agent,signal) {
     const id=this.rootId(agent)
-    if(!this.available.has(id))this.available.set(id,this.view(agent,signal).catch(error=>{this.available.delete(id);throw error}))
-    return this.available.get(id)
+    return sharedRead(this.available,id,sharedSignal=>this.view(agent,sharedSignal),signal)
   }
   routingHints(agent,signal) {
-    const id=this.rootId(agent)
-    if(!this.hints.has(id))this.hints.set(id,this.request('infra-routing-context',id,'infra-lead',{},signal).then(hints=>{const view=this.domainViews.get(id);if(view)view.routing_capabilities=hints;return hints}).catch(error=>{this.hints.delete(id);throw error}))
-    return this.hints.get(id)
+    const id=this.rootId(agent),epoch=this.rootEpoch(id)
+    return sharedRead(this.hints,id,sharedSignal=>this.request('infra-routing-context',id,'infra-lead',{},sharedSignal),signal,hints=>{
+      if(this.rootEpochs.get(id)===epoch){const view=this.domainViews.get(id);if(view)view.routing_capabilities=hints}
+    })
   }
   async toolAllowed(agent,name,signal,selection) {
     if(this.router)return this.router.allowed(agent,name,signal,selection)
@@ -99,9 +178,22 @@ export class PilotWorkspace extends Service {
   }
   intent(agent) { return this.router ? this.router.current(agent) : Intent.nativeRequest(agent?.session, this.latestInput(agent)) }
   async view(agent, signal) {
-    const id=this.rootId(agent),view=await this.request('view', id, 'supervisor', {}, signal)
-    if(this.hints.has(id))view.routing_capabilities=await this.hints.get(id)
-    this.domainViews.set(id,view)
+    const id=this.rootId(agent),epoch=this.rootEpoch(id),sequence=++epoch.issued
+    const view=await this.request('view', id, 'supervisor', {}, signal)
+    signal?.throwIfAborted()
+    const pendingHints=this.rootEpochs.get(id)===epoch?this.hints.get(id):undefined
+    if(pendingHints) {
+      const hints=await waitShared(this.hints,id,pendingHints,signal)
+      signal?.throwIfAborted()
+      if(this.rootEpochs.get(id)===epoch&&this.hints.get(id)===pendingHints)view.routing_capabilities=hints
+    }
+    // Older reads may complete after newer reads or after the next input.
+    // They cannot replace the current cache or revive a disposed root.
+    if(this.rootEpochs.get(id)===epoch) {
+      if(sequence<epoch.published)return this.domainViews.get(id)??view
+      epoch.published=sequence
+      this.domainViews.set(id,view)
+    }
     return view
   }
   async rename(agent, title) {
@@ -111,7 +203,8 @@ export class PilotWorkspace extends Service {
   }
   async ensure(agent, signal) {
     const view = await this.view(agent, signal)
-    this.available.set(this.rootId(agent),Promise.resolve(view))
+    const id=this.rootId(agent)
+    if(this.domainViews.get(id)===view)this.available.set(id,resolvedRead(view))
     // A draft has a Session identity, but its first planning tool still owns
     // the inbox scope. Switching cwd there replaces the tool pipeline before
     // it can commit concludeTurn. Bind execution cwd at the started step.
@@ -120,6 +213,12 @@ export class PilotWorkspace extends Service {
       && this.ctx.workingDirectory.get(agent.session) !== view.cwd)
       await this.ctx.workingDirectory.set(agent, view.cwd, signal)
     return view
+  }
+  stepView(event) {
+    // The context, policy and intent hooks receive the same pre-step event.
+    // Share one fresh domain read for that step, never across later steps.
+    if (!this.stepViews.has(event)) this.stepViews.set(event, this.ensure(event.agent, event.signal))
+    return this.stepViews.get(event)
   }
   async waitTree(agent, signal) {
     // Official child settlement may wake the parent. SessionController.wait
@@ -145,14 +244,14 @@ export class PilotWorkspace extends Service {
 }
 export function apply(ctx, config) {
   const workspace = new PilotWorkspace(ctx, config)
+  ctx.effect(() => () => workspace.readPool.close())
   ctx.on('agent/inbox/claimed', ({agent,message,turn}) => {
     const human=message.source?.kind==='user'&&!/^infra-(?:control-|settled-|manual-agent-)/.test(message.source.rpcId??'')
     const previous=workspace.userInputs.get(agent.id)
     if(previous?.turn!==turn||human||!previous.human)workspace.userInputs.set(agent.id,{message,turn,human})
-    workspace.available.delete(workspace.rootId(agent))
-    workspace.hints.delete(workspace.rootId(agent))
+    workspace.forgetRoot(workspace.rootId(agent))
   })
-  ctx.on('agent/disposed', ({agent}) => workspace.userInputs.delete(agent.id))
+  ctx.on('agent/disposed', ({agent}) => workspace.releaseAgent(agent))
   return workspace
 }
 
@@ -166,21 +265,35 @@ export function registerTools(ctx, config) {
       const agent = exec.agent
       if (!agent) throw new Error('Official Agent required')
       const workspace = ctx.pilotWorkspace
-      const denied = workspace.router ? workspace.routingDenial(agent,'pilot_' + tool.name) : Intent.denial('pilot_' + tool.name, workspace.intent(agent))
+      const denied = workspace.router ? workspace.routingDenial(agent,'pilot_' + tool.name,args) : Intent.denial('pilot_' + tool.name, workspace.intent(agent))
       if (denied) throw new Error(denied)
       const rootId = workspace.rootId(agent)
       const operation = tool.name.startsWith('infra_') ? 'infra-tool' : ({ plan: 'plan', resources: 'resources', revise_plan: 'revise-plan', feedback: 'feedback' })[tool.name] ?? 'tool'
       await workspace.ensure(agent, exec.signal)
-      if (operation === 'infra-tool' && !['infra_status','infra_assets','infra_probe','infra_evidence','infra_source_read','infra_strategy','infra_resource_catalog','infra_resource_observe','infra_resource_assess','infra_resource_review','infra_workbench_profiles','infra_workbench_status','infra_workbench_read','infra_engine_source_status','infra_engine_source_read','infra_engine_source_search','infra_asset_catalog','infra_asset_status','infra_stack_candidates','infra_model_metadata','infra_compatibility_docs'].includes(tool.name)
+      if (operation === 'infra-tool' && !['infra_status','infra_assets','infra_probe','infra_evidence','infra_source_read','infra_strategy','infra_resource_catalog','infra_resource_observe','infra_resource_assess','infra_resource_review','infra_distributed_readiness','infra_distributed_inspect','infra_distributed_probe','infra_workbench_profiles','infra_workbench_status','infra_workbench_read','infra_engine_source_status','infra_engine_source_read','infra_engine_source_search','infra_asset_catalog','infra_asset_discover','infra_asset_status','infra_stack_candidates','infra_model_metadata','infra_compatibility_docs'].includes(tool.name)
         && ctx.sandboxPolicy.resolve({ session: agent.session }).mode === 'read-only')
         throw new Error('This Session is observation-only; the owner must change permission before execution planning')
       let value = await workspace.request(operation, rootId, config.role,
         operation === 'infra-tool' ? { name: tool.name.slice(6), input: args } : operation === 'tool' ? { name: tool.name, input: args } : args, exec.signal)
       if (tool.name==='infra_asset_request_prepare'&&!value.decision) {
         const asset=value.scope.asset
-        const reason=`Pilot asset preparation ${value.id} / SHA256 ${value.digest}\nNode: ${asset.server_id}; asset: ${asset.asset_id}; revision: ${asset.revision}\nSource: ${JSON.stringify(asset.source)}\nMaximum size: ${asset.max_bytes} bytes. Download/import only; no GPU deployment or host installation.`
-        const decision=await ctx.approval.request({agent,toolName:'pilot_'+tool.name,callId:exec.callId,reason,displayReason:reason,signal:exec.signal})
+        const reason=`Pilot asset preparation ${value.id} / SHA256 ${value.digest}\nNode: ${asset.server_id}; asset: ${asset.asset_id}; revision: ${asset.revision}\nSource: ${JSON.stringify(asset.source)}${asset.runtime_packages ? `\nRead-only runtime package source: ${JSON.stringify(asset.runtime_packages)}` : ""}\nMaximum size: ${asset.max_bytes} bytes. ${value.scope.allow_download ? "Verify on node first. Fetch missing content from this source within the size limit." : "Verify local content only. Upstream access is disabled."}`
+        const limits=value.scope.image_probe_limits
+        const model=value.scope.probe_model
+        const resources=limits ? reason+'\nIsolated image check: '+limits.cpu_cores+' CPU, '+limits.memory_gib+' GiB, '+limits.duration_seconds+' s, network '+limits.network
+          +(limits.gpu_count===1?' / exclusive GPU '+limits.exclusive_gpu_id:' / CPU only') : reason
+        const scope=model ? resources+'\nModel class check: '+model.asset_id+' / revision '+model.revision+' / '+model.architectures.join(', ')
+          +' / manifest SHA256 '+model.manifest_digest : resources
+        const decision=await ctx.approval.request({agent,toolName:'pilot_'+tool.name,callId:exec.callId,reason:scope,displayReason:scope,signal:exec.signal})
         value=await workspace.request('infra-asset-native-decision',rootId,'native-approval',{review_id:value.id,expected_digest:value.digest,decision})
+      }
+      if (tool.name==='infra_asset_request_prepare') {
+        // The exact source remains visible to the Owner's approval above;
+        // the model only needs the decision and persistent operation identity.
+        const operation=value.operation
+        value={id:value.id,digest:value.digest,decision:value.decision,expires_at:value.expires_at,
+          ...(value.job_id?{job_id:value.job_id}:{}),
+          ...(operation?{operation:{id:operation.id,asset_id:operation.asset_id,server_id:operation.server_id,status:operation.status}}:{})}
       }
       if (tool.name === 'infra_resource_request_approval' && !value.decision) {
         const reason = `Pilot resource proposal ${value.id} / SHA256 ${value.digest}\n${value.reason}\nServer: ${value.server_id}; GPUs: ${value.plan.gpu_ids.join(', ')}\nLimits: ${JSON.stringify(value.limits)}\nModel/engine: ${value.plan.model_asset} / ${value.plan.image_asset}\nOne task draft only; Owner Start remains required. No host administration.`
@@ -208,6 +321,8 @@ export function registerTools(ctx, config) {
         await workspace.rename(agent, value.task.plan.title)
       if (operation === 'infra-tool' && tool.name === 'infra_workbench_plan' && value.requires_start)
         await workspace.rename(agent, value.build_task.plan.title)
+      if (operation === 'infra-tool' && tool.name === 'infra_distributed_plan' && value.requires_start)
+        await workspace.rename(agent, value.distributed_task.title)
       if (operation === 'infra-tool' && value.requires_start) exec.concludeTurn()
       if (operation === 'infra-tool' && tool.name === 'infra_finish' && value.passed) exec.concludeTurn()
       if (operation === 'infra-tool' && tool.name === 'infra_workbench_cleanup' && value.restored) exec.concludeTurn()

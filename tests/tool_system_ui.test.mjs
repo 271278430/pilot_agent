@@ -21,6 +21,19 @@ const catalog=(selected=false)=>({revision:7,applied_revision:7,pending:false,ro
  local_tools:selected?[{name:'pilot_infra_probe',description:'检查整机资源',status:'registered'}]:[],skills:selected?[{name:'coordinate-inference-delivery',description:'主控操作指南',status:'available',model_invocable:true}]:[],servers:[]})
 const settle=async()=>{for(let i=0;i<10;i++)await Promise.resolve()}
 const button=(t,name)=>nodes(t).find(n=>n.type==='button'&&text(n)===name)
+test('a failed catalogue request ends loading and the refresh action retries',async()=>{
+ let available=false
+ const f=fixture(()=>available?{ok:true,value:catalog(true)}:{ok:false,error:{message:'Unavailable'}})
+ f.render();await settle()
+ let tree=f.render()
+ assert.match(text(tree),/Unavailable/)
+ assert.doesNotMatch(text(tree),/正在读取工具系统/)
+ available=true
+ await button(tree,'刷新').props.onClick()
+ tree=f.render()
+ assert.match(text(tree),/pilot_infra_probe/)
+ assert.doesNotMatch(text(tree),/Unavailable/)
+})
 test('catalog defaults to a real loaded Session, supports search and Skills without task execution',async()=>{
  const f=fixture((op,p)=>({ok:true,value:catalog(!!p.session_id)}));f.render();await settle();let tree=f.render()
  assert.match(text(tree),/pilot_infra_probe/);assert.equal(f.calls.length,2);assert.ok(f.calls.every(c=>c.op==='catalog'))

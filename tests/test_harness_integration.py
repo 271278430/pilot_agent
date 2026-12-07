@@ -33,7 +33,10 @@ def test_native_session_restores_history_and_workspace(tmp_path):
         run = prepare(task, tmp_path / "runs", "scripted-fixture", model.url, "local", policy="scripted")
         first = execute(run, "scripted-key")
         second = execute(run, "scripted-key", resume=True)
-    assert first["passed"] and second["passed"]
+    for phase, report in (("initial run", first), ("resumed run", second)):
+        acceptance = report["acceptance"]
+        assert report["passed"], (phase, report["status"], acceptance["reason"], acceptance["attempt_id"])
+    assert first["acceptance"]["attempt_id"] != second["acceptance"]["attempt_id"]
     assert first["session_id"] == second["session_id"]
     assert second["actions"] == first["actions"]
     assert second["meter"]["steps"] > first["meter"]["steps"]

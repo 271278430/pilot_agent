@@ -1,6 +1,6 @@
 # Pilot
 
-Pilot 是一个面向推理服务交付的 AI Infra 工作台。它将服务器资源检查、部署方案、模型服务测试和故障修复串成一个可追踪的任务：用户提出目标，Pilot 组织执行，并用实际测试结果交付报告。
+Pilot 帮助推理工程师回答三个实际问题：哪台机器能部署这个模型，服务跑起来后是否符合预期，慢的地方究竟在哪。你可以在对话里提出目标，让主控检查节点和已有资产、保存方案，再到工作台审阅设备、容器和负载。一次实验的源码候选、执行记录、测试结果和清理状态都归在同一个任务下。
 
 ![Pilot 界面预览：工作台、节点、方案与资产（演示数据）](../docs/assets/preview.webp)
 
@@ -10,11 +10,12 @@ Pilot 是一个面向推理服务交付的 AI Infra 工作台。它将服务器�
 
 | 范围 | 当前状态 |
 | --- | --- |
-| 单节点推理 | 支持登记 SGLang/vLLM 模型和镜像，按受限配方部署、测试、诊断及回滚；已有特定模型和设备的小规模验证。 |
-| 多节点管理 | 支持分别管理节点、资产和任务，也支持 2～4 个节点之间的有界 TCP 链路检查。 |
-| 软件与算子 | 支持节点源码工作区、固定检查和 CPU profiling；CUDA RMSNorm 和同机 1P1D 有限定范围的实验。 |
-| 跨机 PD / Ray | 已有两节点拓扑草稿和静态预检，CPU Ray 双机原型经过实验；正式跨机执行、GPU 调度和在线 KV 传输尚未完成。 |
-| 待完善 | 通用 GPU 热点分析与算子优化、更多加速平台、多卡及长期稳定性验证。 |
+| 单节点推理 | 用已登记的模型与镜像运行 SGLang 或 vLLM。按输入和并发分别核查质量、首 token 延迟、完整延迟和吞吐，保留用于复测的原配方。 |
+| 多节点管理 | 按已登记的模型、镜像、设备权限和最新占用比较方案。旧草稿的设备被占用时，可重新选择空闲设备组合。支持 2～4 个节点之间的有界 TCP 链路检查。 |
+| 对话与模型 | 可在对话中选择模型，咨询 Pilot 用法、推理部署和优化，并就同一问题追问。明确无关的问题只收到一句本地范围提示。 |
+| 软件与算子 | 在隔离容器中采集热点、冻结源码、核对数值，换容器复测固定形状的加速效果。服务级收益需要在相同推理负载上重新测量。 |
+| 跨机 PD | 双机 397B 试跑已把正确模型输出、Prefill 各 rank 的 KV 与额外状态、Decode 提交关联到同一次请求。工作台可核查两端清理、比较相同负载下的候选。常规 Host 还缺少能够独立启动、取证和回收的正式跨机执行器。 |
+| 待完善 | 扩大算子与模型覆盖，验证生产负载、长时间运行、中断后的恢复和 Ray 模型推理。 |
 
 ## 业务功能
 
@@ -26,8 +27,8 @@ Pilot 是一个面向推理服务交付的 AI Infra 工作台。它将服务器�
 | 部署并验证 | 选择节点、模型和镜像，填写负载与资源需求，保存并审阅方案后启动任务。 | 服务状态、质量探针、延迟和吞吐结果。 |
 | 诊断并修复 | 从已有部署任务读取失败日志和证据，在允许的配置、请求适配或登记源码范围内修复。 | 新的冻结候选、修复记录和复验结果。 |
 | 回归比较 | 在相同模型、设备和负载协议下，依次测试两个候选。 | 质量、TTFT、吞吐和失败情况的对照。 |
-| 软件与算子工作区 | 在选定节点准备专属工作区，编辑源码并运行登记的构建、测试或 profiling 配方。 | 候选源码、构建日志、检查结果和可下载的证据。 |
-| 多节点链路 | 选择节点和接口，保存网络检查方案；跨机 PD/Ray 可另外填写拓扑并做静态预检。 | 双向链路检查结果，或拓扑预检中的问题与待办。 |
+| 软件与算子工作区 | 在选定节点编辑源码、冻结候选，运行登记的数值、性能或热点采集配方。 | 候选归档、数值误差、配对计时、内核或算子热点、清理回执。 |
+| 跨机 PD 与网络 | 从方案准备页检查两端 GPU、端口和网卡，导入运行回执，查看同一请求经过的 Prefill 与 Decode。网络任务可单独检查双向连通。 | 节点准备状态、各 rank 的 KV 字节数、Decode 提交和环境恢复结果。 |
 
 部署、诊断、比较和实验共用同一套任务、候选和验收机制。短质量探针与有限负载测试用于检查当前任务，不代表完整的模型准确率或长期稳定性评测。
 
@@ -40,6 +41,7 @@ Pilot 是一个面向推理服务交付的 AI Infra 工作台。它将服务器�
 - **Pilot 主控**理解目标、生成方案，并根据当前证据决定下一步。
 - **Infra 专家**处理环境、资源与服务问题；**Repo 专家**处理获准范围内的源码和请求适配。专家按需参与，主控汇总结果。
 - **领域服务与执行器**保存任务状态、候选、操作和资源范围，在节点的专属目录或容器中执行配方。
+- **模型设置**管理主控和专家使用的 API。工作台另外登记要部署的权重和镜像，每项部署方案都固定目标节点与资产。
 - **独立验收**核对当前服务与候选身份，并运行质量和性能检查；启动成功或模型回复不能单独作为交付结论。
 
 一个任务可以包含多个不可变候选和多次 Job。遇到断连或结果未知时，先核对原操作，再决定恢复、停止或继续。更详细的模块关系见 [架构说明](../docs/ARCHITECTURE.md) 和 [架构图册](../docs/PILOT_ARCHITECTURE_MAP.md)。
@@ -53,13 +55,12 @@ git clone https://github.com/271278430/pilot_agent.git
 cd pilot_agent
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-New-Item -ItemType Directory -Force .cache/build | Out-Null
 python -m pip install -r requirements.lock -e '.[dev]'
 npm ci --prefix harness/runtime --no-audit --no-fund
 .\启动Pilot.cmd
 ```
 
-启动后在浏览器打开 `http://127.0.0.1:18900`。首次使用时，在「设置 → 工作区与模型」选择可用模型，测试、保存并同步。
+启动后在浏览器打开 `http://127.0.0.1:18900`。首次使用时，在「设置 → 模型设置」保存供应商连接，添加并测试模型，再同步配置。
 
 <details>
 <summary>Linux 安装与启动</summary>
@@ -69,7 +70,6 @@ git clone https://github.com/271278430/pilot_agent.git
 cd pilot_agent
 python3 -m venv .venv
 source .venv/bin/activate
-mkdir -p .cache/build
 python -m pip install -r requirements.lock -e '.[dev]'
 npm ci --prefix harness/runtime --no-audit --no-fund
 python -m pilot_host.cli --port 18888
@@ -91,15 +91,18 @@ python -m pilot_host.cli --port 18888
 
 如果已有部署出现异常，可在该任务对话中要求 Pilot 读取失败日志、分析原因并提出修复；修复后会生成新候选，再按相同协议复验。
 
+检查双机 PD 时，进入「推理任务 → 多节点链路」，打开对应草稿的「查看方案准备状态」。点击「实时检查两端节点」读取当前设备与端口。在同一页导入试跑回执后，可分别核对模型响应、Prefill 各 rank 的 KV 字节数、Decode 提交和两端环境恢复。每份回执都绑定实际使用的模型、镜像和 GPU。
+
 ## 代码与测试
 
-主要实现位于 `src/pilot_host`、`src/pilot_infra` 和 `harness/runtime/plugins`；自动化测试位于 `tests`。运行完整回归：
+安装开发依赖后，从仓库根目录执行全量检查。它会运行项目、模型设置和 Agent 三组测试，同时核对文档链接、架构图及目录索引。日常检查通过后自动回收日志，失败时保留诊断目录。需要保存一次完整结果时，可用 `--report-dir` 指定新目录。
 
 ```bash
 python scripts/full_project_check.py
 ```
 
-业务入口和操作步骤见 [使用指南](../docs/CURRENT_GUIDE.md)，测试脚本与业务映射分别见 [测试目录](../tests/FULL_TEST_CATALOG.md) 和 [业务测试对应表](../tests/BUSINESS_TEST_MATRIX.md)。
+只改模型设置时，可运行 `python scripts/check_model_settings.py`。业务入口和操作步骤见 [使用指南](../docs/CURRENT_GUIDE.md)，评测范围见 [模型设置评测](../model_tests/README.md) 和 [Agent 专项检查](../agent_checks/README.md)。
+各类优化的可执行入口、所需证据和待验证范围见[能力矩阵](../docs/CAPABILITIES.md)。
 
 <details>
 <summary>项目目录与根目录文件</summary>
@@ -107,6 +110,7 @@ python scripts/full_project_check.py
 | 位置 | 内容 |
 | --- | --- |
 | [.github](../.github/README.md) | CI 配置。 |
+| [agent_checks](../agent_checks/README.md) | Agent 准入、协作及业务边界检查。 |
 | [docker](../docker/README.md) | 隔离执行环境的镜像定义。 |
 | [docs](../docs/README.md) | 架构、使用和开发文档。 |
 | [evals](../evals/README.md) | 评测协议与公开测试素材。 |
@@ -116,7 +120,8 @@ python scripts/full_project_check.py
 | [skills](../skills/README.md) | 主控与专家的任务技能。 |
 | [src](../src/README.md) | Host、业务服务、执行器与验收实现。 |
 | [tasks](../tasks/README.md) | 开发状态与任务示例。 |
-| [tests](../tests/README.md) | 回归测试、夹具与业务映射。 |
+| [tests](../tests/README.md) | 功能回归、浏览器交互与业务测试对应表。 |
+| [model_tests](../model_tests/README.md) | 模型设置与对话选模专项评测。 |
 
 `README.md` 是项目入口；`pyproject.toml` 定义 Python 包和命令；`requirements.lock` 锁定依赖；`setup.cfg` 指定构建目录；`.env.example` 与 `infra.env.example` 是配置模板；`.gitignore` 和 `.gitattributes` 管理 Git 文件；`启动Pilot.cmd` 与 `停止Pilot.cmd` 是 Windows 启停入口；`AGENTS.md` 是开发约定；`CHANGELOG.md` 记录版本；`THIRD_PARTY_NOTICES.md` 说明第三方来源。
 

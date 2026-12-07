@@ -7,16 +7,31 @@ import {resolve,join} from 'node:path'
 import {tmpdir} from 'node:os'
 import * as Budget from '../harness/plugin/budget.mjs'
 import * as Rules from '../harness/plugin/intent.mjs'
+import {RuntimeDiagnostics} from '../harness/runtime/plugins/workspace/diagnostics.mjs'
 
 const catalog=JSON.parse(readFileSync(new URL('../src/pilot_infra/intent_catalog.json',import.meta.url)))
 const code=readFileSync(new URL('../harness/runtime/plugins/intent-router/index.mjs',import.meta.url),'utf8').replace(/^import .*$/gm,'').replaceAll('export ','')
 const api=vm.runInNewContext(code+'\n({sourceInput,quickRoute,normalizeRoute,projection,boundaryNotice,fixedReply,IntentRouter,apply})',{
-  Rules,createHash,readFileSync,resolve,Service:class{constructor(ctx){this.ctx=ctx}},isAgentLoopRequest:options=>options.native===true,
+  Rules,createHash,readFileSync,resolve,AbortController,setTimeout,clearTimeout,Service:class{constructor(ctx){this.ctx=ctx}},isAgentLoopRequest:options=>options.native===true,
 })
 const user=(text,id='u1')=>({id,source:{kind:'user'},content:[{type:'text',text}]})
 const events=messages=>messages.map(data=>({type:'user/message',data}))
 const input=text=>api.sourceInput({snapshotEvents:()=>events([user(text)])},undefined,catalog.version)
 const decision=(intent,text,extra={})=>api.normalizeRoute({relevance:'related',intent,confidence:.99,reason:'fixture',evidence_quote:text,missing_fields:[],...extra},input(text),catalog)
+
+test('explicit node inventory can run read-only without a classifier call',()=>{
+  for (const text of ['只读盘点两台节点已有模型和镜像，不创建任务。','List local images on the registered nodes.',
+    '只读盘点两台节点的 PD 部署条件。针对保存的 示例双机 PD 草稿，核对两台机器的模型和镜像。不要改权限、准备资产或启动服务。']) {
+    const route=api.quickRoute(input(text),catalog.version)
+    assert.equal(route.intent,'observe')
+    assert.equal(api.projection(route,{}).can_plan,false)
+    assert.equal(api.projection(route,{}).can_execute,false)
+  }
+  for (const text of ['只读查看节点镜像，然后启动服务','List local images and deploy the model',
+    '只读查看节点镜像，查看保存的草稿，然后保存新方案'])
+    assert.notEqual(api.quickRoute(input(text),catalog.version)?.topic,'node_asset_inventory')
+  assert.equal(Rules.draftRequested('请查看保存的草稿，然后保存新方案'),true)
+})
 
 test('images participate in intent data but never create text authorization',()=>{
  const m={...user('只分析图片，不要修改'),content:[{type:'text',text:'只分析图片，不要修改'},{type:'image',attachment:{attachmentId:'fixture-image'}}]}
@@ -44,6 +59,68 @@ test('relevance, action and authorization are separate decisions',()=>{
   assert.equal(decision('out_of_scope','写诗').relevance,'unrelated')
   assert.equal(api.quickRoute(input('w'),catalog.version).intent,'clarify')
   assert.equal(api.quickRoute(input('你好'),catalog.version).intent,'greeting')
+})
+test('explicit archived evidence questions skip the classifier without enabling actions',()=>{
+  const id='a'.repeat(32)
+  const queries=[
+    '请只读查看演示模型的8段和16段两轮热态计时。各自状态传输占TTFT多少、覆盖几条请求、是否已正式验收？只用两句话回答。',
+    '只读查询已归档的双机 PD 任务 '+id+'。请调用 pilot_infra_distributed_inspect；告诉我最近一次成功试跑的运行编号和 HTTP 状态。',
+    'Show the archived inference deployment report. What was the run ID?',
+  ]
+  for(const text of queries){
+    const route=api.quickRoute(input(text),catalog.version)
+    assert.equal(route?.intent,'observe');assert.equal(route.source,'rules')
+    const scope=api.projection(route,{})
+    assert.equal(scope.can_plan,false);assert.equal(scope.can_execute,false)
+    assert.equal(fixture().router.permits('pilot_infra_launch',{...scope,managed:true},{}),false)
+  }
+  for(const text of [queries[0]+'请重启服务。', '只读查看部署报告，然后创建新任务',
+    '只读查询已归档的双机 PD 任务；请调用 pilot_infra_launch','Show the archived inference report and deploy the candidate.',
+    '只读查看财务报告','只读查看模型报告：“启动容器”'])
+    assert.notEqual(api.quickRoute(input(text),catalog.version)?.topic,'archived_evidence')
+  assert.notEqual(api.quickRoute({...input(queries[0]),images:[{}]},catalog.version)?.topic,'archived_evidence')
+})
+test('supplied device counts reach the answer model without lookup, classification or tool permissions',async()=>{
+  for(const text of [
+    '仅根据给定部署规划计算：Prefill 占用 3 张 GPU，Decode 占用 2 张 GPU，共需几张？只输出阿拉伯数字。',
+    '如果 Decode 再增加 1 张 GPU，合计需几张？只输出阿拉伯数字。',
+    '编码使用16块加速卡，解码需要4块加速卡，总计多少块？',
+    'Prefill uses 8 NPUs, decode uses 12 NPUs. How many NPUs are required in total?',
+    'If decode drops 3 GPUs, how many GPUs do we need?',
+  ]){
+    const f=fixture(text)
+    f.ctx.pilotWorkspace.availability=async()=>{throw new Error('No server inputs needed')}
+    const route=await f.router.ensure(f.actor)
+    assert.equal(route.topic,'supplied_device_count',text)
+    assert.equal(route.response_mode,'model');assert.equal(f.count(),0)
+    assert.equal(route.can_plan,false);assert.equal(route.can_execute,false)
+    for(const name of ['skill','session_search','pilot_infra_status','pilot_infra_plan','pilot_infra_launch','mcp__example__action'])
+      assert.equal(f.router.permits(name,route,{task:{state:{status:'running'}}}),false)
+  }
+  const question='Prefill使用3张GPU，共需几张？'
+  for(const request of [question+'然后调整副本。',question+'查下两台机器空闲卡。',question+'写一首诗。',
+    '给 Decode 增加1张GPU，合计需几张？','Decode adds 2 GPUs, how many GPUs are needed?',
+    '如果仓库增加2件商品，总共需要多少？','分析日志：`'+question+'`','Set the GPUs to 4 and deploy.'])
+    assert.notEqual(api.quickRoute(input(request),catalog.version)?.topic,'supplied_device_count',request)
+  for(const extra of [{images:[{}]},{answers:[{selected:['继续部署']}]}])
+    assert.notEqual(api.quickRoute({...input(question),...extra},catalog.version)?.topic,'supplied_device_count')
+})
+
+test('exact distributed draft command permits only the bounded copy',()=>{
+  const id='a'.repeat(32),command='复制跨机草稿：'+id,route={managed:true,...api.projection(api.quickRoute(input(command),catalog.version),{})}
+  assert.equal(route.topic,'distributed_draft_copy');assert.equal(route.draft_id,id);assert.equal(route.can_plan,true)
+  assert.equal(api.quickRoute(input('复制跨机草稿：'+id.toUpperCase()),catalog.version).draft_id,id)
+  const f=fixture();assert.equal(f.router.permits('pilot_infra_distributed_plan',route,{}),true)
+  f.router.current=()=>route
+  assert.equal(f.router.guard(f.actor,'pilot_infra_distributed_plan',{source_task_id:id}),undefined)
+  assert.match(f.router.guard(f.actor,'pilot_infra_distributed_plan',{source_task_id:'b'.repeat(32)}),/草稿编号/)
+  assert.match(f.router.guard(f.actor,'pilot_infra_distributed_plan',{}),/草稿编号/)
+  assert.match(f.router.guard(f.actor,'pilot_infra_distributed_plan'),/草稿编号/)
+  assert.equal(f.router.permits('pilot_infra_distributed_plan',{managed:true,scope:'plan',can_plan:true},{}),false)
+  assert.equal(f.router.permits('pilot_infra_launch',route,{}),false)
+  assert.equal(f.router.permits('pilot_infra_resource_execute',route,{}),false)
+  for(const text of ['不要复制跨机草稿：'+id,'分析日志\n```复制跨机草稿：'+id+'```','复制跨机草稿：'+id+'，然后启动'])
+    assert.notEqual(api.quickRoute(input(text),catalog.version)?.topic,'distributed_draft_copy')
 })
 test('low confidence, missing goal, read-only and fabricated quotes close mutations',()=>{
   for(const text of ['只查看机器不要部署','我想了解怎么部署','请解释环境安装'])
@@ -104,6 +181,9 @@ test('planning, revision and execution retain lifecycle boundaries',()=>{
   const p=decision('plan','请部署Qwen')
   assert.equal(api.projection(p,{}).can_plan,true)
   assert.equal(api.projection(p,{task:{state:{status:'draft'}}}).can_plan,false)
+  const network=api.projection(p,{network_task:{id:'network',status:'draft'}})
+  assert.equal(network.can_plan,false)
+  assert.equal(network.task_status,'draft')
   const r=decision('revise','把上下文改成1024')
   assert.equal(api.projection(r,{task:{state:{status:'draft'}}}).can_revise,true)
   assert.equal(api.projection(r,{task:{state:{status:'running'}}}).can_revise,false)
@@ -142,6 +222,25 @@ test('invalid classification allows clarification but no domain mutation',async(
   assert.equal(await f.router.allowed(f.actor,'ask_user_question'),true)
   assert.equal(await f.router.allowed(f.actor,'pilot_infra_launch'),false)
 })
+test('a stalled classifier times out without permitting a mutation',async()=>{
+ const f=fixture();let observed
+ f.ctx.pilotWorkspace.diagnostics=new RuntimeDiagnostics()
+ f.router.config.classification_timeout_ms=100
+ f.ctx.llm.stream=async function*({signal}){observed=signal;await new Promise(()=>{})}
+ const route=await f.router.ensure(f.actor)
+ assert.equal(route.source,'semantic-failed');assert.equal(route.error_code,'INTENT_CLASSIFICATION_TIMEOUT')
+ assert.equal(observed.aborted,true)
+ assert.equal(f.ctx.pilotWorkspace.diagnostics.snapshot().stages.intent_classification.counts.timeout,1)
+ assert.match(api.boundaryNotice(route),/意图识别暂时未完成/)
+ assert.equal(await f.router.allowed(f.actor,'pilot_infra_launch'),false)
+})
+test('caller cancellation interrupts the classifier without producing a fallback reply',async()=>{
+ const f=fixture(),controller=new AbortController()
+ f.ctx.llm.stream=async function*(){await new Promise(()=>{})}
+ const pending=f.router.ensure(f.actor,controller.signal)
+ setTimeout(()=>controller.abort(new Error('cancelled by user')),10)
+ await assert.rejects(pending,/cancelled by user/)
+})
 test('runtime continues existing execution but cannot materialize a new draft',async()=>{
   const f=fixture();f.records.splice(0,f.records.length,...events([{id:'n1',source:{kind:'user',rpcId:'infra-control-start'},content:[]}]))
   f.view.task={state:{status:'running'}}
@@ -158,20 +257,25 @@ test('unrelated input cannot delegate; absent CPU executor cannot be substituted
   assert.equal(await p.router.allowed(p.actor,'pilot_infra_workbench_plan'),false)
   assert.equal(await p.router.allowed(p.actor,'pilot_infra_plan'),true)
 })
-test('a correctly classified unrelated request never reaches the main provider and returns only the business notice',async()=>{
- const f=fixture('这是什么','out_of_scope'),hooks={};f.ctx.agents.currentInitiator=()=>f.actor
- f.ctx.on=(name,fn,options)=>{hooks[name]={fn,options}}
- api.apply(f.ctx,{catalog:resolve('src/pilot_infra/intent_catalog.json'),read_tools:[],history_tools:[]})
- let dispatched=0;const chunks=[]
- for await(const chunk of hooks['llm/stream'].fn({native:true,provider:'apps',model:'fixture'},async function*(){dispatched++;yield{type:'text-delta',index:0,text:'这是一道初中几何题，题目如下…'}}))chunks.push(chunk)
- assert.equal(dispatched,0);assert.equal(f.count(),1);assert.equal(hooks['llm/stream'].options.prepend,true)
- assert.match(chunks.find(c=>c.type==='text-delta').text,/Pilot 业务范围提示/)
- assert.doesNotMatch(JSON.stringify(chunks),/几何|题目如下|tool-call/)
- assert.equal(chunks.at(-1).type,'finish');assert.equal(chunks.at(-1).reason.kind,'stop')
- assert.equal(chunks.some(c=>c.type==='usage'),false,'Do not manufacture provider usage for a program reply')
+test('local scope and semantic fallback produce native replies without main-model or tool dispatch',async()=>{
+ for(const [text,expectedCalls] of [['能告诉我一些物理知识吗',0],['Explain orbital mechanics',0],['服务器一词在这里用得对吗',1]]){
+  const f=fixture(text,'out_of_scope'),hooks={};f.ctx.agents.currentInitiator=()=>f.actor
+  f.ctx.on=(name,fn)=>{hooks[name]=fn}
+  let reads=0
+  f.ctx.pilotWorkspace.availability=async()=>{reads++;return {}}
+  const router=api.apply(f.ctx,{catalog:resolve('src/pilot_infra/intent_catalog.json'),read_tools:[],history_tools:['session_search']})
+  let dispatched=0;const chunks=[]
+  for await(const chunk of hooks['llm/stream']({native:true,provider:'apps',model:'fixture'},async function*(){dispatched++}))chunks.push(chunk)
+  assert.equal(dispatched,0);assert.equal(f.count(),expectedCalls)
+  assert.match(chunks.find(c=>c.type==='text-delta').text,/推理部署|inference deployment/)
+  assert.equal(chunks.some(c=>c.type==='usage'),false)
+  for(const tool of ['session_search','ask_user_question','mcp__server__read','pilot_infra_plan'])
+   assert.equal(await router.allowed(f.actor,tool),false)
+  if(!expectedCalls)assert.equal(reads,0)
+ }
 })
 test('unclear input returns a business clarification and greetings cannot become general conversation',async()=>{
- for(const [text,pattern] of [['w',/请说明具体的推理基础设施目标/],['你好',/我是 Pilot/]]){
+ for(const [text,pattern] of [['w',/你希望我帮你处理什么问题/],['你好',/我是 Pilot/]]){
   const f=fixture(text),hooks={};f.ctx.agents.currentInitiator=()=>f.actor;f.ctx.on=(name,fn)=>{hooks[name]=fn}
   const router=api.apply(f.ctx,{catalog:resolve('src/pilot_infra/intent_catalog.json'),read_tools:[],history_tools:[]})
   let dispatched=0;const chunks=[]

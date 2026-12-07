@@ -7,7 +7,7 @@ import os
 import re
 import sqlite3
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from cryptography.fernet import Fernet
@@ -65,7 +65,7 @@ class ResourceVault:
         # Serialize first creation across bridge processes. An exclusive file
         # alone could be observed before its creator finished writing the key.
         lock = private_path(self.root, ".local/resources/vault-lock.sqlite3")
-        with sqlite3.connect(lock, timeout=30) as connection:
+        with closing(sqlite3.connect(lock, timeout=30)) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             if not path.exists():
                 key = Fernet.generate_key()
@@ -156,7 +156,7 @@ class ResourceRegistry:
 
     @contextmanager
     def db(self):
-        with sqlite3.connect(self.path, timeout=30) as connection:
+        with closing(sqlite3.connect(self.path, timeout=30)) as connection, connection:
             connection.row_factory = sqlite3.Row
             yield connection
 

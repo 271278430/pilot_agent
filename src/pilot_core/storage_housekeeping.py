@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 
 from repopilot.storage import atomic_json
@@ -83,7 +84,7 @@ def archive_plan(project, identities=True):
     for database in databases:
         if database.suffix not in {".sqlite", ".sqlite3"} or database.is_symlink():
             continue
-        with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as db:
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
             tables = [r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
             for table in tables:
                 quoted = '"' + table.replace('"', '""') + '"'

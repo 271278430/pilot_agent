@@ -12,6 +12,102 @@ Port = Annotated[int, Field(strict=True, ge=1024, le=65535)]
 Device = Annotated[int, Field(strict=True, ge=0, le=127)]
 
 
+class PDParallelSettings(Contract):
+    """Recorded requirements for a multi-DP/MoE service, not an execution recipe."""
+
+    dp_size: int = Field(strict=True, ge=1, le=8)
+    ep_size: int = Field(strict=True, ge=1, le=8)
+    dp_attention: bool = Field(strict=True)
+    dp_lm_head: bool = Field(strict=True)
+    moe_a2a_backend: Literal["none", "deepep"]
+    prefill_memory_fraction: float = Field(strict=True, gt=0, lt=1, allow_inf_nan=False)
+    decode_memory_fraction: float = Field(strict=True, gt=0, lt=1, allow_inf_nan=False)
+    prefill_max_running_requests: int = Field(strict=True, ge=1, le=256)
+    decode_max_running_requests: int = Field(strict=True, ge=1, le=256)
+    decode_nextn: bool = Field(strict=True)
+
+    @model_validator(mode="after")
+    def consistency(self):
+        if self.dp_size > 1 and not self.dp_attention:
+            raise ValueError("多DP配置须明确启用DP attention，不能推断设备布局")
+        if self.dp_lm_head and not self.dp_attention:
+            raise ValueError("DP LM head 需要 DP attention")
+        if self.moe_a2a_backend == "deepep" and self.ep_size == 1:
+            raise ValueError("DeepEP 配置需要多个专家并行 rank")
+        return self
+
+
+class DeepEPTuning(Contract):
+    num_sms: int = Field(strict=True, ge=1, le=1024)
+    num_max_nvl_chunked_send_tokens: int = Field(strict=True, ge=1, le=4096)
+
+
+class DeepEPNormalConfig(Contract):
+    normal_dispatch: DeepEPTuning
+    normal_combine: DeepEPTuning
+
+
+class PDNextnSettings(Contract):
+    steps: int = Field(strict=True, ge=1, le=16)
+    eagle_topk: int = Field(strict=True, ge=1, le=16)
+    draft_tokens: int = Field(strict=True, ge=1, le=64)
+
+
+class PDRuntimeEnvironment(Contract):
+    disaggregation_gpu_mapping: bool = Field(strict=True)
+    disaggregation_queue_size: int = Field(strict=True, ge=1, le=1024)
+    disaggregation_thread_pool_size: int = Field(strict=True, ge=1, le=1024)
+    deepep_bf16_dispatch: bool = Field(strict=True)
+    musa_enable_llc_opt: bool = Field(strict=True)
+    musa_launch_blocking: bool = Field(strict=True)
+
+
+class PDRuntimeSettings(Contract):
+    """Explicit SGLang arguments for planning, not an admitted execution environment."""
+
+    attention_backend: Literal["fa3", "flashinfer", "triton", "torch_native"]
+    linear_attention_backend: Literal["flashinfer", "triton"]
+    mm_attention_backend: Literal["fa3", "flashinfer", "triton"]
+    moe_runner_backend: Literal["auto", "triton", "flashinfer"]
+    sampling_backend: Literal["flashinfer", "pytorch"]
+    tokenizer_backend: Literal["fastokens", "huggingface"]
+    mamba_ssm_dtype: Literal["bfloat16", "float32"]
+    moe_dense_tp_size: int = Field(strict=True, ge=1, le=8)
+    trust_remote_code: bool = Field(strict=True)
+    disable_overlap_schedule: bool = Field(strict=True)
+    disable_piecewise_cuda_graph: bool = Field(strict=True)
+    prefill_disable_cuda_graph: bool = Field(strict=True)
+    decode_disable_cuda_graph: bool = Field(strict=True)
+    decode_cuda_graph_batch_sizes: list[Annotated[int, Field(strict=True, ge=1, le=4096)]] = Field(max_length=64)
+    prefill_deepep_mode: Literal["normal", "low_latency", "auto"]
+    decode_deepep_mode: Literal["normal", "low_latency", "auto"]
+    prefill_deepep_config: DeepEPNormalConfig | None
+    prefill_chunked_size: int = Field(strict=True, ge=-1, le=131072)
+    decode_chunked_size: int = Field(strict=True, ge=-1, le=131072)
+    prefill_mamba_scheduler: Literal["extra_buffer", "no_buffer"] | None
+    prefill_cache_report: bool = Field(strict=True)
+    prefill_schedule_conservativeness: float = Field(strict=True, gt=0, le=10, allow_inf_nan=False)
+    decode_round_robin_balance: bool = Field(strict=True)
+    decode_log_interval: int = Field(strict=True, ge=1, le=10000)
+    nextn: PDNextnSettings | None
+    router_mini_lb: bool = Field(strict=True)
+    router_request_timeout_seconds: int = Field(strict=True, ge=1, le=14400)
+    router_startup_timeout_seconds: int = Field(strict=True, ge=1, le=3600)
+    environment: PDRuntimeEnvironment | None = None
+
+    @model_validator(mode="after")
+    def consistency(self):
+        batches = self.decode_cuda_graph_batch_sizes
+        if (any(type(value) is not int or not 1 <= value <= 4096 for value in batches)
+                or len(set(batches)) != len(batches) or batches != sorted(batches)):
+            raise ValueError("CUDA graph batch sizes must be sorted, unique positive integers")
+        if self.decode_disable_cuda_graph and batches:
+            raise ValueError("Disabled decode CUDA graphs cannot have graph batch sizes")
+        if self.prefill_chunked_size == 0 or self.decode_chunked_size == 0:
+            raise ValueError("Chunked prefill size must be positive or -1")
+        return self
+
+
 class DistributedNode(Contract):
     server_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
     role: Literal["prefill", "decode", "head", "worker"]
@@ -20,6 +116,7 @@ class DistributedNode(Contract):
     model_asset: str = Field(pattern=r"^[A-Za-z0-9_-]{1,80}$")
     image_asset: str = Field(pattern=r"^[A-Za-z0-9_-]{1,80}$")
     rdma_device: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.-]{1,64}$")
+    rdma_devices: list[Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]{1,64}$")]] = Field(default_factory=list, max_length=8)
     ports: dict[str, Port] = Field(min_length=1, max_length=16)
     limits: ResourceLimits = Field(default_factory=ResourceLimits)
 
@@ -33,6 +130,8 @@ class DistributedNode(Contract):
             raise ValueError("节点GPU不可重复")
         if len(set(self.ports.values())) != len(self.ports):
             raise ValueError("同一节点的端口不可重复")
+        if (self.rdma_device and self.rdma_devices) or len(set(self.rdma_devices)) != len(self.rdma_devices):
+            raise ValueError("RDMA设备须使用单个设备或无重复的设备列表")
         return self
 
 
@@ -40,17 +139,47 @@ class DistributedPlan(Contract):
     request_id: str = Field(pattern=r"^[A-Za-z0-9_-]{8,100}$")
     title: str = Field(min_length=2, max_length=100)
     mode: Literal["sglang_pd", "sglang_ray", "vllm_ray"]
+    pd_transport: Literal["rdma", "ssh_tcp"] = "rdma"
+    pd_memory_fraction: float | None = Field(default=None, strict=True, gt=0, lt=1, allow_inf_nan=False)
     nodes: list[DistributedNode] = Field(min_length=2, max_length=2)
     served_model_name: str = Field(pattern=r"^[A-Za-z0-9_.-]{1,80}$")
-    context_length: int = Field(default=4096, ge=512, le=32768)
+    context_length: int = Field(default=4096, ge=512, le=262144)
     max_new_tokens: int = Field(default=32, ge=8, le=256)
     duration_seconds: int = Field(default=1800, ge=120, le=14400)
     max_concurrency: int = Field(default=2, ge=1, le=8)
+    # Optional, partial requirements for planning only. The legacy recipe
+    # and its one-request-per-rank acceptance cannot execute this profile.
+    pd_parallel: PDParallelSettings | None = None
+    # Structured arguments can be saved and rendered for review. The remote
+    # environment, independent state inventory and execution are still gated.
+    pd_runtime: PDRuntimeSettings | None = None
     # These adapters intentionally support one worker per role and rank.
     # Multi-rank routing needs its own explicit protocol and validation.
 
     @model_validator(mode="after")
     def topology(self):
+        if self.pd_memory_fraction is not None and (self.mode != "sglang_pd" or self.pd_parallel is not None):
+            raise ValueError("A shared static memory fraction applies only to a TP-only PD plan")
+        if self.pd_runtime is not None and self.pd_parallel is None:
+            raise ValueError("PD运行参数需要明确并行配置")
+        if self.pd_parallel is not None:
+            if self.mode != "sglang_pd":
+                raise ValueError("PD并行配置只适用于在线PD方案")
+            for node in self.nodes:
+                count = len(node.gpu_ids)
+                if count % self.pd_parallel.dp_size or count % self.pd_parallel.ep_size:
+                    raise ValueError("DP和EP数量须分别整除节点GPU数量")
+            if self.max_concurrency > min(self.pd_parallel.prefill_max_running_requests,
+                                          self.pd_parallel.decode_max_running_requests):
+                raise ValueError("测试并发不能超过任一角色的运行请求上限")
+            if self.pd_runtime is not None:
+                if self.pd_parallel.decode_nextn != (self.pd_runtime.nextn is not None):
+                    raise ValueError("NEXTN开关与参数不一致")
+                if (self.pd_parallel.moe_a2a_backend != "deepep"
+                        and self.pd_runtime.prefill_deepep_config is not None):
+                    raise ValueError("DeepEP配置需要启用DeepEP后端")
+        if self.mode != "sglang_pd" and self.pd_transport != "rdma":
+            raise ValueError("PD传输选项只适用于在线PD方案")
         roles = {n.role for n in self.nodes}
         required_roles = {"prefill", "decode"} if self.mode == "sglang_pd" else {"head", "worker"}
         if roles != required_roles:
@@ -68,12 +197,24 @@ class DistributedPlan(Contract):
             "worker": ray_ports,
         }
         for node in self.nodes:
-            if set(node.ports) != ports[node.role]:
+            expected_ports = ports[node.role] | ({"dist_init"} if self.pd_runtime is not None else set())
+            if set(node.ports) != expected_ports:
                 raise ValueError("节点端口不符合对应配方")
             if node.limits.duration_seconds < self.duration_seconds:
                 raise ValueError("节点租约不能短于任务期限")
-            if self.mode == "sglang_pd" and not node.rdma_device:
-                raise ValueError("PD Mooncake方案需要明确每节点的RDMA设备")
+            devices = node.rdma_devices or ([node.rdma_device] if node.rdma_device else [])
+            if self.pd_runtime and self.pd_runtime.environment and self.pd_runtime.environment.disaggregation_gpu_mapping:
+                if self.pd_transport != "rdma" or len(devices) != len(node.gpu_ids):
+                    raise ValueError("逐GPU的RDMA映射需要每个GPU明确一个RDMA设备")
+                if node.gpu_ids != sorted(node.gpu_ids):
+                    raise ValueError("逐GPU映射要求按物理GPU编号升序填写设备和对应RDMA列表")
+            if self.mode == "sglang_pd" and self.pd_transport == "rdma":
+                if not devices:
+                    raise ValueError("PD Mooncake方案需要明确每节点的RDMA设备")
+                if len(devices) not in {1, len(node.gpu_ids)}:
+                    raise ValueError("RDMA设备数量须为一个或与GPU数量一致")
+            if self.mode == "sglang_pd" and self.pd_transport == "ssh_tcp" and devices:
+                raise ValueError("SSH/TCP方案不使用RDMA设备")
         if len({len(n.gpu_ids) for n in self.nodes}) != 1:
             raise ValueError("初版跨机配方要求两节点使用相同数量的GPU")
         return self
@@ -82,3 +223,58 @@ class DistributedPlan(Contract):
 class DistributedTarget(Contract):
     task_id: str = Field(pattern=r"^[a-f0-9]{32}$")
     expected_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class DistributedInspect(Contract):
+    task_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
+class DistributedPairRetest(DistributedInspect):
+    run_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    duration_seconds: int = Field(strict=True, ge=120, le=14400)
+
+
+BaselineObjective = Literal["engine_ready_seconds", "latency_p95_ms", "ttft_p95_ms", "output_tokens_per_second"]
+
+
+class DistributedRunPair(Contract):
+    run_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    baseline_run_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    objective: BaselineObjective | None = None
+
+
+class DistributedInspection(DistributedInspect):
+    comparison: DistributedRunPair | None = None
+    run_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+
+    @model_validator(mode="after")
+    def one_selection(self):
+        if self.run_id is not None and self.comparison is not None:
+            raise ValueError("Select one archived run or a baseline comparison")
+        return self
+
+
+class DistributedDraftCopy(Contract):
+    source_task_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    request_id: str = Field(pattern=r"^[A-Za-z0-9_-]{8,100}$")
+
+
+class DistributedReadiness(Contract):
+    # Empty selects the registered nodes; this is a summary, not a plan.
+    server_ids: list[str] = Field(default_factory=list, max_length=2)
+    model_asset: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,80}$")
+    pd_transport: Literal["rdma", "ssh_tcp"] | None = None
+    context_length: int | None = Field(default=None, strict=True, ge=512, le=262144)
+    concurrency: int | None = Field(default=None, strict=True, ge=1, le=8)
+
+    @model_validator(mode="after")
+    def selection(self):
+        import re
+
+        if self.model_asset is None and any(v is not None for v in (self.pd_transport, self.context_length, self.concurrency)):
+            raise ValueError("筛选 PD 方案需指定模型资产 ID")
+        if (self.server_ids and len(self.server_ids) != 2) or len(set(self.server_ids)) != len(self.server_ids):
+            raise ValueError("选择节点时需要两个不同的服务器")
+        if any(not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value) for value in self.server_ids):
+            raise ValueError("服务器标识无效")
+        return self

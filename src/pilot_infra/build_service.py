@@ -22,7 +22,16 @@ from .build_contracts import (
 )
 from .build_validation import with_validation
 from .registered_workbench import RegisteredWorkbench
+from .software_templates import GPU_PROFILE_TEMPLATES, RMS_TEMPLATES
 from .store import InfraStore, digest
+
+
+def execution_limits(profile):
+    """Return the fixed container allocation to be reviewed with a recipe."""
+    if profile.get("kind") == "pd":
+        return {"cpu_cores": 2, "memory_gib": 4}
+    large = profile.get("template") in {"rmsnorm_musa", *GPU_PROFILE_TEMPLATES}
+    return {"cpu_cores": 1, "memory_gib": 4 if large else 2}
 
 
 class BuildService:
@@ -86,6 +95,10 @@ class BuildService:
         profile = self.profile(SoftwareRecommend.model_validate(args).profile_id)
         server = ResourceRegistry(self.root).get(profile["server_id"])
         reasons = []
+        limits = execution_limits(profile)
+        if (server["policy"]["max_cpu_cores"] < limits["cpu_cores"]
+                or server["policy"]["max_memory_gib"] < limits["memory_gib"]):
+            reasons.append("节点授权的CPU或内存限额不足，需调整授权后重新审阅")
         try:
             AssetService(self.root).executor(server["id"])
         except ValueError as error:
@@ -132,8 +145,7 @@ class BuildService:
             "reasons": reasons,
             "observed_at": observation.get("received_at"),
             "limits": {
-                "cpu_cores": 2 if profile.get("kind") == "pd" else 1,
-                "memory_gib": 4 if profile.get("kind") == "pd" else 2,
+                **limits,
                 "duration_seconds": profile["timeout"],
             },
             "scope": "same_node_1P1D_debug"
@@ -158,16 +170,33 @@ class BuildService:
                 raise ValueError("Invalid bounded build step")
         return profile
 
-    def present(self, task):
+    def present(self, task, profiles=None):
         if "pipeline_stages" not in task:
             snapshot = self.root / ".local/build-executors" / (task["id"] + ".json")
             if snapshot.is_file():
                 profile = json.loads(snapshot.read_text(encoding="utf-8"))["profile"]
                 if digest(profile) == task["profile_digest"]:
                     task = {**task, "pipeline_stages": [s["stage"] for s in profile["steps"]]}
-        return with_validation(task)
+        result = with_validation(task)
+        profile = result['validation'].get('gpu_profile') or {}
+        experiment = profile.get('next_experiment') or {}
+        if 'template' in experiment:
+            scope = task.get('execution_scope') or {}
+            recipes = self.profiles() if profiles is None else profiles
+            experiment['registered_profile_ids'] = sorted(p['id'] for p in recipes
+                if p.get('kind') == 'operator' and p.get('template') == experiment['template'] and p.get('platform') == profile['platform']
+                and scope.get('server_id') and p.get('server_id') == scope['server_id']
+                and scope.get('image_digest') and p.get('image_digest') == scope['image_digest'])
+        return result
+
+    def has_unsettled_tasks(self):
+        with self.store.db() as db:
+            return db.execute("""SELECT 1 FROM build_tasks
+                WHERE COALESCE(json_extract(data,'$.active_operation'),'') != ''
+                   OR json_extract(data,'$.status') IN ('preparing','cleaning','unknown') LIMIT 1""").fetchone() is not None
 
     def catalog(self):
+        recipes = self.profiles()
         profiles = [
             {
                 **{k: p[k] for k in ("id", "label", "server_id", "image_digest")},
@@ -175,11 +204,11 @@ class BuildService:
                 "platform": p.get("platform", "cpu"),
                 "revision": p.get("revision", 0),
             }
-            for p in self.profiles()
+            for p in recipes
         ]
         with self.store.db() as db:
             tasks = [
-                self.present(json.loads(r[0]))
+                self.present(json.loads(r[0]), recipes)
                 for r in db.execute("SELECT data FROM build_tasks ORDER BY rowid DESC")
             ]
         return {
@@ -226,9 +255,12 @@ class BuildService:
 
         server = ResourceRegistry(self.root).get(profile["server_id"])
         executor = AssetService(self.root).executor(server["id"])
+        limits = execution_limits(profile)
         gpu = profile.get("platform", "cpu") != "cpu"
         if profile.get("kind") == "pd" and len(request.gpu_ids) != 2:
             raise ValueError("当前PD验证仅支持同节点两块独立CUDA设备")
+        if profile.get("template") in GPU_PROFILE_TEMPLATES and len(request.gpu_ids) != 1:
+            raise ValueError("GPU热点采集需要选择一张卡")
         if gpu != bool(request.gpu_ids) or len(set(request.gpu_ids)) != len(request.gpu_ids):
             raise ValueError("GPU配方需明确独立设备；CPU配方不接收GPU配额")
         scope = {
@@ -236,6 +268,7 @@ class BuildService:
             "executor": executor,
             "gpu_ids": request.gpu_ids,
             "platform": profile.get("platform", "cpu"),
+            "limits": limits,
             "worker_sha256": __import__("hashlib")
             .sha256(Path(build_worker.__file__).read_bytes())
             .hexdigest(),
@@ -252,6 +285,11 @@ class BuildService:
                 if task["plan"] != request.model_dump() or old[1] != session_id:
                     raise ValueError("Build request identity changed")
                 return self.present(task)
+            if profile.get('template') in RMS_TEMPLATES and len(request.gpu_ids) != 1:
+                raise ValueError('RMSNorm 基准需要选择一张卡')
+            if (server["policy"]["max_cpu_cores"] < limits["cpu_cores"]
+                    or server["policy"]["max_memory_gib"] < limits["memory_gib"]):
+                raise ValueError("节点授权的CPU或内存限额不足，需调整授权后重新审阅")
             if (
                 session_id
                 and db.execute(
@@ -271,7 +309,7 @@ class BuildService:
                     or asset["status"] != "ready"
                 ):
                     raise ValueError("PD模型未在所选节点准备并核验")
-                materials["profile"].update(model=asset, cpu_cores=2, memory_gib=4)
+                materials["profile"].update(model=asset)
             (snapshots / (task_id + ".json")).write_text(
                 json.dumps({"profile": profile, "materials": materials, "node_scope": scope}),
                 encoding="utf-8",
@@ -289,6 +327,9 @@ class BuildService:
                 "created": now(),
                 "gpu_execution": gpu,
                 "kind": profile.get("kind", "build"),
+                "validation_template": profile.get("template"),
+                "validation_python": materials["profile"]["python"],
+                "validation_timeout": materials["profile"]["timeout"],
                 "node_scope_digest": digest(scope),
                 "server_id": server["id"],
                 "session_id": session_id,
@@ -331,6 +372,7 @@ class BuildService:
         return self.task(task_id)
 
     def materials(self, profile):
+        limits = execution_limits(profile)
         if profile.get("template"):
             from .software_templates import material
 
@@ -343,6 +385,7 @@ class BuildService:
                     "kind": value["kind"],
                     "platform": value["platform"],
                     "steps": value["steps"],
+                    **limits,
                 },
             }
 
@@ -366,6 +409,7 @@ class BuildService:
                 **{k: profile[k] for k in ("image_digest", "python", "steps", "timeout")},
                 "platform": profile.get("platform", "cpu"),
                 "kind": profile.get("kind", "build"),
+                **limits,
             },
         }
 
@@ -545,35 +589,44 @@ class BuildService:
                     },
                 )
         except Exception:
-            if self.task(task["id"])["status"] not in {"restored", "cleaning"}:
-                self.update(
-                    task["id"],
-                    status="unknown",
-                    error="Connection lost; inspect the original operation, do not replay",
-                )
+            self.settle(task["id"], operation_id, {"status": "unknown", "operation_id": operation_id,
+                        "error": "Connection lost; inspect the original operation, do not replay"})
             raise
         return self.settle(task["id"], operation_id, result)
 
     def settle(self, task_id, operation_id, result):
-        current = self.task(task_id)
-        if result.get("status") in {"running", "unknown"}:
-            if current["status"] not in {"restored", "cleaning"}:
-                self.update(task_id, status="unknown")
-            return result
+        # Recovery and the original response can arrive in either order. Only
+        # the active operation may release this task's device reservation.
         with self.store.db() as db:
-            db.execute(
-                "UPDATE build_operations SET result=? WHERE id=?",
-                (json.dumps(result), operation_id),
-            )
-        task = self.task(task_id)
-        self.store.release(task_id)
-        self.update(
-            task_id,
-            status=task["status"] if task["status"] in {"restored", "cleaning"} else "prepared",
-            active_operation=None,
-            results=[*task["results"], result],
-            error=None,
-        )
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT result,payload FROM build_operations WHERE id=? AND task_id=?",
+                             (operation_id, task_id)).fetchone()
+            if not row:
+                raise ValueError("Unknown build operation for this task")
+            if row["result"]:
+                return json.loads(row["result"])
+            if (not isinstance(result, dict) or result.get("operation_id") != operation_id
+                    or result.get("status") not in ("running", "unknown", "completed", "failed")
+                    or ("candidate_id" in result and result["candidate_id"] != json.loads(row["payload"])["candidate_id"])):
+                raise ValueError("Unexpected build receipt; inspect the original operation")
+            task = json.loads(db.execute("SELECT data FROM build_tasks WHERE id=?", (task_id,)).fetchone()[0])
+            active = task.get("active_operation") == operation_id
+            closing = task["status"] in {"restored", "cleaning"}
+            if result["status"] in {"running", "unknown"}:
+                if not active or closing:
+                    return result
+                task["status"] = "unknown"
+                if result.get("error"):
+                    task["error"] = result["error"]
+            else:
+                db.execute("UPDATE build_operations SET result=? WHERE id=?", (json.dumps(result), operation_id))
+                task["results"].append(result)
+                if active:
+                    task.update(active_operation=None, error=None)
+                    if not closing:
+                        task["status"] = "prepared"
+                        db.execute("DELETE FROM locks WHERE task_id=?", (task_id,))
+            db.execute("UPDATE build_tasks SET data=? WHERE id=?", (json.dumps(task), task_id))
         return result
 
     def recover(self, task_id):
@@ -597,6 +650,8 @@ class BuildService:
         try:
             with self.remote(task, cleanup=True) as remote:
                 result = remote.call("cleanup", {})
+            if result.get("restored") is not True:
+                raise ValueError("Workspace cleanup was not confirmed")
         except Exception:
             self.update(
                 task_id, status="unknown", error="Cleanup not confirmed; inspect and retry cleanup"

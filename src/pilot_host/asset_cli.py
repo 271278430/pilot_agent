@@ -15,7 +15,7 @@ def main(argv=None):
     sub.add_parser("list")
     p = sub.add_parser("docker")
     p.add_argument("server_id")
-    for name in ["save", "stack", "executor", "check-executor", "prepare", "register-proposal"]:
+    for name in ["save", "stack", "executor", "check-executor", "prepare", "register-proposal", "preview-packages"]:
         p = sub.add_parser(name)
         p.add_argument("--file", type=Path, required=True)
     for name in ["status", "cancel", "reconcile"]:
@@ -38,13 +38,44 @@ def main(argv=None):
     p = sub.add_parser("cleanup-executor")
     p.add_argument("server_id")
     p.add_argument("--confirm-root-removal", action="store_true", required=True)
+    p = sub.add_parser("fetch-wheel", help="Acquire one verified PyPI wheel in the Owner's private cache")
+    p.add_argument("package")
+    p.add_argument("version")
+    p.add_argument("--python-tag", required=True)
+    p.add_argument("--abi-tag", required=True)
+    p.add_argument("--platform-tag", required=True)
+    p.add_argument("--sha256", help="Additionally require this exact PyPI artifact digest")
+    p.add_argument("--wheel-file", type=Path, help="Import a local wheel with --release-metadata and --sha256")
+    p.add_argument("--release-metadata", type=Path, help="Local Owner-supplied copy of the PyPI release JSON")
+    p = sub.add_parser("inspect-wheel", help="Compare a cached ELF member with an observed image library inventory")
+    p.add_argument("filename")
+    p.add_argument("--sha256", required=True)
+    p.add_argument("--member", required=True)
+    p.add_argument("--inventory", type=Path, required=True)
     args = parser.parse_args(argv)
+    if args.command == "inspect-wheel":
+        from pilot_infra.wheel_abi import inspect_wheel
+
+        if args.inventory.stat().st_size > 128 * 1024:
+            raise ValueError("Image library inventory exceeds 128 KiB")
+        value = inspect_wheel(args.root, args.filename, args.sha256, args.member,
+                              json.loads(args.inventory.read_text(encoding="utf-8-sig")))
+        print(json.dumps(value, ensure_ascii=False, indent=2))
+        return
+    if args.command == "fetch-wheel":
+        from pilot_infra.wheel_cache import fetch_wheel
+
+        value = fetch_wheel(args.root, args.package, args.version, args.python_tag, args.abi_tag,
+                            args.platform_tag, sha256=args.sha256, wheel_file=args.wheel_file,
+                            release_metadata=args.release_metadata)
+        print(json.dumps(value, ensure_ascii=False, indent=2))
+        return
     service = AssetService(args.root)
     if args.command == "list":
         value = service.catalog()
     elif args.command == "docker":
         value = service.docker_inventory({"server_id": args.server_id})
-    elif args.command in {"save", "stack", "executor", "check-executor", "prepare", "register-proposal"}:
+    elif args.command in {"save", "stack", "executor", "check-executor", "prepare", "register-proposal", "preview-packages"}:
         payload = json.loads(args.file.read_text(encoding="utf-8"))
         value = {
             "save": service.save,
@@ -52,6 +83,7 @@ def main(argv=None):
             "executor": service.configure_executor,
             "check-executor": service.inspect_executor,
             "prepare": service.prepare,
+            "preview-packages": service.preview_packages,
             "register-proposal": service.register_proposal,
         }[args.command](payload)
     elif args.command in {"status", "cancel", "reconcile"}:

@@ -18,9 +18,50 @@ from tests.intent_fixture import with_intent_fixture
 from tests.test_pilot_infra import plan, setup
 
 
+def seed_browser_image_history(root, draft):
+    """Store a past probe in the disposable registry; the node has no active executor."""
+    from pilot_infra.asset_service import AssetService
+    from pilot_infra.distributed_recipes import render_commands
+    from tests.test_fleet_assets import recipe
+
+    assets = AssetService(root)
+    registry = assets.registry
+    node = draft["nodes"][0]
+    server = registry.get(node["server_id"])
+    node_id = "a" * 64
+    registry.node_check_result(server["id"], server["revision"], {
+        "ready": True, "node_identity": node_id, "received_at": time.time() - 86400,
+        "server_revision": server["revision"],
+    })
+    stack = {**recipe(), "capabilities": ["pd"], "image_probe_profile": "sglang_pd"}
+    assets.save_stack({"expected_revision": 0, "recipe": stack})
+    image_id = "sha256:" + "d" * 64
+    image = assets.save({"request_id": uuid.uuid4().hex, "asset_id": node["image_asset"], "kind": "image",
+                         "server_id": server["id"], "label": "Browser test image", "stack_id": stack["id"],
+                         "source": {"kind": "existing", "location": image_id}})
+    commands = render_commands(draft)
+    diagnostics = {}
+    for name, role in (("sglang_server_help", "prefill"), ("sglang_router_help", "router")):
+        flags = {flag for flag in commands[role] if flag.startswith("--")}
+        if role == "prefill":
+            flags.remove("--context-length")
+        diagnostics[name] = {"status": "ok", "available_flags": sorted(flags)}
+    environment = {"modules": {"sglang": True}, "python_path": None, "probe_profile": "sglang_pd", "probe_accelerator": "musa",
+                   "cli_checks": dict.fromkeys([*diagnostics, "sglang_router_engine"], True),
+                   "cli_diagnostics": diagnostics}
+    op_id = uuid.uuid4().hex
+    operation = {"id": op_id, "asset_id": image["asset_id"], "server_id": server["id"], "status": "completed",
+                 "revision": image["revision"], "probe_gpu_id": 7, "executor_snapshot": {"node_identity": node_id},
+                 "node": {"result": {"probe_gpu_id": 7, "digest": image_id, "environment": environment}}}
+    with registry.db() as db:
+        db.execute("INSERT INTO fleet_operations VALUES(?,?,?,?)",
+                   (op_id, uuid.uuid4().hex, image["asset_id"], json.dumps(operation)))
+
+
 @pytest.mark.parametrize(
     "repo_repair,chat_plan",
-    [(False, False), (True, False), ("both", False), (False, True), (False, "workbench")],
+    [(False, False), (True, False), ("both", False), (False, True), (False, "workbench"),
+     (False, "distributed")],
 )
 def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_repair, chat_plan):
     project = Path(__file__).resolve().parents[1]
@@ -45,10 +86,15 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
 
     def respond(body):
         names = {t["function"]["name"] for t in body.get("tools", [])}
-        role = "root" if names & {"infra_specialist", "repo_specialist"} else "expert"
+        # Delegation tools are intentionally hidden while only drafting or
+        # observing. Identify the caller by its actual session context.
+        root_marker = f"Session: {root_id}; parent:"
+        role = "root" if root_id and any(root_marker in json.dumps(m) for m in body.get("messages", [])) else "expert"
         counts[role] += 1
         seen.append((role, names))
         if chat_plan:
+            if chat_plan == "distributed":
+                return ("pilot_infra_distributed_readiness", {}) if counts[role] == 1 else None
             if chat_plan == "workbench":
                 from tests.test_build_workbench import plan as build_plan
 
@@ -160,6 +206,8 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
             assert "@pilot/infra-domain" in html.text
             if chat_plan:
                 root_id = rpc(client, "new-session", {}, "pilot-infra-api")["sessionId"]
+                if chat_plan == "distributed":
+                    rpc(client, "resource-session-permission", {"session_id": root_id, "mode": "observe"}, "pilot-infra-api")
                 rpc(
                     client,
                     "session/prompt",
@@ -172,7 +220,9 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
                                 {
                                     "type": "text",
                                     "text": (
-                                        "请创建登记源码配方的隔离编译方案，保存草稿等Owner准备。"
+                                        "只读检查跨机 PD 的登记状态和执行阻塞，不创建任务。"
+                                        if chat_plan == "distributed"
+                                        else "请创建登记源码配方的隔离编译方案，保存草稿等Owner准备。"
                                         if chat_plan == "workbench"
                                         else "请为登记模型创建推理部署和验证方案，保存草稿等Owner开始。"
                                     ),
@@ -188,6 +238,11 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
                         "session/wait",
                         {"request": {"sessionId": root_id, "timeoutMs": 5000}},
                     )
+                    if chat_plan == "distributed":
+                        if counts["root"] >= 2 and idle.get("reason") == "idle":
+                            break
+                        time.sleep(0.1)
+                        continue
                     if chat_plan == "workbench":
                         build = builds.bound(root_id)
                         if build:
@@ -201,6 +256,39 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
                     if view.get("task") and idle.get("reason") == "idle":
                         break
                     time.sleep(0.3)
+                if chat_plan == "distributed":
+                    assert counts == {"root": 2, "expert": 0}, (counts, idle)
+                    assert "pilot_infra_distributed_readiness" in seen[0][1]
+                    events = rpc(client, "session/events", {"request": {"address": {"kind": "session", "sessionId": root_id}, "maxMessages": 100}})["records"]
+                    results = [event["event"]["data"]["message"] for event in events if event["event"]["type"] == "tool/result"]
+                    assert len(results) == 1 and results[0]["isError"] is False
+                    result = json.loads(results[0]["content"][0]["text"])
+                    assert result["ready_for_execution"] is False and result["execution_blockers"]
+                    assert not service.store.list()
+                    if os.environ.get("PILOT_TEST_PLAYWRIGHT"):
+                        from tests.test_distributed_planning import plan as distributed_plan
+
+                        draft = distributed_plan()
+                        draft["title"] = "Browser PD readiness"
+                        draft["nodes"][0]["server_id"] = "a100-server"
+                        seed_browser_image_history(tmp_path, draft)
+                        task = rpc(client, "distributed-create", draft, "pilot-infra-api")
+                        inspection = rpc(client, "distributed-inspect", {"task_id": task["id"]}, "pilot-infra-api")
+                        assert inspection["integrity"] and not inspection["ready_for_execution"]
+                        first = inspection["nodes"][0]["authority"]
+                        assert first["missing_gpu_ids"] == [0] and len(first["missing_port_roles"]) == 3
+                        history = inspection["nodes"][0]["historical_image_probe"]
+                        assert history["scope"] == "historical" and history["probe_gpu_id"] == 7
+                        assert history["preparation"][0]["missing_flags"] == ["--context-length"]
+                        artifacts = tmp_path / "browser-readiness"
+                        artifacts.mkdir()
+                        subprocess.run(
+                            ["node", str(project / "tests/distributed_readiness_browser.mjs")],
+                            input=json.dumps({"url": json.loads((home / "entry.json").read_text())["url"],
+                                              "inspection": inspection, "artifacts": str(artifacts)}),
+                            text=True, check=True, timeout=120,
+                        )
+                    return
                 assert counts["root"] == 1, (counts, idle)
                 if chat_plan == "workbench":
                     assert build["status"] == "draft" and not build["active_operation"]

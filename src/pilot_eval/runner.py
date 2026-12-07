@@ -12,7 +12,6 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 
 from pilot_core.config import credentials
-from pilot_infra.contracts import InfraPlan
 from pilot_infra.engine_source import EngineSource, file_manifest, profile
 from pilot_infra.service import InfraService
 from pilot_infra.store import digest
@@ -87,10 +86,11 @@ class Runner:
 
     def create_task(self, title, strategy, goal, token_limit, deadline):
         assets = self.service.assets.read()
-        plan = InfraPlan(title=title, goal=goal, model_asset=assets["models"][0]["id"],
-                         image_asset=assets["images"][0]["id"], engine_source_profile="sglang-046-python",
-                         strategy=strategy, gpu_ids=[7], serving=self.serving(), workload=self.workload(),
-                         max_tokens=token_limit, deadline_seconds=deadline).model_dump()
+        plan = self.service.assets.place_plan({
+            "title": title, "goal": goal, "model_asset": assets["models"][0]["id"],
+            "image_asset": assets["images"][0]["id"], "engine_source_profile": "sglang-046-python",
+            "strategy": strategy, "gpu_ids": [7], "serving": self.serving(), "workload": self.workload(),
+            "max_tokens": token_limit, "deadline_seconds": deadline})
         return self.rpc("create", {"request_id": uuid.uuid4().hex, "plan": plan})
 
     def manual(self, task_id, session_id):

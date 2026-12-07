@@ -1,11 +1,18 @@
 window.__ModuleLoader__.load({
   id: '@pilot/delivery-ui',
   factory: require => {
+    // Only explicitly marked product copy is translated; values from users and services stay untouched.
+    let locale
+    const T = text => locale && !/^zh(?:-|$)/i.test(locale.getSnapshot().active) ? (window.__pilotEnglish?.[text] ?? text) : text
+    const format = (template, values) => template.replace(/\{(\w+)\}/g, (match, key) => String(values[key] ?? match))
+    const localizedMap = entries => new Proxy(entries, { get: (target, key) => typeof target[key] === 'string' ? T(target[key]) : target[key] })
+    const useLocale = () => { if (locale) React.useSyncExternalStore(listener => locale.subscribe(listener), () => locale.getSnapshot().active, () => 'zh') }
+
     const React = require('react'), h = React.createElement
     const { useState, useEffect, useRef, useId, useSyncExternalStore } = React
     const ID = '@pilot/delivery-ui'
-    const inject = ['slots', 'sidebarRightTabs', 'connection', 'uiWorkspace', 'sessions', 'layout', 'uiConversation']
-    function apply(ctx) {
+    const inject = ['slots', 'sidebarRightTabs', 'connection', 'uiWorkspace', 'sessions', 'layout', 'uiConversation', 'locale']
+    function apply(ctx) {locale = ctx.locale;
       const PLAN_RESULT = 'pilot-plan-result'
       const latestPlanVersions = new Map()
       // Read genuine retained tool results through the official per-Turn
@@ -231,17 +238,17 @@ window.__ModuleLoader__.load({
       const button = (text, action, disabled = false, variant = '', glyph) => h('button', {
         type: 'button', onClick: action, disabled, className: 'pilot-btn' + (variant ? ' pilot-btn-' + variant : ''),
       }, glyph && icon(glyph, 16), text)
-      const statuses = { planned: '待开始', running: '交付中', paused: '已暂停', completed: '验收通过', failed: '交付失败', cancelled: '已取消' }
+      const statuses = localizedMap({ planned: '待开始', running: '交付中', paused: '已暂停', completed: '验收通过', failed: '交付失败', cancelled: '已取消' })
       // Product-facing copy for the migration demo; its reviewed plan and
       // candidate evidence remain unchanged in storage.
-      const displayTitle = title => title === 'Harness 迁移验收：中文问答' ? 'Pilot · 中文问答演示' : title
+      const displayTitle = title => title === 'Harness 迁移验收：中文问答' ? T('Pilot · 中文问答演示') : title
       const displayGoal = goal => goal === '创建一个调用已配置 API 的简洁中文问答网页，验证官方 Harness 角色与领域插件交付'
-        ? '创建一个调用已配置模型 API 的中文问答网页，支持示例问题、清空和复制回答。' : goal
+        ? T('创建一个调用已配置模型 API 的中文问答网页，支持示例问题、清空和复制回答。') : goal
       const badge = status => h('span', { className: 'pilot-badge', 'data-status': status }, statuses[status] || status)
       const list = items => h('ul', { className: 'pilot-list' }, ...(items || []).map((text, i) => h('li', { key: i }, text)))
       const empty = (glyph, title, description, extra) => h('div', { className: 'pilot-empty' }, icon(glyph, 30, 'pilot-empty-icon'),
         h('h3', null, title), h('p', null, description), extra)
-      function PlanEditor({ sessionId, initial, currentVersion, canEdit, onSaved, onCancel }) {
+      function PlanEditor({ sessionId, initial, currentVersion, canEdit, onSaved, onCancel }) {useLocale();
         const [draft, setDraft] = useState({ ...initial.plan,
           requirementsText: initial.plan.application_requirements.join('\n'),
           examplesText: initial.plan.acceptance_examples.join('\n') })
@@ -287,35 +294,35 @@ window.__ModuleLoader__.load({
           } catch (e) { if (mounted.current) setError(e.message) }
           finally { submitting.current = false; if (mounted.current) setSaving(false) }
         }
-        return h('section', { className: 'pilot-card', 'aria-label': '编辑应用方案', 'data-pilot-plan-editor': initial.id },
-          h('h3', { className: 'pilot-section-title' }, '编辑方案'),
-          h('p', { className: 'pilot-section-note' }, '修改标题、目标、模型和功能。保存后查看方案，再点击开始交付。'),
-          field('应用名称', 'title', false, 70), field('应用目标', 'goal', true),
-          h('label', { className: 'pilot-field' }, h('span', { className: 'pilot-field-label' }, '应用使用的模型'),
+        return h('section', { className: 'pilot-card', 'aria-label': T('编辑应用方案'), 'data-pilot-plan-editor': initial.id },
+          h('h3', { className: 'pilot-section-title' }, T('编辑方案')),
+          h('p', { className: 'pilot-section-note' }, T('修改标题、目标、模型和功能。保存后查看方案，再点击开始交付。')),
+          field(T('应用名称'), 'title', false, 70), field(T('应用目标'), 'goal', true),
+          h('label', { className: 'pilot-field' }, h('span', { className: 'pilot-field-label' }, T('应用使用的模型')),
             h('select', { className: 'pilot-input', value: draft.model_source, disabled: saving || !options || options.model_locked,
               onChange: e => { const option = options.models.find(o => o.source === e.target.value); setDraft({ ...draft, model_source: option.source, model_id: option.model_id }); setError('') } },
-              !options && h('option', { value: draft.model_source }, '正在读取可选模型…'),
+              !options && h('option', { value: draft.model_source }, T('正在读取可选模型…')),
               ...(options?.models ?? []).map(option => h('option', { key: option.source, value: option.source }, option.label + ' · ' + option.model_id)))),
-          options?.model_locked && h('p', { className: 'pilot-section-note' }, '模型沿用项目已确认的运行方式。'),
-          draft.model_source === 'modelscope' && field('ModelScope 模型（owner/name）', 'model_id', false, 150),
+          options?.model_locked && h('p', { className: 'pilot-section-note' }, T('模型沿用项目已确认的运行方式。')),
+          draft.model_source === 'modelscope' && field(T('ModelScope 模型（owner/name）'), 'model_id', false, 150),
           options?.note && h('p', { className: 'pilot-section-note' }, options.note),
-          field('应用功能（每行一项，1–8 项）', 'requirementsText', true, 4008),
-          field('验收输入（每行一项，2–5 项）', 'examplesText', true, 2505),
-          h('p', { className: 'pilot-section-note' }, '验收输入是实际发送给应用的问题。网页交互和答案质量仍需单独检查。'),
-          stale && h('div', { className: 'pilot-notice pilot-notice-error', role: 'alert' }, '方案已在其他位置更新。请取消编辑，再打开最新方案。'),
-          !canEdit && h('div', { className: 'pilot-notice pilot-notice-error', role: 'alert' }, '当前方案已开始执行或状态已改变，请取消编辑并查看最新状态。'),
-          error && h('div', { className: 'pilot-notice pilot-notice-error', role: 'alert' }, error),
-          h('div', { className: 'pilot-row' }, button(saving ? '正在保存…' : '保存方案', save, saving || stale || !canEdit || !options, 'primary'),
-            button('取消编辑', onCancel, saving, 'quiet')))
+          field(T('应用功能（每行一项，1–8 项）'), 'requirementsText', true, 4008),
+          field(T('验收输入（每行一项，2–5 项）'), 'examplesText', true, 2505),
+          h('p', { className: 'pilot-section-note' }, T('验收输入是实际发送给应用的问题。网页交互和答案质量仍需单独检查。')),
+          stale && h('div', { className: 'pilot-notice pilot-notice-error', role: 'alert' }, T('方案已在其他位置更新。请取消编辑，再打开最新方案。')),
+          !canEdit && h('div', { className: 'pilot-notice pilot-notice-error', role: 'alert' }, T('当前方案已开始执行或状态已改变，请取消编辑并查看最新状态。')),
+          error && h('div', { className: 'pilot-notice pilot-notice-error', role: 'alert' }, T(error)),
+          h('div', { className: 'pilot-row' }, button(saving ? T('正在保存…') : T('保存方案'), save, saving || stale || !canEdit || !options, 'primary'),
+            button(T('取消编辑'), onCancel, saving, 'quiet')))
       }
-      function PlanTail({ turn, sessionId }) {
+      function PlanTail({ turn, sessionId }) {useLocale();
         const source = turn.data.source(PLAN_RESULT)
         const result = useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot)
         return result && turn.status === 'closed'
           ? result.completed ? h(CompletionResult, { key: sessionId + ':completed', sessionId, recorded: result.application })
             : h(PlanResult, { key: sessionId + ':' + result.application.id, sessionId, recorded: result.application }) : null
       }
-      function CompletionResult({ sessionId, recorded }) {
+      function CompletionResult({ sessionId, recorded }) {useLocale();
         const [view, setView] = useState(null), [error, setError] = useState('')
         useEffect(() => {
           const abort = new AbortController()
@@ -327,16 +334,17 @@ window.__ModuleLoader__.load({
         const current = !!view?.application && (!recorded || view.application.id === recorded.id)
           && view.application.status === 'completed'
           && (!recorded || view.application.state.plan_version === recorded.state.plan_version)
-        return h('section', { className: 'pilot-pane pilot-plan-result', 'aria-label': '交付结果' },
-          h('style', null, styles), h('h2', { className: 'pilot-section-title' }, current ? '应用已交付' : '本轮已完成交付'),
+        return h('section', { className: 'pilot-pane pilot-plan-result', 'aria-label': T('交付结果') },
+          h('style', null, styles), h('h2', { className: 'pilot-section-title' }, current ? T('应用已交付') : T('本轮已完成交付')),
           app && h('p', null, displayTitle(app.title)),
-          current && h('p', null, `版本 ${view.application.state.candidate?.id ?? '当前版本'} · ${view.application.state.verification?.cases?.length ?? 0} 项真实模型调用验收通过`),
-          h('p', { className: 'pilot-section-note' }, '交付以已保存的源码、部署和独立验收为准。旧轮次错误保留用于追溯。'),
-          error && h('p', { role: 'alert' }, '读取当前交付状态失败：' + error),
-          view?.application && !current && h('p', { className: 'pilot-section-note' }, '当前应用已修改或状态已改变，请查看最新交付状态。'),
-          button('打开应用工作台', () => ctx.layout.selectPanel('pilot-workbench'), false, 'primary'))
+          current && h('p', null, format(T('版本 {version} · {count} 项真实模型调用验收通过'), {
+            version: view.application.state.candidate?.id ?? T('当前版本'), count: view.application.state.verification?.cases?.length ?? 0 })),
+          h('p', { className: 'pilot-section-note' }, T('交付以已保存的源码、部署和独立验收为准。旧轮次错误保留用于追溯。')),
+          error && h('p', { role: 'alert' }, T('读取当前交付状态失败：') + T(error)),
+          view?.application && !current && h('p', { className: 'pilot-section-note' }, T('当前应用已修改或状态已改变，请查看最新交付状态。')),
+          button(T('打开应用工作台'), () => ctx.layout.selectPanel('pilot-workbench'), false, 'primary'))
       }
-      function BudgetControls({ sessionId, value, canEdit, onSaved }) {
+      function BudgetControls({ sessionId, value, canEdit, onSaved }) {useLocale();
         const [editing, setEditing] = useState(false), [limit, setLimit] = useState('')
         const [saving, setSaving] = useState(false), [error, setError] = useState('')
         const mounted = useRef(true), submitting = useRef(false), revision = useRef(null), request = useRef(null)
@@ -358,24 +366,28 @@ window.__ModuleLoader__.load({
           } catch (e) { if (mounted.current) setError(e.message) }
           finally { submitting.current = false; if (mounted.current) setSaving(false) }
         }
-        return h('details', { className: 'pilot-disclosure' }, h('summary', null, '用量与预算'),
-          h('p', null, `累计 ${value.used_tokens.toLocaleString()} token · ${value.calls} 次模型请求 · 上限 ${value.max_tokens == null ? '未设置' : value.max_tokens.toLocaleString()}`),
-          h('p', { className: 'pilot-section-note' }, `输入 ${value.input_tokens.toLocaleString()} / 输出 ${value.output_tokens.toLocaleString()}${value.estimated ? '（含估算）' : ''}。包括执行会话和子智能体的重复上下文输入，不等于单次上下文长度或精确费用。`),
-          value.near_limit && h('p', { className: 'pilot-section-note' }, '累计用量接近上限。下一次请求还需预留完整输入与输出，可能在到达上限前暂停。'),
-          h('p', { className: 'pilot-section-note' }, '上下文压缩由运行时自动处理；累计预算由你控制。保存设置保留已有用量，不会开始交付。'),
-          !editing && canEdit && button('调整累计预算', () => {
+        return h('details', { className: 'pilot-disclosure' }, h('summary', null, T('用量与预算')),
+          h('p', null, format(T('累计 {tokens} token · {calls} 次模型请求 · 上限 {limit}'), {
+            tokens: value.used_tokens.toLocaleString(), calls: value.calls,
+            limit: value.max_tokens == null ? T('未设置') : value.max_tokens.toLocaleString() })),
+          h('p', { className: 'pilot-section-note' }, format(T('输入 {input} / 输出 {output}{estimate}。包括执行会话和子智能体的重复上下文输入，不等于单次上下文长度或精确费用。'), {
+            input: value.input_tokens.toLocaleString(), output: value.output_tokens.toLocaleString(),
+            estimate: value.estimated ? T('（含估算）') : '' })),
+          value.near_limit && h('p', { className: 'pilot-section-note' }, T('累计用量接近上限。下一次请求还需预留完整输入与输出，可能在到达上限前暂停。')),
+          h('p', { className: 'pilot-section-note' }, T('上下文压缩由运行时自动处理；累计预算由你控制。保存设置保留已有用量，不会开始交付。')),
+          !editing && canEdit && button(T('调整累计预算'), () => {
             revision.current = value.revision; request.current = null; setLimit(value.max_tokens == null ? '' : String(value.max_tokens)); setError(''); setEditing(true)
           }),
-          !canEdit && h('p', { className: 'pilot-section-note' }, '执行中请先暂停，或确认未完成的操作结果，再调整预算。'),
-          editing && h('div', null, h('label', { className: 'pilot-field' }, h('span', { className: 'pilot-field-label' }, '累计 token 上限（留空为不限）'),
+          !canEdit && h('p', { className: 'pilot-section-note' }, T('执行中请先暂停，或确认未完成的操作结果，再调整预算。')),
+          editing && h('div', null, h('label', { className: 'pilot-field' }, h('span', { className: 'pilot-field-label' }, T('累计 token 上限（留空为不限）')),
             h('input', { className: 'pilot-input', inputMode: 'numeric', value: limit, disabled: saving, maxLength: 10,
               onChange: e => { setLimit(e.target.value); setError('') } })),
-            stale && h('p', { role: 'alert' }, '预算已更新，请取消后重新编辑。'),
-            error && h('p', { role: 'alert' }, error),
-            h('div', { className: 'pilot-row' }, button('保存预算', save, saving || stale || !canEdit, 'primary'),
-              button('取消预算编辑', () => setEditing(false), saving, 'quiet'))))
+            stale && h('p', { role: 'alert' }, T('预算已更新，请取消后重新编辑。')),
+            error && h('p', { role: 'alert' }, T(error)),
+            h('div', { className: 'pilot-row' }, button(T('保存预算'), save, saving || stale || !canEdit, 'primary'),
+              button(T('取消预算编辑'), () => setEditing(false), saving, 'quiet'))))
       }
-      function PlanResult({ sessionId, recorded }) {
+      function PlanResult({ sessionId, recorded }) {useLocale();
         const [view, setView] = useState(null), [error, setError] = useState('')
         const [loadError, setLoadError] = useState(''), [busy, setBusy] = useState(false)
         const [editing, setEditing] = useState(null)
@@ -394,7 +406,7 @@ window.__ModuleLoader__.load({
               if (generation.current === ticket && readEpoch.current === epoch) { setView(value); setLoadError('') }
             } catch (e) {
               if (!abort.signal.aborted && generation.current === ticket)
-                setLoadError('暂时无法读取最新交付状态，正在重试：' + e.message)
+                setLoadError(T('暂时无法读取最新交付状态，正在重试：') + e.message)
             } finally { loading = false }
           }
           refresh()
@@ -417,31 +429,31 @@ window.__ModuleLoader__.load({
         }
         const historical = (recorded.state?.plan_version ?? 1) < (latestPlanVersions.get(recorded.id) ?? 1)
         if (historical && !showCurrent && !editing) return h('section', { className: 'pilot-pane pilot-plan-result',
-          'aria-label': '历史应用方案', 'data-pilot-plan-history': recorded.id }, h('style', null, styles),
-          h('strong', null, '历史方案已修订'),
+          'aria-label': T('历史应用方案'), 'data-pilot-plan-history': recorded.id }, h('style', null, styles),
+          h('strong', null, T('历史方案已修订')),
           h('p', { className: 'pilot-section-note' }, displayTitle(recorded.title) + ' · ' + recorded.plan.model_id),
-          h('p', { className: 'pilot-section-note' }, '原始方案保留在此轮记录中。请查看最新方案后开始交付。'),
-          bound && button('查看当前方案', () => setShowCurrent(true), !!loadError, 'quiet'))
+          h('p', { className: 'pilot-section-note' }, T('原始方案保留在此轮记录中。请查看最新方案后开始交付。')),
+          bound && button(T('查看当前方案'), () => setShowCurrent(true), !!loadError, 'quiet'))
         return h('section', { className: 'pilot-pane pilot-plan-result', 'data-pilot-plan-result': recorded.id,
-          'aria-label': '应用方案' }, h('style', null, styles),
+          'aria-label': T('应用方案') }, h('style', null, styles),
           h('div', { className: 'pilot-row pilot-spread' }, h('strong', null,
-            app.status === 'planned' ? '方案已生成，待开始交付' : '已保存的应用方案'), badge(app.status)),
+            app.status === 'planned' ? T('方案已生成，待开始交付') : T('已保存的应用方案')), badge(app.status)),
           h('h2', { className: 'pilot-title' }, displayTitle(app.title)),
           h('p', { className: 'pilot-description' }, displayGoal(app.plan.goal)),
-          h('div', { className: 'pilot-meta' }, h('span', null, '使用模型', h('strong', null, app.plan.model_id))),
+          h('div', { className: 'pilot-meta' }, h('span', null, T('使用模型'), h('strong', null, app.plan.model_id))),
           h('details', { className: 'pilot-disclosure' },
-            h('summary', null, '查看功能与验收 · ' + app.plan.application_requirements.length + ' 项功能 · ' + app.plan.acceptance_examples.length + ' 项验收'),
-            h('h3', { className: 'pilot-section-title' }, '应用功能'), list(app.plan.application_requirements),
-            h('h3', { className: 'pilot-section-title', style: { marginTop: 14 } }, '验收问题'), list(app.plan.acceptance_examples)),
-          app.status === 'planned' && h('p', { className: 'pilot-section-note' }, '方案已保存。点击开始交付后，Pilot 将构建应用并验收。'),
-          app.state.feedback?.length > 0 && h('div', { className: 'pilot-notice' }, '最新修改要求：' + app.state.feedback.at(-1).message),
-          (error || loadError) && h('div', { className: 'pilot-notice pilot-notice-error', role: 'alert' }, error || loadError),
-          view && !bound && h('p', { className: 'pilot-section-note' }, '此方案已不再关联当前会话，可从应用库打开。'),
+            h('summary', null, T('查看功能与验收 · ') + app.plan.application_requirements.length + T(' 项功能 · ') + app.plan.acceptance_examples.length + T(' 项验收')),
+            h('h3', { className: 'pilot-section-title' }, T('应用功能')), list(app.plan.application_requirements),
+            h('h3', { className: 'pilot-section-title', style: { marginTop: 14 } }, T('验收问题')), list(app.plan.acceptance_examples)),
+          app.status === 'planned' && h('p', { className: 'pilot-section-note' }, T('方案已保存。点击开始交付后，Pilot 将构建应用并验收。')),
+          app.state.feedback?.length > 0 && h('div', { className: 'pilot-notice' }, T('最新修改要求：') + app.state.feedback.at(-1).message),
+          (error || loadError) && h('div', { className: 'pilot-notice pilot-notice-error', role: 'alert' }, T(error || loadError)),
+          view && !bound && h('p', { className: 'pilot-section-note' }, T('此方案已不再关联当前会话，可从应用库打开。')),
           h('div', { className: 'pilot-row' },
-            (view?.actions?.start || !view && ['planned', 'paused', 'failed'].includes(app.status)) && button(busy ? '正在启动…' : app.status === 'planned' ? '开始交付' : '继续交付', start,
+            (view?.actions?.start || !view && ['planned', 'paused', 'failed'].includes(app.status)) && button(busy ? T('正在启动…') : app.status === 'planned' ? T('开始交付') : T('继续交付'), start,
               busy || !bound || !!loadError || !!editing, 'primary', 'play'),
-            bound && view.actions?.edit_plan && button('编辑方案', () => setEditing(app), busy || !!loadError || !!editing),
-            bound && app.state.harness_session && button('查看交付会话', () => ctx.uiWorkspace.openSession(app.state.harness_session), busy, 'quiet')),
+            bound && view.actions?.edit_plan && button(T('编辑方案'), () => setEditing(app), busy || !!loadError || !!editing),
+            bound && app.state.harness_session && button(T('查看交付会话'), () => ctx.uiWorkspace.openSession(app.state.harness_session), busy, 'quiet')),
           editing && h(PlanEditor, { key: sessionId + ':' + editing.id, sessionId, initial: editing,
             currentVersion: app.state.plan_version ?? 1,
             canEdit: bound && view.actions?.edit_plan,
@@ -449,7 +461,7 @@ window.__ModuleLoader__.load({
               if (generation.current === ticket) { setView(updated); setEditing(null) } },
             onCancel: () => setEditing(null) }))
       }
-      function Body({ sessionId, workbench = false }) {
+      function Body({ sessionId, workbench = false }) {useLocale();
         const [selectedSession, setSelectedSession] = useState(null)
         const identity = workbench ? selectedSession : sessionId
         const [view, setView] = useState(null), [catalog, setCatalog] = useState(null)
@@ -478,7 +490,7 @@ window.__ModuleLoader__.load({
                 if (generation.current === ticket && readEpoch.current === epoch) setCatalog(updated)
               }
               if (generation.current === ticket) setLoadError('')
-            } catch (e) { if (!abort.signal.aborted && generation.current === ticket) setLoadError('暂时无法读取交付信息，正在重试：' + e.message) }
+            } catch (e) { if (!abort.signal.aborted && generation.current === ticket) setLoadError(T('暂时无法读取交付信息，正在重试：') + e.message) }
           }
           refresh()
           const timer = setInterval(refresh, 4000)
@@ -522,7 +534,7 @@ window.__ModuleLoader__.load({
               if (path === '/chat' && queuedLegacy?.message === body?.message) {
                 clearTimeout(legacyTimer); queuedLegacy = null
               }
-              if (path === '/chat' && running) { reply(409, { error: '已有请求正在执行，请稍候。' }); return }
+              if (path === '/chat' && running) { reply(409, { error: T('已有请求正在执行，请稍候。') }); return }
               if (path === '/chat') { running = true; lastAnswer = '' }
               try {
                 if (path === '/health') {
@@ -534,7 +546,7 @@ window.__ModuleLoader__.load({
                   if (current()) lastAnswer = value.answer
                   reply(200, value)
                 }
-              } catch (e) { reply(400, { error: '调用未完成：' + e.message }) }
+              } catch (e) { reply(400, { error: T('调用未完成：') + e.message }) }
               finally { if (path === '/chat') running = false }
               return
             }
@@ -555,7 +567,7 @@ window.__ModuleLoader__.load({
               try {
                 const result = await rpc('preview', { session_id: identity, message, binding: preview.binding })
                 if (current()) { lastAnswer = result.answer; event.source.postMessage({ type: 'pilot-demo-result', result }, '*') }
-              } catch (e) { if (current()) event.source.postMessage({ type: 'pilot-demo-result', result: { answer: '调用未完成：' + e.message } }, '*') }
+              } catch (e) { if (current()) event.source.postMessage({ type: 'pilot-demo-result', result: { answer: T('调用未完成：') + e.message } }, '*') }
               finally { running = false }
             }, 50)
           }
@@ -569,37 +581,37 @@ window.__ModuleLoader__.load({
         const openWorkbench = () => ctx.layout.selectPanel('pilot-workbench')
         const actions = view?.actions ?? {}
         const feedbackForm = app && actions.feedback && h('details', { className: 'pilot-disclosure', open: true },
-          h('summary', null, '修改应用'),
-          h('p', { className: 'pilot-section-note' }, '保存后可继续交付，重新构建并验收修改后的版本。'),
-          h('p', { className: 'pilot-section-note' }, '当前模型保持不变。已执行应用如需切换模型，请在新对话中创建方案。'),
-          h('label', { className: 'pilot-field' }, h('span', { className: 'pilot-field-label' }, '本次修改要求'),
-            h('textarea', { className: 'pilot-input', value: feedback, onChange: e => setFeedback(e.target.value), placeholder: '例如：增加对话历史，回答支持 Markdown 展示' })),
-          button('保存修改要求', () => action('feedback', { request_id: crypto.randomUUID().replaceAll('-', ''), message: feedback }), busy || feedback.trim().length < 3))
+          h('summary', null, T('修改应用')),
+          h('p', { className: 'pilot-section-note' }, T('保存后可继续交付，重新构建并验收修改后的版本。')),
+          h('p', { className: 'pilot-section-note' }, T('当前模型保持不变。已执行应用如需切换模型，请在新对话中创建方案。')),
+          h('label', { className: 'pilot-field' }, h('span', { className: 'pilot-field-label' }, T('本次修改要求')),
+            h('textarea', { className: 'pilot-input', value: feedback, onChange: e => setFeedback(e.target.value), placeholder: T('例如：增加对话历史，回答支持 Markdown 展示') })),
+          button(T('保存修改要求'), () => action('feedback', { request_id: crypto.randomUUID().replaceAll('-', ''), message: feedback }), busy || feedback.trim().length < 3))
         if (notice) content.push(h('div', { className: 'pilot-notice pilot-notice-error', role: 'alert' }, notice))
         if (tab === 'current') {
-          if (!view) content.push(empty('app', '正在读取交付信息', '请稍候'))
+          if (!view) content.push(empty('app', T('正在读取交付信息'), T('请稍候')))
           else if (app && preview) content.push(h('section', { className: 'pilot-preview' },
             h('div', { className: 'pilot-row pilot-spread' }, h('div', null, h('h2', null, displayTitle(app.title)),
-              h('p', { className: 'pilot-section-note' }, '在线试用 · ' + app.plan.model_id + ' · ' + (app.state.candidate?.id || '当前版本'))),
-              button('返回方案', () => setPreview(null), false, 'quiet')),
+              h('p', { className: 'pilot-section-note' }, T('在线试用 · ') + app.plan.model_id + ' · ' + (app.state.candidate?.id || T('当前版本')))),
+              button(T('返回方案'), () => setPreview(null), false, 'quiet')),
             h('div', { className: 'pilot-preview-window' }, h('iframe', {
-              ref: frame, title: '应用试用', sandbox: 'allow-scripts',
+              ref: frame, title: T('应用试用'), sandbox: 'allow-scripts',
               srcDoc: '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data:;">'
                 + (preview.transport ? '<script>' + preview.transport + '</script>' : '') + preview.html,
             }))))
           else if (app) {
             const controls = []
-            if (!workbench && actions.start) controls.push(button(app.status === 'planned' ? '开始交付' : '继续交付', () => action('start', { expected_version: app.state.plan_version ?? 1 }), busy || !!editing, 'primary', 'play'))
-            if (!workbench && actions.edit_plan) controls.push(button('编辑方案', () => setEditing(app), busy || !!editing))
-            if (!workbench && actions.pause) controls.push(button('暂停交付', () => action('pause'), busy))
-            if (!workbench && actions.cancel) controls.push(button('取消交付', () => action('cancel'), busy || !!editing, 'danger'))
-            if (actions.preview) controls.push(button('试用应用', () => action('html'), busy, 'primary', 'play'))
-            if (workbench) controls.push(button('查看会话', () => ctx.uiWorkspace.openSession(identity), busy, 'quiet'))
+            if (!workbench && actions.start) controls.push(button(app.status === 'planned' ? T('开始交付') : T('继续交付'), () => action('start', { expected_version: app.state.plan_version ?? 1 }), busy || !!editing, 'primary', 'play'))
+            if (!workbench && actions.edit_plan) controls.push(button(T('编辑方案'), () => setEditing(app), busy || !!editing))
+            if (!workbench && actions.pause) controls.push(button(T('暂停交付'), () => action('pause'), busy))
+            if (!workbench && actions.cancel) controls.push(button(T('取消交付'), () => action('cancel'), busy || !!editing, 'danger'))
+            if (actions.preview) controls.push(button(T('试用应用'), () => action('html'), busy, 'primary', 'play'))
+            if (workbench) controls.push(button(T('查看会话'), () => ctx.uiWorkspace.openSession(identity), busy, 'quiet'))
             content.push(h('section', null,
-              h('div', { className: 'pilot-row pilot-spread' }, h('span', { className: 'pilot-eyebrow' }, '当前交付'), badge(app.status)),
+              h('div', { className: 'pilot-row pilot-spread' }, h('span', { className: 'pilot-eyebrow' }, T('当前交付')), badge(app.status)),
               h('h2', { className: 'pilot-title' }, displayTitle(app.title)), h('p', { className: 'pilot-description' }, displayGoal(app.plan.goal)),
-              h('div', { className: 'pilot-meta' }, h('span', null, '模型', h('strong', null, app.plan.model_id)),
-                app.state.candidate && h('span', null, '版本', h('strong', null, app.state.candidate.id))),
+              h('div', { className: 'pilot-meta' }, h('span', null, T('模型'), h('strong', null, app.plan.model_id)),
+                app.state.candidate && h('span', null, T('版本'), h('strong', null, app.state.candidate.id))),
               controls.length > 0 && h('div', { className: 'pilot-row' }, ...controls)))
             if (editing) content.push(h(PlanEditor, { key: identity + ':' + editing.id, sessionId: identity, initial: editing,
               currentVersion: app.state.plan_version ?? 1, canEdit: actions.edit_plan, onSaved: async () => { const ticket = generation.current; readEpoch.current++;
@@ -611,53 +623,53 @@ window.__ModuleLoader__.load({
                   const updated = await rpc('view', { session_id: identity }); if (ticket === generation.current) setView(updated) } })))
             if (actions.blocked_reason) content.push(h('div', { className: 'pilot-notice pilot-notice-error' }, actions.blocked_reason))
             if (app.state.error || app.state.last_error) content.push(h('div', { className: 'pilot-notice pilot-notice-error' }, app.state.error || app.state.last_error.detail))
-            content.push(h('section', { className: 'pilot-card' }, h('h3', { className: 'pilot-section-title' }, '应用需求'),
+            content.push(h('section', { className: 'pilot-card' }, h('h3', { className: 'pilot-section-title' }, T('应用需求')),
               list(app.plan.application_requirements),
-              h('details', { className: 'pilot-disclosure' }, h('summary', null, '验收输入 · ' + app.plan.acceptance_examples.length + ' 项'), list(app.plan.acceptance_examples))))
+              h('details', { className: 'pilot-disclosure' }, h('summary', null, T('验收输入 · ') + app.plan.acceptance_examples.length + T(' 项')), list(app.plan.acceptance_examples))))
             if (app.state.candidate) content.push(h('div', { className: 'pilot-notice' },
-              app.state.verification?.passed ? '当前版本已通过独立验收。' : '当前版本正在等待独立验收。'))
+              app.state.verification?.passed ? T('当前版本已通过独立验收。') : T('当前版本正在等待独立验收。')))
             if (!workbench && feedbackForm) content.push(h('section', null, feedbackForm))
-          } else content.push(empty('app', '此会话没有历史应用', '推理任务的方案、候选和证据请在当前任务面板中查看。'))
+          } else content.push(empty('app', T('此会话没有历史应用'), T('推理任务的方案、候选和证据请在当前任务面板中查看。')))
         }
         if (tab === 'library') {
-          content.push(h('div', null, h('h2', { className: 'pilot-section-title' }, '应用库'),
-            h('p', { className: 'pilot-section-note' }, catalog ? '共 ' + apps.length + ' 个应用 · ' + apps.filter(item => item.status === 'completed').length + ' 个已验收' : '正在读取交付记录…'),
-            apps.length>0&&h('div', { className: 'pilot-library-filters', role: 'group', 'aria-label': '应用筛选' },
-              ...[['completed', '已验收'], ['active', '进行中'], ['all', '全部']].map(([key, text]) => h('button', {
+          content.push(h('div', null, h('h2', { className: 'pilot-section-title' }, T('应用库')),
+            h('p', { className: 'pilot-section-note' }, catalog ? T('共 ') + apps.length + T(' 个应用 · ') + apps.filter(item => item.status === 'completed').length + T(' 个已验收') : T('正在读取交付记录…')),
+            apps.length>0&&h('div', { className: 'pilot-library-filters', role: 'group', 'aria-label': T('应用筛选') },
+              ...[['completed', T('已验收')], ['active', T('进行中')], ['all', T('全部')]].map(([key, text]) => h('button', {
                 type: 'button', className: 'pilot-btn', 'aria-pressed': key === libraryFilter,
                 key, onClick: () => setLibraryFilter(key),
               }, text)))))
-          if (!listedApps.length) content.push(empty('app', catalog ? '此分类暂无历史应用' : '正在读取应用库', '已保存的模型应用会显示在这里。'))
+          if (!listedApps.length) content.push(empty('app', catalog ? T('此分类暂无历史应用') : T('正在读取应用库'), T('已保存的模型应用会显示在这里。')))
           else content.push(h('div', null, ...listedApps.map(item => h('div', { className: 'pilot-item', key: item.id },
             h('button', { className: 'pilot-item-open', type: 'button', disabled: busy, onClick: () => action('open', { application_id: item.id }) },
               h('span', { className: 'pilot-item-icon' }, icon('app')),
               h('span', { className: 'pilot-item-copy' }, h('span', { className: 'pilot-item-title' }, displayTitle(item.title)),
                 item.plan?.model_id && h('span', { className: 'pilot-item-meta' }, item.plan.model_id + (item.state.candidate?.id ? ' · ' + item.state.candidate.id : '')),
-                h('span', { className: 'pilot-item-meta' }, Number.isNaN(Date.parse(item.created_at)) ? '记录 ' + item.id.slice(0, 6)
-                  : new Date(item.created_at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }))), badge(item.status), icon('arrow', 15, 'pilot-chevron'))))))
+                h('span', { className: 'pilot-item-meta' }, Number.isNaN(Date.parse(item.created_at)) ? T('记录 ') + item.id.slice(0, 6)
+                  : new Date(item.created_at).toLocaleString(locale?.getSnapshot().active ?? 'zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }))), badge(item.status), icon('arrow', 15, 'pilot-chevron'))))))
         }
         if (tab === 'archive') {
           content.push(h('div', { className: 'pilot-row pilot-spread' }, h('div', null,
-            h('h2', { className: 'pilot-section-title' }, legacy ? legacy.title : '历史记录'),
-            h('p', { className: 'pilot-section-note' }, '已保存的项目讨论记录 · 只读')), legacy && button('返回列表', () => setLegacy(null), false, 'quiet')))
+            h('h2', { className: 'pilot-section-title' }, legacy ? legacy.title : T('历史记录')),
+            h('p', { className: 'pilot-section-note' }, T('已保存的项目讨论记录 · 只读'))), legacy && button(T('返回列表'), () => setLegacy(null), false, 'quiet')))
           if (legacy) content.push(h('section', null, ...legacy.messages.map((message, i) => h('div', { className: 'pilot-archive-message', key: i },
-            h('strong', null, message.role === 'user' ? '你' : '助手'), h('p', null, message.text)))))
-          else if (!archives.length) content.push(empty('archive', catalog ? '暂无历史记录' : '正在读取历史记录', '当前对话可在左侧会话列表中查看。'))
+            h('strong', null, message.role === 'user' ? T('你') : T('助手')), h('p', null, message.text)))))
+          else if (!archives.length) content.push(empty('archive', catalog ? T('暂无历史记录') : T('正在读取历史记录'), T('当前对话可在左侧会话列表中查看。')))
           else content.push(h('div', null, ...archives.map(item => h('div', { className: 'pilot-item', key: item.id },
             h('button', { className: 'pilot-item-open', type: 'button', disabled: busy, onClick: () => action('legacy', { id: item.id }) },
               h('span', { className: 'pilot-item-icon' }, icon('archive')),
-              h('span', { className: 'pilot-item-copy' }, h('span', { className: 'pilot-item-title' }, item.title), h('span', { className: 'pilot-item-meta' }, '只读对话')),
+              h('span', { className: 'pilot-item-copy' }, h('span', { className: 'pilot-item-title' }, item.title), h('span', { className: 'pilot-item-meta' }, T('只读对话'))),
               icon('arrow', 15, 'pilot-chevron'))))))
         }
-        const nav = workbench ? [...(identity ? [['current', '应用详情']] : []), ['library', '历史应用'], ...(archives.length ? [['archive', '旧对话']] : [])]
-          : [['current', '当前交付']]
+        const nav = workbench ? [...(identity ? [['current', T('应用详情')]] : []), ['library', T('历史应用')], ...(archives.length ? [['archive', T('旧对话')]] : [])]
+          : [['current', T('当前交付')]]
         const hasNav = workbench && nav.length > 1
         return h('div', { className: 'pilot-pane' + (workbench ? ' pilot-workbench' : ''), 'data-pilot-delivery': true, 'data-pilot-ui-version': '20261119' },
           h('style', null, styles),
           h('header', { className: 'pilot-top' }, h('div', { className: 'pilot-brand' }, h('span', { className: 'pilot-brand-icon' }, icon('app', 20)),
-            h('div', null, h('div', { className: 'pilot-brand-title' }, '历史应用'), h('div', { className: 'pilot-brand-note' }, workbench ? '保留的模型应用、验收与旧对话' : '已有模型应用的方案与试用')),
-            busy && h('span', { className: 'pilot-loading', role: 'status' }, '正在处理…')),
-            hasNav && h('nav', { className: 'pilot-nav', role: 'tablist', 'aria-label': '历史应用与旧对话' }, ...nav.map(([key, title], index) => h('button', {
+            h('div', null, h('div', { className: 'pilot-brand-title' }, T('历史应用')), h('div', { className: 'pilot-brand-note' }, workbench ? T('保留的模型应用、验收与旧对话') : T('已有模型应用的方案与试用'))),
+            busy && h('span', { className: 'pilot-loading', role: 'status' }, T('正在处理…'))),
+            hasNav && h('nav', { className: 'pilot-nav', role: 'tablist', 'aria-label': T('历史应用与旧对话') }, ...nav.map(([key, title], index) => h('button', {
               key, type: 'button', role: 'tab', id: paneId + '-tab-' + key, 'aria-selected': tab === key,
               'aria-controls': paneId + '-body', tabIndex: tab === key ? 0 : -1,
               onClick: () => { if (key !== 'current') setPreview(null); setTab(key) },
@@ -670,14 +682,14 @@ window.__ModuleLoader__.load({
               },
             }, title)))),
           h('div', { className: 'pilot-scroll', id: paneId + '-body', role: hasNav ? 'tabpanel' : 'region',
-            'aria-labelledby': hasNav ? paneId + '-tab-' + tab : undefined, 'aria-label': hasNav ? undefined : workbench ? '历史应用' : '当前交付', tabIndex: 0 },
+            'aria-labelledby': hasNav ? paneId + '-tab-' + tab : undefined, 'aria-label': hasNav ? undefined : workbench ? T('历史应用') : T('当前交付'), tabIndex: 0 },
             h('div', { className: 'pilot-content' + (preview && tab === 'current' && !notice ? '' : ' pilot-stack'), style: preview && tab === 'current' ? { height: '100%' } : undefined }, ...content)))
       }
       ctx.effect(() => ctx.sidebarRightTabs.register({ id: ID, kind: 'pilot-delivery', priority: 'extension',
-        title: () => '当前交付', guide: [{ id: 'delivery', order: 5, title: () => '当前交付', description: () => '当前方案、交付进度与应用试用' }] }))
+        title: () => T('当前交付'), guide: [{ id: 'delivery', order: 5, title: () => T('当前交付'), description: () => T('当前方案、交付进度与应用试用') }] }))
       ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({ name: 'sidebar.right.pane.tab', key: ID,
         inject: sessionId => ({ sessionId }) }, Body)))
-      ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab.title', () => ctx.slots.register({ name: 'sidebar.right.pane.tab.title', key: ID }, () => h('span', null, '当前交付'))))
+      ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab.title', () => ctx.slots.register({ name: 'sidebar.right.pane.tab.title', key: ID }, () => h('span', null, T('当前交付')))))
       ctx.effect(() => ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({ name: 'conversation.chat.turnTail', id: ID,
         inject: sessionId => ({ sessionId }) }, PlanTail)))
       ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: 'pilot-workbench' },

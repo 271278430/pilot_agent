@@ -19,10 +19,11 @@ from .resource_contracts import (
 )
 from .resource_registry import ResourceRegistry, ResourceVault
 from .resource_transport import ConnectionFailure, ResourceTransport
-from .store import digest
+from .store import deployment_assets, digest
 
 RESOURCE_READ = {"resource_catalog", "resource_observe", "resource_assess", "resource_review"}
 RESOURCE_WRITE = {"resource_propose", "resource_request_approval", "resource_execute"}
+SGLANG_CAPACITY_RULE = "sglang-static-budget-v1"
 
 
 class ResourceService:
@@ -78,6 +79,16 @@ class ResourceService:
             )
             server["executor_available"] = executors.get(server["id"], False)
             server["node_readiness"] = readiness.get(server["id"])
+        if not owner:
+            # Native tools send this value to a model provider. Keep the owner
+            # UI's full configuration separate from that model-facing view.
+            # An allowlist also prevents future connection fields from leaking.
+            visible = {"id", "label", "enabled", "revision", "policy_revision", "policy",
+                       "observation", "executor_available", "node_readiness"}
+            servers = [{key: value for key, value in server.items() if key in visible} for server in servers]
+            for server in servers:
+                server["policy"] = {key: value for key, value in server["policy"].items()
+                                    if key != "distributed_networks"}
         return {
             "servers": servers,
             "proposals": [json.loads(r[0]) for r in rows],
@@ -234,8 +245,9 @@ class ResourceService:
 
     def snapshot_assets(self, plan):
         assets = self.assets.read()
-        model = next((m for m in assets["models"] if m["id"] == plan["model_asset"]), None)
-        image = next((m for m in assets["images"] if m["id"] == plan["image_asset"]), None)
+        _, model, image = deployment_assets(
+            assets, plan["machine_id"], plan["model_asset"], plan["image_asset"]
+        )
         if not model or not image:
             raise ValueError("执行方案必须选择已登记模型和引擎")
         value = {"model": model, "image": image, "adapter_image": assets.get("adapter_image")}
@@ -248,18 +260,21 @@ class ResourceService:
     def propose(self, args, session_id):
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,120}", session_id):
             raise ValueError("资源方案必须绑定官方根会话")
-        request = ResourceProposal.model_validate(args)
-        payload = request.model_dump()
         with self.store.db() as db:
             previous = db.execute(
                 "SELECT root_session,data FROM resource_proposals WHERE request_id=?",
-                (request.request_id,),
+                (args.get("request_id") if isinstance(args.get("request_id"), str) else None,),
             ).fetchone()
+        saved = json.loads(previous["data"]) if previous else None
+        if previous and previous["root_session"] != session_id:
+            raise ValueError("资源请求ID冲突或跨会话使用")
+        request = ResourceProposal.model_validate({**args, "plan": self.assets.place_plan(
+            args.get("plan"), saved["plan"] if saved else None)})
+        payload = request.model_dump()
         if previous:
-            value = json.loads(previous["data"])
-            if previous["root_session"] != session_id or value["request_digest"] != digest(payload):
+            if saved["request_digest"] != digest(payload):
                 raise ValueError("资源请求ID冲突或跨会话使用")
-            return value
+            return saved
         if self.store.binding(session_id):
             raise ValueError("当前会话已有任务，资源方案请使用新会话")
         from .build_service import BuildService
@@ -287,7 +302,8 @@ class ResourceService:
             observation, plan["gpu_ids"],
             allow_shared=server["policy"].get("gpu_sharing") == "shared",
         )
-        check_capacity(observation, plan, limits, frozen["model"], execution_root)
+        check_capacity(observation, plan, limits, frozen["model"], execution_root,
+                       frozen["image"].get("engine", "sglang"))
         scope = {
             "plan": plan,
             "limits": limits,
@@ -299,6 +315,8 @@ class ResourceService:
             "assets": frozen,
             "root_session": session_id,
         }
+        if frozen["image"].get("engine", "sglang") == "sglang":
+            scope["capacity_rule"] = SGLANG_CAPACITY_RULE
         value = {
             "id": uuid.uuid4().hex,
             **scope,
@@ -348,6 +366,9 @@ class ResourceService:
 
     def recheck(self, value):
         server = self.registry.get(value["server_id"])
+        if (value.get("assets", {}).get("image", {}).get("engine", "sglang") == "sglang"
+                and value.get("capacity_rule") != SGLANG_CAPACITY_RULE):
+            raise ValueError("SGLang容量预检规则已变化，请重新观测和制定方案")
         if (
             server["revision"] != value["server_revision"]
             or server["policy_revision"] != value["policy_revision"]

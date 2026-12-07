@@ -5,7 +5,6 @@ import json
 import uuid
 from pathlib import Path
 
-from pilot_infra.contracts import InfraPlan
 from pilot_infra.service import InfraService
 from repopilot.storage import atomic_json
 
@@ -51,9 +50,9 @@ def main():
         tag = extra.pop("tag", kind)
         goal = extra.pop(
             "goal",
-            "在批准的整机范围与 GPU 7 配额内，验证实际模型身份、协议质量、负载矩阵及故障恢复",
+            "在已批准的节点和 GPU 配额内，验证实际模型身份、协议质量、负载矩阵及故障恢复",
         )
-        p = InfraPlan(
+        p = dict(
             title="实机验收 · " + kind,
             goal=goal,
             kind=kind,
@@ -69,7 +68,7 @@ def main():
             },
             **extra,
         )
-        t = s.create({"request_id": uuid.uuid4().hex, "plan": p.model_dump()})["task"]
+        t = s.create({"request_id": uuid.uuid4().hex, "plan": p})["task"]
         s.store.update(t["id"], controller_kind="deterministic", evaluation=True)
         t = s.control(
             t["id"], "start", {"request_id": uuid.uuid4().hex, "expected_revision": t["revision"]}

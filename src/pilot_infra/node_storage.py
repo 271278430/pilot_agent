@@ -3,6 +3,50 @@
 import inspect
 
 
+def parse_musa_topology(text):
+    """Parse the driver's GPU/HCA paths; this does not prove RDMA connectivity."""
+    import re
+
+    if not isinstance(text, str) or len(text) > 262144:
+        raise ValueError("Invalid MUSA topology output")
+    lines = text.splitlines()
+    if not lines:
+        raise ValueError("Missing MUSA topology")
+    header = lines[0].split()
+    gpu_columns = [part for part in header if re.fullmatch(r"GPU\d+", part)]
+    nic_columns = [part for part in header if re.fullmatch(r"NIC\d+", part)]
+    if (not gpu_columns or not nic_columns or len(gpu_columns) > 128 or len(nic_columns) > 128
+            or len(set(gpu_columns)) != len(gpu_columns) or len(set(nic_columns)) != len(nic_columns)
+            or header[:len(gpu_columns) + len(nic_columns)] != gpu_columns + nic_columns):
+        raise ValueError("Invalid MUSA topology header")
+    legend, rows = {}, {}
+    for line in lines[1:]:
+        match = re.fullmatch(r"\s*(NIC\d+):\s*([A-Za-z0-9_.-]{1,64})\s*", line)
+        if match:
+            if match.group(1) in legend or match.group(2) in legend.values():
+                raise ValueError("Duplicate MUSA topology NIC")
+            legend[match.group(1)] = match.group(2)
+        parts = line.split()
+        if parts and re.fullmatch(r"GPU\d+", parts[0]):
+            if parts[0] not in gpu_columns or parts[0] in rows:
+                raise ValueError("Duplicate or unexpected MUSA GPU row")
+            paths = parts[1 + len(gpu_columns):1 + len(gpu_columns) + len(nic_columns)]
+            if len(paths) != len(nic_columns) or any(
+                path not in {"X", "SYS", "NODE", "HPB", "MPB", "SPB", "INT"}
+                and not re.fullmatch(r"MT\d+", path) for path in paths
+            ):
+                raise ValueError("Invalid MUSA GPU/NIC path")
+            rows[parts[0]] = paths
+    if set(legend) != set(nic_columns) or set(rows) != set(gpu_columns):
+        raise ValueError("Incomplete MUSA topology")
+    return {"source": "mthreads-gmi topo -m", "gpus": [
+        {"gpu_id": int(gpu[3:]), "paths": [
+            {"device": legend[nic], "distance": path}
+            for nic, path in zip(nic_columns, rows[gpu], strict=True)
+        ]} for gpu in gpu_columns
+    ]}
+
+
 def inspect_node(request):
     import hashlib
     import json
@@ -84,6 +128,16 @@ def inspect_node(request):
                                                 "interfaces": interfaces})
         except OSError:
             value["rdma_inventory_known"] = False
+    # Topology describes local PCIe proximity only. The checked driver output
+    # must not be mistaken for peer reachability or a verified runtime map.
+    value["rdma_gpu_topology"] = None
+    try:
+        topology = subprocess.run(["mthreads-gmi", "topo", "-m"], capture_output=True,
+                                  text=True, timeout=5)
+        if topology.returncode == 0:
+            value["rdma_gpu_topology"] = parse_musa_topology(topology.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
     pseudo = {
         "tmpfs",
         "devtmpfs",
@@ -285,7 +339,7 @@ def inspect_node(request):
 
 
 def source():
-    return inspect.getsource(inspect_node)
+    return inspect.getsource(parse_musa_topology) + "\n" + inspect.getsource(inspect_node)
 
 
 def program():
