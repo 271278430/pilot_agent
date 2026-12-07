@@ -70,6 +70,11 @@ function payload(){
     features:data.features.map(item=>({...item,availability:{state:item.gate==='workbench'?'unconfigured':'registered',label:item.gate==='workbench'?'当前未启用':'已登记',note:'执行仍须审阅'}}))}
 }
 
+test('Pilot branding leaves native onboarding to its actual providers',()=>{
+  const {slots}=fixture(()=>({ok:true,value:{}}))
+  assert.equal(slots.has('welcome-notice'),false)
+})
+
 test('guide uses the full catalogue, searches features and labels unavailable workbench',async()=>{
   const f=fixture(()=>({ok:true,value:payload()}))
   f.render()

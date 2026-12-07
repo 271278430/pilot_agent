@@ -209,16 +209,6 @@ window.__ModuleLoader__.load({
       ctx.effect(() => ctx.slots.inject('settings.general.item', () => ctx.slots.register({
         name: 'settings.general.item', id: 'font-size', priority: -100, order: 11,
       }, FontSettings)))
-      // Official product welcome copy is irrelevant to this configured Pilot
-      // Host. Finish its public onboarding slot without persisting an upstream
-      // acknowledgement or touching the user's model/credential settings.
-      function PilotWelcome({ complete }) {useLocale();
-        React.useEffect(() => complete(), [complete])
-        return null
-      }
-      ctx.effect(() => ctx.slots.inject('settings.onboarding', () => ctx.slots.register({
-        name: 'settings.onboarding', id: 'welcome-notice', priority: -100, order: -100,
-      }, PilotWelcome)))
       ctx.effect(() => ctx.slots.inject('sidebar.brand.mark', () => ctx.slots.register({ name: 'sidebar.brand.mark', priority: -100 }, Mark)))
       ctx.effect(() => ctx.slots.inject('conversation.hero.brand.mark', () => ctx.slots.register({ name: 'conversation.hero.brand.mark', priority: -100 }, HeroBrand)))
       ctx.effect(() => ctx.slots.inject('sidebar.brand.name', () => ctx.slots.register({ name: 'sidebar.brand.name', priority: -100 },

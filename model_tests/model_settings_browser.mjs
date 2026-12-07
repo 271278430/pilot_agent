@@ -10,13 +10,33 @@ const browser=await chromium.launch(options)
 try{
  const page=await browser.newPage({locale:'en-US',viewport:{width:1280,height:850}})
  page.setDefaultTimeout(12000)
- // The ephemeral signed entry URL stays on stdin and out of the test output.
- await page.goto(JSON.parse(readFileSync(0,'utf8')).url)
+ // On a cold start the settings controls can be used before the first
+ // session list arrives. Deliver the real response after opening the page.
+ const releaseList=Promise.withResolvers()
+ await page.route('**/api/session/list',async route=>{
+  await releaseList.promise
+  await route.continue()
+ },{times:1})
  const settings=page.getByRole('button',{name:/^(Settings|设置)$/})
- await settings.click()
- await page.getByRole('button',{name:/^(Model settings|模型设置)$/}).click()
  const editor=page.locator('[data-pilot-host-settings="model"]')
- await editor.getByRole('button',{name:/^(Edit |编辑 )second-fixture$/}).click()
+ const edit=editor.getByRole('button',{name:/^(Edit |编辑 )second-fixture$/})
+ async function openSettings(){
+  // The ephemeral signed entry URL stays on stdin and out of the test output.
+  try { await page.goto(JSON.parse(readFileSync(0,'utf8')).url) }
+  catch(error){ throw new Error('Isolated model settings page failed to open ('+error.name+')') }
+  await settings.click()
+  await page.getByRole('button',{name:/^(Model settings|模型设置)$/}).click()
+  await edit.waitFor()
+ }
+ try {
+  await Promise.all([page.waitForRequest('**/api/session/list'),openSettings()])
+ } finally {
+  releaseList.resolve()
+ }
+ // A real selected conversation means the session list has been applied and
+ // the native workspace restoration has committed on this fresh browser.
+ await page.locator('[data-conversation-session][data-conversation-region="chat"]').waitFor({state:'attached'})
+ await edit.click()
  const dialog=editor.getByRole('dialog')
  const name=dialog.getByLabel(/^(Display name|显示名称)$/i)
  await name.fill('Browser route')

@@ -114,6 +114,9 @@ def test_fresh_host_can_configure_model_before_first_conversation(tmp_path, caps
         patch = composition(project, {"REPOPILOT_MODEL": "", "REPOPILOT_BASE_URL": "",
                                       "PILOT_CLIENT_URL": f"http://127.0.0.1:{port}"},
                             settings_root=tmp_path)
+        # This profile supplies Pilot's model settings in place of the stock
+        # model UI, whose own onboarding remains available to other profiles.
+        assert any(row.get("id") == "ui-settings-models" and row.get("disabled") for row in patch)
         for row in patch[-1]["insert"]:
             if "root" in row.get("config", {}):
                 row["config"]["root"] = str(tmp_path)
