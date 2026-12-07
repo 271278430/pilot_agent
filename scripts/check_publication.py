@@ -32,6 +32,8 @@ def check_blob(name: str, data: bytes) -> list[str]:
     if parts[0] in PRIVATE_TOP or any(part in PRIVATE_PARTS for part in parts):
         reasons.append("private or generated directory")
     filename = parts[-1].lower()
+    if re.fullmatch(r"session(?:\.v\d+)?\.jsonl(?:\.zstd)?|pilot-scope-v1-.*\.bak", filename):
+        reasons.append("private session history")
     if filename.endswith(".env") or (filename.startswith(".env.") and not filename.endswith(".example")):
         reasons.append("private environment file")
     if (filename in PRIVATE_NAMES or parts[-2:] in {(".docker", "config.json"), (".kube", "config")}

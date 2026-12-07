@@ -17,7 +17,7 @@
   "lifecycle": ["test_pilot_infra.py", "test_process_cleanup.py", "test_remote_fleet_lifecycle.py"],
   "budget": ["test_budget_reservations.py", "budget_reservations.test.mjs", "test_pilot_infra.py"],
   "evidence": ["test_pilot_infra.py", "test_build_validation.py", "test_domain_evaluation.py"],
-  "history": ["history_isolation.test.mjs", "test_native_history_isolation.py", "test_harness_host.py"],
+  "history": ["history_isolation.test.mjs", "session_repair.test.mjs", "session_repair_store.test.mjs", "test_native_history_isolation.py", "test_harness_host.py"],
   "domain-evaluation": ["test_domain_evaluation.py", "test_inference_metrics.py"],
   "settings": ["test_usage_guide.py", "test_architecture.py", "usage_guide.test.mjs"],
   "context-occupancy": ["test_compaction_policy.py", "test_native_history_isolation.py", "host_settings_ui.test.mjs"],

@@ -304,35 +304,35 @@ export async function* fixedReply(text,signal){
     {type:'finish',reason:{kind:'stop'}}]
   for(const chunk of chunks){signal?.throwIfAborted();yield chunk}
 }
-// Surface replacements are model-only. Native append-origin events still
-// provide the full Web transcript and cold-session audit trail.
-function omitOffTopicHistory(session,turn){
-  const records=session.snapshotEvents(),targets=[]
-  let from=records.length-1
-  if(turn!==undefined){
-    while(from>=0&&!(records[from].type==='turn/start'&&records[from].data.turn===turn))from--
-    if(from<0)return
-  }else from=0
-  let humans=new Map(),contextSeq,step,omitted
-  for(let i=from;i<records.length;i++){
-    const event=records[i]
-    if(event.type==='step/start'){step=event.data;humans=new Map();contextSeq=undefined;omitted=false;continue}
-    if(!step||event.surfaceOp!=='append')continue
+// A committed assistant stream ends after its message is appended and before
+// the native Loop closes its step. Replace only that exchange on the model
+// surface. The original events remain available to the Web transcript.
+function omitOffTopicReply(session,replySeq){
+  const records=session.snapshotEvents()
+  const from=records.findLastIndex(e=>['turn/start','turn/end','step/start','step/end'].includes(e.type))
+  const boundary=records[from]
+  if(boundary?.type!=='step/start')return
+  const {turn,step}=boundary.data
+  const exchange=records.slice(from+1)
+  const reply=exchange.find(e=>e.seq===replySeq&&e.type==='assistant/message'&&e.surfaceOp==='append')
+  if(!reply||reply.data.turn!==turn||reply.data.step!==step
+    ||!reply.data.message.content.every(b=>b.type==='text'||b.type==='thinking'))return
+  const humans=new Map()
+  let targets
+  for(const event of exchange){
+    if(event.seq>=replySeq)break
+    if(event.type!=='user/message'||event.surfaceOp!=='append')continue
     const message=messageOf(event)
-    if(event.type==='user/message'){
-      if(message?.source?.kind==='user'){humans.set(message.id,event.seq);continue}
-      const route=historicalRoute(message)
-      if(!route||!humans.has(route.message_id)||route.topic==='response_latency')continue
-      omitted=['out_of_scope','general_chat'].includes(route.intent)
-      if(omitted){targets.push([humans.get(route.message_id),step]);contextSeq=event.seq}
-    }else if(event.type==='assistant/message'&&omitted&&message.content.every(b=>b.type==='text'||b.type==='thinking')){
-      targets.push([event.seq,step])
-      if(contextSeq!==undefined)targets.push([contextSeq,step])
+    if(message?.source?.kind==='user'){humans.set(message.id,event.seq);continue}
+    const route=historicalRoute(message)
+    if(route&&humans.has(route.message_id)){
+      targets=route.origin==='human'&&['out_of_scope','general_chat'].includes(route.intent)
+        &&route.topic!=='response_latency'?[humans.get(route.message_id),event.seq,replySeq]:undefined
     }
   }
-  if(!targets.length)return
+  if(!targets)return
   const live=new Set(session.surface.nodes)
-  for(const [seq,{turn,step}] of targets){
+  for(const seq of targets){
     if(!live.delete(seq))continue
     session.append('developer/message',{turn,step,message:createDeveloperMessage({source:{kind:'pilot-scope'},content:[]})},{
       surfaceOp:{op:'replace',startSeq:seq,endSeq:seq},sourceEventSeqs:[seq]})
@@ -528,10 +528,12 @@ export function apply(ctx,config){
   const router=new IntentRouter(ctx,config)
   const managedRoot=agent=>!agent.session.header.parentSession&&ctx.agentPresets.composedPreset(agent.ctx)==='infra-lead'
   ctx.on('agent/created',({agent})=>{
-    if(managedRoot(agent))omitOffTopicHistory(agent.session)
     agent.ctx.effect(()=>agent.ctx.systemPrompt.context({name:SECTION,order:340,required:true,interpolate:false,text:()=>router.current(agent).managed?JSON.stringify(router.current(agent)):''}))
   })
-  ctx.on('agent/turn-stopping',({agent,turn})=>{if(managedRoot(agent))omitOffTopicHistory(agent.session,turn)})
+  ctx.on('agent/assistant-stream',({agent,frame})=>{
+    if(frame.type==='end'&&frame.outcome.kind==='committed'&&frame.outcome.eventType==='assistant/message'&&managedRoot(agent))
+      omitOffTopicReply(agent.session,frame.outcome.seq)
+  })
   ctx.on('system-prompt/assemble',async (_assembly,context,next)=>{
     if(!context.agent)return next()
     await router.ensure(context.agent,context.signal,context.modelSelection)

@@ -170,6 +170,7 @@ def composition(root, config, *, settings_root=None):
             "deepseek-account",
             "deepseek-llm-api-extensions",
             "session-log-deepseek",
+            "session-persistence-jsonl",
             "plugin-package-inventory-deepseek",
             "account-controller",
             "desktop-product-telemetry",
@@ -312,6 +313,10 @@ def composition(root, config, *, settings_root=None):
         next(row["config"]["providers"] for row in patch if row["id"] == "llm-pi-ai")
     )
     rows = [
+        {
+            "id": "pilot-session-history",
+            "name": (Path(__file__).resolve().parents[2] / "harness/runtime/plugins/workspace/native-history.mjs").as_uri(),
+        },
         {
             "id": "pilot-workspace",
             "name": "@pilot/workspace",

@@ -9,7 +9,7 @@
 下方 Python 数字是静态定义数量，参数化后的实际用例数以 pytest 结果为准。
 自动化测试中的模拟和条件跳过不等于真实模型、GPU 或远端业务验收。
 
-Python 测试脚本：113；Node 测试脚本：22；辅助脚本：8。
+Python 测试脚本：113；Node 测试脚本：24；辅助脚本：9。
 
 ## Python 功能与业务回归
 
@@ -145,6 +145,8 @@ Python 测试脚本：113；Node 测试脚本：22；辅助脚本：8。
 - [plan_result_ui.test.mjs](plan_result_ui.test.mjs)
 - [preview_transport.test.mjs](preview_transport.test.mjs)
 - [request_intent.test.mjs](request_intent.test.mjs)
+- [session_repair.test.mjs](session_repair.test.mjs)
+- [session_repair_store.test.mjs](session_repair_store.test.mjs)
 - [tool_system.test.mjs](tool_system.test.mjs)
 - [tool_system_ui.test.mjs](tool_system_ui.test.mjs)
 - [usage_guide.test.mjs](usage_guide.test.mjs)
@@ -154,6 +156,7 @@ Python 测试脚本：113；Node 测试脚本：22；辅助脚本：8。
 
 ## 测试辅助脚本
 
+- [chat_history_browser.mjs](chat_history_browser.mjs)
 - [conftest.py](conftest.py)
 - [distributed_readiness_browser.mjs](distributed_readiness_browser.mjs)
 - [intent_fixture.py](intent_fixture.py)

@@ -4,6 +4,7 @@ import json
 import os
 import socket
 import subprocess
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -31,8 +32,12 @@ def test_native_scope_replies_locally_and_keeps_business_followups(tmp_path):
     comparison = "Explain the difference between prefill and decode in an inference deployment."
     options = "Would you like a short explanation or a table? A for text, B for table."
     response = ""
+    provider_entered = threading.Event()
+    release_provider = threading.Event()
+    hold_next = False
 
     def respond(body):
+        nonlocal hold_next
         if "PILOT_BUSINESS_INTENT_CLASSIFIER" in json.dumps(body.get("messages", [])):
             content = body["messages"][-1]["content"]
             raw = content if isinstance(content, str) else next(p["text"] for p in content if p["type"] == "text")
@@ -50,6 +55,11 @@ def test_native_scope_replies_locally_and_keeps_business_followups(tmp_path):
                                "reason": "inference deployment question",
                                "evidence_quote": request, "missing_fields": []})
         main_calls.append(body)
+        if hold_next:
+            hold_next = False
+            provider_entered.set()
+            if not release_provider.wait(20):
+                raise TimeoutError("Queued prompts did not reach the test Host")
         return response
 
     with ScriptedModel([], responder=respond) as model:
@@ -101,24 +111,29 @@ def test_native_scope_replies_locally_and_keeps_business_followups(tmp_path):
                     return rpc("session/events", {"request": {"address": {"kind": "session", "sessionId": sid},
                                                                 "maxMessages": 1000}})["records"]
 
-                def turn(text, attachments=()):
-                    start = len(events())
+                def submit(text, attachments=()):
                     content = ([{"type": "text", "text": text}] if text else []) + list(attachments)
                     rpc("session/prompt", {"request": {"sessionId": sid, "requestId": uuid.uuid4().hex, "mode": "queue",
                                                       "content": content}})
+
+                def completed(start, count=1):
                     deadline = time.monotonic() + 80
                     while time.monotonic() < deadline:
                         rpc("session/wait", {"request": {"sessionId": sid, "timeoutMs": 5000}})
                         records = events()[start:]
-                        if any(r["event"]["type"] == "turn/end" for r in records):
-                            break
-                    else:
-                        raise AssertionError("Scope turn did not settle")
+                        ends = [r["event"] for r in records if r["event"]["type"] == "turn/end"]
+                        if len(ends) >= count:
+                            assert len(ends) == count and all(e["data"]["reason"]["kind"] == "completed" for e in ends)
+                            return records
+                    raise AssertionError("Scope turns did not settle")
+
+                def turn(text, attachments=()):
+                    start = len(events())
+                    submit(text, attachments)
+                    records = completed(start)
                     messages = [r["event"]["data"]["message"] for r in records if r["event"]["type"] == "assistant/message"]
                     assert messages, text
                     assert not any(r["event"]["type"] == "tool/call" for r in records)
-                    assert any(r["event"]["type"] == "turn/end" and r["event"]["data"]["reason"]["kind"] == "completed"
-                               for r in records)
                     return messages[-1]
 
                 def answer(message):
@@ -170,9 +185,36 @@ def test_native_scope_replies_locally_and_keeps_business_followups(tmp_path):
                     response = "Report query received by the selected model."
                     assert answer(turn(question)) == response
                     assert (len(classification_calls), len(main_calls)) == (before[0], before[1] + 1)
+
+                # Queue separate turns while a real native Agent is busy. The
+                # original audit trail keeps each input and its local reply.
+                private = ["Explain the phases of the moon for my astronomy worksheet.",
+                           "Describe the bedtime story in my picture."]
+                anchor = "Prefill uses 2 GPUs, decode uses 1 GPU, how many GPUs in total?"
+                followup = "Prefill uses 4 GPUs, decode uses 3 GPUs, how many GPUs in total?"
+                start = len(events())
+                counts = len(classification_calls), len(main_calls)
+                hold_next = True
+                submit(anchor)
+                assert provider_entered.wait(20)
+                try:
+                    submit(private[0])
+                    submit(private[1], [image])
+                    submit(followup)
+                finally:
+                    release_provider.set()
+                queued = [r['event'] for r in completed(start, 4)]
+                humans = [e['data'] for e in queued if e['type'] == 'user/message' and e['data']['source']['kind'] == 'user']
+                assert [m['content'][0]['text'] for m in humans] == [anchor, *private, followup]
+                assert any(b['type'] == 'image' for b in humans[2]['content'])
+                replies = [e['data']['message'] for e in queued if e['type'] == 'assistant/message']
+                assert len(replies) == 4 and all('inference deployment' in answer(m) for m in replies[1:3])
+                assert all('usage' not in m for m in replies[1:3])
+                assert (len(classification_calls), len(main_calls)) == (counts[0], counts[1] + 2)
+                assert all(text in json.dumps(main_calls[-1]['messages'], ensure_ascii=False) for text in (anchor, followup))
                 for body in model.requests:
                     serialized = json.dumps(body['messages'], ensure_ascii=False)
-                    assert all(text not in serialized for text in [physics, image_prompt, story]), 'Off-topic history reached a provider'
+                    assert all(text not in serialized for text in [physics, image_prompt, story, *private]), 'Off-topic history reached a provider'
                     assert image['data'] not in serialized, 'Off-topic image reached a provider on a later business turn'
                 assert not service.store.list()
         finally:

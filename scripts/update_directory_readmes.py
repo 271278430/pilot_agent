@@ -166,6 +166,7 @@ FILES = {
     "pd_sandbox.py": "从节点登记确定容器挂载、写入额度和专属目录，核对远程实际文件系统。",
     "read-pool.mjs": "有界领域读取进程池；操作白名单、取消、超时与异常处理。",
     "diagnostics.mjs": "主控阶段耗时的有限内存统计，不保存会话内容。",
+    "native-history.mjs": "通过原生 JSONL 存储读写会话，将损坏历史的原始诊断保留在 Host 日志。",
     "native-delegation.mjs": "复用原生专家工具，并按当前请求限制工具展示与准入。",
     "gated-tools.mjs": "将当前意图准入应用到原生工具注册与提示。",
     "native-compaction.mjs": "本地固定回复延后自动历史压缩，业务轮沿用原生压缩。",
@@ -196,6 +197,11 @@ FILES = {
     "render_workflow.py": "生成主页流程动画，需安装 Pillow 和中文字体。",
     "render_preview.py": "将演示界面截图合成为主页预览动画。",
     "update_directory_readmes.py": "生成或检查各目录的 README 索引。",
+    "session-repair.mjs": "完整验证原生会话，识别并修复旧版范围过滤造成的记录时序错误。",
+    "session-repair-store.mjs": "检查本地历史，在持有会话锁和备份后写入已验证的修复。",
+    "session_repair.test.mjs": "验证历史修复的事件范围、多帧完整性和未知损坏处理。",
+    "session_repair_store.test.mjs": "验证历史修复的文件锁、备份和重复执行行为。",
+    "chat_history_browser.mjs": "从原生 Web 侧栏重开历史会话并核对对话内容。",
     "cpu_ray_gateway.py": "隔离 CPU Ray 实验使用的受限网络中继原型。",
 }
 

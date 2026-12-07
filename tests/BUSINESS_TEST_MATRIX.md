@@ -24,7 +24,7 @@
 | 暂停、继续、取消与服务清理 | [test_pilot_infra.py](test_pilot_infra.py)、[test_process_cleanup.py](test_process_cleanup.py)、[test_remote_fleet_lifecycle.py](test_remote_fleet_lifecycle.py) |
 | 累计用量与预算恢复 | [test_budget_reservations.py](test_budget_reservations.py)、[budget_reservations.test.mjs](budget_reservations.test.mjs)、[test_pilot_infra.py](test_pilot_infra.py) |
 | 原始证据、验收状态与报告下载 | [test_pilot_infra.py](test_pilot_infra.py)、[test_build_validation.py](test_build_validation.py)、[test_domain_evaluation.py](test_domain_evaluation.py) |
-| 会话、任务记录与历史应用 | [history_isolation.test.mjs](history_isolation.test.mjs)、[test_native_history_isolation.py](test_native_history_isolation.py)、[test_harness_host.py](test_harness_host.py) |
+| 会话、任务记录与历史应用 | [history_isolation.test.mjs](history_isolation.test.mjs)、[session_repair.test.mjs](session_repair.test.mjs)、[session_repair_store.test.mjs](session_repair_store.test.mjs)、[test_native_history_isolation.py](test_native_history_isolation.py)、[test_harness_host.py](test_harness_host.py) |
 | 历史评测与协作对照 | [test_domain_evaluation.py](test_domain_evaluation.py)、[test_inference_metrics.py](test_inference_metrics.py) |
 | 界面设置、使用说明与项目架构 | [test_usage_guide.py](test_usage_guide.py)、[test_architecture.py](test_architecture.py)、[usage_guide.test.mjs](usage_guide.test.mjs) |
 | 会话上下文圆环 | [test_compaction_policy.py](test_compaction_policy.py)、[test_native_history_isolation.py](test_native_history_isolation.py)、[host_settings_ui.test.mjs](host_settings_ui.test.mjs) |

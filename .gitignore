@@ -44,6 +44,11 @@ known_hosts
 *.db-wal
 *.db-shm
 *.log
+session.jsonl
+session.jsonl.zstd
+session.v[0-9]*.jsonl
+session.v[0-9]*.jsonl.zstd
+pilot-scope-v1-*.bak
 id_rsa
 id_ed25519
 id_ecdsa

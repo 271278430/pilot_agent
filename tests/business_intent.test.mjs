@@ -13,6 +13,7 @@ const catalog=JSON.parse(readFileSync(new URL('../src/pilot_infra/intent_catalog
 const code=readFileSync(new URL('../harness/runtime/plugins/intent-router/index.mjs',import.meta.url),'utf8').replace(/^import .*$/gm,'').replaceAll('export ','')
 const api=vm.runInNewContext(code+'\n({sourceInput,quickRoute,normalizeRoute,projection,boundaryNotice,fixedReply,IntentRouter,apply})',{
   Rules,createHash,readFileSync,resolve,AbortController,setTimeout,clearTimeout,Service:class{constructor(ctx){this.ctx=ctx}},isAgentLoopRequest:options=>options.native===true,
+  createDeveloperMessage:message=>({...message,role:'developer'}),
 })
 const user=(text,id='u1')=>({id,source:{kind:'user'},content:[{type:'text',text}]})
 const events=messages=>messages.map(data=>({type:'user/message',data}))
@@ -257,6 +258,41 @@ test('unrelated input cannot delegate; absent CPU executor cannot be substituted
   assert.equal(await p.router.allowed(p.actor,'pilot_infra_workbench_plan'),false)
   assert.equal(await p.router.allowed(p.actor,'pilot_infra_plan'),true)
 })
+test('only a committed local reply in its still-open step can change the model surface',()=>{
+  const f=fixture(),hooks={}
+  f.ctx.on=(name,listener)=>{hooks[name]=listener}
+  api.apply(f.ctx,{catalog:resolve('src/pilot_infra/intent_catalog.json'),read_tools:[],history_tools:[]})
+  const {session}=f.actor,position={turn:1,step:1},subject=user('scope fixture')
+  const route={origin:'human',intent:'out_of_scope',message_id:subject.id}
+  const context={source:{kind:'runtime-context',sections:[{name:'pilot:business-intent',text:JSON.stringify(route)}]}}
+  const records=[{type:'turn/start',data:{turn:1}},{type:'step/start',data:position},
+    {type:'user/message',data:subject,surfaceOp:'append'},{type:'user/message',data:context,surfaceOp:'append'},
+    {type:'assistant/message',data:{...position,message:{content:[{type:'text',text:'scope reply'}]}},surfaceOp:'append'},
+  ].map((event,seq)=>({...event,seq}))
+  session.snapshotEvents=()=>records
+  session.surface={nodes:[2,3,4]}
+  const hidden=[]
+  session.append=(type,data,{sourceEventSeqs})=>{
+    assert.equal(type,'developer/message');assert.equal(data.turn,1);assert.equal(data.step,1)
+    hidden.push(sourceEventSeqs[0])
+    session.surface.nodes=session.surface.nodes.filter(seq=>seq!==sourceEventSeqs[0])
+  }
+  const settled=()=>hooks['agent/assistant-stream']({agent:f.actor,frame:{type:'end',outcome:{kind:'committed',eventType:'assistant/message',seq:4}}})
+  hooks['agent/assistant-stream']({agent:f.actor,frame:{type:'end',outcome:{kind:'abandoned'}}})
+  assert.deepEqual(hidden,[])
+  settled();settled()
+  assert.deepEqual(hidden,[2,3,4])
+  // Simulate delayed frames after settlement, also after a later step starts.
+  session.surface.nodes=[2,3,4];hidden.length=0
+  records.push({type:'step/end',data:position,seq:5});settled()
+  records.push({type:'turn/end',data:{turn:1},seq:6});settled()
+  f.actor.ctx.effect=fn=>fn()
+  f.actor.ctx.systemPrompt={context(){}}
+  hooks['agent/created']({agent:f.actor})
+  records.push({type:'turn/start',data:{turn:2},seq:7},{type:'step/start',data:{turn:2,step:1},seq:8});settled()
+  assert.deepEqual(hidden,[])
+})
+
 test('local scope and semantic fallback produce native replies without main-model or tool dispatch',async()=>{
  for(const [text,expectedCalls] of [['能告诉我一些物理知识吗',0],['Explain orbital mechanics',0],['服务器一词在这里用得对吗',1]]){
   const f=fixture(text,'out_of_scope'),hooks={};f.ctx.agents.currentInitiator=()=>f.actor

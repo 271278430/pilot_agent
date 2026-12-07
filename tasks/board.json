@@ -4,7 +4,7 @@
   "items": [
     {
       "area": "agent and web",
-      "status": "Two configured GLM models passed isolated read-only conversations covering local scope notices, Pilot roles and follow-up device counts. Web diagnostics and sandbox checks expose failed or stale results. Long-session behavior still needs broader validation."
+      "status": "Two configured GLM models passed isolated read-only conversations covering local scope notices, Pilot roles and follow-up device counts. Scope filtering now settles before the native step closes. Offline V4 history repair preserves message and tool coordinates. Long-session behavior still needs broader validation."
     },
     {
       "area": "resources and permissions",

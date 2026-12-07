@@ -83,7 +83,8 @@ def test_git_ignores_local_credentials_databases_and_logs():
                  "nested/private/state.json", "nested/.credentials.yaml", "server.sqlite3-wal", "runtime.log",
                  "nested/settings/host-settings.json", "connection/known_hosts", "exports/model.env",
                  "copy/.docker/config.json", "copy/.kube/config", "copy/.netrc", "copy/id_ecdsa_sk",
-                 "copy/operator-known_hosts", "copy/connection.ppk"):
+                 "copy/operator-known_hosts", "copy/connection.ppk", "copy/session.jsonl",
+                 "copy/session.v4.jsonl", "copy/session.v4.jsonl.zstd", "copy/pilot-scope-v1-fixture.bak"):
         result = subprocess.run(["git", "check-ignore", "-q", "--no-index", "--", name], cwd=root)
         assert result.returncode == 0, name
         assert check_blob(name, b"fixture"), name

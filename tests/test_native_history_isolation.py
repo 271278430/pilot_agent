@@ -1,7 +1,9 @@
 """Actual native Web, persisted events and compaction; a scripted model only."""
 
+import hashlib
 import json
 import os
+import re
 import socket
 import subprocess
 import time
@@ -14,6 +16,19 @@ from pilot_host.cli import composition
 from repopilot.harness import dsh_executable
 from repopilot.mock_model import ScriptedModel
 from tests.test_pilot_infra import setup
+
+
+def conversation(records):
+    messages = []
+    for record in records:
+        event = record["event"]
+        if event["type"] in {"user/message", "assistant/message"}:
+            message = event["data"] if event["type"] == "user/message" else event["data"]["message"]
+            if event["type"] == "user/message" and message["source"]["kind"] != "user":
+                continue
+            text = "".join(part["text"] for part in message["content"] if part["type"] == "text")
+            messages.append((event["type"], text))
+    return messages
 
 
 def test_native_roots_skill_compaction_and_cold_restore(tmp_path):
@@ -80,7 +95,7 @@ def test_native_roots_skill_compaction_and_cold_restore(tmp_path):
         client = httpx.Client(follow_redirects=True, timeout=45)
         process = None
 
-        def rpc(endpoint, args, channel="api"):
+        def wire(endpoint, args, channel="api"):
             r = client.post(
                 f"http://127.0.0.1:{port}/{channel}/{endpoint}",
                 json={
@@ -91,7 +106,10 @@ def test_native_roots_skill_compaction_and_cold_restore(tmp_path):
                 },
             )
             r.raise_for_status()
-            value = r.json()["result"]
+            return r.json()["result"]
+
+        def rpc(endpoint, args, channel="api"):
+            value = wire(endpoint, args, channel)
             assert value["ok"], value
             return value["value"]
 
@@ -188,6 +206,21 @@ def test_native_roots_skill_compaction_and_cold_restore(tmp_path):
 
         try:
             launch()
+            # Register through the same public APIs as the Web sidebar. A fresh
+            # browser must reopen this stored session after the Host is stopped.
+            history_workspace = inbox / "chat-history-fixture"
+            history_workspace.mkdir()
+            workspace = rpc("workspace/create", {"request": {"path": str(history_workspace)}})["workspace"]
+            history_id = rpc("session/create", {"request": {
+                "workspaceId": workspace["workspaceId"], "agentPreset": "infra-lead",
+            }})["sessionId"]
+            before_greeting = len(model.requests)
+            greeting = "你好"
+            first_turn = prompt(history_id, greeting, local_reply=True)
+            transcript = conversation(first_turn)
+            assert len(transcript) == 2 and transcript[0] == ("user/message", greeting)
+            assert transcript[1][0] == "assistant/message" and "Pilot" in transcript[1][1]
+            assert len(model.requests) == before_greeting
             # Deliberately recreate the old shared cwd case. Native cwd alone
             # would permit querying the other root; Pilot adds family isolation.
             a = rpc(
@@ -238,7 +271,47 @@ def test_native_roots_skill_compaction_and_cold_restore(tmp_path):
             phase = "seed"
             prompt(a, "Pilot记忆压力核验：" + ("这是一段可压缩的历史背景。" * 1200))
             stop()
+            # Preserve a valid compressed header and a checksum-correct frame
+            # whose first event has a noncontiguous seq. Only this fixture is bad.
+            broken_id = "session-unrecognized-damage"
+            damaged = home / "sessions" / "_no-cwd" / broken_id / "session.v4.jsonl.zstd"
+            damaged.parent.mkdir(parents=True)
+            subprocess.run([
+                "node", "-e",
+                "const {constants,zstdCompressSync}=require('node:zlib'),fs=require('node:fs');"
+                "const frames=JSON.parse(fs.readFileSync(0,'utf8')).map(row=>zstdCompressSync("
+                "Buffer.from(JSON.stringify(row)+'\\n'),{params:{[constants.ZSTD_c_checksumFlag]:1}}));"
+                "fs.writeFileSync(process.argv[1],Buffer.concat(frames),{flag:'wx'})",
+                str(damaged),
+            ], input=json.dumps([
+                {"type": "session", "version": 4, "id": broken_id,
+                 "createdAt": 1, "isSeeded": False, "delegationDepth": 0},
+                {"type": "turn/start", "seq": 99, "time": 1, "data": {"turn": 1}},
+            ]), encoding="utf-8", check=True)
+            damaged_digest = hashlib.sha256(damaged.read_bytes()).digest()
             launch()
+            refusal = wire("session/events", {"request": {
+                "address": {"kind": "session", "sessionId": broken_id}, "maxMessages": 50,
+            }})
+            assert not refusal["ok"]
+            issue = refusal["error"]["message"]
+            assert "corrupt" in issue.lower() and broken_id in issue
+            diagnostic = re.search(r"diagnostic ([a-f0-9-]{36})", issue)
+            assert diagnostic and "raw log:" not in str(refusal) and str(tmp_path) not in str(refusal)
+            local_log = (home / "host.log").read_text(encoding="utf-8", errors="replace")
+            assert any(diagnostic[1] in line and "raw log:" in line for line in local_log.splitlines())
+            assert hashlib.sha256(damaged.read_bytes()).digest() == damaged_digest
+            if os.environ.get("PILOT_TEST_PLAYWRIGHT"):
+                subprocess.run(
+                    ["node", str(project / "tests/chat_history_browser.mjs")],
+                    input=json.dumps({
+                        "url": json.loads((home / "entry.json").read_text(encoding="utf-8"))["url"],
+                        "sessionId": history_id,
+                        "workspaceId": workspace["workspaceId"],
+                        "greeting": greeting, "answer": transcript[1][1],
+                    }), encoding="utf-8", check=True, timeout=90,
+                )
+            assert conversation(events(history_id))[:2] == transcript
             calls_before = len(model.requests)
             prior_events = len(events(a))
             local = prompt(a, "能告诉我一些物理知识吗", local_reply=True)[prior_events:]
@@ -246,6 +319,28 @@ def test_native_roots_skill_compaction_and_cold_restore(tmp_path):
             assert replies and "Pilot" in "".join(block.get("text", "") for block in replies[-1]["content"])
             assert "usage" not in replies[-1] and len(model.requests) == calls_before
             assert not any(r["event"]["type"].startswith("compaction/") for r in local)
+            exchange = [r["event"] for r in local]
+            step_start = next(e for e in exchange if e["type"] == "step/start")
+            step_end = next(e for e in exchange if e["type"] == "step/end")
+            replacements = [e for e in exchange if e["type"] == "developer/message"
+                            and e["data"]["message"].get("source", {}).get("kind") == "pilot-scope"]
+            inputs = [e for e in exchange if e["type"] == "user/message" and e.get("surfaceOp") == "append"]
+            human = next(e for e in inputs if e["data"]["source"]["kind"] == "user")
+            routing = next(e for e in inputs if any(section["name"] == "pilot:business-intent"
+                           for section in e["data"]["source"].get("sections", [])))
+            reply = next(e for e in exchange if e["type"] == "assistant/message" and e.get("surfaceOp") == "append")
+            originals = {human["seq"], routing["seq"], reply["seq"]}
+            assert len(replacements) == len(originals) == 3
+            assert {e["sourceEventSeqs"][0] for e in replacements} == originals
+            for event in replacements:
+                assert step_start["seq"] < event["seq"] < step_end["seq"]
+                assert (event["data"]["turn"], event["data"]["step"]) == (
+                    step_start["data"]["turn"], step_start["data"]["step"],
+                )
+            stop()
+            launch()
+            restored = [r["event"] for r in events(a) if exchange[0]["seq"] <= r["event"]["seq"] <= exchange[-1]["seq"]]
+            assert restored == exchange
             phase = "cold"
             records = prompt(a, "Pilot冷恢复后读取原始事件")
             results = [

@@ -1,5 +1,20 @@
 # 开发与验证
 
+## 升级时修复旧会话
+
+早期意图路由器在推理步骤结束后写入过过滤标记。遇到旧会话无法打开时，从仓库根目录运行维护命令。默认只读，输出各状态的会话数。出现 `repairable` 后，关闭使用该仓库的 Pilot Web 和 CLI，再执行第二条命令。
+
+```powershell
+node harness/runtime/session-repair-store.mjs
+node harness/runtime/session-repair-store.mjs --apply
+```
+
+迁移只检查本机 Harness 的 V4 会话。写入前会获取该会话的原生排他锁，并将原始日志按 SHA-256 备份在同一会话目录。候选日志通过官方校验后，清除该会话的旧投影并原子替换日志。重新执行只读命令可核对剩余数量。`busy` 表示仍有写入者，`conflicts` 表示文件或备份状态发生冲突，`unsupported` 和 `failed` 需要单独检查。日常启动无需运行此命令。
+
+修复保留每个事件记录的时间。按事件序号回放时，被移回原步骤的内部标记可能带有晚于步骤结束的时间戳。
+
+## 全量回归
+
 从仓库根目录运行 `python scripts/full_project_check.py`，依次检查 Ruff、测试目录、业务矩阵、生成文档、发布文件、插件语法，以及项目、模型设置和 Agent 的 Node 与 Python 用例。全量检查和模型专项检查默认将逐阶段日志放在本机 `.local/tmp/validation/` 下各自独占的目录；通过后自动回收，失败或中断时可按控制台路径复查。使用 `--report-dir 新目录` 可保留日志与摘要。跳过项按用例保留原因。
 
 三套 pytest 套件分别在 `.local/tmp/tests`、`.local/tmp/agent-checks` 和 `.local/tmp/model-tests` 下独占一个新目录。同一条命令跨套件选择用例时，共用 `.local/tmp/combined-tests` 下的独立目录。整次 pytest 成功退出后会回收自动分配的目录，失败或中断时保留目录供复查。需要留存时可用 `--basetemp` 指定对应套件目录下尚未使用的直属子目录，测试结束后由调用方管理。

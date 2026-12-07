@@ -101,9 +101,7 @@ def plugin_files(root: Path) -> list[Path]:
         for p in directory.rglob("*") if p.is_file() and p.suffix in {".js", ".mjs", ".cjs"}
         and "node_modules" not in p.parts
     ]
-    workspace = root / "harness/runtime/workspaces.mjs"
-    if workspace.is_file():
-        paths.append(workspace)
+    paths.extend((root / "harness/runtime").glob("*.mjs"))
     return sorted(paths, key=lambda p: p.as_posix())
 
 

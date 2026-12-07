@@ -13,6 +13,7 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [business_intent.test.mjs](business_intent.test.mjs) | 验证业务 意图的交互或插件行为。 |
 | [business_test_map.json](business_test_map.json) | 业务功能到测试文件的机器可读映射。 |
 | [BUSINESS_TEST_MATRIX.md](BUSINESS_TEST_MATRIX.md) | 业务功能与相关测试脚本的映射。 |
+| [chat_history_browser.mjs](chat_history_browser.mjs) | 从原生 Web 侧栏重开历史会话并核对对话内容。 |
 | [conftest.py](conftest.py) | 为 pytest 提供共享配置和测试夹具。 |
 | [distributed_readiness_browser.mjs](distributed_readiness_browser.mjs) | 在真实浏览器核对两种屏宽下的当前准备项、历史镜像证据与授权缺口。 |
 | [domain_authorization.test.mjs](domain_authorization.test.mjs) | 验证领域 权限的交互或插件行为。 |
@@ -34,6 +35,8 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [request_intent.test.mjs](request_intent.test.mjs) | 验证请求 意图的交互或插件行为。 |
 | [sandbox_mcp_fixture.py](sandbox_mcp_fixture.py) | 为沙箱 MCP测试提供夹具。 |
 | [sandbox_stub.mjs](sandbox_stub.mjs) | 沙箱 替身相关的 Node 模块。 |
+| [session_repair.test.mjs](session_repair.test.mjs) | 验证历史修复的事件范围、多帧完整性和未知损坏处理。 |
+| [session_repair_store.test.mjs](session_repair_store.test.mjs) | 验证历史修复的文件锁、备份和重复执行行为。 |
 | [test_acceptance.py](test_acceptance.py) | 验证验收相关行为与边界。 |
 | [test_app_completion.py](test_app_completion.py) | 验证应用 完成相关行为与边界。 |
 | [test_app_memory.py](test_app_memory.py) | 验证应用 记忆相关行为与边界。 |
