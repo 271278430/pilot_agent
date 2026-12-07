@@ -34,6 +34,9 @@ def test_native_scope_replies_locally_and_keeps_business_followups(tmp_path):
     response = ""
     provider_entered = threading.Event()
     release_provider = threading.Event()
+    interrupted_classification = threading.Event()
+    finish_classification = threading.Event()
+    cancel_question = "Why does inference throughput degrade at higher concurrency?"
     hold_next = False
 
     def respond(body):
@@ -44,6 +47,10 @@ def test_native_scope_replies_locally_and_keeps_business_followups(tmp_path):
             classification = json.loads(raw)
             request = classification["request"]
             classification_calls.append(body)
+            if request == cancel_question:
+                interrupted_classification.set()
+                if not finish_classification.wait(20):
+                    raise TimeoutError("The pending steering message was not inspected")
             if request == "GPU推理部署看不懂":
                 return "invalid classification"
             if request == "Prepare the deployment":
@@ -79,23 +86,36 @@ def test_native_scope_replies_locally_and_keeps_business_followups(tmp_path):
         command = [dsh_executable(), "--profile", "web", "--no-open", "--port", str(port)]
         if os.name == "nt":
             command = ["cmd.exe", "/c", *command]
-        with (home / "host.log").open("wb") as log:
-            process = subprocess.Popen(command, cwd=inbox, stdout=log, stderr=log,
-                                       env={**os.environ, "DSH_HOME": str(home), "REPOPILOT_API_KEY": "fixture-only",
-                                            "TMPDIR": str(tmp_path), "TMP": str(tmp_path), "TEMP": str(tmp_path)})
+        def launch():
+            with (home / "host.log").open("ab") as log:
+                return subprocess.Popen(command, cwd=inbox, stdout=log, stderr=log,
+                                        env={**os.environ, "DSH_HOME": str(home), "REPOPILOT_API_KEY": "fixture-only",
+                                             "TMPDIR": str(tmp_path), "TMP": str(tmp_path), "TEMP": str(tmp_path)})
+
+        def ready(client):
+            for _ in range(200):
+                assert process.poll() is None
+                if (home / "entry.json").is_file():
+                    try:
+                        if client.get(json.loads((home / "entry.json").read_text())["url"]).status_code == 200:
+                            return
+                    except httpx.TransportError:
+                        pass
+                time.sleep(0.2)
+            raise AssertionError("Native scope Host startup timeout")
+
+        def stop():
+            if process.poll() is None:
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, check=False)
+                else:
+                    process.terminate()
+                process.wait(timeout=20)
+
+        process = launch()
         try:
             with httpx.Client(follow_redirects=True, timeout=30, trust_env=False) as client:
-                for _ in range(200):
-                    assert process.poll() is None
-                    if (home / "entry.json").is_file():
-                        try:
-                            if client.get(json.loads((home / "entry.json").read_text())["url"]).status_code == 200:
-                                break
-                        except httpx.TransportError:
-                            pass
-                    time.sleep(0.2)
-                else:
-                    raise AssertionError("Native scope Host startup timeout")
+                ready(client)
 
                 def rpc(method, args):
                     response = client.post(f"http://127.0.0.1:{port}/api/{method}", json={
@@ -111,9 +131,9 @@ def test_native_scope_replies_locally_and_keeps_business_followups(tmp_path):
                     return rpc("session/events", {"request": {"address": {"kind": "session", "sessionId": sid},
                                                                 "maxMessages": 1000}})["records"]
 
-                def submit(text, attachments=()):
+                def submit(text, attachments=(), mode="queue", request_id=None):
                     content = ([{"type": "text", "text": text}] if text else []) + list(attachments)
-                    rpc("session/prompt", {"request": {"sessionId": sid, "requestId": uuid.uuid4().hex, "mode": "queue",
+                    rpc("session/prompt", {"request": {"sessionId": sid, "requestId": request_id or uuid.uuid4().hex, "mode": mode,
                                                       "content": content}})
 
                 def completed(start, count=1):
@@ -192,34 +212,99 @@ def test_native_scope_replies_locally_and_keeps_business_followups(tmp_path):
                            "Describe the bedtime story in my picture."]
                 anchor = "Prefill uses 2 GPUs, decode uses 1 GPU, how many GPUs in total?"
                 followup = "Prefill uses 4 GPUs, decode uses 3 GPUs, how many GPUs in total?"
+                second_business = "Prefill uses 6 GPUs, decode uses 2 GPUs, how many GPUs in total?"
+                snapshots = []
+                for mode, batch in [('queue', [*private, followup]), ('steer', [*private, followup]),
+                                    ('steer', [followup, *private]), ('steer', private),
+                                    ('steer', [followup, second_business])]:
+                    start = len(events())
+                    counts = len(classification_calls), len(main_calls)
+                    provider_entered.clear()
+                    release_provider.clear()
+                    hold_next = True
+                    submit(anchor)
+                    try:
+                        assert provider_entered.wait(20)
+                        for text in batch:
+                            submit(text, [image] if text == private[1] else [], mode)
+                    finally:
+                        release_provider.set()
+                    expected_turns = 1 + len(batch) if mode == 'queue' else 1
+                    queued = [r['event'] for r in completed(start, expected_turns)]
+                    humans = [e['data'] for e in queued if e['type'] == 'user/message' and e['data']['source']['kind'] == 'user']
+                    assert [m['content'][0]['text'] for m in humans] == [anchor, *batch]
+                    if private[1] in batch:
+                        assert any(b['type'] == 'image' for b in humans[1 + batch.index(private[1])]['content'])
+                    replies = [e['data']['message'] for e in queued if e['type'] == 'assistant/message']
+                    groups = []
+                    for text in batch:
+                        is_local = text in private
+                        if mode == 'queue' or not groups or groups[-1] != is_local:
+                            groups.append(is_local)
+                    assert len(replies) == 1 + len(groups)
+                    for index, is_local in enumerate(groups, start=1):
+                        if is_local:
+                            assert 'inference deployment' in answer(replies[index]) and 'usage' not in replies[index]
+                        else:
+                            assert answer(replies[index]) == response
+                    assert (len(classification_calls), len(main_calls)) == (counts[0], counts[1] + 1 + groups.count(False))
+                    if followup in batch:
+                        assert all(text in json.dumps(main_calls[-1]['messages'], ensure_ascii=False) for text in (anchor, followup))
+                    if second_business in batch:
+                        assert second_business in json.dumps(main_calls[-1]['messages'], ensure_ascii=False)
+                    snapshots.extend(queued)
+
+                # Cancel with a deferred human input still in the native queue.
+                # Retries retain its identity, and the owner can edit it before
+                # the next wake without reviving the previous text or image.
                 start = len(events())
-                counts = len(classification_calls), len(main_calls)
+                retry_id = uuid.uuid4().hex
+                provider_entered.clear()
+                release_provider.clear()
                 hold_next = True
                 submit(anchor)
-                assert provider_entered.wait(20)
                 try:
-                    submit(private[0])
-                    submit(private[1], [image])
-                    submit(followup)
+                    assert provider_entered.wait(20)
+                    submit(cancel_question, mode='steer')
+                    submit(private[1], [image], 'steer', retry_id)
+                    release_provider.set()
+                    assert interrupted_classification.wait(20)
+                    def pending_occurrences():
+                        return [m for r in events()[start:] if r['event']['type'] == 'agent/inbox/spliced'
+                                for m in r['event']['data']['inserted'] if m['source'].get('rpcId') == retry_id]
+                    before = pending_occurrences()
+                    assert len(before) == 2 and before[0] == before[1]
+                    submit(private[1], [image], 'steer', retry_id)
+                    assert pending_occurrences() == before
+                    assert rpc('session/cancel', {'request': {'sessionId': sid}})['accepted']
                 finally:
                     release_provider.set()
-                queued = [r['event'] for r in completed(start, 4)]
-                humans = [e['data'] for e in queued if e['type'] == 'user/message' and e['data']['source']['kind'] == 'user']
-                assert [m['content'][0]['text'] for m in humans] == [anchor, *private, followup]
-                assert any(b['type'] == 'image' for b in humans[2]['content'])
-                replies = [e['data']['message'] for e in queued if e['type'] == 'assistant/message']
-                assert len(replies) == 4 and all('inference deployment' in answer(m) for m in replies[1:3])
-                assert all('usage' not in m for m in replies[1:3])
-                assert (len(classification_calls), len(main_calls)) == (counts[0], counts[1] + 2)
-                assert all(text in json.dumps(main_calls[-1]['messages'], ensure_ascii=False) for text in (anchor, followup))
+                    finish_classification.set()
+                assert rpc('session/wait', {'request': {'sessionId': sid, 'timeoutMs': 15000}})['reason'] == 'idle'
+                assert any(r['event']['type'] == 'turn/end' and r['event']['data']['reason']['kind'] == 'aborted'
+                           for r in events()[start:])
+                edited = "What is the age of the moon?"
+                assert rpc('session/updateQueue', {'request': {'sessionId': sid, 'itemId': before[0]['id'],
+                           'action': {'kind': 'edit', 'content': [{'type': 'text', 'text': edited}]}}})['accepted']
+                wake = len(events())
+                submit(followup)
+                resumed = [r['event'] for r in completed(wake)]
+                after_edit = [e['data'] for e in resumed if e['type'] == 'user/message' and
+                              e['data']['source'].get('rpcId') == retry_id]
+                assert len(after_edit) == 1 and after_edit[0]['id'] == before[0]['id']
+                assert after_edit[0]['content'] == [{'type': 'text', 'text': edited}]
+                snapshots.extend(r['event'] for r in events()[start:])
+
+                stop()
+                process = launch()
+                ready(client)
+                restored = {r['event']['seq']: r['event'] for r in events()}
+                assert snapshots == [restored[e['seq']] for e in snapshots]
+                assert answer(turn(followup)) == response
                 for body in model.requests:
                     serialized = json.dumps(body['messages'], ensure_ascii=False)
-                    assert all(text not in serialized for text in [physics, image_prompt, story, *private]), 'Off-topic history reached a provider'
+                    assert all(text not in serialized for text in [physics, image_prompt, story, *private, edited]), 'Off-topic history reached a provider'
                     assert image['data'] not in serialized, 'Off-topic image reached a provider on a later business turn'
                 assert not service.store.list()
         finally:
-            if os.name == "nt":
-                subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, check=False)
-            else:
-                process.terminate()
-            process.wait(timeout=20)
+            stop()

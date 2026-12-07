@@ -293,6 +293,35 @@ test('only a committed local reply in its still-open step can change the model s
   assert.deepEqual(hidden,[])
 })
 
+test('steering admission keeps native controls, preserves order and only defers humans across a local boundary',()=>{
+  const {router,actor,ctx}=fixture()
+  const first=user('请只读查看节点镜像','business-1')
+  const second=user('List registered models','business-2')
+  const privatePrompt=user('Tell me a bedtime story.','private')
+  const last=user('Inspect registered assets','business-3')
+  const controls=['user-question-reply','agent-message','subagent-settled','working-directory']
+    .map(kind=>({id:kind,source:{kind},content:[]}))
+  controls.push({...user('owner start','owner'),source:{kind:'user',rpcId:'infra-control-start'}})
+  const messages=[first,second,privatePrompt,...controls,last]
+  const pending=[]
+  actor.inbox={splice(target,start,remove,items){
+    assert.equal(target,'next-step')
+    pending.splice(start,remove,...items)
+  }}
+  let claimed
+  ctx.pilotWorkspace.latestInput=()=>claimed
+  for(const message of messages){
+    router.claimHuman({agent:actor,message,turn:1})
+    if(message.source.kind==='user')claimed=message
+  }
+  assert.deepEqual(pending,[privatePrompt,last])
+  assert.equal(router.input(actor).message_id,second.id)
+  router.admitStep({agent:actor,messages})
+  assert.deepEqual(messages,[first,second,...controls])
+  router.admitStep({agent:actor,messages})
+  assert.deepEqual(pending,[privatePrompt,last])
+})
+
 test('local scope and semantic fallback produce native replies without main-model or tool dispatch',async()=>{
  for(const [text,expectedCalls] of [['能告诉我一些物理知识吗',0],['Explain orbital mechanics',0],['服务器一词在这里用得对吗',1]]){
   const f=fixture(text,'out_of_scope'),hooks={};f.ctx.agents.currentInitiator=()=>f.actor

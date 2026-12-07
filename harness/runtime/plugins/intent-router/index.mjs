@@ -307,7 +307,7 @@ export async function* fixedReply(text,signal){
 // A committed assistant stream ends after its message is appended and before
 // the native Loop closes its step. Replace only that exchange on the model
 // surface. The original events remain available to the Web transcript.
-function omitOffTopicReply(session,replySeq){
+function omitOffTopicReply(session,replySeq,batch){
   const records=session.snapshotEvents()
   const from=records.findLastIndex(e=>['turn/start','turn/end','step/start','step/end'].includes(e.type))
   const boundary=records[from]
@@ -326,8 +326,11 @@ function omitOffTopicReply(session,replySeq){
     if(message?.source?.kind==='user'){humans.set(message.id,event.seq);continue}
     const route=historicalRoute(message)
     if(route&&humans.has(route.message_id)){
-      targets=route.origin==='human'&&['out_of_scope','general_chat'].includes(route.intent)
-        &&route.topic!=='response_latency'?[humans.get(route.message_id),event.seq,replySeq]:undefined
+      if(route.origin==='human'&&['out_of_scope','general_chat'].includes(route.intent)&&route.topic!=='response_latency'){
+        const peers=batch?.turn===turn&&batch.subject.id===route.message_id?batch.outsideIds:undefined
+        const userSeqs=[...humans].filter(([id])=>id===route.message_id||peers?.has(id)).map(([,seq])=>seq)
+        targets=[...userSeqs,event.seq,replySeq]
+      }else targets=undefined
     }
   }
   if(!targets)return
@@ -339,11 +342,62 @@ function omitOffTopicReply(session,replySeq){
   }
 }
 export class IntentRouter extends Service{
-  constructor(ctx,config){super(ctx,'pilotIntentRouter');this.config=config;this.catalog=JSON.parse(readFileSync(config.catalog??resolve(config.root,'src/pilot_infra/intent_catalog.json'),'utf8'));this.fingerprint=sha(this.catalog);this.decisions=new Map();this.pending=new Map();this.inputs=new WeakMap();ctx.pilotWorkspace.attachRouter(this)}
+  constructor(ctx,config){super(ctx,'pilotIntentRouter');this.config=config;this.catalog=JSON.parse(readFileSync(config.catalog??resolve(config.root,'src/pilot_infra/intent_catalog.json'),'utf8'));this.fingerprint=sha(this.catalog);this.decisions=new Map();this.pending=new Map();this.inputs=new WeakMap();this.claims=new WeakMap();ctx.pilotWorkspace.attachRouter(this)}
   root(agent){if(!agent)return;return this.ctx.agents.get(this.ctx.pilotWorkspace.rootId(agent))??agent}
+  // The loop claims every steering message synchronously before resolving
+  // tools or assembling the prompt. Both must see the same admitted subject.
+  claimHuman({agent,message,turn}){
+    if(message.source.kind!=='user'||INTERNAL.test(message.source.rpcId??''))return
+    let batch=this.claims.get(agent.session)
+    if(!batch||batch.turn!==turn||batch.sealed){
+      batch={turn,subject:message,lastId:message.id,deferred:new Set(),sealed:false}
+      this.claims.set(agent.session,batch)
+      return
+    }
+    batch.lastId=message.id
+    if(!batch.deferred.size){
+      const outside=m=>quickRoute(sourceInput(agent.session,m,this.fingerprint),this.catalog.version)?.intent==='out_of_scope'
+      batch.subjectOutside??=outside(batch.subject)
+      if(batch.subjectOutside===outside(message)){
+        if(batch.subjectOutside){
+          batch.outsideIds??=new Set([batch.subject.id])
+          batch.outsideIds.add(message.id)
+        }
+        batch.subject=message
+        return
+      }
+    }
+    // Claim notifications are synchronous, after the Inbox has removed the
+    // original batch. Restore later inputs immediately, before async tool
+    // resolution or classification can be cancelled. Keep FIFO order ahead
+    // of newer steering. Native cancel and edit act on the durable originals.
+    try {
+      agent.inbox.splice('next-step',batch.deferred.size,0,[message])
+      batch.deferred.add(message.id)
+    } catch(error) {
+      batch.error=error
+      throw error
+    }
+  }
+  admitStep({agent,messages}){
+    const {session}=agent,batch=this.claims.get(session)
+    if(!batch||batch.sealed)return
+    batch.sealed=true
+    if(batch.error)throw batch.error
+    if(!batch.deferred.size)return
+    // Other native pre-step listeners must also see only admitted messages.
+    // Approval replies and all other non-human sources stay in this step.
+    let kept=0
+    for(const message of messages)if(!batch.deferred.has(message.id))messages[kept++]=message
+    messages.length=kept
+  }
   input(agent){
-    const root=this.root(agent),session=root?.session,claimed=this.ctx.pilotWorkspace.latestInput(root)
+    const root=this.root(agent),session=root?.session
+    let claimed=this.ctx.pilotWorkspace.latestInput(root)
     const records=session?.snapshotEvents?.()??[],cached=session&&this.inputs.get(session)
+    const batch=session&&this.claims.get(session)
+    if(batch?.error)throw batch.error
+    if(batch?.deferred.size&&claimed?.id===batch.lastId)claimed=batch.subject
     if(cached&&cached.records===records&&cached.claimed===claimed)return cached.input
     const input=sourceInput(session,claimed,this.fingerprint,records)
     // The pinned Session returns the same deeply frozen snapshot until append.
@@ -527,12 +581,13 @@ export class IntentRouter extends Service{
 export function apply(ctx,config){
   const router=new IntentRouter(ctx,config)
   const managedRoot=agent=>!agent.session.header.parentSession&&ctx.agentPresets.composedPreset(agent.ctx)==='infra-lead'
+  ctx.on('agent/inbox/claimed',event=>{if(managedRoot(event.agent))router.claimHuman(event)})
   ctx.on('agent/created',({agent})=>{
     agent.ctx.effect(()=>agent.ctx.systemPrompt.context({name:SECTION,order:340,required:true,interpolate:false,text:()=>router.current(agent).managed?JSON.stringify(router.current(agent)):''}))
   })
   ctx.on('agent/assistant-stream',({agent,frame})=>{
     if(frame.type==='end'&&frame.outcome.kind==='committed'&&frame.outcome.eventType==='assistant/message'&&managedRoot(agent))
-      omitOffTopicReply(agent.session,frame.outcome.seq)
+      omitOffTopicReply(agent.session,frame.outcome.seq,router.claims.get(agent.session))
   })
   ctx.on('system-prompt/assemble',async (_assembly,context,next)=>{
     if(!context.agent)return next()
@@ -542,6 +597,7 @@ export function apply(ctx,config){
     if(contribution){contribution.text=route.managed?JSON.stringify(route):'';contribution.interpolate=false}
     return assembly
   })
+  ctx.on('agent/pre-step',(event,next)=>{router.admitStep(event);return next()},{prepend:true})
   ctx.on('agent/pre-step',async (event,next)=>{await router.ensure(event.agent,event.signal,undefined,event);return next()})
   ctx.on('agent/disposed',({agent})=>router.dispose(agent))
   // Domain registrations use native async `when`. Native collaboration/query

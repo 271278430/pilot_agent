@@ -547,6 +547,8 @@
   "业务意图复杂时可调用分类模型": "Classify complex in-scope requests",
   "本地范围提示 · 结束本轮": "Local scope notice · end turn",
   "对可在本地识别的无关问题，分类和回答的模型调用次数均为零。原生会话保留这条消息和范围提示，后续业务对话的模型上下文会跳过这一问一答。": "Clearly unrelated questions need no classifier or answer-model calls. The session keeps the question and local scope notice. Later inference requests omit that exchange from model context.",
+  "Agent 忙碌时可以连续插话。如果其中有可在本地识别的离题问题，Pilot 会在同一轮分步处理。业务问题可以继续提交给模型，原始输入可在会话中查看。": "You can send several steering messages while the agent is busy. When it identifies an off-topic question locally, Pilot handles it in a separate step within the turn. Business questions can still reach the model. The conversation retains the original inputs.",
+  "只发图片或问候加图时，Pilot 会询问你要检查什么。附件保留在当前会话，后续向视觉模型提出业务问题时可能一起发送。": "If you send only an image or a greeting with an image, Pilot asks what you want it to check. The attachment stays in the conversation and may be sent with a later business question to a vision model.",
   "原生会话保留无关问题和本地回复，供 Web 与 CLI 查看。后续模型上下文跳过已识别的无关问答，新的业务输入重新判定。": "The native session keeps the unrelated question and local reply in the web and CLI history. Later model context omits the identified exchange. Each new business request is routed independently.",
   "“为什么 KV 缓存会占满显存？”会进入业务咨询。“讲一些物理知识”只收到一句范围提示。下一条仍可继续问部署问题。": "“Why does the KV cache fill GPU memory?” starts an inference discussion. “Tell me about physics” gets a short scope notice. You can ask about deployment in the next turn.",
   "01 · 目标": "01 · Goal",
