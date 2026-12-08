@@ -20,6 +20,7 @@
 | [container_runtime.py](container_runtime.py) | Frozen OCI runtime contract. Never install host software or fall back to a process. |
 | [contracts.py](contracts.py) | Domain requests, independent of the official Session/turn lifecycle. |
 | [deployment_advice.py](deployment_advice.py) | 按模型、目标负载、设备容量及权限比较单卡、单机 TP 与 PD 候选，生成资源申请参数。 |
+| [deployment_knowledge.py](deployment_knowledge.py) | 按平台、物理节点、模型与镜像查询资料和已结算的导入探测，标出失效条件。 |
 | [diagram.py](diagram.py) | Orthogonal architecture drawings, shared by Web and standalone SVG files. |
 | [distributed_contracts.py](distributed_contracts.py) | Explicit, bounded two-node inference topology; saving it does not run it. |
 | [distributed_preparation.py](distributed_preparation.py) | 整理跨机方案中每个角色的资源、资产与命令检查。 |

@@ -515,6 +515,102 @@ def test_single_node_control_channel_binds_each_mutation_and_closes_on_disconnec
     assert closed == [True, True]
 
 
+def pool_line(label="", slots=6):
+    return (f"[2026-12-08 10:01:02.003{label}] Mamba Cache is allocated. max_mamba_cache_size: {slots}, "
+            "conv_state size: 0.00GB, ssm_state size: 0.15GB\n").encode()
+
+
+def read_pool_log(path, data, ranks):
+    with path.open("xb") as writer, pd_container._pin_engine_log(writer) as reader:
+        writer.write(data)
+        writer.flush()
+        return pd_container._state_pool_at_ready(reader, ranks)
+
+
+def test_state_pool_log_preserves_printed_tp_labels_and_rounded_amounts(tmp_path):
+    data = b"private fixture\n" + pool_line(" DP0 TP1", 100) + pool_line(" DP0 TP0", 16)
+    extra = b" intermediate_ssm_state_cache size: 0.22GB intermediate_conv_window_cache size: 0.04GB"
+    data = data.replace(b"0.15GB\n", b"0.15GB" + extra + b"\n")
+    observed = read_pool_log(tmp_path / "engine.log", data, 2)
+    rows = [{"tp_label": rank, "slots": slots, "conv_gb_x100": 0, "ssm_gb_x100": 15,
+             "intermediate_ssm_gb_x100": 22, "intermediate_conv_window_gb_x100": 4}
+            for rank, slots in ((0, 16), (1, 100))]
+    assert observed == {"schema": 1, "source": "sglang_mamba_allocation_log",
+                        "log_bytes": len(data), "log_sha256": hashlib.sha256(data).hexdigest(), "rows": rows}
+    assert pd_container.checked_state_pool_log({**observed, "rows": list(reversed(rows))}, 2) is None
+    assert pd_container.checked_state_pool_log({**observed, "rows": [{**rows[0], "extra": "private"}, rows[1]]}, 2) is None
+    assert pd_container.checked_state_pool_log({**observed, "rows": [rows[0], {**rows[1], "tp_label": True}]}, 2) is None
+    assert pd_container.checked_state_pool_log({**observed, "log_bytes": True}, 2) is None
+
+
+@pytest.mark.parametrize("data,ranks", [
+    (pool_line(), 2), (pool_line(" TP0"), 2), (pool_line(" TP0") * 2, 2),
+    (pool_line(" DP1 TP0") + pool_line(" DP0 TP1"), 2), (pool_line(" TP0") + pool_line(" DP0 TP1"), 2),
+    (pool_line(" TP2"), 1), (pool_line(" TP0") + pool_line("", 100), 1), (pool_line(slots=0), 1),
+    (pool_line().rstrip(b"\n"), 1), (pool_line().replace(b"0.15GB", b"-0.15GB"), 1),
+    (b"x" * 8193 + b"\n" + pool_line(), 1), (pool_line() + b"x" * (1024 * 1024) + b"\n", 1),
+    (pool_line(" TP0").rstrip() + b" intermediate_ssm_state_cache size: 0.22GB\n", 1),
+], ids=["unlabelled-tp", "missing-rank", "duplicate-rank", "other-dp", "mixed-dp-prefix", "foreign-tp",
+        "multiple-pools", "zero-slots", "incomplete-line", "unknown-number", "long-line", "log-budget", "partial-extra"])
+def test_state_pool_log_omits_partial_and_ambiguous_observations(tmp_path, data, ranks):
+    assert read_pool_log(tmp_path / "engine.log", data, ranks) is None
+
+
+def test_state_pool_log_rechecks_the_original_file_identity(tmp_path, monkeypatch):
+    path = tmp_path / "engine.log"
+    other = tmp_path / "other.log"
+    data = pool_line()
+    other.write_bytes(data)
+    with path.open("xb") as writer, pd_container._pin_engine_log(writer) as reader:
+        writer.write(data)
+        writer.flush()
+        stat = other.stat()
+        with monkeypatch.context() as guard:
+            guard.setattr(pd_container.os, "stat", lambda *_args, **_kwargs: stat)
+            assert pd_container._state_pool_at_ready(reader, 1) is None
+
+
+def test_baseline_engine_ready_binds_its_pool_observation_to_the_run(rehearsal, tmp_path, monkeypatch):
+    task, args = rehearsal
+    material = freeze_container_recipe(task, "decode", **args, baseline_role="decode")
+    pkg = tmp_path / "sglang"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "launch_server.py").write_text(
+        "import sys\nfrom http.server import BaseHTTPRequestHandler, HTTPServer\n"
+        "class Handler(BaseHTTPRequestHandler):\n"
+        "    def do_GET(self):\n"
+        "        self.send_response(200)\n        self.end_headers()\n"
+        "        self.wfile.write(" + repr(json.dumps({"data": [{"id": material["frozen"]["model"]}]}).encode()) + ")\n"
+        "print(" + repr(pool_line().decode().rstrip()) + ", flush=True)\n"
+        "HTTPServer(('127.0.0.1', int(sys.argv[sys.argv.index('--port')+1])), Handler).serve_forever()\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    monkeypatch.setattr(pd_container, "_task_directory", lambda: tmp_path)
+    if os.name == "nt":
+        monkeypatch.setattr(pd_container, "_exit_status", lambda process: process.poll())
+        monkeypatch.setattr(pd_container, "_kill_group", lambda process: process.kill())
+    ready = threading.Event()
+    receipt = {}
+
+    def receive(name, **facts):
+        if name == "engine_ready":
+            receipt.update(facts)
+            ready.set()
+
+    worker = pd_container.ContainerSGLang(material["frozen"], material["sha256"], event=receive)
+    try:
+        worker.handle({"type": "start_engine"})
+        assert ready.wait(12)
+        assert receipt["run_id"] == args["run_id"] and receipt["recipe_sha256"] == material["sha256"]
+        assert receipt["state_pool_log"]["rows"] == [{"tp_label": None, "slots": 6, "conv_gb_x100": 0, "ssm_gb_x100": 15}]
+        raw = (tmp_path / "engine.log").read_bytes()
+        assert receipt["state_pool_log"]["log_sha256"] == hashlib.sha256(raw[:receipt["state_pool_log"]["log_bytes"]]).hexdigest()
+    finally:
+        worker.close()
+
+
 def test_frozen_workload_rejects_unverified_generation_and_changed_sampler(rehearsal, tmp_path, monkeypatch):
     task, args = rehearsal
     material = freeze_container_recipe(task, "prefill", **args, workload_requests=2)

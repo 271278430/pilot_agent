@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 import threading
 import time
 import urllib.parse
@@ -36,7 +37,103 @@ MAX_PACKAGE_FILES = 48_000
 MAX_PACKAGE_ENTRIES = 1024
 DEFAULT_PACKAGE_FILES = 12_000
 DEFAULT_PACKAGE_FILE_BYTES = 128 * 1024**2
-MODEL_CLASS_PROBE = """import ast
+
+
+def checked_loaded_kernel(value, *, package_mount=True):
+    def identity(row):
+        return (isinstance(row, dict) and (row.get("source") == "image" or package_mount and row.get("source") == "pilot_packages")
+                and isinstance(row.get("sha256"), str) and re.fullmatch("[0-9a-f]{64}", row["sha256"]))
+
+    if (not isinstance(value, dict) or set(value) != {"schema", "package", "native_modules", "gelu_and_mul"}
+            or type(value["schema"]) is not int or value["schema"] != 1):
+        return None
+    package, native, export = value["package"], value["native_modules"], value["gelu_and_mul"]
+    if package is None:
+        return value if native is None and export is None else None
+    if not identity(package) or set(package) != {"source", "sha256"} or (export is not None and type(export) is not bool):
+        return None
+    if native is not None:
+        if (not isinstance(native, list) or not 1 <= len(native) <= 8 or not all(
+            identity(row) and set(row) == {"name", "source", "sha256"} and isinstance(row["name"], str)
+            and len(row["name"]) <= 128 and re.fullmatch(r"sgl_kernel(?:\.[A-Za-z_][a-zA-Z0-9_]*)*", row["name"]) for row in native
+        ) or [row["name"] for row in native] != sorted({row["name"] for row in native})):
+            return None
+    return value
+
+
+KERNEL_IMPORT_PROBE = """import hashlib, importlib.machinery as machinery, json, os, re, stat, sys, sysconfig, time
+from pathlib import Path
+
+def record_kernel(output, roots):
+    result = {'schema': 1, 'package': None, 'gelu_and_mul': None, 'native_modules': None}
+    budget = 128 * 1024**2
+    deadline = time.monotonic() + 2
+
+    def identity(name, module, loaders):
+        nonlocal budget
+        spec = getattr(module, '__spec__', None)
+        if (not spec or spec.name != name or getattr(spec, '_initializing', False) or type(spec.loader) not in loaders or spec.loader.name != name
+                or not isinstance(spec.origin, str) or vars(module).get('__loader__') is not spec.loader):
+            return None
+        path = Path(spec.origin)
+        suffixes = machinery.EXTENSION_SUFFIXES if type(spec.loader) is machinery.ExtensionFileLoader else machinery.SOURCE_SUFFIXES
+        sources = {source for root, source in roots.items() if path.is_relative_to(root / 'sgl_kernel')}
+        if (path != Path(spec.loader.path) or spec.origin != vars(module).get('__file__')
+                or not str(path).endswith(tuple(suffixes)) or len(sources) != 1 or not path.is_absolute()
+                or '..' in path.parts or path.resolve(strict=True) != path):
+            return None
+        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0)
+        with os.fdopen(os.open(path, flags), 'rb') as f:
+            initial = os.fstat(f.fileno())
+            if not stat.S_ISREG(initial.st_mode) or not 0 <= initial.st_size <= min(64 * 1024**2, budget):
+                return None
+            remaining = initial.st_size
+            budget -= remaining
+            checksum = hashlib.sha256()
+            while remaining:
+                if time.monotonic() >= deadline:
+                    return None
+                block = f.read(min(remaining, 1024**2))
+                if not block:
+                    return None
+                checksum.update(block)
+                remaining -= len(block)
+            final = os.fstat(f.fileno())
+            if (f.read(1) or (initial.st_size, initial.st_mtime_ns) != (final.st_size, final.st_mtime_ns)
+                    or not os.path.samestat(initial, path.lstat())):
+                return None
+        return {'source': sources.pop(), 'sha256': checksum.hexdigest()}
+
+    try:
+        package = sys.modules.get('sgl_kernel')
+        result['package'] = identity('sgl_kernel', package, (machinery.SourceFileLoader, machinery.ExtensionFileLoader))
+        if result['package']:
+            table = vars(package)
+            result['gelu_and_mul'] = True if 'gelu_and_mul' in table else None if '__getattr__' in table else False
+            names = sorted(name for name, mod in tuple(sys.modules.items()) if isinstance(name, str)
+                           and (name == 'sgl_kernel' or name.startswith('sgl_kernel.'))
+                           and isinstance(getattr(getattr(mod, '__spec__', None), 'loader', None), machinery.ExtensionFileLoader))
+            if 1 <= len(names) <= 8 and all(len(n) <= 128 and re.fullmatch(r'sgl_kernel(?:\\.[A-Za-z_][a-zA-Z0-9_]*)*', n) for n in names):
+                found = [identity(n, sys.modules[n], (machinery.ExtensionFileLoader,)) for n in names]
+                if all(found):
+                    result['native_modules'] = [dict(name=n, **row) for n, row in zip(names, found)]
+    except (AttributeError, OSError, TypeError, ValueError):
+        pass
+    with output:
+        json.dump(result, output)
+
+capture = None
+if len(sys.argv) == 5:
+    try:
+        roots = {Path(sysconfig.get_path(k)): 'image' for k in ('purelib', 'platlib')}
+        roots.update({Path(p): 'image' for p in json.loads(sys.argv[3])})
+        if sys.argv[4] == '1':
+            roots[Path('/pilot-packages')] = 'pilot_packages'
+        capture = open(sys.argv[2], 'x', encoding='ascii'), roots
+    except (OSError, TypeError, ValueError):
+        pass
+"""
+MODEL_CLASS_IMPORT = """import ast
 import contextlib
 import importlib
 import importlib.util
@@ -90,7 +187,15 @@ except Exception:
                 break
     raise
 """
-IMAGE_PROBE = """import importlib.metadata as m,importlib.util as u,json,os,platform,pathlib,re,subprocess,sys,tempfile,time
+MODEL_CLASS_PROBE = KERNEL_IMPORT_PROBE + "\ntry:\n" + textwrap.indent(MODEL_CLASS_IMPORT, "    ") + """
+finally:
+    if capture:
+        try:
+            record_kernel(*capture)
+        except Exception:
+            pass
+"""
+IMAGE_PROBE = """import importlib.metadata as m,importlib.util as u,json,os,platform,pathlib,re,stat,subprocess,sys,tempfile,time
 names=['torch','torch_musa','torch_npu','sglang','vllm','ray','sglang_router','mooncake']
 versions={d.metadata['Name'].lower().replace('-','_'):d.version for d in m.distributions()}
 modules={n:u.find_spec(n) is not None for n in names}
@@ -187,7 +292,18 @@ if modules['sglang']:
   runtime_detail=check_command([sys.executable,'-B','-c',runtime_code],timeout=90 if cold_import else 45)
   arches=json.loads(os.environ.get('PILOT_PD_MODEL_ARCHITECTURES','[]'))
   if arches:
-   model_detail=check_command([sys.executable,'-B','-c',__PILOT_MODEL_CLASS_PROBE__,json.dumps(arches)],timeout=90 if cold_import else 45)
+   with tempfile.TemporaryDirectory() as directory:
+    receipt=pathlib.Path(directory)/'loaded.json'
+    args=[sys.executable,'-B','-c',__PILOT_MODEL_CLASS_PROBE__,json.dumps(arches),str(receipt),
+          os.environ.get('PILOT_PROBE_IMAGE_ROOTS','[]'),os.environ.get('PILOT_PROBE_PACKAGE_MOUNT','0')]
+    model_detail=check_command(args,timeout=90 if cold_import else 45)
+    if model_detail['exit_code'] is not None:
+     try:
+      with os.fdopen(os.open(receipt,os.O_RDONLY|getattr(os,'O_NOFOLLOW',0)|getattr(os,'O_NONBLOCK',0)),'rb') as f:
+       if stat.S_ISREG(os.fstat(f.fileno()).st_mode) and not receipt.is_symlink():
+        raw=f.read(4097)
+        if len(raw)<=4096:model_detail['loaded_kernel']=json.loads(raw)
+     except (OSError,ValueError):pass
 details={'sglang_router_help':router_detail,'sglang_router_engine':engine_detail,'ray_start_help':ray_detail,
          'sglang_rdma_map_source':rdma_map_detail,'sglang_rdma_map_import':rdma_import_detail,
          'sglang_server_help':server_detail,'transformers_config_import':config_detail,
@@ -1762,6 +1878,8 @@ def image_asset(root, request, operation_id):
             "-e",
             "PILOT_IMAGE_PROBE_PROFILE=" + probe_profile,
             "-e", "PILOT_PD_MODEL_ARCHITECTURES=" + json.dumps(arches if model_target else [], separators=(",", ":")),
+            "-e", "PILOT_PROBE_IMAGE_ROOTS=" + json.dumps(python_path.split(":") if python_path else []),
+            "-e", "PILOT_PROBE_PACKAGE_MOUNT=" + ("1" if material else "0"),
             *(["-e", "PILOT_PD_COLD_IMPORT=1"] if material and extended else []),
             *package_args,
             *(["-e", "MAX_JOBS=2",
@@ -1778,6 +1896,10 @@ def image_asset(root, request, operation_id):
         timeout=(420 if material else 150) if extended else 45,
     )
     facts = json.loads(environment.stdout)
+    diagnostic = (facts.get("cli_diagnostics") or {}).get("sglang_model_class_import", {})
+    if isinstance(diagnostic, dict) and "loaded_kernel" in diagnostic and not checked_loaded_kernel(
+            diagnostic["loaded_kernel"], package_mount=bool(material)):
+        del diagnostic["loaded_kernel"]
     facts["python_path"] = python_path
     facts["probe_profile"] = probe_profile
     if model_target:

@@ -9,7 +9,7 @@
 下方 Python 数字是静态定义数量，参数化后的实际用例数以 pytest 结果为准。
 自动化测试中的模拟和条件跳过不等于真实模型、GPU 或远端业务验收。
 
-Python 测试脚本：131；Node 测试脚本：24；辅助脚本：9。
+Python 测试脚本：132；Node 测试脚本：24；辅助脚本：9。
 
 ## Python 功能与业务回归
 
@@ -32,7 +32,8 @@ Python 测试脚本：131；Node 测试脚本：24；辅助脚本：9。
 - [test_delivery_analysis.py](test_delivery_analysis.py)：2 个测试定义；Ensure the evidence report cannot hide failures or overstate certainty.
 - [test_delivery_engine_assets.py](test_delivery_engine_assets.py)：2 个测试定义；Model version evidence covers the tokenizer assets actually used by inference.
 - [test_delivery_terminal.py](test_delivery_terminal.py)：2 个测试定义
-- [test_deployment_advice.py](test_deployment_advice.py)：9 个测试定义；Exercise the normal fleet selection entry point and its hand-off to resource review.
+- [test_deployment_advice.py](test_deployment_advice.py)：12 个测试定义；Exercise the normal fleet selection entry point and its hand-off to resource review.
+- [test_deployment_knowledge.py](test_deployment_knowledge.py)：13 个测试定义
 - [test_deployment_scope.py](test_deployment_scope.py)：10 个测试定义；Release manifests must reject user/model/private paths before SSH access.
 - [test_directory_readmes.py](test_directory_readmes.py)：4 个测试定义；Directory inventories and Git exclusions must follow the published tree.
 - [test_distributed_cpu_relay.py](test_distributed_cpu_relay.py)：3 个测试定义；Failure boundaries for the isolated experimental two-host CPU relay.
@@ -49,7 +50,7 @@ Python 测试脚本：131；Node 测试脚本：24；辅助脚本：9。
 - [test_expert_routing.py](test_expert_routing.py)：7 个测试定义；Routing and model projections; these are mechanism checks, not model scores.
 - [test_failed_engine_logs.py](test_failed_engine_logs.py)：1 个测试定义
 - [test_fleet_assets.py](test_fleet_assets.py)：39 个测试定义；Registration never implies execution; node operations retain exact ownership.
-- [test_fleet_worker.py](test_fleet_worker.py)：31 个测试定义；Portable journal/manifest behavior, no actual GPU claims.
+- [test_fleet_worker.py](test_fleet_worker.py)：33 个测试定义；Portable journal/manifest behavior, no actual GPU claims.
 - [test_full_project_check.py](test_full_project_check.py)：13 个测试定义；The complete test entry discovers new scripts and detects a stale catalogue.
 - [test_git_environment.py](test_git_environment.py)：1 个测试定义；Inherited Git config must remain valid after MCP secret filtering.
 - [test_goal_applications.py](test_goal_applications.py)：8 个测试定义
@@ -78,9 +79,9 @@ Python 测试脚本：131；Node 测试脚本：24；辅助脚本：9。
 - [test_native_history_isolation.py](test_native_history_isolation.py)：1 个测试定义；Actual native Web, persisted events and compaction; a scripted model only.
 - [test_node_business_management.py](test_node_business_management.py)：11 个测试定义；Permission, frozen checks and recovery failures cannot become business success.
 - [test_node_registration.py](test_node_registration.py)：14 个测试定义；Node storage and remote adapter boundaries, without GPU or real Docker.
-- [test_pd_baseline_report.py](test_pd_baseline_report.py)：8 个测试定义；Authenticated single-node A/B reports, draft ownership, launch timing and weight continuity.
+- [test_pd_baseline_report.py](test_pd_baseline_report.py)：11 个测试定义；Authenticated single-node A/B reports, draft ownership, launch timing and weight continuity.
 - [test_pd_batch_comparison.py](test_pd_batch_comparison.py)：6 个测试定义
-- [test_pd_container.py](test_pd_container.py)：18 个测试定义；Exercise the real subprocess and HTTP boundary using CPU fixture packages in place of SGLang.
+- [test_pd_container.py](test_pd_container.py)：22 个测试定义；Exercise the real subprocess and HTTP boundary using CPU fixture packages in place of SGLang.
 - [test_pd_engine_inventory.py](test_pd_engine_inventory.py)：4 个测试定义
 - [test_pd_host_lifecycle.py](test_pd_host_lifecycle.py)：10 个测试定义；Owner Host review, admission and restart with two simulated PD site endpoints.
 - [test_pd_model_rank_residency.py](test_pd_model_rank_residency.py)：6 个测试定义
@@ -91,7 +92,7 @@ Python 测试脚本：131；Node 测试脚本：24；辅助脚本：9。
 - [test_pd_parallel_trace.py](test_pd_parallel_trace.py)：8 个测试定义
 - [test_pd_peer_data.py](test_pd_peer_data.py)：9 个测试定义
 - [test_pd_peer_report.py](test_pd_peer_report.py)：5 个测试定义；Exercise paired byte accounting, review identity and retention after incomplete transport measurements.
-- [test_pd_rehearsal.py](test_pd_rehearsal.py)：25 个测试定义
+- [test_pd_rehearsal.py](test_pd_rehearsal.py)：26 个测试定义
 - [test_pd_relay.py](test_pd_relay.py)：11 个测试定义；Socket-level checks for bounded PD stream flow control, without GPUs or SSH.
 - [test_pd_runtime_recipe.py](test_pd_runtime_recipe.py)：25 个测试定义
 - [test_pd_site_adapter.py](test_pd_site_adapter.py)：17 个测试定义；Contract tests for the registered SSH to site-service boundary.

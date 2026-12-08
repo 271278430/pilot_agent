@@ -199,6 +199,8 @@ FILES = {
     "pd_capacity.py": "按角色计算模型、完整 KV 与混合注意力状态的容量边界，列出仍需采集的数据。",
     "pd_cpu_affinity.py": "按实际引擎绑核算法与节点可用 CPU 分配各 TP rank 的核，并核对已预置的容器。",
     "deployment_advice.py": "按模型、目标负载、设备容量及权限比较单卡、单机 TP 与 PD 候选，生成资源申请参数。",
+    "deployment_knowledge.py": "按平台、物理节点、模型与镜像查询资料和已结算的导入探测，标出失效条件。",
+    "test_deployment_knowledge.py": "覆盖平台隔离、环境变化、反例取代旧证据及未知平台的通用验证流程。",
     "test_deployment_advice.py": "验证登记资源选型、单机资源申请、不同引擎的显存参数与证据不足时的处理。",
     "pd_recommend.py": "核对登记模型、节点身份、镜像和观测，汇总部署建议与已有 PD 实验证据。",
     "pd_sandbox.py": "从节点登记确定容器挂载、写入额度和专属目录，核对远程实际文件系统。",

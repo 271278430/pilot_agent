@@ -57,6 +57,7 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_delivery_engine_assets.py](test_delivery_engine_assets.py) | 验证交付 引擎 资产相关行为与边界。 |
 | [test_delivery_terminal.py](test_delivery_terminal.py) | 验证交付 终端相关行为与边界。 |
 | [test_deployment_advice.py](test_deployment_advice.py) | 验证登记资源选型、单机资源申请、不同引擎的显存参数与证据不足时的处理。 |
+| [test_deployment_knowledge.py](test_deployment_knowledge.py) | 覆盖平台隔离、环境变化、反例取代旧证据及未知平台的通用验证流程。 |
 | [test_deployment_scope.py](test_deployment_scope.py) | 验证部署 范围相关行为与边界。 |
 | [test_directory_readmes.py](test_directory_readmes.py) | 验证directory readmes相关行为与边界。 |
 | [test_distributed_cpu_relay.py](test_distributed_cpu_relay.py) | 验证跨节点 CPU 中继相关行为与边界。 |

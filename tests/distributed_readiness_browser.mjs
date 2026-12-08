@@ -16,10 +16,13 @@ function step(action){
 step('Launch Chromium')
 const browser=await chromium.launch({headless:true,executablePath:process.env.PILOT_TEST_CHROME})
 let page
-const clientErrors=[],consoleErrors=[]
+const clientErrors=[],consoleErrors=[],mainNavigations=[]
 try{
  page=await browser.newPage({locale:'en-US',viewport:{width:1280,height:850}})
  page.setDefaultTimeout(15000)
+ page.on('framenavigated',frame=>{
+  if(frame===page.mainFrame()&&mainNavigations.length<20)mainNavigations.push(Math.round(performance.now()-started))
+ })
  page.on('pageerror',error=>clientErrors.push(error.name+': '+error.message))
  page.on('console',message=>{if(message.type()==='error')consoleErrors.push(message.text().slice(0,800))})
  step('Open isolated Pilot')
@@ -151,7 +154,7 @@ try{
  assert.equal(await checkboxes.count(),2)
  assert.equal(await candidates.getByRole('checkbox',{checked:true}).count(),0)
  const model=form.getByLabel(await label('已登记模型资产 ID'),{exact:true})
- assert.deepEqual(await model.evaluate(el=>Array.from(el.list.options,opt=>opt.value)),[input.modelAsset])
+ assert.deepEqual(await model.evaluate(el=>Array.from(el.list.options,opt=>opt.value)),[input.hybridAsset,input.modelAsset].sort())
  await model.fill(input.modelAsset)
  await form.getByLabel(await label('部署目标'),{exact:true}).selectOption('throughput')
  await form.getByLabel(await label('目标上下文（可选）'),{exact:true}).fill('2048')
@@ -167,6 +170,14 @@ try{
   await compare.click()
   await evidence.getByText(await label('现有证据不足以选择部署方案。'),{exact:true}).waitFor()
   await evidence.getByText(await label('核验本地资产'),{exact:true}).waitFor()
+  const knowledge=evidence.getByRole('region',{name:await label('部署知识与实测经验')})
+  assert.equal(await evidence.getByRole('region',{name:await label('混合注意力模型容量')}).count(),0)
+  await knowledge.getByText(await label('当前条件下暂无可复用的实测记录。'),{exact:true}).waitFor()
+  await knowledge.getByText(await label('核对当前节点的设备、驱动、模型和镜像，运行最小导入验证。'),{exact:true}).waitFor()
+  await knowledge.getByText(await label('通用验证流程'),{exact:true}).click()
+  await knowledge.getByText(await label('核验资源与环境，固定模型和负载测量基线。根据观测一次只调整一个因素，复测质量和性能，归档结果并核对现场恢复。'),{exact:true}).waitFor()
+  assert(await knowledge.evaluate(panel=>panel.clientWidth>0&&panel.scrollWidth<=panel.clientWidth+1&&
+   panel.getBoundingClientRect().right<=innerWidth+1),'Deployment knowledge exceeds the visible panel')
   const summary=await evidence.innerText()
   for(const expected of [await label(objective),'2048 tokens',await label('目标并发')+' 3',
     await label('首 token 延迟目标（毫秒）')+' 125.5'])assert.ok(summary.includes(expected),expected)
@@ -183,7 +194,18 @@ try{
  await form.getByRole('button',{name:await label('比较全部节点'),exact:true}).click()
  assert.equal(await candidates.getByRole('checkbox',{checked:true}).count(),0)
  await candidates.getByText(await label('当前比较全部已登记节点'),{exact:true}).waitFor()
+ await page.setViewportSize({width:390,height:844})
  await checkMissingEvidence('降低延迟')
+ step('Inspect a verified hybrid checkpoint at the target concurrency')
+ await model.fill(input.hybridAsset)
+ await compare.click()
+ const capacity=evidence.getByRole('region',{name:await label('混合注意力模型容量')})
+ await capacity.getByText((await label('权重分片文件总大小'))+' · 7 B',{exact:true}).waitFor()
+ await capacity.getByText('1024 B/token × 2048 tokens × 3 = 6291456 B (6.00 MiB)',{exact:false}).waitFor()
+ await capacity.getByText(await label('以上 KV 按所有并发请求占满上下文估算。线性状态池和运行时显存峰值须在目标设备上测量。'),{exact:true}).waitFor()
+ assert.equal(await capacity.getByRole('button').count(),0)
+ assert(await capacity.evaluate(panel=>panel.scrollWidth<=panel.clientWidth+1))
+ await page.setViewportSize({width:1280,height:850})
  await adviceSummary.click()
  step('Inspect distributed plan')
  const draft=page.getByText(input.inspection.title+' · Awaiting review',{exact:true})
@@ -279,11 +301,12 @@ try{
 }catch(error){
  console.error('Browser check failed at '+steps.at(-1).action)
  if(page&&!page.isClosed()){
-  const visible=await page.evaluate(()=>{
+  const state=await page.evaluate(()=>{
    const pane=document.querySelector('.infra-pane .infra-scroll')
-   return (pane?.innerText||document.body.innerText).slice(0,3000)
-  }).catch(()=>'Page unavailable')
-  writeFileSync(join(input.artifacts,'workbench-failure.json'),JSON.stringify({clientErrors,consoleErrors,visible}))
+   return {visible:(pane?.innerText||document.body.innerText).slice(0,3000),workbenchPresent:Boolean(pane),
+    navigationType:performance.getEntriesByType('navigation')[0]?.type}
+  }).catch(()=>({visible:'Page unavailable'}))
+  writeFileSync(join(input.artifacts,'workbench-failure.json'),JSON.stringify({clientErrors,consoleErrors,mainNavigations,...state}))
  }
  throw error
 }finally{await browser.close()}

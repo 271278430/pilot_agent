@@ -751,6 +751,23 @@ window.__ModuleLoader__.load({
         link.href=url;link.download=filename;link.click()
         setTimeout(()=>URL.revokeObjectURL(url),1000)
       }
+      function statePoolLog(log){
+        if(log?.schema!==1||log.source!=='sglang_mamba_allocation_log'||!/^[a-f0-9]{64}$/.test(log.log_sha256)||
+           !Array.isArray(log.rows)||!log.rows.length||log.rows.length>128)return null
+        const count=value=>Number.isSafeInteger(value)&&value>=0
+        if(!log.rows.every(row=>row&&(row.tp_label===null||count(row.tp_label))&&count(row.slots)&&row.slots>0&&
+          count(row.conv_gb_x100)&&count(row.ssm_gb_x100)&&
+          ((row.intermediate_ssm_gb_x100===undefined&&row.intermediate_conv_window_gb_x100===undefined)||
+            (count(row.intermediate_ssm_gb_x100)&&count(row.intermediate_conv_window_gb_x100)))))return null
+        const gb=value=>(value/100).toFixed(2)+' GB'
+        return h('details',null,h('summary',null,T('引擎启动时的状态池')),
+          ...log.rows.map((row,i)=>h('p',{key:i},(row.tp_label==null?T('日志未打印 TP 标签'):'TP '+row.tp_label)+
+            ' · '+T('槽数')+' '+row.slots+' · Conv '+gb(row.conv_gb_x100)+' · SSM '+gb(row.ssm_gb_x100),
+            Number.isInteger(row.intermediate_ssm_gb_x100)&&h('span',null,' · '+T('中间缓存')+
+              ' SSM '+gb(row.intermediate_ssm_gb_x100)+' / Conv '+gb(row.intermediate_conv_window_gb_x100)))),
+          h('p',null,T('容量按引擎日志精度显示。进程与物理卡的对应关系及分阶段显存峰值需要独立测量。')),
+          h('code',null,'SHA256 '+log.log_sha256))
+      }
       function singleComparison(report){
         const result=report.comparison, paired=result.status==='single_factor_observation'
         const reasons=localizedMap({frozen_conditions_differ:'两次冻结的运行条件不同',asset_evidence_missing:'缺少实际挂载资产的证据',
@@ -882,6 +899,7 @@ window.__ModuleLoader__.load({
                   T('目标端状态回执')+' '+proof.native_status_bytes+' B',h('code',null,'SHA256 '+proof.payload_sha256))),
                 run.transport_benchmark&&transportBenchmark(run.transport_benchmark),
                 peerCounters(run.peer_path),
+                single&&statePoolLog(run.state_pool_log),
                 single&&run.probe?.http_status&&h('p',null,'HTTP '+run.probe.http_status+' · '+run.probe.output),
                 single&&run.metrics&&h('p',null,T('成功请求')+' '+run.metrics.successful+'/'+run.metrics.attempted+
                   (Number.isFinite(run.metrics.ttft_p95_ms)?' · TTFT P95 '+run.metrics.ttft_p95_ms.toFixed(1)+' ms':'')+
@@ -937,10 +955,134 @@ window.__ModuleLoader__.load({
       const deploymentTopologies=localizedMap({single_gpu:'单卡推理',single_node_tp:'单机张量并行',prefill_decode:'跨机 Prefill / Decode'})
       const deploymentExperiments=localizedMap({
         verify_capacity:'核验设备容量与模型占用',measure_baseline:'用目标负载测量基线',
+        measure_state_pool:'核对线性状态池的实际槽数和数据类型',
         compare_ttft:'在相同负载下比较首 token 延迟',compare_goodput:'在相同延迟目标下比较有效吞吐'})
       const additionalDeploymentChecks=localizedMap({verify_serving_image:'核验兼容的推理镜像',verify_capacity:'核验设备容量与模型占用',
         verify_host_limits:'核对主机配额与可用资源',check_context_limit:'核对模型支持的上下文上限'})
-      function deploymentAdviceView(advice, label, openDraft){
+      const knowledgeSteps=localizedMap({
+        verify_environment:'核对当前节点的设备、驱动、模型和镜像，运行最小导入验证。',
+        check_model_dependency:'按回执核对缺失依赖或不兼容的接口，再用同一模型复测导入。',
+        check_runtime_dependency:'按引擎入口的错误核对依赖，然后复测服务启动入口。',
+        repeat_runtime_probe:'在同一镜像与依赖环境中核验服务启动入口。',
+        repeat_import_probe:'在当前镜像和设备上重新验证模型类导入。',
+        measure_baseline:'用固定的请求和并发测量服务质量、延迟与吞吐。'})
+      const importOutcomes=localizedMap({
+        observed_failure:'已观测到模型类导入失败',observed_success:'已观测到模型类导入成功',needs_revalidation:'历史导入结果待复验'})
+      const importFindings=localizedMap({missing_modules:'缺少的模块',missing_distributions:'缺少的 Python 发行包',
+        missing_libraries:'缺少的动态库',incompatible_imports:'不兼容的导入接口'})
+      const runtimeImports=localizedMap({observed_success:'引擎入口导入通过',observed_failure:'引擎入口导入失败',unknown:'引擎入口待核验'})
+      const findingRows=record=>Object.entries(importFindings).map(([key,label])=>
+        Array.isArray(record[key])&&record[key].length>0&&h('p',{key},label+' · '+record[key].join(', ')))
+      const revalidationReasons=localizedMap({
+        image_changed:'镜像已变更',environment_changed:'运行环境已变更',node_changed:'节点身份已变更',
+        asset_unverified:'当前资产尚未核验',probe_inconclusive:'本次导入核验没有确定结果'})
+      const platformGuidance=localizedMap({
+        cuda_driver_and_topology:'核对 CUDA 驱动与引擎的兼容性，测量卡间拓扑和目标负载。',
+        musa_stack_and_device_mapping:'核对 MUSA、torch_musa 和引擎版本，验证容器设备映射和模型类导入。'})
+      const measurementLimits=localizedMap({
+        single_node_only:'仅在该单机上测量。',one_engine_start_per_setting:'每组仅启动一次引擎，建议在目标负载下复测。',
+        small_sample_descriptive_only:'样本较少，分位数仅描述本批请求。',
+        unset_is_not_a_verified_engine_default:'配方省略的参数仍需核对引擎的实际默认值。',
+        engine_ready_excludes_first_inference_and_jit:'引擎就绪耗时不含首次推理和 JIT 编译。'})
+      function isHttpsReference(url){
+        try{
+          const source=new URL(url)
+          return source.protocol==='https:'&&!source.username&&!source.password
+        }catch{return false}
+      }
+      function kernelOrigin(kernel){
+        if(kernel?.schema!==1)return null
+        const source=localizedMap({image:'基础镜像',pilot_packages:'本次冻结的依赖'})
+        const identified=entry=>entry&&Object.hasOwn(source,entry.source)&&/^[a-f0-9]{64}$/.test(entry.sha256)
+        return h('details',null,h('summary',null,T('已加载的 sgl_kernel')),
+          identified(kernel.package)?h('p',null,'sgl_kernel · '+source[kernel.package.source],h('code',null,kernel.package.sha256)):
+            h('p',null,T('包的实际来源尚未核实')),
+          typeof kernel.gelu_and_mul==='boolean'&&h('p',null,'gelu_and_mul · '+T(kernel.gelu_and_mul?'已找到导出符号':'未找到导出符号')),
+          Array.isArray(kernel.native_modules)&&kernel.native_modules.filter(identified).map(entry=>
+            h('p',{key:entry.name},entry.name+' · '+source[entry.source],h('code',null,entry.sha256))))
+      }
+      function deploymentKnowledge(advice, scope){
+        const knowledge=advice.knowledge
+        if(!knowledge)return null
+        const platformName=key=>({cuda:'NVIDIA CUDA',musa:T('摩尔线程 MUSA')})[key]??key
+        const rows=key=>Array.isArray(knowledge[key])?knowledge[key]:[]
+        const inScope=row=>row&&['cuda','musa'].includes(row.platform)&&typeof row.image_asset==='string'&&scope.has(row.server_id)
+        const sha=value=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value)
+        const runId=value=>typeof value==='string'&&/^[a-f0-9]{32}$/.test(value)
+        const observations=rows('experience').filter(row=>inScope(row)&&row.check==='model_class_import'&&
+          Object.hasOwn(importOutcomes,row.status)&&runId(row.operation_id)&&sha(row.evidence_sha256))
+        const paired=pair=>Number.isFinite(pair?.baseline)&&pair.baseline>=0&&Number.isFinite(pair.candidate)&&pair.candidate>=0&&Number.isFinite(pair.delta)
+        const scalar=value=>value===null||typeof value==='boolean'||Number.isFinite(value)||typeof value==='string'&&value.length<=100
+        const settingValue=value=>value===null?T('未显式设置'):String(value)
+        const comparisons=rows('performance').filter(row=>inScope(row)&&typeof row.setting==='string'&&scalar(row.baseline_value)&&scalar(row.candidate_value)&&
+          runId(row.baseline_run_id)&&runId(row.candidate_run_id)&&row.baseline_run_id!==row.candidate_run_id&&sha(row.evidence_sha256)&&
+          row.context_length===advice.context_length&&row.concurrency===advice.concurrency&&
+          Number.isInteger(row.requests_per_setting)&&row.requests_per_setting>0&&
+          paired(row.metrics?.ttft_p95_ms)&&paired(row.metrics.output_tokens_per_second)).slice(0,2)
+        const platforms=rows('platforms')
+        const references=rows('references').filter(row=>row&&platforms.includes(row.platform)&&
+          Object.hasOwn(platformGuidance,row.guidance)&&typeof row.title==='string'&&typeof row.url==='string'&&isHttpsReference(row.url))
+        const next=Object.hasOwn(knowledgeSteps,knowledge.next_step)?knowledgeSteps[knowledge.next_step]:knowledgeSteps.verify_environment
+        return h('section',{className:'infra-capacity','aria-label':T('部署知识与实测经验')},
+          h('h5',null,T('部署知识与实测经验')),
+          !observations.length&&!comparisons.length&&h('p',null,T('当前条件下暂无可复用的实测记录。')),
+          ...observations.map(row=>h('div',{key:row.operation_id},
+            h('strong',null,importOutcomes[row.status]),
+            h('p',null,[row.server_id,platformName(row.platform),row.engine,row.image_asset].filter(Boolean).join(' · ')),
+            row.status==='needs_revalidation'&&Object.hasOwn(revalidationReasons,row.reason)&&h('p',null,revalidationReasons[row.reason]),
+            row.status==='observed_failure'&&findingRows(row),
+            row.status!=='needs_revalidation'&&row.runtime_import&&Object.hasOwn(runtimeImports,row.runtime_import.status)&&
+              h('div',null,h('strong',null,runtimeImports[row.runtime_import.status]),
+                row.runtime_import.status==='observed_failure'&&findingRows(row.runtime_import)),
+            row.next_step!==knowledge.next_step&&Object.hasOwn(knowledgeSteps,row.next_step)&&h('p',null,knowledgeSteps[row.next_step]),
+            row.status!=='needs_revalidation'&&kernelOrigin(row.loaded_kernel),
+            h('details',null,h('summary',null,T('导入核验回执')),h('dl',{className:'infra-readiness'},
+              h('div',null,h('dt',null,T('操作编号')),h('dd',null,row.operation_id)),
+              h('div',null,h('dt',null,'SHA-256'),h('dd',null,row.evidence_sha256)))))),
+          ...comparisons.map(row=>h('details',{key:row.evidence_sha256},h('summary',null,T('历史同负载 A/B')+' · '+row.setting),
+            h('p',null,[row.server_id,platformName(row.platform),row.image_asset].join(' · ')),
+            h('p',null,row.setting+' '+settingValue(row.baseline_value)+' → '+settingValue(row.candidate_value),' · '+row.context_length+' tokens · '+T('目标并发')+' '+row.concurrency,
+              ' · '+T('每组请求数')+' '+row.requests_per_setting),
+            h('p',null,T('热态')+' · TTFT P95 '+row.metrics.ttft_p95_ms.baseline+' → '+row.metrics.ttft_p95_ms.candidate+' ms'),
+            h('p',null,T('热态')+' · '+T('输出 token/s')+' '+row.metrics.output_tokens_per_second.baseline+' → '+row.metrics.output_tokens_per_second.candidate),
+            row.current_image_prepared===false&&h('p',null,T('历史镜像匹配。复测前请重新核验当前镜像、权重和运行依赖。')),
+            ...(Array.isArray(row.limitations)?row.limitations:[]).filter(key=>Object.hasOwn(measurementLimits,key)).map(key=>
+              h('p',{key},measurementLimits[key])),
+            row.weight_evidence==='registered_manifest_and_matching_launch_metadata'&&
+              h('p',null,T('权重依据为登记清单和启动时匹配的元数据，尚缺启动权重的完整内容核验。')),
+            h('dl',{className:'infra-readiness'},
+              h('div',null,h('dt',null,T('基线运行编号')),h('dd',null,row.baseline_run_id)),
+              h('div',null,h('dt',null,T('候选运行编号')),h('dd',null,row.candidate_run_id)),
+              h('div',null,h('dt',null,'SHA-256'),h('dd',null,row.evidence_sha256))))),
+          h('p',null,next),
+          knowledge.method==='controlled_baseline'&&h('details',null,h('summary',null,T('通用验证流程')),
+            h('p',null,T('核验资源与环境，固定模型和负载测量基线。根据观测一次只调整一个因素，复测质量和性能，归档结果并核对现场恢复。'))),
+          references.length>0&&h('details',null,h('summary',null,T('厂商参考资料')),
+            ...references.map(row=>h('p',{key:row.url},h('a',{href:row.url,target:'_blank',rel:'noopener noreferrer'},row.title),
+              ' · '+platformGuidance[row.guidance]))))
+      }
+      function hybridCapacity(advice, modelDigest){
+        const capacity=advice.hybrid_capacity
+        if(!capacity||!/^[a-f0-9]{64}$/.test(modelDigest)||capacity.model_manifest_sha256!==modelDigest||
+           capacity.context_length!==advice.context_length||capacity.concurrency!==advice.concurrency)return null
+        const {weights_bytes,full_attention_layers,linear_attention_layers,full_attention_kv_bytes_per_token_fp16:perToken,
+          full_attention_kv_bytes_at_load_fp16:atLoad,context_length,concurrency}=capacity
+        if(![weights_bytes,full_attention_layers,linear_attention_layers,perToken,atLoad,context_length,concurrency].every(n=>Number.isSafeInteger(n)&&n>0)||
+           atLoad!==perToken*context_length*concurrency||capacity.next_check!=='measure_state_pool'||!Array.isArray(capacity.unknown)||
+           !['linear_state_pool','runtime_peak_memory'].every(field=>capacity.unknown.includes(field)))return null
+        const size=bytes=>{
+          if(bytes>=1024**3)return (bytes/1024**3).toFixed(2)+' GiB'
+          if(bytes>=1024**2)return (bytes/1024**2).toFixed(2)+' MiB'
+          return bytes+' B'
+        }
+        return h('section',{className:'infra-capacity','aria-label':T('混合注意力模型容量')},h('h5',null,T('混合注意力模型容量')),
+          h('p',null,T('权重分片文件总大小')+' · '+size(weights_bytes)),
+          h('p',null,T('完整注意力层')+' '+full_attention_layers+' · '+T('线性注意力层')+' '+linear_attention_layers),
+          h('p',null,T('完整注意力 KV（FP16/BF16，分片前）')+' · '+perToken+' B/token × '+context_length+' tokens × '+concurrency+
+            ' = '+atLoad+' B ('+size(atLoad)+')'),
+          h('p',null,T('以上 KV 按所有并发请求占满上下文估算。线性状态池和运行时显存峰值须在目标设备上测量。')))
+      }
+      function deploymentAdviceView(advice, label, openDraft, scope, modelDigest){
         const card=(row,index)=>h('section',{key:index,className:'infra-capacity'},h('h5',null,deploymentTopologies[row.topology]),
           h('p',null,T(row.basis==='reviewed_draft'?'已审阅草稿':'根据容量估算')),
           h('p',null,row.engine,' · GPU '+row.total_gpus,Number.isInteger(row.tensor_parallel_size)&&' · TP '+row.tensor_parallel_size,
@@ -964,6 +1106,7 @@ window.__ModuleLoader__.load({
           advice.alternatives.length>0&&h('details',null,h('summary',null,T('其他可比较方案')), ...advice.alternatives.map(card)),
           advice.blocking_checks.length>0&&h('div',null,h('strong',null,T('仍需核验')),h('ul',null,
             ...advice.blocking_checks.map(key=>h('li',{key},label(key))))),
+          hybridCapacity(advice,modelDigest),deploymentKnowledge(advice,scope),
           h('p',null,T('下一项优化实验')+' · '+deploymentExperiments[advice.next_experiment]),
           advice.experiment_protocol?.needs_ttft_slo&&h('p',null,T('请设置首 token 延迟目标，以测量每秒达标请求。')))
       }
@@ -1045,7 +1188,7 @@ window.__ModuleLoader__.load({
             onChange:e=>change(setTtftSlo,e.target.value)})),
           btn(T('比较当前条件'),recommend,busy||!valid),error&&h('p',{role:'alert'},domainDiagnostic(error)),
           result&&h('div',null,
-            result.deployment_advice&&deploymentAdviceView(result.deployment_advice,label,openDraft),
+            result.deployment_advice&&deploymentAdviceView(result.deployment_advice,label,openDraft,selected.length?new Set(selected):registered,result.model_manifest_digest),
             ...(result.prior_single_node_baselines??[]).map(item=>singleBaselineCard(item,openDraft)),
             hasPDChecks&&h('details',null,h('summary',null,T('双机 PD 的准备条件与历史记录')),
             result.scan_truncated&&h('p',{className:'infra-meta'},T('已比较最近的匹配草稿。可限定传输方式缩小范围。')),

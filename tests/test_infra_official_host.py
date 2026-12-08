@@ -22,6 +22,7 @@ def seed_browser_image_history(root, draft):
     """Store a past probe in the disposable registry; the node has no active executor."""
     from pilot_infra.asset_service import AssetService
     from pilot_infra.distributed_recipes import render_commands
+    from pilot_infra.fleet_worker import model_manifest
     from tests.test_fleet_assets import recipe
 
     assets = AssetService(root)
@@ -33,6 +34,16 @@ def seed_browser_image_history(root, draft):
     model = assets.save({"request_id": uuid.uuid4().hex, "asset_id": "browser-model", "kind": "model",
                  "server_id": server["id"], "label": "Browser test model",
                  "source": {"kind": "existing", "location": "/models/browser-fixture"}})
+    hybrid = assets.save({"request_id": uuid.uuid4().hex, "asset_id": "browser-hybrid", "kind": "model",
+                          "server_id": server["id"], "label": "Browser hybrid fixture",
+                          "source": {"kind": "existing", "location": "/models/browser-hybrid"}})
+    checkpoint = root / "browser-hybrid"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text(json.dumps({"num_hidden_layers": 8, "num_attention_heads": 8,
+        "hidden_size": 512, "num_key_value_heads": 2, "layer_types": ["linear_attention"] * 6 + ["full_attention"] * 2}))
+    (checkpoint / "tokenizer.json").write_text("{}")
+    (checkpoint / "model.safetensors").write_bytes(b"fixture")
+    hybrid.update(status="ready", prepared={"path": hybrid["source"]["location"], "manifest": model_manifest(checkpoint)})
     node_id = "a" * 64
     registry.node_check_result(server["id"], server["revision"], {
         "ready": True, "node_identity": node_id, "received_at": time.time() - 86400,
@@ -59,9 +70,10 @@ def seed_browser_image_history(root, draft):
                  "revision": image["revision"], "probe_gpu_id": 7, "executor_snapshot": {"node_identity": node_id},
                  "node": {"result": {"probe_gpu_id": 7, "digest": image_id, "environment": environment}}}
     with registry.db() as db:
+        db.execute("UPDATE fleet_assets SET data=? WHERE id=?", (json.dumps(hybrid), hybrid["asset_id"]))
         db.execute("INSERT INTO fleet_operations VALUES(?,?,?,?)",
                    (op_id, uuid.uuid4().hex, image["asset_id"], json.dumps(operation)))
-    return model["asset_id"]
+    return model["asset_id"], hybrid["asset_id"]
 
 
 @pytest.mark.parametrize(
@@ -277,7 +289,7 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
                         draft = distributed_plan()
                         draft["title"] = "Browser PD readiness"
                         draft["nodes"][0]["server_id"] = "a100-server"
-                        model_asset = seed_browser_image_history(tmp_path, draft)
+                        model_asset, hybrid_asset = seed_browser_image_history(tmp_path, draft)
                         task = rpc(client, "distributed-create", draft, "pilot-infra-api")
                         inspection = rpc(client, "distributed-inspect", {"task_id": task["id"]}, "pilot-infra-api")
                         assert inspection["integrity"] and not inspection["ready_for_execution"]
@@ -291,7 +303,7 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
                         subprocess.run(
                             ["node", str(project / "tests/distributed_readiness_browser.mjs")],
                             input=json.dumps({"url": json.loads((home / "entry.json").read_text())["url"],
-                                              "inspection": inspection, "modelAsset": model_asset,
+                                              "inspection": inspection, "modelAsset": model_asset, "hybridAsset": hybrid_asset,
                                               "artifacts": str(artifacts)}),
                             text=True, check=True, timeout=120,
                         )

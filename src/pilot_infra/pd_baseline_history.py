@@ -3,10 +3,13 @@
 import json
 import math
 import re
+import sqlite3
+from itertools import combinations
 
 from pydantic import ValidationError
 
-from .pd_workload import SamplerBatch, measured
+from .pd_baseline_report import paired_baselines
+from .pd_workload import BaselineLookup, SamplerBatch, measured
 from .store import digest
 
 
@@ -90,7 +93,7 @@ def _observed_baseline(run_id, task_id, receipt, plan, stages):
     return observation
 
 
-def matching_baselines(db, targets):
+def matching_baselines(db, targets, *, context_length=None, concurrency=None):
     """Project only bounded successful Owner observations that still match the selected assets."""
     targets = [target for target in targets if target]
     if not targets:
@@ -99,7 +102,7 @@ def matching_baselines(db, targets):
         SELECT r.id,r.task_id,r.receipt,json_extract(t.data,'$.plan'),json_extract(t.data,'$.plan_digest'),
                b.raw,b.measured_digest,b.warm_ok
         FROM pd_rehearsal_runs r JOIN pd_tasks t ON t.id=r.task_id
-        JOIN json_each(?) a ON json_extract(a.value,'$.server_id')=json_extract(r.receipt,'$.server_id')
+        JOIN json_each(:targets) a ON json_extract(a.value,'$.server_id')=json_extract(r.receipt,'$.server_id')
           AND json_extract(a.value,'$.model_asset')=json_extract(r.receipt,'$.model_asset')
           AND json_extract(a.value,'$.image_asset')=json_extract(r.receipt,'$.image_asset')
           AND json_extract(a.value,'$.model_manifest_sha256')=json_extract(r.receipt,'$.baseline_assets.model_manifest_sha256')
@@ -109,11 +112,14 @@ def matching_baselines(db, targets):
           AND (json_type(a.value,'$.gpu_ids')='null' OR json_extract(a.value,'$.gpu_ids')=json_extract(r.receipt,'$.gpu_ids'))
         LEFT JOIN pd_runner_batches b ON b.id=r.id AND b.task_id=r.task_id
         WHERE json_extract(t.data,'$.session_id') IS NULL AND json_extract(t.data,'$.plan.mode')='sglang_pd'
+          AND (:context_length IS NULL OR json_extract(t.data,'$.plan.context_length')=:context_length)
+          AND (:concurrency IS NULL OR (b.warm_ok=1 AND CASE WHEN json_valid(b.raw)
+               THEN json_extract(b.raw,'$.measured.concurrency') END=:concurrency))
           AND json_extract(r.receipt,'$.execution_mode')='single_node_baseline'
           AND json_extract(r.receipt,'$.baseline_assets.model_manifest_basis') IN ('current','historical')
           AND json_type(r.receipt,'$.baseline_assets.runtime_packages_sha256') IS NOT NULL
           AND EXISTS (SELECT 1 FROM json_each(r.receipt,'$.stages') s WHERE json_extract(s.value,'$.stage')='generation_observed')
-        ORDER BY r.rowid DESC""", (json.dumps(targets),))
+        ORDER BY r.rowid DESC""", {"targets": json.dumps(targets), "context_length": context_length, "concurrency": concurrency})
     history = []
     for run_id, task_id, raw, saved, checksum, raw_batch, batch_sha, warm_ok in rows:
         receipt, plan = json.loads(raw), json.loads(saved)
@@ -137,7 +143,48 @@ def matching_baselines(db, targets):
                                                 "concurrency": batch.concurrency, "warmup_verified": bool(warm_ok)}
                     if warm_ok and metrics["attempted"] == metrics["successful"] == receipt.get("workload_requests") and metrics["successful"]:
                         record["metrics"] = metrics
+        if concurrency is not None and "metrics" not in record:
+            continue
         history.append(record)
         if len(history) == 3:
             break
     return history
+
+
+def performance_experience(service, baselines, platforms_by_server):
+    recent = {}
+    for row in baselines[:3]:
+        recent.setdefault(row["run_id"], row)
+    observations = []
+    for candidate, baseline in combinations(recent.values(), 2):
+        server = candidate["server_id"]
+        platform = platforms_by_server.get(server)
+        same_scope = ("server_id", "image_asset", "model_asset", "model_manifest_sha256", "context_length", "gpu_ids")
+        if platform not in {"cuda", "musa"} or any(candidate[k] != baseline[k] for k in same_scope):
+            continue
+        try:
+            request = BaselineLookup(task_id=candidate["source_task_id"], run_id=candidate["run_id"],
+                                     baseline_run_id=baseline["run_id"])
+            report = paired_baselines(service, request)
+        except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError, sqlite3.DatabaseError):
+            continue
+        result = report["comparison"]
+        if result["status"] != "single_factor_observation" or report["baseline"]["task_id"] != baseline["source_task_id"]:
+            continue
+        change, = result["changed_settings"]
+        if change["key"] not in {"loader_threads", "gemv_autotune_max_tokens"}:
+            continue
+        facts = report["candidate"]
+        observations.append({
+            "server_id": server, "image_asset": candidate["image_asset"], "platform": platform,
+            "setting": change["key"], "baseline_value": change["baseline"], "candidate_value": change["candidate"],
+            "baseline_run_id": baseline["run_id"], "candidate_run_id": candidate["run_id"],
+            "context_length": candidate["context_length"], "concurrency": facts["concurrency"],
+            "requests_per_setting": facts["requests"],
+            "metrics": {key: result["warm_metrics"][key] for key in ("ttft_p95_ms", "output_tokens_per_second")},
+            "limitations": report["limitations"], "evidence_sha256": report["sha256"],
+            **({"weight_evidence": result["weight_evidence"]} if result.get("weight_evidence") else {}),
+        })
+        if len(observations) == 2:
+            break
+    return observations

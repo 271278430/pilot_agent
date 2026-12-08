@@ -2,9 +2,11 @@
 
 import copy
 import hashlib
+import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -15,6 +17,73 @@ from pathlib import Path
 import pytest
 
 from pilot_infra import fleet_worker as worker
+
+
+@pytest.mark.parametrize("case", ["native", "missing_export", "python_only", "dynamic_export", "untrusted_root", "absent"])
+def test_model_import_reports_only_the_files_loaded_by_its_interpreter(tmp_path, case):
+    root = tmp_path / "packages"
+    kernel = root / "sgl_kernel"
+    kernel.mkdir(parents=True)
+    extensions = (importlib.util.find_spec(n) for n in ("_socket", "_decimal", "_sqlite3"))
+    ext = next(s for s in extensions if s and s.origin and Path(s.origin).is_file())
+    binary = kernel / Path(ext.origin).name
+    shutil.copyfile(ext.origin, binary)
+    source = "from . import " + ext.name + "\n" if case in ("native", "missing_export") else ""
+    source += {"dynamic_export": "def __getattr__(key): raise AttributeError(key)",
+               "missing_export": "version = 1"}.get(case, "def gelu_and_mul(): pass")
+    package = kernel / "__init__.py"
+    package.write_text(source)
+    models = root / "sglang/srt/models"
+    models.mkdir(parents=True)
+    (root / "sglang/__init__.py").write_text("")
+    (models / "registry.py").write_text(
+        "class ModelRegistry:\n    @staticmethod\n    def resolve_model_cls(names):\n"
+        "        from .demo import Demo\n        return Demo, names[0]\n")
+    (models / "demo.py").write_text(
+        ("" if case == "absent" else "import sgl_kernel\n")
+        + ("from sgl_kernel import gelu_and_mul\n" if case == "missing_export" else "")
+        + "class Demo: pass\nEntryClass = Demo\n")
+    env = {**os.environ, "PYTHONPATH": str(root), "PILOT_PROBE_PACKAGE_MOUNT": "0", "PILOT_IMAGE_PROBE_PROFILE": "sglang_pd",
+           "PILOT_PD_MODEL_ARCHITECTURES": '["Demo"]', "PILOT_PROBE_IMAGE_ROOTS": json.dumps(
+               [str(tmp_path / "other" if case == "untrusted_root" else root)])}
+    p = subprocess.run([sys.executable, "-B", "-c", worker.IMAGE_PROBE], env=env, check=True, capture_output=True, timeout=35)
+    detail = json.loads(p.stdout)["cli_diagnostics"]["sglang_model_class_import"]
+    assert detail["status"] == ("failed" if case == "missing_export" else "ok")
+    record = detail["loaded_kernel"]
+    assert worker.checked_loaded_kernel(record, package_mount=False) == record
+    assert str(tmp_path).encode() not in p.stdout
+    if case in ("absent", "untrusted_root"):
+        assert record == {"schema": 1, "package": None, "gelu_and_mul": None, "native_modules": None}
+        return
+    assert record["package"] == {"source": "image", "sha256": hashlib.sha256(package.read_bytes()).hexdigest()}
+    assert record["gelu_and_mul"] is (None if case == "dynamic_export" else case != "missing_export")
+    if case in ("native", "missing_export"):
+        assert record["native_modules"] == [{"name": "sgl_kernel." + ext.name, "source": "image",
+                                            "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}]
+    else:
+        assert record["native_modules"] is None
+
+
+def test_loaded_package_and_native_extension_can_come_from_different_roots(tmp_path):
+    overlay, image = (tmp_path / name for name in ("overlay", "image"))
+    for root in (overlay, image):
+        (root / "sgl_kernel").mkdir(parents=True)
+    extension = next(s for n in ("_socket", "_decimal", "_sqlite3")
+                     if (s := importlib.util.find_spec(n)) and s.origin and Path(s.origin).is_file())
+    binary = image / "sgl_kernel" / Path(extension.origin).name
+    shutil.copyfile(extension.origin, binary)
+    package = overlay / "sgl_kernel/__init__.py"
+    package.write_text("__path__.append(" + repr(str(binary.parent)) + ")\nfrom . import " + extension.name)
+    script = worker.KERNEL_IMPORT_PROBE + "\nimport sgl_kernel\n" + (
+        "record_kernel(open(sys.argv[1], 'x'), {Path(sys.argv[2]): 'pilot_packages', Path(sys.argv[3]): 'image'})")
+    receipt = tmp_path / "receipt.json"
+    subprocess.run([sys.executable, "-B", "-c", script, str(receipt), str(overlay), str(image)], check=True,
+                   env={**os.environ, "PYTHONPATH": str(overlay)}, capture_output=True, timeout=10)
+    record = json.loads(receipt.read_bytes())
+    assert record["package"] == {"source": "pilot_packages", "sha256": hashlib.sha256(package.read_bytes()).hexdigest()}
+    assert record["native_modules"] == [{"source": "image", "name": "sgl_kernel." + extension.name,
+                                        "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}]
+    assert worker.checked_loaded_kernel(record, package_mount=False) is None
 
 
 def image_fixture():

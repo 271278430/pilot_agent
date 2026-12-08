@@ -15,7 +15,7 @@ from .resource_assessment import (
 from .stack_catalog import select_stacks
 
 
-def advice_result(request, candidates=(), checks=(), exploratory=()):
+def advice_result(request, candidates=(), checks=(), exploratory=(), *, hybrid_capacity=None):
     # Reserve a visible slot for each topology before filling the remaining slots.
     ordered = sorted(candidates, key=lambda c: (
         c["total_gpus"], len(c["nodes"]), -c.get("min_free_mib", 0), c["engine"],
@@ -32,6 +32,8 @@ def advice_result(request, candidates=(), checks=(), exploratory=()):
     alternatives = (distinct + remaining)[:8]
     experiment = {"latency": "compare_ttft", "throughput": "compare_goodput"}.get(
         request.objective, "measure_baseline")
+    if not preferred:
+        experiment = "measure_state_pool" if hybrid_capacity and "measure_state_pool" in checks else "verify_capacity"
     metric = {"resource_efficiency": "gpu_seconds_per_success",
               "latency": "ttft_p95_ms", "throughput": "ttft_goodput.requests_per_second"}[request.objective]
     return {
@@ -39,7 +41,8 @@ def advice_result(request, candidates=(), checks=(), exploratory=()):
         "concurrency": request.concurrency or 1, "preferred": preferred, "alternatives": alternatives,
         "alternatives_total": len(others), "status": "baseline_available" if preferred else "needs_evidence",
         "blocking_checks": [] if preferred else sorted(set(checks)),
-        "next_experiment": experiment if preferred else "verify_capacity",
+        "next_experiment": experiment,
+        **({"hybrid_capacity": hybrid_capacity} if hybrid_capacity else {}),
         "experiment_protocol": {
             "metric": metric, "ttft_slo_ms": request.ttft_slo_ms,
             "needs_ttft_slo": request.objective == "throughput" and request.ttft_slo_ms is None,

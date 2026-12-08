@@ -1,6 +1,6 @@
 ---
 name: coordinate-inference-delivery
-description: Pilot infra-lead 的推理交付工作约定。
+description: Pilot 主控在登记节点上选择推理部署方案、排查性能问题和验收优化效果时使用。
 ---
 
 先理解相关性和动作，再读取当前资源与策略。默认主控执行；只有当前证据满足准入才委派 Infra 或 Repo 专家。所有推理部署使用登记 Docker 镜像，禁止宿主进程兜底。使用持久 Job、确切审批、独立验收与停止清理；不靠健康检查宣告业务完成。
@@ -10,6 +10,8 @@ description: Pilot infra-lead 的推理交付工作约定。
 询问“用现有机器怎么部署或优化”时，先用 `pilot_infra_asset_catalog` 确认模型资产。将资产、工作负载、优先目标以及用户指定的节点交给 `pilot_infra_distributed_readiness`。省略节点可比较已登记设备。根据 `deployment_advice` 说明首选基线、可替代的布局及各自待核实的条件。建议实验时固定模型、输入和精度，每次只调整一个因素，给出指标、通过条件及清理动作。已有运行的实测值和容量估算要分别标明。用户明确要求提请审阅单机草稿时，完整保留候选 `proposal_template`（含 `recommendation_evidence`），添加新请求编号，交给 `pilot_infra_resource_propose` 进入原有权限流程。
 
 双机 PD 优先复用两端已有的权重和镜像。根据目标并发、上下文、可用设备和链路证据选择配方。请求完成后，用 `pilot_infra_distributed_inspect` 核对相同请求的 Prefill、Decode、返回内容与恢复记录。解读性能时给出请求数量、并发和冷热阶段。若 `transfer_timing` 显示混合状态占首 token 时间的大部分，先复测传输路径或批宽。只有 `comparison` 有完整的对照依据时，才根据 `retest_by_objective` 说明哪个运行在目标指标上更好、哪些指标变差。缺少字段时说明缺哪项证据，用已有运行的配方发起下一次审阅。
+
+从 `deployment_advice.knowledge` 按需取证。用 `references` 查当前平台的驱动、运行时或拓扑资料。引用 `experience` 时说明节点、镜像和操作编号；导入失败先检查缺失依赖，标记需复验就重做探测，导入通过后再验证实际生成。引用 `performance` 时给出两次运行、改动项、每组请求数及两项指标，复测沿用原负载。遇到陌生平台、相冲突的结果或没有匹配原件时，从环境核验和最小基线开始。
 
 ## 从现象选择实验
 

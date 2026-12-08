@@ -2,7 +2,10 @@
 
 import json
 import math
+import re
 from pathlib import Path
+
+from .store import digest
 
 GIB = 1024**3
 
@@ -83,6 +86,61 @@ def model_context_limit(config):
     text = config.get("text_config")
     limit = (text if isinstance(text, dict) else config).get("max_position_embeddings")
     return limit if type(limit) is int and limit > 0 else None
+
+
+def _manifest_weight_bytes(manifest):
+    files = manifest.get("files")
+    if not isinstance(files, list) or not files:
+        return None
+    sizes = {}
+    for entry in files:
+        if not isinstance(entry, dict):
+            return None
+        path, size = entry.get("path"), entry.get("bytes")
+        if (not isinstance(path, str) or not path or path in sizes or type(size) is not int or size < 0
+                or not re.fullmatch(r"[0-9a-f]{64}", str(entry.get("sha256")))):
+            return None
+        sizes[path] = size
+    if ("config.json" not in sizes or not ("tokenizer.json" in sizes or any(p.endswith(".model") for p in sizes))
+            or type(manifest.get("bytes")) is not int or sum(sizes.values()) != manifest["bytes"]
+            or digest(files) != manifest.get("digest")):
+        return None
+    weights = {p: n for p, n in sizes.items() if p.endswith(".safetensors")}
+    if (not weights or min(weights.values()) == 0 or "adapter_config.json" in sizes
+            or "adapter_model.safetensors" in weights):
+        return None
+    shards = [re.fullmatch(r"(.+)-([0-9]{1,8})-of-([0-9]{1,8})\.safetensors", p) for p in weights]
+    if len(weights) > 1 or any(shards) or "model.safetensors.index.json" in sizes:
+        if ("model.safetensors.index.json" not in sizes or not all(shards)
+                or len({s[1] for s in shards}) != 1 or any(int(s[3]) != len(shards) for s in shards)
+                or {int(s[2]) for s in shards} != set(range(1, len(shards) + 1))):
+            return None
+    return sum(weights.values())
+
+
+def hybrid_capacity(model, context, concurrency):
+    if (not model or model.get("basis") != "current" or not model.get("server_id")
+            or any(type(value) is not int or value <= 0 for value in (context, concurrency))):
+        return None
+    manifest = model.get("manifest")
+    config = manifest.get("config") if isinstance(manifest, dict) else None
+    if not isinstance(config, dict) or (limit := model_context_limit(config)) is not None and context > limit:
+        return None
+    text = config.get("text_config", config)
+    if not isinstance(text, dict) or any(part.get("kv_lora_rank") is not None for part in (config, text)):
+        return None
+    geometry = _hybrid_attention_geometry(text)
+    if not geometry or any(key in text for key in ("k_head_dim", "v_head_dim", "qk_nope_head_dim", "qk_rope_head_dim")):
+        return None
+    weights = _manifest_weight_bytes(manifest)
+    if weights is None:
+        return None
+    return {
+        "model_manifest_sha256": manifest["digest"], "weights_bytes": weights, **geometry,
+        "full_attention_kv_bytes_at_load_fp16": geometry["full_attention_kv_bytes_per_token_fp16"] * context * concurrency,
+        "context_length": context, "concurrency": concurrency, "unknown": ["linear_state_pool", "runtime_peak_memory"],
+        "next_check": "measure_state_pool",
+    }
 
 
 def model_requirements(model, context, concurrency):
@@ -203,12 +261,12 @@ def assess(server, observation, assets, model_id=None, context=4096, concurrency
             continue
         if not image.get("server_id") and server["connection"]["transport"] != "local":
             continue
-        platform = image.get("platform", "cuda" if "sglang" in image["id"].lower() else "unknown")
+        platform = image.get("platform") or "unknown"
         runtime = image.get("backend", "docker") == "docker" and image.get("engine", "sglang") in {
             "sglang",
             "vllm",
         }
-        compatible = platform == observation.get("accelerator_platform") and runtime
+        compatible = platform in {"cuda", "musa"} and platform == observation.get("accelerator_platform") and runtime
         engines.append(
             {
                 "id": image["id"],

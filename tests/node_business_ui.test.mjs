@@ -204,6 +204,97 @@ test('deployment advice uses the selected nodes and returns a reviewable baselin
   }
  }
 })
+test('hybrid capacity explains the weight files and conventional KV estimate for this model and load',async()=>{
+ for(const language of ['zh','en']){
+  const tr=key=>language==='zh'?key:english[key]
+  const digest='a'.repeat(64)
+  const capacity={model_manifest_sha256:digest,weights_bytes:68*1024**3,full_attention_layers:10,linear_attention_layers:30,
+    full_attention_kv_bytes_per_token_fp16:30720,full_attention_kv_bytes_at_load_fp16:125829120,context_length:2048,concurrency:2,
+    unknown:['linear_state_pool','runtime_peak_memory'],next_check:'measure_state_pool'}
+  const advice={context_length:2048,concurrency:2,objective:'resource_efficiency',status:'needs_evidence',preferred:null,
+    alternatives:[],blocking_checks:['measure_state_pool'],next_experiment:'measure_state_pool',hybrid_capacity:capacity}
+  const ui=fixture(()=>({ok:true,value:{model_asset:'weights',model_manifest_digest:digest,deployment_advice:advice}}),
+    'PDRecommendation',{tasks:[],servers:[server],models:[{id:'weights'}],openDraft(){}},language)
+  const tree=()=>nodes(ui.render()),panel=()=>tree().find(n=>n.props['aria-label']===tr('混合注意力模型容量'))
+  tree().find(n=>n.type==='input'&&n.props.list).props.onChange({target:{value:'weights'}})
+  const compare=()=>tree().find(n=>n.type==='button'&&text(n)===tr('比较当前条件')).props.onClick()
+  await compare()
+  const visible=text(panel())
+  for(const value of [tr('权重分片文件总大小'),'68.00 GiB',tr('完整注意力层')+' 10',tr('线性注意力层')+' 30',
+    '30720 B/token × 2048 tokens × 2 = 125829120 B (120.00 MiB)',
+    tr('以上 KV 按所有并发请求占满上下文估算。线性状态池和运行时显存峰值须在目标设备上测量。')])assert.ok(visible.includes(value),value)
+  assert.equal(nodes(panel()).filter(n=>n.type==='button').length,0)
+  assert.ok(text(ui.render()).includes(tr('下一项优化实验')+' · '+tr('核对线性状态池的实际槽数和数据类型')))
+  for(const other of [undefined,{...capacity,model_manifest_sha256:'b'.repeat(64)},{...capacity,concurrency:1},
+    {...capacity,full_attention_kv_bytes_at_load_fp16:1},{...capacity,unknown:[]}]){
+   advice.hybrid_capacity=other
+   await compare()
+   assert.equal(panel(),undefined)
+  }
+  assert.ok(ui.calls.every(call=>call.op==='distributed-readiness'))
+ }
+})
+test('deployment knowledge scopes import receipts and workload-matched measurements to the requested nodes',async()=>{
+ for(const language of ['zh','en']){
+  const tr=key=>language==='zh'?key:english[key]
+  const receipt={platform:'musa',server_id:'node-a',image_asset:'serving-image',engine:'sglang',check:'model_class_import',
+    status:'observed_failure',operation_id:'a'.repeat(32),evidence_sha256:'b'.repeat(64),missing_modules:['einops'],
+    incompatible_imports:['sgl_kernel.gelu_and_mul'],missing_distributions:['example-wheel'],missing_libraries:['libexample.so'],
+    loaded_kernel:{schema:1,package:{source:'pilot_packages',sha256:'3'.repeat(64)},gelu_and_mul:false,
+      native_modules:[{name:'sgl_kernel._C',source:'image',sha256:'4'.repeat(64)}]}}
+  const previous={...receipt,status:'needs_revalidation',reason:'image_changed',operation_id:'c'.repeat(32),missing_modules:['obsolete']}
+  const comparison={platform:'musa',server_id:'node-a',image_asset:'serving-image',setting:'gemv_autotune_max_tokens',baseline_value:null,candidate_value:8,
+    baseline_run_id:'1'.repeat(32),candidate_run_id:'2'.repeat(32),context_length:2048,concurrency:2,requests_per_setting:4,evidence_sha256:'d'.repeat(64),
+    current_image_prepared:false,weight_evidence:'registered_manifest_and_matching_launch_metadata',
+    limitations:['single_node_only','small_sample_descriptive_only','one_engine_start_per_setting','engine_ready_excludes_first_inference_and_jit','unset_is_not_a_verified_engine_default'],
+    metrics:{ttft_p95_ms:{baseline:22,candidate:19,delta:-3},output_tokens_per_second:{baseline:35,candidate:38,delta:3}}}
+  const reference={platform:'musa',title:'Moore Threads MUSA SDK',url:'https://docs.mthreads.com/musa-sdk/musa-sdk-doc-online/',guidance:'musa_stack_and_device_mapping'}
+  const knowledge={method:'controlled_baseline',platforms:['musa'],references:[reference,{...reference,title:'unsafe',url:'javascript:alert(1)'},
+      {...reference,platform:'cuda',guidance:'cuda_driver_and_topology',title:'other_vendor'}],
+    experience:[receipt,previous,{...receipt,server_id:'node-b',missing_modules:['other_node']},{...receipt,evidence_sha256:'invalid',missing_modules:['no_proof']}],
+    performance:[comparison,{...comparison,setting:'bad_metrics',metrics:{ttft_p95_ms:{}}},
+      {...comparison,setting:'other_context',context_length:8192},{...comparison,setting:'other_load',concurrency:1}],next_step:'check_model_dependency'}
+  const advice={objective:'resource_efficiency',context_length:2048,concurrency:2,status:'needs_evidence',preferred:null,
+    alternatives:[],blocking_checks:[],next_experiment:'verify_capacity',knowledge}
+  const ui=fixture(()=>({ok:true,value:{model_asset:'weights',deployment_advice:advice}}),'PDRecommendation',{
+    tasks:[],models:[{id:'weights'}],servers:[server,{...server,id:'node-b'}],openDraft(){}},language)
+  const tree=()=>nodes(ui.render()),section=()=>tree().find(n=>n.props['aria-label']===tr('部署知识与实测经验'))
+  tree().find(n=>n.type==='input'&&n.props.list).props.onChange({target:{value:'weights'}})
+  tree().find(n=>n.type==='input'&&n.props.type==='checkbox'&&n.props.value==='node-a').props.onChange({target:{checked:true}})
+  const compare=()=>tree().find(n=>n.type==='button'&&text(n)===tr('比较当前条件')).props.onClick()
+  await compare()
+  const visible=text(section())
+  for(const label of ['已观测到模型类导入失败','历史导入结果待复验','镜像已变更','按回执核对缺失依赖或不兼容的接口，再用同一模型复测导入。',
+    '不兼容的导入接口','缺少的动态库','缺少的 Python 发行包','已加载的 sgl_kernel','未找到导出符号','本次冻结的依赖',
+    '厂商参考资料','历史同负载 A/B','每组仅启动一次引擎，建议在目标负载下复测。','未显式设置','配方省略的参数仍需核对引擎的实际默认值。',
+    '样本较少，分位数仅描述本批请求。','权重依据为登记清单和启动时匹配的元数据，尚缺启动权重的完整内容核验。','历史镜像匹配。复测前请重新核验当前镜像、权重和运行依赖。']){
+   assert.ok(visible.includes(tr(label)),label)
+  }
+  for(const value of ['einops','sgl_kernel.gelu_and_mul','example-wheel','libexample.so',receipt.operation_id,receipt.evidence_sha256,comparison.evidence_sha256,'TTFT P95 22 → 19 ms',
+    '35 → 38','gemv_autotune_max_tokens','2048 tokens',tr('每组请求数')+' 4'])assert.ok(visible.includes(value),value)
+  for(const value of ['obsolete','other_node','no_proof','bad_metrics','other_context','other_load','unsafe','other_vendor'])assert.ok(!visible.includes(value),value)
+  assert.deepEqual(nodes(section()).filter(n=>n.type==='a').map(n=>n.props.href),[reference.url])
+  advice.knowledge={...knowledge,experience:[{...receipt,status:'observed_success',missing_modules:undefined}],
+    performance:[{...comparison,current_image_prepared:true}],next_step:'measure_baseline'}
+  await compare()
+  assert.ok(text(section()).includes(tr('已观测到模型类导入成功')))
+  assert.ok(text(section()).includes(tr('用固定的请求和并发测量服务质量、延迟与吞吐。')))
+  assert.ok(!text(section()).includes(tr('历史镜像匹配。复测前请重新核验当前镜像、权重和运行依赖。')))
+  advice.knowledge={...knowledge,experience:[{...receipt,status:'observed_success',
+    runtime_import:{status:'observed_failure',missing_modules:['jsonschema']},next_step:'check_runtime_dependency'}],
+    next_step:'check_runtime_dependency'}
+  await compare()
+  assert.ok(text(section()).includes(tr('引擎入口导入失败'))&&text(section()).includes('jsonschema'))
+  assert.ok(text(section()).includes(tr('按引擎入口的错误核对依赖，然后复测服务启动入口。')))
+  advice.knowledge={method:'controlled_baseline',platforms:[],references:[],experience:[],next_step:'verify_environment'}
+  await compare()
+  assert.ok(text(section()).includes(tr('当前条件下暂无可复用的实测记录。')))
+  assert.ok(text(section()).includes(tr('核对当前节点的设备、驱动、模型和镜像，运行最小导入验证。')))
+  assert.ok(text(section()).includes(tr('通用验证流程')))
+  assert.equal(nodes(section()).filter(n=>n.type==='a'||n.type==='button').length,0)
+  assert.deepEqual(ui.calls.map(call=>call.op),Array(4).fill('distributed-readiness'))
+ }
+})
 test('a model-matched native failure links to its trial and distinguishes single-node output from PD evidence',async()=>{
  const id='d'.repeat(32),opened=[]
  const ui=fixture(()=>({ok:true,value:{candidates:[],nodes:[],prior_native_failures:[{source_task_id:id,run_id:'e'.repeat(32),
@@ -585,11 +676,14 @@ test('single-node trial displays direct generation and opens the runner samples 
    }
    return {ok:true,value:{task_id:taskId,title:'example',integrity:true,mode:'sglang_pd',nodes:[],
      rehearsal_runs:[{run_id:runId,execution_mode:'single_node_baseline',server_id:'one',gpu_ids:[1,3],
+       state_pool_log:{schema:1,source:'sglang_mamba_allocation_log',log_sha256:'e'.repeat(64),log_bytes:1304,
+         rows:[{tp_label:0,slots:6,conv_gb_x100:0,ssm_gb_x100:15},{tp_label:1,slots:6,conv_gb_x100:0,ssm_gb_x100:16}]},
        stage:'workload_measured',probe:{output:'OK',http_status:200},metrics:{successful:2,attempted:2,ttft_p95_ms:12.3}}]}}
  },'DistributedPreparation',{taskId},'en')
  ui.render();await settle()
  const tree=ui.render()
- for(const label of ['Single-node inference baseline','GPU 1, 3','HTTP 200','OK','Successful requests 2/2','TTFT P95 12.3 ms'])
+ for(const label of ['Single-node inference baseline','GPU 1, 3','HTTP 200','OK','Successful requests 2/2','TTFT P95 12.3 ms',
+   'State pools at engine startup','TP 0 · Slots 6 · Conv 0.00 GB · SSM 0.15 GB','TP 1 · Slots 6','e'.repeat(64)])
    assert.ok(text(tree).includes(label),label)
  await nodes(tree).find(n=>n.type==='button'&&text(n)==='Inspect individual requests').props.onClick()
  await settle()

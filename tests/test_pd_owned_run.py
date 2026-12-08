@@ -528,9 +528,10 @@ def test_owner_runs_only_a_verified_pair_and_retains_claims_until_both_are_remov
             "sandbox_limits": {**limits, "effective_cpuset":"0-3"},
         }
 
+    owner_namespace = digest(str(tmp_path))
     service.assets = SimpleNamespace(
         asset=assets.__getitem__,
-        executor=lambda key: {"root": "/data/pilot-worker", "asset_root": "/data/assets", "owner_namespace":"c"*64,
+        executor=lambda key: {"root": "/data/pilot-worker", "asset_root": "/data/assets", "owner_namespace":owner_namespace,
             "node_identity": servers[key]["last_node_check"]["node_identity"], "storage_devices":{"root":25},
             "server_revision": 1, "probe":{"executor_epoch":"e"*32}},
         rows=lambda _: [
@@ -611,6 +612,12 @@ def test_owner_runs_only_a_verified_pair_and_retains_claims_until_both_are_remov
                         "recipe_sha256": bindings[role]["recipe_sha256"],
                         "run_id": settings["run_id"],
                     }
+                elif event == "engine_ready" and baseline == "prefill":
+                    rows[key, event] = {"run_id": settings["run_id"], "recipe_sha256": bindings[role]["recipe_sha256"],
+                                        "state_pool_log": {"schema": 1, "source": "sglang_mamba_allocation_log",
+                                            "log_bytes": 4096, "log_sha256": "1" * 64, "rows": [
+                                                {"tp_label": i, "slots": 6, "conv_gb_x100": 1, "ssm_gb_x100": 15}
+                                                for i in range(len(gpu_ids[key]))]}}
                 elif event == "probe_finished":
                     rows[key, event] = {
                         "result": {
@@ -738,26 +745,26 @@ def test_owner_runs_only_a_verified_pair_and_retains_claims_until_both_are_remov
                         "image_id": bindings[n["role"]]["image_id"]} for n in raw["nodes"]]
             with store.db() as db:
                 run = settings["run_id"]
-                summary = reviewed_benchmark(db, task, run, "c"*64)
+                summary = reviewed_benchmark(db, task, run, owner_namespace)
                 assert summary["next_check"] == "verify_model_request_on_pair"
                 assert summary["rounds"] == [{"rank_count": 1, "successful_ranks": 1, "max_rank_seconds": .1,
                                               "native_successes": 1, "receiver_matches": 1}]
                 assert not summary["formal_acceptance"] and not summary["model_started"]
-                assert previous_benchmarks(db, targets, "c"*64) == [summary]
+                assert previous_benchmarks(db, targets, owner_namespace) == [summary]
                 from pilot_infra.pd_owned_run import _stored_run
                 from pilot_infra.pd_workspace import archived_evidence
 
                 inventory, proofs = _stored_run(db, task["id"], run)
-                evidence, missing = archived_evidence(db, inventory, proofs, "c"*64)
+                evidence, missing = archived_evidence(db, inventory, proofs, owner_namespace)
                 assert evidence["transport_benchmark_sha256"] == summary["evidence_sha256"]
                 assert not ({"run_active", "archived_trial_missing", "archived_benchmark_missing"} & set(missing))
                 assert not previous_benchmarks(db, targets, "0"*64)
-                assert not previous_benchmarks(db, [targets[0], {**targets[1], "image_id": "sha256:"+"2"*64}], "c"*64)
+                assert not previous_benchmarks(db, [targets[0], {**targets[1], "image_id": "sha256:"+"2"*64}], owner_namespace)
                 db.execute("UPDATE pd_tasks SET data=json_set(data,'$.session_id','another-session')")
-                assert not previous_benchmarks(db, targets, "c"*64)
+                assert not previous_benchmarks(db, targets, owner_namespace)
                 db.execute("""UPDATE pd_rehearsal_runs SET receipt=json_set(receipt,
                            '$.stages[#-1].benchmark.rounds[0].successful_ranks',8) WHERE id=?""", (run,))
-                assert reviewed_benchmark(db, task, run, "c"*64) is None
+                assert reviewed_benchmark(db, task, run, owner_namespace) is None
         return
 
     if defect.startswith("created_receipt_"):
@@ -794,6 +801,22 @@ def test_owner_runs_only_a_verified_pair_and_retains_claims_until_both_are_remov
         receipt = service.rehearsal_runs(task["id"])[0]
         assert receipt["execution_mode"] == "single_node_baseline" and receipt["gpu_ids"] == chosen["gpu_ids"]
         assert next(s for s in receipt["stages"] if s["stage"] == "generation_observed")["output"] == "OK"
+        device_stage = next(s for s in receipt["stages"] if s["stage"] == "verify_devices")
+        lookup = {"task_id": task["id"], "run_id": receipt["run_id"]}
+        run_summary, = service.inspect_for_agent(lookup)["rehearsal_runs"]
+        if baseline == "prefill":
+            assert run_summary["state_pool_log"] == device_stage["state_pool_log"]
+            assert run_summary["state_pool_log"]["log_sha256"] == "1" * 64
+            assert len(run_summary["state_pool_log"]["rows"]) == len(chosen["gpu_ids"])
+            original = json.dumps(receipt)
+            device_stage["state_pool_log"]["rows"][0]["slots"] += 1
+            with store.db() as db:
+                db.execute("UPDATE pd_rehearsal_runs SET receipt=? WHERE id=?", (json.dumps(receipt), receipt["run_id"]))
+            assert "state_pool_log" not in service.inspect_for_agent(lookup)["rehearsal_runs"][0]
+            with store.db() as db:
+                db.execute("UPDATE pd_rehearsal_runs SET receipt=? WHERE id=?", (original, receipt["run_id"]))
+        else:
+            assert device_stage["state_pool_log_status"] == "unavailable" and "state_pool_log" not in run_summary
         from pilot_infra.pd_workload import details
 
         report = details(service, {"run_id": receipt["run_id"], "task_id": task["id"]})

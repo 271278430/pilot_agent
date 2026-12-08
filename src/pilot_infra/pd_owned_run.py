@@ -907,6 +907,8 @@ def drive_prepared(service, task_id, *, settings, bindings, relay, checkpoint=No
             deadline=settings["deadline"],
             inspect_devices=observe,
             checkpoint=note, baseline_role=baseline, transfer_native_sha256=settings.get("transfer_native_sha256"),
+            baseline_binding=({"run_id": run, "recipe_sha256": bound[endpoint]["recipe_sha256"],
+                               "container_id": bound[endpoint]["container_id"]} if baseline else None),
             admit_peer_path=admit_peer_path if model_direct else None,
             observe_probe_window=sample_probe if peer_snapshot is not None else None,
         )

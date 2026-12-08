@@ -7,7 +7,9 @@ import pytest
 from pydantic import ValidationError
 
 from pilot_infra.distributed_contracts import DistributedReadiness
+from pilot_infra.resource_assessment import hybrid_capacity
 from pilot_infra.resource_contracts import ResourceProposal
+from pilot_infra.store import digest
 from tests.test_distributed_planning import plan
 from tests.test_pd_runtime_recipe import make_plan_catalog
 
@@ -45,6 +47,28 @@ def test_one_node_is_a_complete_baseline_without_network_permission_or_pd_image(
     assert review.plan.serving.attention_backend == "torch_native" and review.plan.authorization_id is None
     assert advice["experiment_protocol"]["needs_ttft_slo"] is False
     assert "/data/" not in json.dumps(choice)
+    assert advice["knowledge"]["platforms"] == ["musa"]
+    assert advice["knowledge"]["performance"] == []
+
+
+def test_background_for_unverified_models_uses_selected_fresh_hardware(fleet):
+    service, servers, observations, _, _ = fleet
+    observations["node-1"]["accelerator_platform"] = "cuda"
+    servers["node-0"]["last_node_check"]["platform"] = "Linux"
+    unknown = {"model_asset": "unknown"}
+    def knowledge(ids):
+        result = service.readiness({**unknown, "server_ids": ids})
+        assert result["next_checks"] == ["select_registered_model"]
+        assert result["deployment_advice"]["preferred"] is None
+        return result["deployment_advice"]["knowledge"]
+
+    assert knowledge(["node-0", "node-1"])["platforms"] == ["cuda", "musa"]
+    assert knowledge(["node-1"])["platforms"] == ["cuda"]
+    observations["node-0"]["received_at"] -= 700
+    assert knowledge(["node-0"])["platforms"] == []
+    observations["node-1"]["server_id"] = "node-0"
+    assert knowledge(["node-1"])["references"] == []
+    assert knowledge(["node-1"])["next_step"] == "verify_environment"
 
 
 def test_three_node_inventory_selects_by_resources_and_results_are_stable(fleet):
@@ -118,6 +142,77 @@ def test_missing_evidence_is_actionable_without_selection(fleet, change, check):
     result = service.readiness({"server_ids": ["node-0"], "model_asset": "model-0"})["deployment_advice"]
     assert result["status"] == "needs_evidence" and result["preferred"] is None
     assert result["next_experiment"] == "verify_capacity" and check in result["blocking_checks"]
+
+
+def hybrid_manifest():
+    config = {
+        "num_hidden_layers": 40, "layer_types": ["linear_attention"] * 30 + ["full_attention"] * 10,
+        "num_key_value_heads": 2, "num_attention_heads": 16, "hidden_size": 2048, "head_dim": 256,
+        "max_position_embeddings": 32768, "num_experts": 256, "num_experts_per_tok": 8,
+    }
+    sizes = {"config.json": 400, "tokenizer.json": 1, "model.safetensors.index.json": 50,
+             "model-00001-of-00002.safetensors": 2**32, "model-00002-of-00002.safetensors": 2**31}
+    files = [{"path": path, "bytes": size, "sha256": digest(path)} for path, size in sizes.items()]
+    return {"config": {"text_config": config}, "files": files, "bytes": sum(sizes.values()), "digest": digest(files)}
+
+
+def test_hybrid_memory_report_surfaces_only_the_measurable_portion_of_the_requested_load(fleet):
+    service, servers, _, models, _ = fleet
+    manifest = hybrid_manifest()
+    models[0].update(manifest=manifest, manifest_digest=manifest["digest"])
+    args = {"model_asset": "model-0", "server_ids": ["node-0"], "context_length": 2048, "concurrency": 3}
+    result = service.readiness(args)
+    advice = result["deployment_advice"]
+    assert advice["hybrid_capacity"] == {
+        "model_manifest_sha256": manifest["digest"], "weights_bytes": 6 * 1024**3,
+        "full_attention_layers": 10, "linear_attention_layers": 30, "full_attention_kv_bytes_per_token_fp16": 20480,
+        "full_attention_kv_bytes_at_load_fp16": 20480 * 2048 * 3, "context_length": 2048, "concurrency": 3,
+        "unknown": ["linear_state_pool", "runtime_peak_memory"], "next_check": "measure_state_pool",
+    }
+    assert "measure_state_pool" in advice["blocking_checks"] and advice["next_experiment"] == "measure_state_pool"
+    assert result["ready_for_execution"] is False and advice["preferred"] is None and not service.list()
+    assert advice["alternatives"] == [] and result.get("asset_proposal") is None
+    servers["node-0"]["policy"]["mode"] = "observe"
+    observing = service.readiness(args)["deployment_advice"]
+    assert observing["hybrid_capacity"] == advice["hybrid_capacity"] and observing["preferred"] is None
+    assert "review_policy" in observing["blocking_checks"] and observing["next_experiment"] == "verify_capacity"
+
+
+@pytest.mark.parametrize("case", [
+    "missing_shard", "duplicate_file", "duplicate_index", "negative_bytes", "empty_weight", "missing_hash",
+    "wrong_total", "wrong_digest", "missing_index", "historical", "invalid_geometry", "unsupported_layer",
+    "latent", "value_head_dim", "past_context",
+])
+def test_incomplete_or_unsupported_hybrid_models_have_no_numeric_report(case):
+    manifest = hybrid_manifest()
+    files = manifest["files"]
+    text = manifest["config"]["text_config"]
+    if case == "missing_shard":
+        files.pop()
+    elif case == "duplicate_file":
+        files.append(files[-1])
+    elif case == "duplicate_index":
+        files[-1]["path"] = "model-01-of-00002.safetensors"
+    elif case == "negative_bytes":
+        files[-1]["bytes"] = -1
+    elif case == "empty_weight":
+        files[-1]["bytes"] = 0
+    elif case == "missing_index":
+        files.pop(2)
+    elif case == "missing_hash":
+        files[-1].pop("sha256")
+    elif case == "invalid_geometry":
+        text.pop("num_key_value_heads")
+    elif case == "unsupported_layer":
+        text["layer_types"][0] = "sliding_attention"
+    elif case == "latent":
+        manifest["config"]["kv_lora_rank"] = 128
+    elif case == "value_head_dim":
+        text["v_head_dim"] = 64
+    manifest.update(digest="c" * 64 if case == "wrong_digest" else digest(files),
+                    bytes=sum(f["bytes"] for f in files) + (case == "wrong_total"))
+    model = {"basis": "historical" if case == "historical" else "current", "server_id": "node", "manifest": manifest}
+    assert hybrid_capacity(model, 65536 if case == "past_context" else 1024, 2) is None
 
 
 def test_vllm_emits_total_device_utilization_and_checked_load(fleet):

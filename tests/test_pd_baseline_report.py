@@ -6,21 +6,32 @@ from types import SimpleNamespace
 import pytest
 
 from pilot_infra.distributed_service import DistributedService
+from pilot_infra.pd_baseline_history import (
+    baseline_target,
+    matching_baselines,
+    performance_experience,
+)
 from pilot_infra.pd_baseline_report import attach_baseline_weights
 from pilot_infra.pd_container import ContainerRecipe
 from pilot_infra.pd_workload import details
 from pilot_infra.store import InfraStore, digest
 
 
-def pair(tmp_path, case):
+def pair(tmp_path, case, *, owner=False, workloads=((4096, 1), (4096, 1)), asset_ids=("node", "weights", "engine")):
     service = DistributedService(SimpleNamespace(root=tmp_path, store=InfraStore(tmp_path)))
     items = []
     weights = [{"path": "weights.safetensors", "bytes": 12, "sha256": "c" * 64}]
-    for i in range(2):
-        task, run, server = str(i + 1) * 32, str(i + 3) * 32, "node"
+    server, model_asset, image_asset = asset_ids
+    for i, (context, concurrency) in enumerate(workloads):
+        task, run = str(i + 1) * 32, str(i + 3) * 32
         plan = {"served_model_name": "fixture", "request_id": task, "title": "Test " + str(i)}
+        if owner:
+            plan.update(mode="sglang_pd", context_length=context, nodes=[{
+                "role": "prefill", "server_id": server, "gpu_ids": [0, 1],
+                "model_asset": model_asset, "image_asset": image_asset,
+            }])
         dh = digest(plan)
-        owner = "e" * 64 if case == "owner" and i else digest(str(service.root))
+        namespace = "e" * 64 if case == "owner" and i else digest(str(service.root))
         node = "b" * 64
         boot = "01010101-0101-1111-1111-111111111111"
         image = "sha256:" + "a" * 64
@@ -36,7 +47,7 @@ def pair(tmp_path, case):
             server: {
                 "binding": binding,
                 "node_identity": node,
-                "workspace": {"owner_namespace": owner},
+                "workspace": {"owner_namespace": namespace},
             }
         }
         sandbox = {
@@ -59,12 +70,12 @@ def pair(tmp_path, case):
             "recipe": {
                 "plan_digest": dh,
                 "baseline_role": "prefill",
-                "role":"prefill","model":"fixture","tp_size":2,"context_length":4096,
+                "role":"prefill","model":"fixture","tp_size":2,"context_length":context,
                 "prefill_port":19991,"decode_port":19994,"bootstrap_port":19992,"router_port":19993,
                 "request_timeout":60,"startup_timeout":900,"trust_remote_code":True,
                 "sampler_sha256": "d" * 64,
                 "workload_requests": 2,
-                "workload_concurrency": 1,
+                "workload_concurrency": concurrency,
                 "attention_backend": "triton" if case == "conditions" and i else "fa3",
             },
         }
@@ -76,9 +87,15 @@ def pair(tmp_path, case):
         }
         if case == "multiple" and i:
             settings["loader_threads"] = 4
+        if case == "loader" and i:
+            settings.pop("gemv_autotune_max_tokens")
+            settings["loader_threads"] = 4
+        if case == "other_setting" and i:
+            settings.pop("gemv_autotune_max_tokens")
+            settings["max_running_requests"] = 4
         recipe_settings = {{"prefill_memory_fraction":"memory_fraction","max_running_requests":"max_requests"}.get(k,k):v
                            for k,v in settings.items()}
-        probe_id = str(i+7)*32
+        probe_id = f"{i+7:x}" * 32
         binding["recipe_sha256"] = ContainerRecipe(**cond["recipe"], **recipe_settings, task_id=task,run_id=run,
                                                     probe_id=probe_id,deadline=2000000000).sha256
         if case=="tampered_settings" and i:
@@ -152,6 +169,8 @@ def pair(tmp_path, case):
             "workload_requests": 2,
             "stages": stages,
         }
+        if owner:
+            hist.update(image_asset=image_asset, model_asset=model_asset, formal_acceptance=False)
         batch = {}
         for j, phase in enumerate(("warmup", "measured")):
             rows = []
@@ -169,13 +188,13 @@ def pair(tmp_path, case):
                         "output_tokens": 1,
                     }
                 )
-            batch[phase] = {"samples": rows, "elapsed_ms": 20.0 + i * 2, "concurrency": 1}
+            batch[phase] = {"samples": rows, "elapsed_ms": 20.0 + i * 2, "concurrency": concurrency}
         with service.store.db() as db:
             draft = {
                 "id": task,
                 "plan": plan,
                 "plan_digest": dh,
-                "session_id": "different" if case == "session" and i else "same",
+                "session_id": None if owner else ("different" if case == "session" and i else "same"),
             }
             db.execute("INSERT INTO pd_tasks VALUES(?,?,?)", (task, task, json.dumps(draft)))
             db.execute("INSERT INTO pd_rehearsal_runs VALUES(?,?,?)", (run, task, json.dumps(hist)))
@@ -288,6 +307,100 @@ def test_owner_comparison_cannot_read_runs_from_another_owner_or_session(tmp_pat
     service, _, request = pair(tmp_path, case)
     with pytest.raises(ValueError, match="Owner"):
         details(service, request)
+
+
+def test_pinned_oci_reference_needs_a_local_image_id_to_reuse_archived_measurements(tmp_path):
+    service, items, _ = pair(tmp_path, "valid", owner=True)
+    model = items[0][2]["full"]["model_manifest_sha256"]
+    server = {"id": "node", "last_node_check": {"ready": True, "node_identity": "b" * 64}}
+    local = "sha256:" + "a" * 64
+    index = "sha256:" + "e" * 64
+    image = {"asset_id": "engine", "kind": "image", "server_id": "node", "status": "registered",
+             "source": {"kind": "oci", "location": "fixture.invalid/engine@" + index}}
+    assert baseline_target(server, "weights", model, image) is None
+    with service.store.db() as db:
+        for candidate, expected in (
+            ({**image, "status": "ready", "prepared": {"digest": index}}, 0),
+            ({**image, "status": "ready", "prepared": {"digest": local}}, 2),
+            ({**image, "source": {"kind": "existing", "location": local}}, 2),
+        ):
+            target = baseline_target(server, "weights", model, candidate)
+            assert len(matching_baselines(db, [target])) == expected
+
+
+@pytest.mark.parametrize("newer", ["other_loads", "unverified_batches", "unwarmed_batches"])
+def test_matching_load_keeps_older_experiment_when_latest_runs_do_not_qualify(tmp_path, monkeypatch, newer):
+    from tests.test_pd_runtime_recipe import make_plan_catalog
+
+    workload = (4096, 1)
+    later = [(2048, 1), (4096, 2), (2048, 2)] if newer == "other_loads" else [workload] * 3
+    _, items, _ = pair(tmp_path, "valid", owner=True, workloads=[workload, workload, *later], asset_ids=("node-0", "model-0", "image-0"))
+    service, servers, _, models, images = make_plan_catalog(tmp_path, monkeypatch)
+    models[0]["manifest"]["digest"] = models[0]["manifest_digest"] = items[0][2]["full"]["model_manifest_sha256"]
+    servers["node-0"]["last_node_check"]["node_identity"] = service.assets.executor("node-0")["node_identity"] = "b" * 64
+    image = {"kind": "image", "server_id": "node-0", "asset_id": "image-0", "status": "registered",
+             "source": {"kind": "existing", "location": images[0]["digest"]}}
+    registered = [*service.assets.rows("fleet_assets"), image]
+    service.assets.rows = lambda _: registered
+    newer_ids = [row[1] for row in items[2:]]
+    with service.store.db() as db:
+        if newer == "unverified_batches":
+            db.executemany("UPDATE pd_runner_batches SET measured_digest='' WHERE id=?", [(run,) for run in newer_ids])
+        if newer == "unwarmed_batches":
+            db.executemany("UPDATE pd_runner_batches SET warm_ok=0 WHERE id=?", [(run,) for run in newer_ids])
+
+    def recommend(context, concurrency):
+        return service.readiness({"model_asset": "model-0", "server_ids": ["node-0"],
+                                  "context_length": context, "concurrency": concurrency})
+
+    result = recommend(*workload)
+    assert [row["run_id"] for row in result["prior_single_node_baselines"]] == newer_ids[::-1]
+    observation, = result["deployment_advice"]["knowledge"]["performance"]
+    assert (observation["baseline_run_id"], observation["candidate_run_id"]) == (items[0][1], items[1][1])
+    assert observation["requests_per_setting"] == 2
+    assert recommend(2048, 2)["deployment_advice"]["knowledge"]["performance"] == []
+
+
+@pytest.mark.parametrize("case", [
+    "valid", "loader", "other_setting", "multiple", "changed_overlay", "sandbox", "input", "historical",
+    "missing_batch", "unknown_platform", "wrong_image", "wrong_task", "warmup",
+])
+def test_owner_performance_history_uses_current_scope_and_original_samples(tmp_path, case):
+    service, items, request = pair(tmp_path, case, owner=True)
+    target = {
+        "server_id": "node", "image_asset": "engine", "image_id": "sha256:" + "a" * 64,
+        "node_identity": "b" * 64, "model_asset": "weights", "gpu_ids": None,
+        "model_manifest_sha256": items[0][2]["full"]["model_manifest_sha256"], "runtime_packages_sha256": None,
+    }
+    with service.store.db() as db:
+        rows = matching_baselines(db, [target])
+        assert [r["run_id"] for r in rows] == [items[1][1], items[0][1]]
+        if case == "missing_batch":
+            db.execute("DELETE FROM pd_runner_batches WHERE id=?", (items[0][1],))
+        before = list(db.iterdump())
+    if case == "wrong_image":
+        rows[0]["image_asset"] = "different"
+    if case == "wrong_task":
+        rows[1]["source_task_id"] = "1a" * 16
+    rows[0]["metrics"] = {"ttft_p95_ms": 12345}
+    platform = "unknown" if case == "unknown_platform" else "musa"
+    result = performance_experience(service, [rows[0], rows[0], rows[1]], {"node": platform})
+    if case in {"valid", "loader"}:
+        report = details(service, request)
+        assert result == [{
+            "platform": platform, "server_id": "node", "image_asset": "engine",
+            "setting": "gemv_autotune_max_tokens" if case == "valid" else "loader_threads",
+            "baseline_value": None if case == "valid" else 2, "candidate_value": 2 if case == "valid" else 4,
+            "baseline_run_id": items[0][1], "candidate_run_id": items[1][1],
+            "context_length": 4096, "concurrency": 1, "requests_per_setting": 2,
+            "metrics": {key: report["comparison"]["warm_metrics"][key] for key in ("ttft_p95_ms", "output_tokens_per_second")},
+            "limitations": report["limitations"], "evidence_sha256": report["sha256"],
+            "weight_evidence": "registered_manifest_and_matching_launch_metadata",
+        }]
+    else:
+        assert result == []
+    with service.store.db() as db:
+        assert list(db.iterdump()) == before
 
 
 @pytest.mark.parametrize("objective,side,worse", [

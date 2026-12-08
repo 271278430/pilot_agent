@@ -75,6 +75,45 @@ def test_rehearsal_waits_for_both_engines_and_owned_devices_before_one_request()
     assert result["devices"]["right"]["owned_gpu_ids"] == [3]
 
 
+@pytest.mark.parametrize(("scenario", "status"), [
+    ("legacy", "unavailable"), ("wrong_run", "binding_mismatch"), ("wrong_recipe", "binding_mismatch"),
+    ("missing_rank", "invalid_or_incomplete"), ("duplicate", "invalid_or_incomplete"),
+    ("no_verified_devices", None),
+])
+def test_single_node_pool_measurement_needs_the_reviewed_frame_and_verified_devices(scenario, status):
+    binding = {"run_id": "1" * 32, "recipe_sha256": "2" * 64, "container_id": "3" * 64}
+    rows = [{"tp_label": i, "slots": 8, "conv_gb_x100": 0, "ssm_gb_x100": 14} for i in range(2)]
+    if scenario == "missing_rank":
+        rows.pop()
+    if scenario == "duplicate":
+        rows[1]["tp_label"] = 0
+    event = {"run_id": "c" * 32 if scenario == "wrong_run" else binding["run_id"],
+             "recipe_sha256": "d" * 64 if scenario == "wrong_recipe" else binding["recipe_sha256"],
+             "state_pool_log": {"schema": 1, "source": "sglang_mamba_allocation_log", "rows": rows,
+                                "log_sha256": "a" * 64, "log_bytes": 300}}
+
+    class BaselineRelay(Relay):
+        def wait_for(self, keys, timeout):
+            if ("left", "engine_ready") in keys:
+                return {("left", "engine_ready"): {} if scenario == "legacy" else event}
+            return super().wait_for(keys, timeout)
+
+    notes = []
+    def run():
+        return exercise(BaselineRelay(), {"prefill": "left"}, {"left": [2, 5]}, probe_id=MARKER,
+                        served_model_name="fixture", deadline=time.time() + 20, baseline_role="prefill",
+                        baseline_binding=binding, checkpoint=notes.append, inspect_devices=lambda _: {
+                            "owned_gpu_ids": [2] if scenario == "no_verified_devices" else [2, 5], "processes": 2})
+    if status is None:
+        with pytest.raises(ValueError, match="Observed GPU processes"):
+            run()
+        assert all(s["stage"] != "verify_devices" for s in notes)
+    else:
+        assert run()["stage"] == "generation_observed"
+        assert next(s for s in notes if s["stage"] == "verify_devices")["state_pool_log_status"] == status
+    assert all("state_pool_log" not in s for s in notes)
+
+
 @pytest.mark.parametrize("right", [{}, {"native_transfer_sha256": "b" * 64, "mapped_processes": 8},
                                    {"native_transfer_sha256": "a" * 64, "mapped_processes": 0},
                                    {"native_transfer_sha256": "a" * 64, "mapped_processes": True},

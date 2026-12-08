@@ -36,6 +36,7 @@ def fixture(root):
     assets_path = root / ".local/infra-assets.json"
     assets = json.loads(assets_path.read_text())
     assets["models"][0]["manifest_digest"] = model_manifest(path)["digest"]
+    assets["images"][0]["platform"] = "cuda"
     assets_path.write_text(json.dumps(assets))
     observation = {
         "schema_version": 1,
@@ -353,6 +354,12 @@ def test_sglang_recommendation_accounts_for_weight_inside_static_budget():
     plan["serving"]["mem_fraction_static"] = mixed["suggested_serving"]["mem_fraction_static"]
     assert check_capacity(observation, plan, limits, model, "/data/pilot", "sglang")["known"]
     assert check_capacity(observation, plan, limits, model, "/data/pilot", "vllm")["known"]
+    assets["images"] = [{"id": "sglang-nvidia", "server_id": "node", "engine": "sglang"}]
+    for platform in ("cuda", "unknown"):
+        observation["accelerator_platform"] = platform
+        unknown = assess(server, observation, assets, model_id="model", context=512, concurrency=1, root="/data/pilot")
+        assert unknown["engines"][0]["platform"] == "unknown"
+        assert not unknown["engines"][0]["compatible"] and not unknown["recommendation_ready"]
 
 
 @pytest.mark.parametrize("approved_first", [False, True])

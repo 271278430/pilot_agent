@@ -693,6 +693,7 @@ class DistributedService:
         }
 
     def _archived_observations(self, request, task, plan):
+        from .pd_rehearsal import archived_state_pool_log
         from .pd_trial import followup
         from .pd_workload import Observation, comparison_summary
         from .pd_workload_timing import timing_summary
@@ -724,6 +725,8 @@ class DistributedService:
                     "SELECT receipt FROM pd_rehearsal_runs WHERE task_id=? ORDER BY rowid DESC LIMIT 3", params)]
                 trial_rows = db.execute("SELECT summary FROM pd_trials WHERE task_id=? ORDER BY rowid DESC LIMIT 3", params)
                 workload_query = "SELECT summary,id,sha256,raw FROM pd_workloads WHERE task_id=? ORDER BY rowid DESC LIMIT 3"
+            pool_logs = {r["run_id"]: log for r in receipts
+                         if (log := archived_state_pool_log(db, task, plan, r, digest(str(self.root)))) is not None}
             trials = [followup(json.loads(row[0])) for row in trial_rows]
             if request.run_id and any((row.get("run_id"), row.get("plan_digest")) != (request.run_id, task["plan_digest"]) for row in trials):
                 raise ValueError("Archived trial does not match this plan and run")
@@ -761,6 +764,8 @@ class DistributedService:
                           "baseline_role": receipt.get("baseline_role"), "gpu_ids": receipt.get("gpu_ids", []),
                           "probe": {k: probe[k] for k in ("stage", "probe_id", "http_status", "output") if k in probe},
                           "metrics": last.get("metrics"), "warmup_verified": last.get("warmup_verified")}
+                if receipt["run_id"] in pool_logs:
+                    single["state_pool_log"] = pool_logs[receipt["run_id"]]
             diagnostic = {}
             if receipt.get("execution_mode") == "state_batch_diagnostic":
                 from .pd_transport_benchmark import reviewed_benchmark

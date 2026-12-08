@@ -9,16 +9,18 @@ from pydantic import ValidationError
 
 from .asset_service import validated_runtime_fingerprint
 from .deployment_advice import advice_result, image_import_checks, pd_option, single_node_candidates
+from .deployment_knowledge import lookup
 from .distributed_contracts import DistributedPlan
 from .distributed_preparation import current_observation
 from .fleet_transport import worker_current
 from .node_authority import allowed_operations, current_node_check
-from .pd_baseline_history import baseline_target, matching_baselines
+from .pd_baseline_history import baseline_target, matching_baselines, performance_experience
 from .pd_capacity import frozen_fractions, pd_capacity_advice, sglang_attention_layout
 from .resource_assessment import (
     GIB,
     check_capacity,
     gpu_occupancy_known,
+    hybrid_capacity,
     model_requirements,
     sglang_static_mib,
     suggested_host_limits,
@@ -280,6 +282,38 @@ def _owner_drafts(db, request, matches):
     return drafts, False
 
 
+def _observed_platform(resources, server, observation):
+    if observation:
+        return observation.get("accelerator_platform")
+    observation = resources.latest(server["id"], required=False)
+    if (not observation or observation.get("server_id") != server["id"]
+            or observation.get("schema_version") != 1 or observation.get("scope") != "whole-machine"
+            or not re.fullmatch(r"[a-f0-9]{64}", str((observation.get("identity") or {}).get("machine_fingerprint")))):
+        return None
+    try:
+        resources.fresh(server, observation)
+    except (KeyError, TypeError, ValueError):
+        return None
+    return observation.get("accelerator_platform")
+
+
+def _deployment_knowledge(service, advice, servers, model_digest=None, images=(), observations=None, baseline_targets=()):
+    platforms = {key: _observed_platform(service.infra.resources, server, (observations or {}).get(key))
+                 for key, server in servers.items()}
+    nodes = {key: {**server, "observed_platform": platforms[key]} for key, server in servers.items()}
+    with service.registry.db() as db:
+        knowledge = lookup(db, model_digest=model_digest, images=images, servers=nodes)
+    available_images = {(image["server_id"], image["id"]) for image in images}
+    matched = []
+    if baseline_targets:
+        with service.store.db() as db:
+            matched = matching_baselines(db, baseline_targets, context_length=advice["context_length"], concurrency=advice["concurrency"])
+    knowledge["performance"] = performance_experience(service, matched, platforms)
+    for item in knowledge["performance"]:
+        item["current_image_prepared"] = (item["server_id"], item["image_asset"]) in available_images
+    return knowledge
+
+
 def recommend(service, request, servers):
     """Expose bounded public summaries. Selection never claims resources or creates a task."""
     target = request.model_asset
@@ -288,14 +322,15 @@ def recommend(service, request, servers):
     assets = {a["asset_id"]: a for a in registered_assets if a["kind"] == "model"}
     result = {"model_asset": target, "nodes": [], "candidates": [], "ready_for_execution": False}
     asset = assets.get(target)
-    if not asset:
-        return {**result, "next_checks": ["select_registered_model"],
-                "deployment_advice": advice_result(request, checks=["select_registered_model"])}
-    target_server = registered.get(asset["server_id"]) or service.registry.get(asset["server_id"])
-    signature = _model_evidence(service.assets, target_server, asset)
+    signature = None
+    if asset:
+        target_server = registered.get(asset["server_id"]) or service.registry.get(asset["server_id"])
+        signature = _model_evidence(service.assets, target_server, asset)
     if not signature:
-        return {**result, "next_checks": ["verify_local_asset"],
-                "deployment_advice": advice_result(request, checks=["verify_local_asset"])}
+        checks = ["verify_local_asset" if asset else "select_registered_model"]
+        advice = advice_result(request, checks=checks)
+        advice["knowledge"] = _deployment_knowledge(service, advice, registered)
+        return {**result, "next_checks": checks, "deployment_advice": advice}
     model_digest = signature["manifest"]["digest"]
     result["model_manifest_digest"] = model_digest
     matches = {}
@@ -404,7 +439,11 @@ def recommend(service, request, servers):
         blocked.update(proposal["next_checks"])
     if not registered:
         blocked.add("register_server")
-    result["deployment_advice"] = advice_result(request, options, blocked, exploratory)
+    current_model = next((model for model in matches.values() if model["basis"] == "current"), None)
+    capacity = hybrid_capacity(current_model, request.context_length or 1024, request.concurrency or 1)
+    advice = advice_result(request, options, blocked, exploratory, hybrid_capacity=capacity)
+    advice["knowledge"] = _deployment_knowledge(service, advice, registered, model_digest, images, observations, targets if baselines else ())
+    result["deployment_advice"] = advice
     return result
 
 

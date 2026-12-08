@@ -1185,6 +1185,12 @@ class AssetService:
                         detail["device_unavailable"] = True
                     if original.get("device_initialization") == "musa":
                         detail["device_initialization"] = "musa"
+                    if name == "sglang_model_class_import" and "loaded_kernel" in original:
+                        from .fleet_worker import checked_loaded_kernel
+
+                        overlay = re.fullmatch("[a-f0-9]{64}", str(environment.get("runtime_packages_sha256"))) is not None
+                        if source := checked_loaded_kernel(original["loaded_kernel"], package_mount=overlay):
+                            detail["loaded_kernel"] = source
             material = environment.get("runtime_packages_sha256")
             if isinstance(material, str) and re.fullmatch(r"[a-f0-9]{64}", material):
                 result["environment"]["runtime_packages_sha256"] = material

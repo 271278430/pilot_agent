@@ -97,8 +97,65 @@ def freeze_container_recipe(task, role, run_id, probe_id, deadline, *, memory_fr
             "environment": {service: recipe.environment(service) for service in recipe.services}}
 
 
+def _state_pool_record(event, binding, devices):
+    from .pd_container import checked_state_pool_log
+    from .store import digest
+
+    if not isinstance(event, dict) or "state_pool_log" not in event:
+        return {"state_pool_log_status": "unavailable"}
+    if (not isinstance(binding, dict) or any(not isinstance(binding.get(k), str) or not re.fullmatch(pattern, binding[k])
+            for k, pattern in (("run_id", "[0-9a-f]{32}"), ("recipe_sha256", "[0-9a-f]{64}"), ("container_id", "[0-9a-f]{64}")))
+            or any(event.get(k) != binding[k] for k in ("run_id", "recipe_sha256"))):
+        return {"state_pool_log_status": "binding_mismatch"}
+    log = checked_state_pool_log(event["state_pool_log"], len(devices["owned_gpu_ids"]))
+    if log is None:
+        return {"state_pool_log_status": "invalid_or_incomplete"}
+    return {"state_pool_log": log, "state_pool_evidence_sha256": digest([binding, devices, log])}
+
+
+def archived_state_pool_log(db, task, plan, history, owner):
+    from .pd_owned_run import _stored_run
+
+    if (history.get("execution_mode") != "single_node_baseline" or history.get("task_id") != task["id"]
+            or history.get("plan_digest") != task["plan_digest"] or history.get("formal_acceptance") is not False):
+        return None
+    if not isinstance(history.get("stages"), list):
+        return None
+    stages = [s for s in history["stages"] if isinstance(s, dict)
+              and s.get("stage") in ("containers_verified", "engine_ready", "verify_devices")]
+    if [s["stage"] for s in stages] != ["containers_verified", "engine_ready", "verify_devices"]:
+        return None
+    check = stages[-1]
+    if "state_pool_log" not in check:
+        return None
+    server = history.get("server_id")
+    node = next((n for n in plan.nodes if n.role == history.get("baseline_role") and n.server_id == server), None)
+    inventory = check.get("devices")
+    if not node or not isinstance(inventory, dict) or set(inventory) != {server}:
+        return None
+    devices = inventory[server]
+    if (history.get("gpu_ids") != node.gpu_ids or not isinstance(devices, dict)
+            or type(devices.get("processes")) is not int or devices["processes"] < 1):
+        return None
+    ids = devices.get("owned_gpu_ids")
+    if not isinstance(ids, list) or any(type(i) is not int for i in ids) or sorted(ids) != sorted(node.gpu_ids):
+        return None
+    try:
+        stored, proofs = _stored_run(db, task["id"], history["run_id"])
+        proof = proofs[server]
+        if stored != history or proof["workspace"]["owner_namespace"] != owner:
+            return None
+        binding = {k: proof["binding"][k] for k in ("container_id", "recipe_sha256")} | {"run_id": history["run_id"]}
+        record = _state_pool_record({**binding, "state_pool_log": check["state_pool_log"]}, binding, devices)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+    if "state_pool_log" in record and record["state_pool_evidence_sha256"] == check.get("state_pool_evidence_sha256"):
+        return record["state_pool_log"]
+    return None
+
+
 def exercise(relay, roles, gpu_ids, *, probe_id, served_model_name, deadline, inspect_devices, checkpoint, baseline_role=None,
-             transfer_native_sha256=None, admit_peer_path=None, observe_probe_window=None):
+             baseline_binding=None, transfer_native_sha256=None, admit_peer_path=None, observe_probe_window=None):
     """Drive one bounded real request. The channel owner fences and cleans up even on exceptions."""
     if (not isinstance(roles, dict) or set(roles) != set(selected_roles(baseline_role))
             or any(not isinstance(n, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", n) for n in roles.values())
@@ -160,8 +217,9 @@ def exercise(relay, roles, gpu_ids, *, probe_id, served_model_name, deadline, in
                     or type(proof.get("processes")) is not int or proof["processes"] < 1):
                 raise ValueError("Observed GPU processes do not match the reviewed " + role + " container")
             devices[node] = {"owned_gpu_ids": actual, "processes": proof["processes"]}
-        emit(phase, devices=devices)
         endpoint = roles[baseline_role or "prefill"]
+        pool = _state_pool_record(ready.get((endpoint, "engine_ready")), baseline_binding, devices[endpoint]) if baseline_role else {}
+        emit(phase, devices=devices, **pool)
         if admit_peer_path is not None:
             phase = "verify_model_peer_route"
             remaining(1)

@@ -5,11 +5,13 @@ from __future__ import annotations
 import hashlib
 import hmac
 import http.client
+import io
 import json
 import os
 import re
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import sysconfig
@@ -313,6 +315,102 @@ def _http(host, port, path, timeout, payload=None, marker=None):
         connection.close()
 
 
+_POOL_LOG_LIMIT = 1024 * 1024
+_POOL_GB = rb"(\d{1,6}\.\d{2})GB"
+_POOL_ALLOCATION = re.compile(
+    rb"\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d{3})?( DP0)?(?: TP([0-7]))?\] "
+    rb"Mamba Cache is allocated\. max_mamba_cache_size: (\d{1,10}), conv_state size: " + _POOL_GB +
+    rb", ssm_state size: " + _POOL_GB +
+    rb"(?: intermediate_ssm_state_cache size: " + _POOL_GB + rb" intermediate_conv_window_cache size: " + _POOL_GB + rb")?"
+)
+_POOL_AMOUNTS = ("conv_gb_x100", "ssm_gb_x100")
+_POOL_INTERMEDIATE = ("intermediate_ssm_gb_x100", "intermediate_conv_window_gb_x100")
+
+
+def checked_state_pool_log(value, tp_size):
+    def integer(n, low, high):
+        return type(n) is int and low <= n <= high
+
+    if (not integer(tp_size, 1, 8) or type(value) is not dict
+            or set(value) != {"schema", "source", "log_bytes", "log_sha256", "rows"}
+            or not integer(value["schema"], 1, 1) or value["source"] != "sglang_mamba_allocation_log"
+            or not integer(value["log_bytes"], 1, _POOL_LOG_LIMIT) or not isinstance(value["log_sha256"], str)
+            or not re.fullmatch(r"[a-f0-9]{64}", value["log_sha256"])):
+        return None
+    rows = value["rows"]
+    if type(rows) is not list or len(rows) != tp_size or type(rows[0]) is not dict:
+        return None
+    amounts = _POOL_AMOUNTS + (_POOL_INTERMEDIATE if _POOL_INTERMEDIATE[0] in rows[0] else ())
+    for rank, row in enumerate(rows):
+        if (type(row) is not dict or set(row) != {"tp_label", "slots", *amounts}
+                or not integer(row["slots"], 1, 2**31 - 1)
+                or not all(integer(row[key], 0, 99_999_999) for key in amounts)):
+            return None
+        label = row["tp_label"]
+        if not (integer(label, rank, rank) or tp_size == 1 and label is None):
+            return None
+    return value
+
+
+def _pin_engine_log(log):
+    def open_regular(path, flags):
+        return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+
+    reader = None
+    try:
+        reader = open(log.name, "rb", opener=open_regular)
+        snapshot = os.fstat(reader.fileno())
+        if (os.path.samestat(snapshot, os.fstat(log.fileno())) and stat.S_ISREG(snapshot.st_mode)
+                and snapshot.st_size == 0 and snapshot.st_nlink == 1):
+            return reader
+    except OSError:
+        pass
+    if reader is not None:
+        reader.close()
+    return None
+
+
+def _state_pool_at_ready(reader, tp_size):
+    if reader is None:
+        return None
+    try:
+        snapshot = os.fstat(reader.fileno())
+        if not 0 < snapshot.st_size <= _POOL_LOG_LIMIT:
+            return None
+        data = reader.read(snapshot.st_size)
+        named = os.stat(reader.name, follow_symlinks=False)
+        if (not os.path.samestat(snapshot, named) or named.st_nlink != 1 or not stat.S_ISREG(named.st_mode)
+                or (snapshot.st_size, snapshot.st_mtime_ns) != (named.st_size, named.st_mtime_ns)
+                or len(data) != snapshot.st_size or not data.endswith(b"\n")):
+            return None
+    except (OSError, ValueError):
+        return None
+    if b"Mamba Cache is allocated" not in data:
+        return None
+    rows = []
+    prefixes = set()
+    for line in io.BytesIO(data):
+        if len(line) > 8192:
+            return None
+        if b"Mamba Cache is allocated" not in line:
+            continue
+        match = _POOL_ALLOCATION.fullmatch(line.rstrip(b" \r\n"))
+        if not match or len(rows) >= tp_size:
+            return None
+        prefix, label, slots, conv, ssm, intermediate, window = match.groups()
+        prefixes.add(prefix)
+        if len(prefixes) != 1 or (label is None and tp_size != 1):
+            return None
+        row = {"tp_label": int(label) if label is not None else None, "slots": int(slots)}
+        for key, amount in zip(_POOL_AMOUNTS + _POOL_INTERMEDIATE, (conv, ssm, intermediate, window), strict=True):
+            if amount is not None:
+                row[key] = int(amount.replace(b".", b""))
+        rows.append(row)
+    rows.sort(key=lambda row: row["tp_label"] or 0)
+    return checked_state_pool_log({"schema": 1, "source": "sglang_mamba_allocation_log", "log_bytes": len(data),
+                                   "log_sha256": hashlib.sha256(data).hexdigest(), "rows": rows}, tp_size)
+
+
 def _exit_status(process):
     # Leave the owned group leader waitable until shutdown so its PID cannot be reused.
     info = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
@@ -346,6 +444,7 @@ class ContainerSGLang:
         self.closed = threading.Event()
         self.lock = threading.RLock()
         self.children, self.ready, self.submitted = {}, set(), False
+        self.engine_log = None
         self.generated = self.workload_started = False
         self._thread(self._watch_lease)
 
@@ -416,6 +515,8 @@ class ContainerSGLang:
             if service == "engine" and self.recipe.model_port_source_sha256:
                 verify_model_port_observer(self.recipe, Path("/code"))
             with (self.directory / (service + ".log")).open("xb") as log:
+                if service == "engine" and self.recipe.baseline_role:
+                    self.engine_log = _pin_engine_log(log)
                 process = subprocess.Popen([sys.executable, *argv[1:]], env=env, stdin=subprocess.DEVNULL,
                                            stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             self.children[service] = process
@@ -453,7 +554,15 @@ class ContainerSGLang:
                             continue
                         native = {"native_transfer_sha256": self.recipe.transfer_native_sha256, "mapped_processes": mapped}
                     with self.lock:
-                        if self.closed.is_set() or self._remaining() <= 0 or _exit_status(process) is not None:
+                        if self.closed.is_set() or self._remaining() <= 0:
+                            continue
+                        if service == "engine" and self.engine_log is not None:
+                            with self.engine_log as reader:
+                                pool = _state_pool_at_ready(reader, self.recipe.tp_size)
+                            self.engine_log = None
+                            if pool is not None:
+                                native.update(state_pool_log=pool, run_id=self.recipe.run_id, recipe_sha256=self.recipe.sha256)
+                        if self._remaining() <= 0 or _exit_status(process) is not None:
                             continue
                         self.ready.add(service)
                     self.event(service + "_ready", role=self.recipe.role, **native)
@@ -509,6 +618,9 @@ class ContainerSGLang:
     def close(self):
         with self.lock:
             self.closed.set()
+            if self.engine_log is not None:
+                self.engine_log.close()
+                self.engine_log = None
             children = list(reversed(self.children.values()))
             for process in children:
                 _kill_group(process)

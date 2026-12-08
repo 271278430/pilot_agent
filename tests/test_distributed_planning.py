@@ -126,6 +126,10 @@ def test_registered_model_advice_reaches_agent_and_owner_cli_without_creating_wo
     assert set(query) <= set(tool["parameters"])
     assert not agent["ready_for_execution"] and agent["deployment_advice"]["blocking_checks"]
     assert agent["deployment_advice"]["experiment_protocol"]["ttft_slo_ms"] == 275.5
+    knowledge = agent["deployment_advice"]["knowledge"]
+    assert knowledge["method"] == "controlled_baseline" and knowledge["next_step"] == "verify_environment"
+    assert knowledge["experience"] == knowledge["performance"] == []
+    assert infra.dispatch("infra-distributed-readiness", "", "owner", query)["deployment_advice"] == agent["deployment_advice"]
     args = ["--root", str(tmp_path), "distributed"]
     main([*args, "recommend", "--model-asset", query["model_asset"], "--server-id", "a100-server",
           "--context-length", "2048", "--concurrency", "2", "--objective", "throughput", "--pd-transport", "rdma",
@@ -711,7 +715,7 @@ def preflight_fixture(tmp_path, monkeypatch, *, simulated_state_inspector=True):
                              "max_duration_seconds": 3600, "allow_source_edit": False}}
         servers[key] = server
         observations[key] = {
-            "id": f"obs-{index}", "digest": f"digest-{index}", "server_revision": 1,
+            "id": f"obs-{index}", "server_id": key, "digest": f"digest-{index}", "server_revision": 1,
             "schema_version": 1, "scope": "whole-machine", "identity": {"machine_fingerprint": "a" * 64},
             "accelerator_platform": "musa",
             "policy_revision": 1, "received_at": now, "gpu_processes_known": True,
@@ -754,7 +758,7 @@ def preflight_fixture(tmp_path, monkeypatch, *, simulated_state_inspector=True):
     infra.resources = Resources()
     infra.assets = SimpleNamespace(read=lambda: {"models": models, "images": images})
     service = DistributedService(infra, clock=lambda: now)
-    service.registry = SimpleNamespace(get=lambda key: servers[key])
+    service.registry = SimpleNamespace(get=lambda key: servers[key], db=service.registry.db)
     service.assets = SimpleNamespace(executor=lambda key: executors[key])
     monkeypatch.setattr("pilot_infra.distributed_service.worker_current", lambda _: True)
     if simulated_state_inspector:
