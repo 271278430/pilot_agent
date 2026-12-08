@@ -49,7 +49,7 @@ Python 测试脚本：132；Node 测试脚本：24；辅助脚本：9。
 - [test_execution_sandbox.py](test_execution_sandbox.py)：11 个测试定义；Broker contracts and filesystem attacks; real Docker evidence is separate.
 - [test_expert_routing.py](test_expert_routing.py)：7 个测试定义；Routing and model projections; these are mechanism checks, not model scores.
 - [test_failed_engine_logs.py](test_failed_engine_logs.py)：1 个测试定义
-- [test_fleet_assets.py](test_fleet_assets.py)：39 个测试定义；Registration never implies execution; node operations retain exact ownership.
+- [test_fleet_assets.py](test_fleet_assets.py)：45 个测试定义；Registration never implies execution; node operations retain exact ownership.
 - [test_fleet_worker.py](test_fleet_worker.py)：33 个测试定义；Portable journal/manifest behavior, no actual GPU claims.
 - [test_full_project_check.py](test_full_project_check.py)：13 个测试定义；The complete test entry discovers new scripts and detects a stale catalogue.
 - [test_git_environment.py](test_git_environment.py)：1 个测试定义；Inherited Git config must remain valid after MCP secret filtering.

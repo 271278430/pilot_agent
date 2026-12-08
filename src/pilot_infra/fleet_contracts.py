@@ -177,6 +177,12 @@ class AssetStatus(Contract):
     operation_id: str = Field(pattern=r"^[a-f0-9]{32}$")
 
 
+class RegistrationRetirement(Contract):
+    proposal_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    expected_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    expected_revision: int = Field(strict=True, ge=1)
+
+
 class StackMatch(Contract):
     server_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
     asset_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,80}$")

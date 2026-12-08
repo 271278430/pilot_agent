@@ -348,6 +348,12 @@ class ResourceService:
         }
         with self.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
+            if any(frozen[k].get("server_id") for k in ("model", "image")):
+                with self.registry.db() as registry:
+                    from .asset_service import AssetService
+
+                    for asset in (plan["model_asset"], plan["image_asset"]):
+                        AssetService.require_available_registration(registry, "asset", asset)
             if db.execute(
                 "SELECT 1 FROM resource_proposals WHERE root_session=? AND json_extract(data,'$.status') IN ('pending','approved','activated')",
                 (session_id,),

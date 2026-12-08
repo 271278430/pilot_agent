@@ -290,6 +290,13 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
                         draft["title"] = "Browser PD readiness"
                         draft["nodes"][0]["server_id"] = "a100-server"
                         model_asset, hybrid_asset = seed_browser_image_history(tmp_path, draft)
+                        asset_ids = {row["asset_id"] for row in rpc(client, "asset-catalog", {}, "pilot-infra-api")["assets"]}
+                        experiment_label = "Browser experiment model"
+                        proposal = service.call_tool("asset_propose", root_id, "infra-lead", {
+                            "request_id": "browser-experiment-proposal", "asset_id": "browser-experiment-model",
+                            "kind": "model", "server_id": draft["nodes"][0]["server_id"], "label": experiment_label,
+                            "source": {"kind": "existing", "location": "/models/browser-experiment"},
+                        })
                         task = rpc(client, "distributed-create", draft, "pilot-infra-api")
                         inspection = rpc(client, "distributed-inspect", {"task_id": task["id"]}, "pilot-infra-api")
                         assert inspection["integrity"] and not inspection["ready_for_execution"]
@@ -304,9 +311,12 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
                             ["node", str(project / "tests/distributed_readiness_browser.mjs")],
                             input=json.dumps({"url": json.loads((home / "entry.json").read_text())["url"],
                                               "inspection": inspection, "modelAsset": model_asset, "hybridAsset": hybrid_asset,
-                                              "artifacts": str(artifacts)}),
+                                              "experimentLabel": experiment_label, "artifacts": str(artifacts)}),
                             text=True, check=True, timeout=120,
                         )
+                        after = rpc(client, "asset-catalog", {}, "pilot-infra-api")
+                        assert {row["asset_id"] for row in after["assets"]} == asset_ids
+                        assert next(p for p in after["proposals"] if p["id"] == proposal["id"])["status"] == "retired"
                     return
                 assert counts["root"] == 1, (counts, idle)
                 if chat_plan == "workbench":

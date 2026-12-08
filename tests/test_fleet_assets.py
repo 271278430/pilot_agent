@@ -634,7 +634,7 @@ def test_stack_matching_separates_unsupported_unknown_and_declared(tmp_path):
 
 def test_asset_management_is_owner_only_and_not_an_agent_permission(tmp_path):
     infra = fixture(tmp_path)[0]
-    for endpoint in ["asset-save", "asset-prepare", "asset-stack-save", "resource-executor"]:
+    for endpoint in ["asset-save", "asset-prepare", "asset-stack-save", "resource-executor", "asset-retire-registration"]:
         with pytest.raises(ValueError, match="Owner"):
             infra.dispatch(endpoint, "root", "infra-lead", {})
     before = infra.store.list()
@@ -730,6 +730,194 @@ def test_proposal_registration_is_atomic_and_repeatable(tmp_path):
     assert len(service.rows("fleet_assets")) == 1
 
 
+def register_test_experiment(service, kind, payload, decision="register_experiment"):
+    proposal = service.propose(kind, payload, "pilot-experiment")
+    identity = {"proposal_id": proposal["id"], "expected_digest": proposal["digest"]}
+    saved = service.register_proposal({**identity, "decision": decision})
+    assert saved == service.register_proposal({**identity, "decision": decision})
+    return {**identity, "expected_revision": 1}
+
+
+def test_owner_retires_experiment_registrations_once_without_replaying_or_erasing_history(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    service, _, server = fleet(tmp_path)
+    model = model_request(server["id"])
+    original = service.save({**model, "asset_id": "shared-model"})
+    stack = register_test_experiment(service, "stack", {"recipe": recipe()})
+    image = {**model, "asset_id": "test-image", "kind": "image", "source": {"kind": "existing", "location": "sha256:" + "1"*64},
+             "stack_id": recipe()["id"], "request_id": uuid.uuid4().hex}
+    image_request = register_test_experiment(service, "asset", image)
+    registered = register_test_experiment(service, "asset", model)
+    with pytest.raises(ValueError, match="镜像登记引用"):
+        service.retire_registration(stack)
+    operations = {"id": "run", "root_session": "pilot-experiment", "status": "completed", "node": {"result": {"saved": True}}}
+    with service.registry.db() as db:
+        db.execute("INSERT INTO fleet_operations VALUES(?,?,?,?)", ("run", "examined", model["asset_id"], json.dumps(operations)))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        one, two = list(pool.map(service.retire_registration, [registered, registered]))
+    assert one == two == {"proposal_id": registered["proposal_id"], "kind": "asset", "registration_id": model["asset_id"],
+                          "revision": 1, "retired": True}
+    assert service.retire_registration(image_request)["retired"] and service.retire_registration(stack)["retired"]
+    assert service.rows("fleet_assets") == [original] and service.rows("fleet_stacks") == []
+    assert service.operation("run") == operations
+    with pytest.raises(ValueError, match="已归档"):
+        service.save(model)
+    with pytest.raises(ValueError, match="已归档"):
+        service.save_stack({"recipe": recipe()})
+
+
+@pytest.mark.parametrize("case", ["original", "digest", "revision", "edited", "ready", "foreign", "running",
+                                  "pending-review", "foreign-review", "task", "pd-draft", "pending-registration", "pending-resource"])
+def test_retirement_fails_closed_when_registration_or_references_do_not_match(tmp_path, case):
+    service, _, server = fleet(tmp_path)
+    model = model_request(server["id"])
+    request = register_test_experiment(service, "asset", model, "register" if case == "original" else "register_experiment")
+    ident = model["asset_id"]
+    with service.asset_transaction() as db:
+        if case == "ready":
+            db.execute("UPDATE fleet_assets SET data=json_set(data,'$.status','ready')")
+        if case in {"foreign", "running"}:
+            op = {"status": "running" if case == "running" else "completed",
+                  "root_session": "external" if case == "foreign" else "pilot-experiment", "probe_model_asset_id": ident}
+            db.execute("INSERT INTO fleet_operations VALUES('op','r','engine',?)", (json.dumps(op),))
+        if case in {"pending-review", "foreign-review"}:
+            review = {"decision": None if case == "pending-review" else "allowed-once", "expires_at": 9_000_000_000,
+                      "scope": {"input": {"probe_model_asset_id": ident}}}
+            db.execute("INSERT INTO fleet_reviews VALUES('review','r','external',?)", (json.dumps(review),))
+        if case == "task":
+            db.execute("INSERT INTO tasks VALUES('t','r',?,?,1,'date')",
+                       (json.dumps({"image_asset": "image", "model_asset": ident}), json.dumps({"status": "draft"})))
+        if case == "pd-draft":
+            db.execute("CREATE TABLE IF NOT EXISTS pd_tasks(id TEXT PRIMARY KEY,request_id TEXT UNIQUE,data TEXT)")
+            db.execute("INSERT INTO pd_tasks VALUES('t','r',?)", (json.dumps({"plan": {"nodes": [{"model_asset": ident}]}}),))
+        if case == "pending-resource":
+            db.execute("CREATE TABLE IF NOT EXISTS resource_proposals(id TEXT PRIMARY KEY,request_id TEXT UNIQUE,root_session TEXT,data TEXT)")
+            db.execute("INSERT INTO resource_proposals VALUES('p','r','pilot-experiment',?)",
+                       (json.dumps({"status": "pending", "review_expires_at": 9_000_000_000, "plan": {"model_asset": ident}}),))
+    if case == "digest":
+        request["expected_digest"] = "b"*64
+    if case == "revision":
+        request["expected_revision"] = 2
+    if case == "edited":
+        service.save({**model, "expected_revision": 1, "label": "edited"})
+    if case == "pending-registration":
+        service.propose("asset", {**model, "expected_revision": 1, "request_id": uuid.uuid4().hex}, "external")
+    with pytest.raises(ValueError):
+        service.retire_registration(request)
+    assert service.asset(ident)["asset_id"] == ident
+
+
+def test_shared_stack_cannot_be_retired_after_foreign_image_changes_stack(tmp_path):
+    service, _, server = fleet(tmp_path)
+    stack = register_test_experiment(service, "stack", {"recipe": recipe()})
+    model = model_request(server["id"])
+    image = {**model, "kind": "image", "source": {"kind": "existing", "location": "sha256:" + "1"*64}, "stack_id": recipe()["id"]}
+    service.save(image)
+    service.save_stack({"recipe": {**recipe(), "id": "replacement"}})
+    service.save({**image, "expected_revision": 1, "stack_id": "replacement"})
+    with pytest.raises(ValueError, match="共享"):
+        service.retire_registration(stack)
+
+
+def test_completed_experiment_can_retire_after_its_service_and_lease_are_closed(tmp_path):
+    service, _, server = fleet(tmp_path)
+    model = model_request(server["id"])
+    registration = register_test_experiment(service, "asset", model)
+    plan = {"model_asset": model["asset_id"], "image_asset": "original-image"}
+    state = {"status": "completed", "session_id": "pilot-experiment"}
+    activated = {"status": "activated", "task_id": "own-task", "plan": plan}
+    grant = {"revoked": False, "expires_at": 9_000_000_000}
+    with service.asset_transaction() as db:
+        db.execute("INSERT INTO tasks VALUES('own-task','t',?,?,1,'date')", (json.dumps(plan), json.dumps(state)))
+        db.execute("INSERT INTO resource_proposals VALUES('p','r','pilot-experiment',?)", (json.dumps(activated),))
+        db.execute("INSERT INTO resource_grants VALUES('g','p','own-task',?)", (json.dumps(grant),))
+    with pytest.raises(ValueError, match="授权仍然有效"):
+        service.retire_registration(registration)
+    with service.asset_transaction() as db:
+        db.execute("UPDATE resource_grants SET data=json_set(data,'$.revoked',json('true'))")
+        db.execute("INSERT INTO operations VALUES('stop','own-task','stop','running','{}')")
+    with pytest.raises(ValueError, match="未结算任务"):
+        service.retire_registration(registration)
+    with service.asset_transaction() as db:
+        db.execute("UPDATE operations SET status='completed' WHERE id='stop'")
+    assert service.retire_registration(registration)["retired"]
+    with service.asset_transaction() as db:
+        assert db.execute("SELECT count(*) FROM resource_grants").fetchone()[0] == 1
+        assert json.loads(db.execute("SELECT state FROM tasks").fetchone()[0]) == state
+
+
+def test_open_experiment_stays_visible_and_cannot_be_reclassified_or_replayed(tmp_path):
+    service, _, server = fleet(tmp_path)
+    model = model_request(server["id"])
+    registration = register_test_experiment(service, "asset", model)
+    decision = {"proposal_id": registration["proposal_id"], "expected_digest": registration["expected_digest"]}
+    with pytest.raises(ValueError, match="归属不一致"):
+        service.register_proposal({**decision, "decision": "register"})
+    ordinary = service.propose("asset", {**model, "request_id": uuid.uuid4().hex, "expected_revision": 1}, "pilot-experiment")
+    with pytest.raises(ValueError, match="首次创建"):
+        service.register_proposal({"proposal_id": ordinary["id"], "expected_digest": ordinary["digest"], "decision": "register_experiment"})
+    service.register_proposal({"proposal_id": ordinary["id"], "expected_digest": ordinary["digest"], "decision": "reject"})
+    for number in range(51):
+        service.propose("stack", {"recipe": {**recipe(), "id": f"stack-{number}"}}, "another-session")
+    assert registration["proposal_id"] in {p["id"] for p in service.catalog()["proposals"]}
+    assert service.retire_registration(registration)["retired"]
+    with pytest.raises(ValueError):
+        service.register_proposal({**decision, "decision": "register_experiment"})
+    with pytest.raises(ValueError, match="已归档"):
+        service.propose("asset", {**model, "request_id": uuid.uuid4().hex}, "another-session")
+
+
+@pytest.mark.parametrize("image_scope", ["owner_experiment", "foreign_session", "shared_image"])
+def test_owner_prepare_cleanup_retire_preserves_owner_authority_and_traces_model_probe(tmp_path, monkeypatch, image_scope):
+    from pilot_infra.service import InfraService
+
+    service, transport, server = fleet(tmp_path)
+    monkeypatch.setattr("pilot_infra.asset_service.FleetTransport", lambda _: transport)
+    infra = InfraService(tmp_path)
+
+    def owner(endpoint, args):
+        return infra.dispatch(endpoint, "", "owner", args)
+
+    configured = {**recipe(), "capabilities": ["pd"], "image_probe_profile": "sglang_pd"}
+    stack = register_test_experiment(service, "stack", {"recipe": configured})
+    model = model_request(server["id"])
+    model_request_id = register_test_experiment(service, "asset", model)
+    image = {**model, "asset_id": "experiment-image", "kind": "image", "request_id": uuid.uuid4().hex,
+             "stack_id": configured["id"], "source": {"kind": "existing", "location": "sha256:" + "1"*64}}
+    image_registration = register_test_experiment(service, "asset", image, "register" if image_scope == "shared_image" else "register_experiment")
+    prepare = {"asset_id": model["asset_id"], "request_id": uuid.uuid4().hex, "expected_revision": 1}
+    original = owner("asset-prepare", prepare)
+    assert original["root_session"] == "" and original["owner_registration_proposal"] == model_request_id["proposal_id"]
+    assert original["id"] not in {op["id"] for op in service.agent_catalog("pilot-experiment")["operations"]}
+    with pytest.raises(ValueError):
+        owner("asset-prepare", {**prepare, "root_session": "pilot-experiment"})
+    transport.jobs[original["id"]] = {"status": "completed", "result": {"manifest": {"digest": "c"*64, "config": {
+        "model_type": "qwen3", "architectures": ["QwenForGeneration"]}}}}
+    owner("asset-refresh", {"operation_id": original["id"]})
+    args = {**prepare, "asset_id": image["asset_id"], "probe_model_asset_id": model["asset_id"],
+            "request_id": uuid.uuid4().hex, "acquisition": "local_only"}
+    if image_scope == "foreign_session":
+        review = service.request_prepare(args, "foreign-root")
+        probed = service.decide_prepare({"review_id": review["id"], "expected_digest": review["digest"],
+                                         "decision": "allowed-once"}, "foreign-root")["operation"]
+    else:
+        probed = owner("asset-prepare", args)
+    assert ("probe_model_registration_proposal" in probed) == (image_scope == "owner_experiment")
+    transport.jobs[probed["id"]] = {"status": "completed", "result": {}}
+    owner("asset-refresh", {"operation_id": probed["id"]})
+    transport.call = lambda server, executor, action, args: {"export": {"operations": [], "services": []},
+                                                             "cleanup_executor": {"restored": True}}[action]
+    assert owner("asset-executor-cleanup", {"server_id": server["id"]})["restored"]
+    if image_scope == "owner_experiment":
+        for item in [image_registration, model_request_id, stack]:
+            assert owner("asset-retire-registration", item)["retired"]
+    else:
+        with pytest.raises(ValueError):
+            owner("asset-retire-registration", model_request_id)
+    assert service.operation(original["id"])["node"]["result"]["manifest"]["digest"] == "c"*64
+
+
 def test_unrelated_runtime_evidence_does_not_change_stack_eligibility():
     observation = Transport().observation
     base = recipe()
@@ -767,6 +955,18 @@ def test_cli_and_web_read_the_same_registry(tmp_path, capsys):
     data = json.loads(capsys.readouterr().out)
     assert data["assets"] == service.catalog()["assets"]
     assert not data["operations"]
+    experiment = {**model_request(server["id"]), "asset_id": "temporary-model"}
+    proposal = service.propose("asset", experiment, "fixture-root")
+    identity = {"proposal_id": proposal["id"], "expected_digest": proposal["digest"]}
+    source.write_text(json.dumps({**identity, "decision": "register_experiment"}), encoding="utf-8-sig")
+    main(["--root", str(tmp_path), "register-proposal", "--file", str(source)])
+    assert json.loads(capsys.readouterr().out)["experiment"] is True
+    source.write_text(json.dumps({**identity, "expected_revision": 1}), encoding="utf-8")
+    main(["--root", str(tmp_path), "retire-registration", "--file", str(source)])
+    assert json.loads(capsys.readouterr().out)["registration_id"] == experiment["asset_id"]
+    catalog = service.catalog()
+    assert catalog["assets"] == data["assets"]
+    assert next(p for p in catalog["proposals"] if p["id"] == proposal["id"])["status"] == "retired"
 
 
 @pytest.mark.parametrize("decision", ["rejected", "cancelled", "unavailable"])

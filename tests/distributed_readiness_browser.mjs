@@ -143,6 +143,19 @@ try{
    await page.getByRole('button',{name:await label('取消编辑'),exact:true}).click()
    await target.waitFor({state:'detached'})
   }
+  if(tab==='模型与镜像'){
+   step('Register and retire a temporary model')
+   const card=page.getByRole('heading',{name:input.experimentLabel,exact:true}).locator('xpath=ancestor::section[1]')
+   await card.getByRole('button',{name:await label('登记为实验'),exact:true}).click()
+   const retire=card.getByRole('button',{name:await label('退役实验登记'),exact:true})
+   await retire.click()
+   const confirmation=card.getByRole('group',{name:await label('退役实验登记'),exact:true})
+   await confirmation.getByRole('button',{name:await label('取消'),exact:true}).click()
+   await confirmation.waitFor({state:'detached'})
+   await retire.click()
+   await confirmation.getByRole('button',{name:await label('确认退役'),exact:true}).click()
+   await card.getByText(await label('实验登记已退役'),{exact:false}).waitFor()
+  }
  }
  step('Compare deployment options for one registered node')
  const adviceSummary=page.getByText(await label('按模型与资源比较部署方案'),{exact:true})

@@ -719,6 +719,64 @@ test('ordered image module paths have an English label',async()=>{
  ui.render();await settle();nodes(ui.render()).find(n=>n.type==='button'&&text(n)==='Add compatibility stack').props.onClick()
  assert.ok(nodes(ui.render()).some(n=>n.type==='label'&&text(n).startsWith('Python module directories in the image (colon-separated, optional)')))
 })
+for(const language of ['zh','en'])for(const kind of ['model','image','stack']){
+ test(`owner reviews and retires an experimental ${kind} registration in ${language}`,async()=>{
+  const label=key=>language==='en'?english[key]:key
+  const asset=kind!=='stack',id='fixture-'+kind
+  const payload=asset?{asset_id:id,label:'Fixture asset',server_id:server.id,kind,source:{kind:'existing',location:'fixture'}}:
+    {recipe:{id,label:'Fixture stack',platform:'musa',engine:'sglang',evidence_note:'Fixture reference'}}
+  const p={kind:asset?'asset':'stack',id:'1'.repeat(32),digest:'a'.repeat(64),status:'pending',root_session:'fixture-root',payload:{...payload,expected_revision:0}}
+  const catalog={assets:[],stacks:[],operations:[],proposals:[p]},request={proposal_id:p.id,expected_digest:p.digest}
+  let referenced=true
+  const ui=fixture((op,body)=>{
+   if(op==='asset-catalog')return {ok:true,value:catalog}
+   if(op==='resource-catalog')return {ok:true,value:{servers:[server]}}
+   if(op==='asset-register-proposal'){
+    assert.deepEqual({...body},{...request,decision:'register_experiment'})
+    Object.assign(p,{status:'registered',experiment:true})
+    const entries=asset?catalog.assets:catalog.stacks
+    entries.push({...payload,status:'registered',revision:1})
+    return {ok:true,value:p}
+   }
+   assert.equal(op,'asset-retire-registration')
+   assert.deepEqual({...body},{...request,expected_revision:1})
+   if(referenced)return {ok:false,error:{message:'资产仍被分布式任务引用'}}
+   catalog.assets=[];catalog.stacks=[];p.status='retired'
+   return {ok:true,value:{retired:true,registration_id:id}}
+  },'AssetWorkbench',{},language)
+  const button=name=>nodes(ui.render()).find(n=>n.type==='button'&&text(n)===label(name))
+  ui.render();await settle()
+  assert.equal(button('退役实验登记'),undefined)
+  await button('登记为实验').props.onClick()
+  assert.ok(text(ui.render()).includes(label('已登记为实验')))
+  button('退役实验登记').props.onClick()
+  const confirm=nodes(ui.render()).find(n=>n.props.role==='group'&&n.props['aria-label']===label('退役实验登记'))
+  assert.ok(text(confirm).includes(label('退役将从资产目录移除此登记。服务器文件、镜像和实验记录保留。')))
+  button('取消').props.onClick()
+  assert.equal(ui.calls.filter(c=>c.op==='asset-retire-registration').length,0)
+  button('退役实验登记').props.onClick();await button('确认退役').props.onClick()
+  assert.ok(text(nodes(ui.render()).find(n=>n.props.role==='alert')).includes(label('资产仍被分布式任务引用')))
+  assert.equal(p.status,'registered')
+  referenced=false;await button('确认退役').props.onClick()
+  assert.ok(text(ui.render()).includes(label('实验登记已退役')))
+  assert.equal(button('退役实验登记'),undefined)
+ })
+}
+test('ordinary, edited, running and prepared registrations cannot be retired from their cards',async()=>{
+ const payload={asset_id:'fixture-model',label:'Fixture model',server_id:server.id,kind:'model',source:{kind:'existing',location:'fixture'},expected_revision:1}
+ const p={kind:'asset',id:'2'.repeat(32),digest:'b'.repeat(64),status:'pending',root_session:'fixture-root',payload}
+ const item={...payload,status:'registered',revision:1}
+ const catalog={assets:[item],stacks:[],operations:[],proposals:[p]}
+ const ui=fixture(op=>({ok:true,value:op==='asset-catalog'?catalog:{servers:[server]}}),'AssetWorkbench')
+ const button=name=>nodes(ui.render()).find(n=>n.type==='button'&&text(n)===name)
+ ui.render();await settle()
+ assert.equal(button('登记为实验'),undefined)
+ p.status='registered';assert.equal(button('退役实验登记'),undefined)
+ p.experiment=true;item.revision=2;assert.equal(button('退役实验登记'),undefined)
+ item.revision=1;item.operation_id='op';assert.equal(button('退役实验登记'),undefined)
+ delete item.operation_id;item.status='ready';assert.equal(button('退役实验登记'),undefined)
+ assert.deepEqual(ui.calls.map(c=>c.op),['asset-catalog','resource-catalog'])
+})
 test('PD capability enables the bounded full-import image profile',async()=>{
  const ui=fixture(op=>({ok:true,value:op==='asset-catalog'?{assets:[],stacks:[],operations:[]}:op==='resource-catalog'?{servers:[server]}:{}}),'AssetWorkbench')
  ui.render();await settle();nodes(ui.render()).find(n=>n.type==='button'&&text(n)==='添加兼容栈').props.onClick()

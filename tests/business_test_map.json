@@ -23,7 +23,7 @@
   "context-occupancy": ["test_compaction_policy.py", "test_native_history_isolation.py", "host_settings_ui.test.mjs"],
   "runtime_diagnostics": ["usage_guide.test.mjs", "infra_interaction.test.mjs"],
   "tool-system": ["tool_system.test.mjs", "tool_system_ui.test.mjs", "test_mcp_official_host.py"],
-  "node-assets": ["test_fleet_assets.py", "test_asset_official_approval.py", "fleet_assets_ui.test.mjs", "node_business_ui.test.mjs"],
+  "node-assets": ["test_fleet_assets.py", "test_asset_official_approval.py", "fleet_assets_ui.test.mjs", "node_business_ui.test.mjs", "test_infra_official_host.py"],
   "stack-selection": ["test_fleet_assets.py", "test_vllm_image_compat.py"],
   "persistent-executor": ["test_fleet_worker.py", "test_remote_fleet_lifecycle.py", "test_fleet_assets.py", "test_musa_devices.py", "test_distributed_fencing.py", "test_distributed_executor_epoch.py"],
   "host_settings": ["test_host_settings.py", "test_host_settings_contract.py", "test_publication_check.py", "host_settings.test.mjs", "host_settings_ui.test.mjs"],

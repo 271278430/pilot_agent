@@ -15,7 +15,12 @@ def main(argv=None):
     sub.add_parser("list")
     p = sub.add_parser("docker")
     p.add_argument("server_id")
-    for name in ["save", "stack", "executor", "check-executor", "prepare", "register-proposal", "preview-packages"]:
+    file_commands = {
+        "save": "save", "stack": "save_stack", "executor": "configure_executor", "check-executor": "inspect_executor",
+        "prepare": "prepare", "register-proposal": "register_proposal", "retire-registration": "retire_registration",
+        "preview-packages": "preview_packages",
+    }
+    for name in file_commands:
         p = sub.add_parser(name)
         p.add_argument("--file", type=Path, required=True)
     for name in ["status", "cancel", "reconcile"]:
@@ -75,17 +80,9 @@ def main(argv=None):
         value = service.catalog()
     elif args.command == "docker":
         value = service.docker_inventory({"server_id": args.server_id})
-    elif args.command in {"save", "stack", "executor", "check-executor", "prepare", "register-proposal", "preview-packages"}:
-        payload = json.loads(args.file.read_text(encoding="utf-8"))
-        value = {
-            "save": service.save,
-            "stack": service.save_stack,
-            "executor": service.configure_executor,
-            "check-executor": service.inspect_executor,
-            "prepare": service.prepare,
-            "preview-packages": service.preview_packages,
-            "register-proposal": service.register_proposal,
-        }[args.command](payload)
+    elif args.command in file_commands:
+        payload = json.loads(args.file.read_text(encoding="utf-8-sig"))
+        value = getattr(service, file_commands[args.command])(payload)
     elif args.command in {"status", "cancel", "reconcile"}:
         value = service.refresh(
             args.operation_id,

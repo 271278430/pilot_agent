@@ -943,6 +943,7 @@ wheel / 离线安装 / SHA
 Owner登记逻辑名、固定来源、大小上限与目标服务器；下载/导入核验完成后才投影为可选资产。
 
 - 逻辑版本聚合多节点实际位置；远端解析版本/下载，固定检查模型清单。
+- 实验登记使用原提案核对归属和版本。退役前检查资源、任务和审批引用，保留操作回执。
 - 外部Docker镜像/容器仅查看或只读导入，自有容器按任务确切身份管理。
 
 代码：[src/pilot_infra/asset_service.py](../src/pilot_infra/asset_service.py)；[src/pilot_infra/fleet_contracts.py](../src/pilot_infra/fleet_contracts.py)；[src/pilot_infra/docker_inventory.py](../src/pilot_infra/docker_inventory.py)

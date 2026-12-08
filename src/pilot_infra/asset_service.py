@@ -8,7 +8,14 @@ import uuid
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from .fleet_contracts import AssetAction, AssetSave, ExecutorInspect, ExecutorUpdate, StackSave
+from .fleet_contracts import (
+    AssetAction,
+    AssetSave,
+    ExecutorInspect,
+    ExecutorUpdate,
+    RegistrationRetirement,
+    StackSave,
+)
 from .fleet_transport import FleetTransport
 from .resource_registry import ResourceRegistry
 from .stack_catalog import select_stacks
@@ -506,12 +513,11 @@ class AssetService:
         # Registration records an intended source. The live worker and its
         # current authority are checked when preparation is requested.
         self.registry.get(request.server_id)
-        if request.stack_id and request.stack_id not in {
-            s["recipe"]["id"] for s in self.rows("fleet_stacks")
-        }:
-            raise ValueError("先登记该兼容栈配方")
         with self.idle_assets([request.asset_id]), self.registry.db() as db:
             db.execute("BEGIN IMMEDIATE")
+            self.require_available_registration(db, "asset", request.asset_id)
+            if request.stack_id and not db.execute("SELECT 1 FROM fleet_stacks WHERE id=?", (request.stack_id,)).fetchone():
+                raise ValueError("先登记该兼容栈配方")
             old = db.execute(
                 "SELECT * FROM fleet_assets WHERE id=?", (request.asset_id,)
             ).fetchone()
@@ -529,6 +535,13 @@ class AssetService:
                 "INSERT OR REPLACE INTO fleet_assets VALUES(?,?,?)",
                 (request.asset_id, request.expected_revision + 1, json.dumps(value)),
             )
+            if request.stack_id:
+                db.execute("""UPDATE fleet_proposals SET data=json_set(data,'$.shared',json('true'))
+                    WHERE json_extract(data,'$.experiment')=1 AND json_extract(data,'$.status')='registered'
+                      AND json_extract(data,'$.kind')='stack' AND json_extract(data,'$.payload.recipe.id')=?
+                      AND NOT EXISTS (SELECT 1 FROM fleet_proposals p WHERE p.id=? AND p.root_session=fleet_proposals.root_session
+                        AND json_extract(p.data,'$.experiment')=1 AND json_extract(p.data,'$.status')='registering')""",
+                           (request.stack_id, proposal_id))
             if proposal_id:
                 self.finish_proposal(
                     db, proposal_id, {**value, "revision": request.expected_revision + 1}
@@ -581,6 +594,7 @@ class AssetService:
         request = StackSave.model_validate(args)
         with self.idle_assets(stack_id=request.recipe.id), self.registry.db() as db:
             db.execute("BEGIN IMMEDIATE")
+            self.require_available_registration(db, "stack", request.recipe.id)
             old = db.execute(
                 "SELECT revision FROM fleet_stacks WHERE id=?", (request.recipe.id,)
             ).fetchone()
@@ -661,9 +675,11 @@ class AssetService:
         return {"asset_id": model["asset_id"], "revision": model["revision"],
                 "manifest_digest": manifest["digest"], "architectures": architectures}
 
-    def prepare(self, args, root_session="", expected_stack_digest=None, reviewed_server_revision=None,
+    def prepare(self, args, root_session=None, expected_stack_digest=None, reviewed_server_revision=None,
                 reviewed_probe_model=None):
         request = AssetAction.model_validate(args)
+        owner_preparation = root_session is None
+        root_session = root_session or ""
         request_digest = digest(request.model_dump(exclude_none=True))
         compatible_digests = {request_digest}
         if request.probe_gpu_id is None and request.acquisition == "prefer_local":
@@ -723,7 +739,7 @@ class AssetService:
             latest = db.execute(
                 "SELECT revision,data FROM fleet_assets WHERE id=?", (request.asset_id,)
             ).fetchone()
-            if latest["revision"] != request.expected_revision or json.loads(latest["data"]).get(
+            if not latest or latest["revision"] != request.expected_revision or json.loads(latest["data"]).get(
                 "operation_id"
             ):
                 raise ValueError("资产在预检期间变化或原操作未结算")
@@ -797,6 +813,15 @@ class AssetService:
             }
             if gpu_scope is not None:
                 value["probe_gpu_id"] = request.probe_gpu_id
+            if request.probe_model_asset_id:
+                value["probe_model_asset_id"] = request.probe_model_asset_id
+            origin = self._experiment_origin(db, asset["asset_id"], asset["revision"])
+            if origin and owner_preparation:
+                value["owner_registration_proposal"] = origin["id"]
+            if origin and probe_model and (owner_preparation or root_session == origin["root_session"]):
+                target = self._experiment_origin(db, probe_model["asset_id"], probe_model["revision"])
+                if target and target["root_session"] == origin["root_session"]:
+                    value["probe_model_registration_proposal"] = target["id"]
             db.execute(
                 "INSERT INTO fleet_operations VALUES(?,?,?,?)",
                 (op, request.request_id, asset["asset_id"], json.dumps(value)),
@@ -883,6 +908,11 @@ class AssetService:
                 if old[0] != root_session or review["digest"] != digest(scope):
                     raise ValueError("资产审批请求冲突")
                 return review
+            current = db.execute("SELECT revision,data FROM fleet_assets WHERE id=?", (request.asset_id,)).fetchone()
+            if not current or {**json.loads(current["data"]), "revision": current["revision"]} != asset:
+                raise ValueError("资产版本变化或原操作未结算")
+            if request.probe_model_asset_id and self.image_probe_model(request, asset, stack["recipe"], db) != scope["probe_model"]:
+                raise ValueError("所选模型在审批后变化，请重新核验")
             review = {
                 "id": uuid.uuid4().hex,
                 "root_session": root_session,
@@ -1058,7 +1088,9 @@ class AssetService:
         with self.registry.db() as db:
             proposals = [
                 json.loads(r[0])
-                for r in db.execute("SELECT data FROM fleet_proposals ORDER BY rowid DESC LIMIT 50")
+                for r in db.execute("""SELECT data FROM fleet_proposals WHERE rowid IN
+                    (SELECT rowid FROM fleet_proposals ORDER BY rowid DESC LIMIT 50)
+                    OR (json_extract(data,'$.experiment')=1 AND json_extract(data,'$.status')='registered') ORDER BY rowid DESC""")
             ]
         registered = self.rows("fleet_assets")
         groups = {}
@@ -1270,6 +1302,9 @@ class AssetService:
                 if proposal["root_session"] != root_session or proposal["payload"] != value:
                     raise ValueError("登记提案请求冲突")
                 return proposal
+            self.require_available_registration(db, kind, value["asset_id"] if kind == "asset" else value["recipe"]["id"])
+            if kind == "asset" and value.get("stack_id"):
+                self.require_available_registration(db, "stack", value["stack_id"])
             proposal = {
                 "id": uuid.uuid4().hex,
                 "kind": kind,
@@ -1285,6 +1320,11 @@ class AssetService:
         return proposal
 
     def register_proposal(self, args):
+        decision = args["decision"]
+        if decision not in {"register", "register_experiment", "reject"}:
+            raise ValueError("无效登记决定")
+        register = decision != "reject"
+        experiment = decision == "register_experiment"
         with self.registry.db() as db:
             db.execute("BEGIN IMMEDIATE")
             old = db.execute(
@@ -1295,20 +1335,26 @@ class AssetService:
             proposal = json.loads(old[0])
             if proposal["digest"] != args["expected_digest"]:
                 raise ValueError("提案版本变化或已经结算")
-            if proposal["status"] == "registered" and args["decision"] == "register":
+            if experiment and (proposal["payload"]["expected_revision"] != 0 or not proposal["root_session"]):
+                raise ValueError("实验只能以有根会话的提案首次创建登记")
+            if proposal["status"] in {"registered", "registering"} and bool(proposal.get("experiment")) != experiment:
+                raise ValueError("原登记决定与实验归属不一致")
+            if proposal["status"] == "registered" and register:
                 return proposal
             if proposal["status"] not in {"pending", "registering"}:
                 raise ValueError("提案已经结算")
-            if proposal["status"] == "registering" and args["decision"] != "register":
+            if proposal["status"] == "registering" and not register:
                 raise ValueError("登记正在结算，先核对原决定")
-            if args["decision"] not in {"register", "reject"}:
-                raise ValueError("无效登记决定")
-            proposal["status"] = "registering" if args["decision"] == "register" else "rejected"
+            if experiment:
+                proposal["experiment"] = True
+            else:
+                proposal.pop("experiment", None)
+            proposal["status"] = "registering" if register else "rejected"
             db.execute(
                 "UPDATE fleet_proposals SET data=? WHERE id=?",
                 (json.dumps(proposal), proposal["id"]),
             )
-        if args["decision"] == "register":
+        if register:
             try:
                 result = (
                     self.save(proposal["payload"], proposal_id=proposal["id"])
@@ -1324,7 +1370,7 @@ class AssetService:
                             "SELECT data FROM fleet_proposals WHERE id=?", (proposal["id"],)
                         ).fetchone()[0]
                     )
-                    if current["status"] == "registered":
+                    if current["status"] in {"registered", "retired"}:
                         return current
                     proposal["status"] = "pending"
                     db.execute(
@@ -1332,12 +1378,150 @@ class AssetService:
                         (json.dumps(proposal), proposal["id"]),
                     )
                 raise
-            with self.registry.db() as db:
-                db.execute(
-                    "UPDATE fleet_proposals SET data=? WHERE id=?",
-                    (json.dumps(proposal), proposal["id"]),
-                )
         return proposal
+
+    @staticmethod
+    def require_available_registration(db, kind, identity):
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fleet_proposals'").fetchone():
+            return
+        if db.execute("""SELECT 1 FROM fleet_proposals WHERE json_extract(data,'$.status')='retired'
+            AND json_extract(data,'$.kind')=? AND json_extract(data,'$.retirement.registration_id')=? LIMIT 1""",
+                      (kind, identity)).fetchone():
+            raise ValueError("该实验登记编号已归档，请使用新编号")
+
+    @staticmethod
+    def _experiment_origin(db, asset_id, version):
+        if version != 1:
+            return None
+        rows = db.execute("""SELECT id,root_session,data FROM fleet_proposals WHERE
+            json_extract(data,'$.kind')='asset' AND json_extract(data,'$.status')='registered'
+            AND json_extract(data,'$.experiment')=1 AND json_extract(data,'$.payload.asset_id')=?""", (asset_id,)).fetchall()
+        if len(rows) == 1:
+            row = rows[0]
+            proposal = json.loads(row["data"])
+            if (proposal["id"] == row["id"] and row["root_session"] and proposal["root_session"] == row["root_session"]
+                    and proposal["payload"]["expected_revision"] == 0 and proposal["result"]["revision"] == version
+                    and digest(proposal["payload"]) == proposal["digest"]):
+                return row
+        return None
+
+    @staticmethod
+    def _closed_experiment_task(db, task_id, root_session):
+        row = db.execute("SELECT state FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if not row:
+            return False
+        state = json.loads(row[0])
+        return (state.get("session_id") == root_session and state.get("status") in {"completed", "cancelled"}
+                and not state.get("active_job") and not state.get("service_candidate")
+                and not db.execute("SELECT 1 FROM locks WHERE task_id=?", (task_id,)).fetchone()
+                and not db.execute("""SELECT 1 FROM operations WHERE task_id=?
+                                  AND coalesce(status,'') NOT IN ('completed','failed','cancelled')""", (task_id,)).fetchone())
+
+    @classmethod
+    def _check_retirement_references(cls, db, proposal, identity):
+        kind = proposal["kind"]
+        pending = """SELECT 1 FROM fleet_proposals WHERE id<>? AND json_extract(data,'$.status') IN ('pending','registering')
+            AND ((json_extract(data,'$.kind')=? AND coalesce(json_extract(data,'$.payload.asset_id'),
+            json_extract(data,'$.payload.recipe.id'))=?) OR (?='stack' AND json_extract(data,'$.payload.stack_id')=?))"""
+        if db.execute(pending, (proposal["id"], kind, identity, kind, identity)).fetchone():
+            raise ValueError("实验登记仍有待处理的登记提案")
+        if kind == "stack":
+            if db.execute("SELECT 1 FROM fleet_assets WHERE json_extract(data,'$.stack_id')=?", (identity,)).fetchone():
+                raise ValueError("兼容栈仍被镜像登记引用")
+            return
+        cls._check_experiment_asset_history(db, identity, proposal["root_session"], proposal["id"])
+        cls._check_experiment_task_references(db, identity, proposal["root_session"])
+
+    @staticmethod
+    def _check_experiment_asset_history(db, identity, root, proposal_id):
+        operations = db.execute("""SELECT asset_id,data FROM fleet_operations WHERE asset_id=?
+                                 OR json_extract(data,'$.probe_model_asset_id')=?""", (identity, identity))
+        for asset_id, raw in operations:
+            op = json.loads(raw)
+            owning_proposal = (op.get("owner_registration_proposal") if asset_id == identity
+                               else op.get("probe_model_registration_proposal"))
+            own_session = op.get("root_session") == root
+            own_registration = owning_proposal == proposal_id
+            if (op.get("status") not in {"completed", "failed", "cancelled"} or asset_id != identity and not own_registration
+                    or not (own_session or op.get("root_session") == "" and own_registration)):
+                raise ValueError("资产操作尚未结算或不属于本实验")
+        reviews = db.execute("""SELECT root_session,data FROM fleet_reviews WHERE json_extract(data,'$.scope.asset.asset_id')=?
+            OR json_extract(data,'$.scope.input.probe_model_asset_id')=?""", (identity, identity))
+        for owner, raw in reviews:
+            review = json.loads(raw)
+            if review.get("decision") in {"rejected", "cancelled", "unavailable"}:
+                continue
+            if review.get("decision") is None and review.get("expires_at", 0) <= time.time():
+                continue
+            job = review.get("job_id")
+            if (owner != root or review.get("decision") != "allowed-once" or not job or not db.execute(
+                """SELECT 1 FROM fleet_operations WHERE id=? AND json_extract(data,'$.root_session')=?
+                   AND json_extract(data,'$.status') IN ('completed','failed','cancelled')""", (job, root)).fetchone()):
+                raise ValueError("资产仍有关联审批或已由其他实验使用")
+
+    @classmethod
+    def _check_experiment_task_references(cls, db, identity, root):
+        tables = {r[0] for r in db.execute("SELECT name FROM main.sqlite_master WHERE type='table'")}
+        for (task_id,) in db.execute("""SELECT id FROM tasks WHERE json_extract(plan,'$.model_asset')=?
+                                      OR json_extract(plan,'$.image_asset')=?""", (identity, identity)):
+            if not cls._closed_experiment_task(db, task_id, root):
+                raise ValueError("资产仍被未结算任务引用或已由其他实验使用")
+        if "resource_proposals" in tables:
+            decisions = db.execute("""SELECT root_session,data FROM resource_proposals WHERE
+                json_extract(data,'$.plan.model_asset')=? OR json_extract(data,'$.plan.image_asset')=?""", (identity, identity))
+            for owner, raw in decisions:
+                value = json.loads(raw)
+                if value["status"] == "denied":
+                    continue
+                if value["status"] in {"pending", "approved"} and value["review_expires_at"] < time.time():
+                    continue
+                if owner != root or value["status"] != "activated" or not cls._closed_experiment_task(db, value["task_id"], root):
+                    raise ValueError("资产仍有资源审批或已由其他实验使用")
+                grant = db.execute("SELECT data FROM resource_grants WHERE task_id=?", (value["task_id"],)).fetchone()
+                lease = json.loads(grant[0]) if grant else {}
+                if not lease or not lease.get("revoked") and lease["expires_at"] > time.time():
+                    raise ValueError("实验的任务授权仍然有效")
+        if "pd_tasks" in tables and db.execute("""SELECT 1 FROM pd_tasks, json_each(pd_tasks.data,'$.plan.nodes') node
+            WHERE json_extract(node.value,'$.model_asset')=? OR json_extract(node.value,'$.image_asset')=?""", (identity, identity)).fetchone():
+            raise ValueError("资产仍被分布式任务引用")
+
+    def retire_registration(self, args):
+        request = RegistrationRetirement.model_validate(args)
+        with self.asset_transaction() as db:
+            row = db.execute("SELECT root_session,data FROM fleet_proposals WHERE id=?", (request.proposal_id,)).fetchone()
+            proposal = json.loads(row["data"]) if row else {}
+            if (proposal.get("experiment") is not True or proposal.get("id") != request.proposal_id
+                    or not row["root_session"] or proposal.get("root_session") != row["root_session"]
+                    or proposal.get("digest") != request.expected_digest or digest(proposal["payload"]) != request.expected_digest
+                    or proposal["payload"].get("expected_revision") != 0 or request.expected_revision != 1):
+                raise ValueError("无法确认本次实验的首次登记与版本")
+            if proposal["status"] == "retired":
+                return proposal["retirement"]
+            if proposal["status"] != "registered" or proposal.get("shared") or proposal["kind"] not in {"asset", "stack"}:
+                raise ValueError("实验登记未完成或已共享")
+            stack = proposal["kind"] == "stack"
+            identity = proposal["payload"]["recipe"]["id"] if stack else proposal["payload"]["asset_id"]
+            table = "fleet_stacks" if stack else "fleet_assets"
+            current = db.execute("SELECT revision,data FROM " + table + " WHERE id=?", (identity,)).fetchone()
+            if not current or current["revision"] != request.expected_revision:
+                raise ValueError("实验登记内容或版本已变化")
+            record = json.loads(current["data"])
+            if stack:
+                if record.get("recipe") != proposal["result"]["recipe"] or not all(
+                    self._closed_experiment_task(db, r.get("task_id"), row["root_session"]) for r in record["runtime_receipts"]
+                ):
+                    raise ValueError("兼容栈配方或运行证据不属于本实验")
+            elif {**record, "revision": 1} != proposal["result"] or record.get("status") != "registered":
+                raise ValueError("资产尚未恢复初始登记状态或已变更")
+            self._check_retirement_references(db, proposal, identity)
+            receipt = {"proposal_id": request.proposal_id, "kind": proposal["kind"], "registration_id": identity,
+                       "revision": request.expected_revision, "retired": True}
+            proposal.update(status="retired", retirement=receipt)
+            if stack and record["runtime_receipts"]:
+                proposal["retired_runtime_receipts"] = record["runtime_receipts"]
+            db.execute("DELETE FROM " + table + " WHERE id=? AND revision=?", (identity, request.expected_revision))
+            db.execute("UPDATE fleet_proposals SET data=? WHERE id=?", (json.dumps(proposal), request.proposal_id))
+        return receipt
 
     @staticmethod
     def finish_proposal(db, proposal_id, result):

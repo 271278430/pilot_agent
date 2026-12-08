@@ -249,6 +249,7 @@ window.__ModuleLoader__.load({
         const [data,setData]=useState(null),[servers,setServers]=useState([]),[error,setError]=useState(''),[busy,setBusy]=useState(false),[form,setForm]=useState(null),[recipe,setRecipe]=useState(null),[matches,setMatches]=useState(null),[resolved,setResolved]=useState(null)
         const [probeDevices,setProbeDevices]=useState({})
         const [probeModels,setProbeModels]=useState({})
+        const [retirement,setRetirement]=useState(null)
         const generation=useRef(0)
         async function refresh(){const ticket=++generation.current;try{const [v,r]=await Promise.all([rpc('asset-catalog',{}),rpc('resource-catalog',{})]);if(ticket===generation.current){setData(v);setServers(r.servers);setError('')}}catch(e){if(ticket===generation.current)setError(e.message)}}
         useEffect(()=>{refresh();return()=>{generation.current++}},[])
@@ -295,6 +296,36 @@ window.__ModuleLoader__.load({
         const newAsset=kind=>setForm({request_id:crypto.randomUUID(),expected_revision:0,asset_id:'',label:'',server_id:servers[0]?.id??'',kind,max_bytes:10*1024**3,stack_id:kind==='image'?data?.stacks[0]?.recipe.id??'':null,source:{kind:kind==='model'?'huggingface':'oci',location:'',revision:'',endpoint:'https://huggingface.co'}})
         const newRecipe=()=>setRecipe({expected_revision:0,recipe:{id:'',label:'',vendor:'',platform:'cuda',architecture:'x86_64',engine:'sglang',model_types:['qwen3'],capabilities:['chat','completions'],image_probe_profile:'standard',evidence_url:'',evidence_note:'',minimum_driver:'',attention_backends:['triton','torch_native'],device_templates:[],shared_devices:[],verified:false}})
         const updateRecipe=(key,value)=>setRecipe(r=>({...r,recipe:{...r.recipe,[key]:value}}))
+        function proposalCard(p){
+          const asset=p.kind==='asset',payload=p.payload
+          const id=asset?payload.asset_id:payload.recipe.id
+          const experiment=p.experiment===true,pending=p.status==='pending',registering=p.status==='registering'
+          const active=experiment&&p.status==='registered'
+          const original={proposal_id:p.id,expected_digest:p.digest}
+          const current=active&&(asset?data.assets.find(a=>a.asset_id===id):data.stacks.find(s=>s.recipe.id===id))
+          const restriction=current?.revision!==1?'原登记版本已变化或不可用。':current.operation_id?'资产操作结算后可审阅退役。':
+            asset&&current.status!=='registered'?'资产恢复到初始登记状态后可审阅退役。':null
+          const canRetire=active&&!restriction
+          const reviewing=canRetire&&retirement?.proposal_id===p.id&&retirement.expected_digest===p.digest
+          const approve=decision=>act('register-proposal',{...original,decision})
+          const status=active?T('已登记为实验'):p.status==='retired'?T('实验登记已退役'):assetStates[p.status]??p.status
+          return h('section',{key:p.id,className:'infra-card'},h('h3',null,asset?payload.label:payload.recipe.label),
+            h('p',null,asset?payload.server_id+' · '+payload.source.location:payload.recipe.platform+' / '+payload.recipe.engine+' · '+payload.recipe.evidence_note),
+            h('p',{className:'infra-meta'},T('状态 '),status),
+            h('details',null,h('summary',null,T('审阅完整登记条件')),h('pre',null,JSON.stringify(payload,null,2))),
+            (pending||registering)&&h('div',{className:'infra-actions'},
+              (pending||!experiment)&&btn(T('批准并登记'),()=>approve('register'),busy,true),
+              ((pending&&payload.expected_revision===0&&p.root_session)||(registering&&experiment))&&
+                btn(T('登记为实验'),()=>approve('register_experiment'),busy),
+              btn(T('拒绝登记'),()=>approve('reject'),busy||registering)),
+            active&&h('p',{className:'infra-meta'},id),
+            canRetire&&!reviewing&&btn(T('退役实验登记'),()=>setRetirement({...original,expected_revision:current.revision}),busy),
+            active&&restriction&&h('p',null,T(restriction)),
+            reviewing&&h('div',{role:'group','aria-label':T('退役实验登记')},
+              h('p',null,T('退役将从资产目录移除此登记。服务器文件、镜像和实验记录保留。')),
+              h('div',{className:'infra-actions'},btn(T('确认退役'),async()=>{if(await act('retire-registration',retirement))setRetirement(null)},busy),
+                btn(T('取消'),()=>setRetirement(null),busy))))
+        }
         if(!data)return h('section',{className:'infra-card'},h('p',null,error||T('正在读取节点资产…')),error&&btn(T('重试读取资产'),refresh,busy))
         return h('div',{className:'infra-stack','data-pilot-assets':true},
           h('section',{className:'infra-card'},h('div',{className:'infra-heading'},h('h2',null,T('模型、镜像与兼容栈')),btn(T('刷新资产'),refresh,busy)),
@@ -307,7 +338,7 @@ window.__ModuleLoader__.load({
               location.status==='ready'&&Number.isSafeInteger(location.downloaded_bytes)&&h('span',null,' · ',T('本次下载字节'),' ',String(location.downloaded_bytes)))),
             group.identity_consistent===false&&h('p',{role:'alert',className:'infra-error'},T('节点清单不一致，需分别核验后再部署。')),
             group.identity_consistent===null&&group.locations.length>1&&h('p',null,T('仍有节点缺少当前内容核验。'))))),
-          error&&h('p',{role:'alert',className:'infra-error'},error),
+          error&&h('p',{role:'alert',className:'infra-error'},domainDiagnostic(error)),
           recipe&&h('section',{className:'infra-card'},h('h3',null,T('兼容栈支持配方')),h('form',{onSubmit:async e=>{e.preventDefault();if(await act('stack-save',recipe))setRecipe(null)}},
             h('div',{className:'infra-form-grid'},field(T('配方ID'),recipe.recipe.id,v=>updateRecipe('id',v),{required:true}),field(T('配方名称'),recipe.recipe.label,v=>updateRecipe('label',v),{required:true}),field(T('厂商/维护者'),recipe.recipe.vendor,v=>updateRecipe('vendor',v),{required:true}),
               options(T('硬件平台'),recipe.recipe.platform,v=>{updateRecipe('platform',v);updateRecipe('device_templates',v==='musa'?['/dev/mtgpu.{index}']:v==='ascend'?['/dev/davinci{index}']:[]);updateRecipe('shared_devices',[]);updateRecipe('attention_backends',v==='cuda'?['triton','torch_native']:['torch_native'])},[['cuda','NVIDIA CUDA'],['musa',T('摩尔线程 MUSA')],['ascend',T('昇腾 CANN')]]),
@@ -367,7 +398,7 @@ window.__ModuleLoader__.load({
                 !a.operation_id&&btn(T('编辑登记'),()=>setForm({request_id:crypto.randomUUID(),expected_revision:a.revision,asset_id:a.asset_id,server_id:a.server_id,kind:a.kind,label:a.label,source:a.source,max_bytes:a.max_bytes,stack_id:a.stack_id,runtime_packages:a.runtime_packages}),busy),
                 a.operation_id&&btn(T('核对原准备操作'),()=>act('refresh',{operation_id:a.operation_id}),busy),a.operation_id&&btn(T('请求取消原操作'),()=>act('cancel',{operation_id:a.operation_id}),busy),
                 a.operation_id&&a.kind==='model'&&data.operations.find(o=>o.id===a.operation_id)?.status==='unknown'&&btn(T('核对已退出的下载任务'),()=>act('reconcile',{operation_id:a.operation_id}),busy),a.kind==='model'&&btn(T('匹配兼容栈'),async()=>{const v=await act('match',{server_id:a.server_id,asset_id:a.asset_id,capabilities:['chat','completions']});if(v)setMatches(v)},busy))))),
-          (data.proposals??[]).length>0&&h('section',{className:'infra-card'},h('h3',null,T('智能体登记提案')),...data.proposals.map(p=>h('section',{key:p.id,className:'infra-card'},h('h3',null,p.kind==='asset'?p.payload.label:p.payload.recipe.label),h('p',null,p.kind==='asset'?p.payload.server_id+' · '+p.payload.source.location:p.payload.recipe.platform+' / '+p.payload.recipe.engine+' · '+p.payload.recipe.evidence_note),h('p',{className:'infra-meta'},T('状态 ')+(assetStates[p.status]??p.status)+T('；登记不会立即下载或部署。')),h('details',null,h('summary',null,T('审阅完整登记条件')),h('pre',null,JSON.stringify(p.payload,null,2))),['pending','registering'].includes(p.status)&&h('div',{className:'infra-actions'},btn(T('批准并登记'),()=>act('register-proposal',{proposal_id:p.id,expected_digest:p.digest,decision:'register'}),busy,true),btn(T('拒绝登记'),()=>act('register-proposal',{proposal_id:p.id,expected_digest:p.digest,decision:'reject'}),busy||p.status==='registering'))))),
+          (data.proposals??[]).length>0&&h('section',{className:'infra-card'},h('h3',null,T('智能体登记提案')),...data.proposals.map(proposalCard)),
           matches&&h('section',{className:'infra-card'},h('h3',null,T('当前节点兼容候选')),...matches.candidates.map(c=>h('section',{key:c.id},h('strong',null,c.label+' · '+(c.matched?T('硬约束匹配'):T('未满足条件'))+' · '+(c.verification==='historical_runtime'?T('同类任务已有验收证据'):T('仅资料声明支持'))),h('p',null,[...c.reasons,...c.unknown,c.note].join('；')),h('a',{href:c.evidence_url,target:'_blank',rel:'noreferrer'},T('支持资料'))))),
           data.stacks.length>0&&h('section',{className:'infra-card'},h('h3',null,T('兼容栈登记')),...data.stacks.map(s=>h('section',{key:s.recipe.id},h('strong',null,s.recipe.label+' · '+s.recipe.platform+' / '+s.recipe.engine),h('p',null,s.recipe.evidence_note),btn(T('编辑兼容栈'),()=>setRecipe({expected_revision:s.revision,recipe:s.recipe}),busy)))),
           data.operations.length>0&&h('section',{className:'infra-card'},h('h3',null,T('下载与核验操作')),...data.operations.map(o=>h('details',{key:o.id},h('summary',null,o.asset_id+' · '+(assetStates[o.status]??o.status)),h('pre',null,JSON.stringify(o.node??{operation_id:o.id},null,2))))))

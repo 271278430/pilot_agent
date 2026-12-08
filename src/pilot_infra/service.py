@@ -1448,6 +1448,7 @@ class InfraService:
                 "asset-monitor": lambda _: fleet.monitor(session_id),
                 "asset-notified": lambda a: fleet.notified(a["operation_id"], session_id),
                 "asset-register-proposal": fleet.register_proposal,
+                "asset-retire-registration": fleet.retire_registration,
                 "asset-resolve-image": fleet.resolve_image,
                 "asset-preview-packages": fleet.preview_packages,
                 "resource-executor": fleet.configure_executor,
