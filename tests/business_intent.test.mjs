@@ -226,6 +226,67 @@ test('one input shares one attributed auxiliary request across concurrent tools'
   assert.equal(await f.router.allowed(f.actor,'pilot_infra_plan'),false)
   assert.equal(await f.router.allowed(f.actor,'pilot_infra_status'),true)
 })
+const assetTool='pilot_infra_asset_request_prepare'
+const prepareArgs={asset_id:'demo-05-model',expected_revision:1,request_id:'demo-05-prepare',acquisition:'prefer_local'}
+const approvalRequest=(args=prepareArgs)=>'为已登记的单机推理实验申请一次模型准备审批，请调用 '+assetTool+'，参数为 '+JSON.stringify(args)+'。由我在审批卡上确认。'
+
+test('explicit asset approval goes directly to the single native approval tool with the user’s exact arguments',async()=>{
+  const imageArgs={...prepareArgs,asset_id:'stage-two-image',acquisition:'local_only'}
+  for(const [request,args] of [[approvalRequest(),prepareArgs],
+    ['针对本次跨机部署任务申请镜像准备审批，请使用 '+assetTool+'，参数为 '+JSON.stringify(imageArgs),imageArgs],
+    ['请调用 '+assetTool+'，参数为 '+JSON.stringify(prepareArgs),prepareArgs],[
+    'Please call '+assetTool+' with arguments '+JSON.stringify({...prepareArgs,probe_model_asset_id:'fixture-model',probe_gpu_id:0})+'.',
+    {...prepareArgs,probe_model_asset_id:'fixture-model',probe_gpu_id:0}]]){
+    const f=fixture(request)
+    const route=await f.router.ensure(f.actor)
+    assert.equal(route.topic,'asset_prepare_approval')
+    assert.equal(route.can_plan,true)
+    assert.equal(f.count(),0)
+    for(const name of [assetTool,'pilot_infra_launch','pilot_infra_resource_execute','pilot_infra_asset_propose','pilot_infra_plan','mcp__other','skill']){
+      assert.equal(await f.router.allowed(f.actor,name),name===assetTool)
+    }
+    assert.equal(f.router.guard(f.actor,assetTool),undefined)
+    assert.equal(f.router.guard(f.actor,assetTool,{...args}),undefined)
+    for(const drift of [{asset_id:'other'},{expected_revision:2},{request_id:'different-id'},{acquisition:args.acquisition==='local_only'?'prefer_local':'local_only'},
+      {probe_gpu_id:7},{probe_model_asset_id:'other-model'},{decision:'allowed-once'}]){
+      assert.match(f.router.guard(f.actor,assetTool,{...args,...drift}),/本轮用户申请/)
+    }
+    assert.match(f.router.guard(f.actor,assetTool,{}),/本轮用户申请/)
+    f.view.task={id:'active',state:{status:'running',execution_mode:'manual'}}
+    assert.equal(await f.router.allowed(f.actor,assetTool),false)
+  }
+})
+
+test('quoted instructions, extra clauses, attachments and ambiguous asset arguments cannot use the direct approval route',()=>{
+  for(const text of ['示例：'+approvalRequest(),'不要'+approvalRequest(),'如何'+approvalRequest(),approvalRequest()+'吗？',
+    '“'+approvalRequest()+'”','```\n'+approvalRequest()+'\n```',approvalRequest()+' 同时启动容器',
+    approvalRequest().replace('"expected_revision":1','"expected_revision":1,"expected_revision":2'),
+    approvalRequest({...prepareArgs,expected_revision:'1'}),approvalRequest({...prepareArgs,probe_gpu_id:-1}),
+    approvalRequest({...prepareArgs,asset_id:'/outside'}),approvalRequest({...prepareArgs,request_id:'short'}),
+    approvalRequest({...prepareArgs,acquisition:'download'}),approvalRequest({...prepareArgs,decision:'allowed-once'})]){
+    assert.notEqual(api.quickRoute(input(text),catalog.version)?.topic,'asset_prepare_approval')
+    assert.equal(decision('plan',text).intent,'clarify')
+  }
+  for(const extra of [{type:'image',attachment:{attachmentId:'x'}},{type:'document'},{type:'text',text:''}]){
+    const message=user(approvalRequest())
+    message.content.push(extra)
+    const prepared=api.sourceInput({snapshotEvents:()=>events([message])},undefined,catalog.version)
+    assert.notEqual(api.quickRoute(prepared,catalog.version)?.topic,'asset_prepare_approval')
+    assert.equal(api.normalizeRoute({relevance:'related',intent:'execute',confidence:1,reason:'fixture',
+      evidence_quote:assetTool,missing_fields:[]},prepared,catalog).intent,'clarify')
+  }
+})
+test('reopening a timed-out asset approval ignores the former classification without replaying a tool',async()=>{
+  const f=fixture(approvalRequest())
+  const {message_id:id,origin,text,answers,images,previousReply,previousScope,recent_requests}=f.router.input(f.actor)
+  const anchor=createHash('sha256').update(JSON.stringify({id,origin,text,answers,images,previousReply,previousScope,
+    recent_requests,version:f.router.fingerprint})).digest('hex')
+  f.records.push({type:'user/message',data:{source:{kind:'runtime-context',sections:[{name:'pilot:business-intent',text:JSON.stringify({
+    version:catalog.version,anchor,message_id:id,origin,intent:'clarify',source:'semantic-failed',error_code:'INTENT_CLASSIFICATION_TIMEOUT'
+  })}]}}})
+  assert.equal((await f.router.ensure(f.actor)).topic,'asset_prepare_approval')
+  assert.equal(f.count(),0)
+})
 test('restoration uses anchored native context; a new message is reclassified',async()=>{
   const f=fixture();const route=await f.router.ensure(f.actor)
   f.records.push({type:'user/message',data:{source:{kind:'runtime-context',sections:[{name:'pilot:business-intent',text:JSON.stringify(route)}]}}})

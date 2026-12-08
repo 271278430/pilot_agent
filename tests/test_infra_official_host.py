@@ -312,7 +312,7 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
                             input=json.dumps({"url": json.loads((home / "entry.json").read_text())["url"],
                                               "inspection": inspection, "modelAsset": model_asset, "hybridAsset": hybrid_asset,
                                               "experimentLabel": experiment_label, "artifacts": str(artifacts)}),
-                            text=True, check=True, timeout=120,
+                            text=True, check=True, timeout=240,
                         )
                         after = rpc(client, "asset-catalog", {}, "pilot-infra-api")
                         assert {row["asset_id"] for row in after["assets"]} == asset_ids

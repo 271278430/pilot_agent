@@ -285,7 +285,9 @@ class AssetService:
         if not reply["ok"]:
             raise ValueError(reply.get("error", "节点Docker访问不可用，请检查登记的Docker访问方式"))
         result = reply["value"]
-        return {**result, "server_id": server["id"]}
+        return {**result, "server_id": server["id"], "image_storage": {
+            "scope": "node_docker_daemon", "shared_images_preserved": True,
+        }}
 
     def node_readiness(self, *, include_model_ids=False):
         from .fleet_transport import worker_current
@@ -360,6 +362,7 @@ class AssetService:
                                                      for c in inventory["containers"])})
         return {"server_id": node, "mode": server["policy"]["mode"],
                 "allowed_operations": sorted(allowed_operations(server["policy"])) if server["policy"]["mode"] == "review" else [],
+                "image_storage": inventory.get("image_storage"),
                 "images": images, "inventory_truncated": inventory["truncated"],
                 "model_candidates": [{"candidate_id": m["candidate_id"], "label": m["label"]}
                                      for m in inventory["model_directories"]],

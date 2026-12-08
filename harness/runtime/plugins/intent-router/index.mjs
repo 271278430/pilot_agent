@@ -22,6 +22,37 @@ export const MANUAL_MUTATIONS=new Set(['source_write','candidate','engine_source
 const sha=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const messageOf=event=>event.data?.message??event.data
 const visibleRequest=text=>text.replace(/```[\s\S]*?(?:```|$)/g,'[日志或代码数据]')
+const assetPrepareTool='pilot_infra_asset_request_prepare'
+function assetPrepareArguments(value){
+  const id=/^[A-Za-z0-9_-]{1,80}$/
+  if(!value||typeof value!=='object'||Array.isArray(value)
+    ||Object.keys(value).some(k=>!['asset_id','expected_revision','request_id','acquisition','probe_model_asset_id','probe_gpu_id'].includes(k))
+    ||typeof value.asset_id!=='string'||!id.test(value.asset_id)
+    ||!Number.isSafeInteger(value.expected_revision)||value.expected_revision<1
+    ||typeof value.request_id!=='string'||!/^[A-Za-z0-9_-]{8,100}$/.test(value.request_id)
+    ||('acquisition' in value&&!['local_only','prefer_local'].includes(value.acquisition))
+    ||('probe_model_asset_id' in value&&(typeof value.probe_model_asset_id!=='string'||!id.test(value.probe_model_asset_id)))
+    ||('probe_gpu_id' in value&&(!Number.isInteger(value.probe_gpu_id)||value.probe_gpu_id<0||value.probe_gpu_id>127)))return
+  return {asset_id:value.asset_id,expected_revision:value.expected_revision,request_id:value.request_id,acquisition:value.acquisition??'prefer_local',
+    ...('probe_model_asset_id' in value?{probe_model_asset_id:value.probe_model_asset_id}:{}),
+    ...('probe_gpu_id' in value?{probe_gpu_id:value.probe_gpu_id}:{})}
+}
+function explicitAssetApproval(input){
+  if(input.origin!=='human'||!input.single_text||input.answers.length||input.text.length>1000||!input.text.includes(assetPrepareTool))return
+  const text=input.text.trim()
+  const zh=/^(.*?)请(?:调用|使用)\s*pilot_infra_asset_request_prepare\s*[，,]\s*参数为\s*(\{[^{}\\]+\})\s*(?:[。.]\s*(?:由我|我会)在审批卡上确认)?[。.]?$/
+  const en=/^Please call pilot_infra_asset_request_prepare with (?:arguments|parameters)\s+(\{[^{}\\]+\})\s*(?:\. I will confirm in the approval card)?\.?$/i
+  const zhCall=zh.exec(text)
+  const approvalPurpose=/^(?:(?:为|针对)(?:已登记的?|本次|当前|指定的?)?(?:单机|单卡|多卡|跨机|多机|分布式)?(?:推理|部署|优化|测试|验证)?(?:任务|实验|服务|模型|镜像|资产))?申请(?:一次)?(?:模型|镜像|资产)?准备审批[，,。]\s*$/
+  if(zhCall?.[1]&&!approvalPurpose.test(zhCall[1]))return
+  const raw=zhCall?.[2]??en.exec(text)?.[1]
+  if(!raw)return
+  try{
+    const parsed=JSON.parse(raw)
+    if(Object.keys(parsed).length!==Array.from(raw.matchAll(/"[^"]*"\s*:/g)).length)return
+    return assetPrepareArguments(parsed)
+  }catch{return}
+}
 
 // Recognize a self-contained role question only when every clause is accounted for.
 // Unknown subjects, actions, references to real tasks and quoted material fall through.
@@ -154,9 +185,11 @@ export function sourceInput(session,claimed,catalogVersion,records=session?.snap
       }
     }
   }
-  return {origin,message_id:current?.id??null,text,purpose,answers,recent_requests,images,previousReply,previousScope,
+  const single_text=current?.content?.length===1&&current.content[0].type==='text'
+  return {origin,message_id:current?.id??null,text,purpose,answers,recent_requests,images,previousReply,previousScope,single_text,
     language:requestLanguage(text,previous&&Rules.textOf(previous)),
-    anchor:sha({id:current?.id,origin,text,answers,images,previousReply,previousScope,recent_requests,version:catalogVersion})}
+    anchor:sha({id:current?.id,origin,text,answers,images,previousReply,previousScope,recent_requests,version:catalogVersion,
+      ...(text.includes(assetPrepareTool)?{asset_approval_source:single_text?'single_text':'mixed_content'}:{})})}
 }
 function readsArchivedEvidence(input){
   if(input.answers.length||input.images?.length||input.text.length>650||/[`“”"<>]/.test(input.text))return false
@@ -198,6 +231,9 @@ export function quickRoute(input,version){
   if(roles)return {...base,...roles,relevance:'related',intent:'project_help',reason:'按当前角色目录解释职责与协作边界。'}
   if(suppliedDeviceCount(input))return {...base,relevance:'related',intent:'domain_question',topic:'supplied_device_count',
     reason:'仅根据本次输入和会话中的卡数回答数量问题，无需查询或变更资源。'}
+  const approval=explicitAssetApproval(input)
+  if(approval)return {...base,relevance:'related',intent:'plan',topic:'asset_prepare_approval',requested_arguments:approval,
+    evidence_quote:input.text,reason:'仅用指定资产、版本和参数申请一次准备审批，等待所有者在原生审批卡决定。'}
   const draftCopy=/^复制跨机草稿[:：]\s*([a-f0-9]{32})$/i.exec(input.text.trim())
   if(!input.answers.length&&!input.images?.length&&draftCopy)
     return {...base,relevance:'related',intent:'plan',topic:'distributed_draft_copy',draft_id:draftCopy[1].toLowerCase(),
@@ -246,11 +282,13 @@ export function normalizeRoute(value,input,catalog){
   if(out.relevance==='unrelated'&&!['greeting','out_of_scope','general_chat'].includes(out.intent))out.intent='out_of_scope'
   if(['plan','revise','execute','control'].includes(out.intent)){
     const quote=out.evidence_quote
+    const unconfirmedAssetCommand=input.text.includes(assetPrepareTool)&&/"(?:asset_id|request_id)"\s*:/.test(input.text)
+      &&!explicitAssetApproval(input)
     const denied=/^(?:我(?:想|要|需要|希望)(?:先)?(?:问|了解|知道|咨询)|(?:请|帮我)(?:解释|介绍|说明))/.test(input.purpose)
       ||/(?:(?:不要|不用|无需|先不|暂不|别)(?:保存|创建|生成|部署|安装|修复|修改)|只(?:看|问|了解|观察|分析)|(?:don't|do not)\s+(?:create|save|deploy|change)|only (?:inspect|explain|discuss|check))/i.test(input.purpose)
     const proposalOnly=['plan','revise'].includes(out.intent)&&Rules.draftRequested(input.purpose)
     const bareReply=/^(?:[a-z0-9]{1,2}|yes|no|可以|好的|是|否)[.!。！]?$/i.test(input.purpose.trim())
-    if(quote.length<2||!input.purpose.includes(quote)||bareReply||(denied&&!proposalOnly)){out.intent='clarify';out.reason='当前没有可核对的明确变更请求，先回答或澄清，不创建或修改任务。'}
+    if(unconfirmedAssetCommand||quote.length<2||!input.purpose.includes(quote)||bareReply||(denied&&!proposalOnly)){out.intent='clarify';out.reason='当前没有可核对的明确变更请求，先回答或澄清，不创建或修改任务。'}
   }
   return out
 }
@@ -555,6 +593,8 @@ export class IntentRouter extends Service{
     } finally {clearTimeout(timer);signal?.removeEventListener('abort',cancel);meter?.record('intent_classification',started,outcome)}
   }
   permits(name,route,view){
+    if(route.managed&&route.topic==='asset_prepare_approval')
+      return route.can_plan&&view?.task?.state?.execution_mode!=='manual'&&name===assetPrepareTool
     if(route.managed&&route.topic==='supplied_device_count')return false
     if(name.startsWith('mcp__'))return route.managed!==true || route.scope!=='reply' && route.source!=='pending' && !route.requires_owner_control && ['domain_question','observe','plan','revise','execute'].includes(route.scope)
     if(view?.task?.state?.execution_mode==='manual'&&MANUAL_MUTATIONS.has(name))return false
@@ -583,6 +623,8 @@ export class IntentRouter extends Service{
     if(!agent||this.ctx.agentPresets.composedPreset(this.root(agent)?.ctx)!=='infra-lead')return
     const route=agent.session.header.parentSession?{managed:true,scope:'execute',can_execute:['running','prepared'].includes(this.ctx.pilotWorkspace.cachedView(agent)?.task?.state.status??this.ctx.pilotWorkspace.cachedView(agent)?.build_task?.status)}:{managed:true,...this.current(agent)}
     if(!this.permits(name,route,this.ctx.pilotWorkspace.cachedView(this.root(agent))))return '当前业务意图未准入此操作：'+(route.label??route.scope)+'。先回应实际请求或澄清，不创建替代任务、不越过Owner控制。'
+    if(name===assetPrepareTool&&route.topic==='asset_prepare_approval'&&args!==undefined
+      &&JSON.stringify(assetPrepareArguments(args))!==JSON.stringify(route.requested_arguments))return '资产准备参数与本轮用户申请不一致。'
     if(name==='pilot_infra_distributed_plan'&&route.topic==='distributed_draft_copy'&&args?.source_task_id!==route.draft_id)
       return '草稿编号与用户明确指定的编号不一致。'
   }

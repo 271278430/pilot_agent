@@ -356,12 +356,13 @@ def test_registration_with_disabled_executor_cannot_prepare(tmp_path):
 
 
 def test_discovered_directory_is_rechecked_before_owner_registration(tmp_path, monkeypatch):
-    service, _, server = fleet(tmp_path)
+    service, transport, server = fleet(tmp_path)
     candidate = "a" * 64
     inventory = {"images":[], "containers":[], "truncated":False, "model_paths_truncated":False,
                  "model_directories":[{"candidate_id":candidate, "label":"fixture","path":"/private/models/fixture"}]}
-    monkeypatch.setattr(service, "docker_inventory", lambda _: inventory)
+    monkeypatch.setattr(transport, "exchange", lambda *args, **kwargs: {"ok": True, "value": inventory}, raising=False)
     view = service.discover_assets({"server_id":server["id"]})
+    assert view["image_storage"] == {"scope": "node_docker_daemon", "shared_images_preserved": True}
     assert view["model_candidates"] == [{"candidate_id":candidate,"label":"fixture"}]
     assert "/private/" not in json.dumps(view)
     request = {**model_request(server["id"]), "source":{"kind":"node_model","location":candidate}}

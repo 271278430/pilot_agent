@@ -1222,6 +1222,8 @@
   "执行并恢复": "Execute and restore",
   "尚未登记环境与源码执行器，当前无法创建此类任务。": "The environment and source code executor have not been registered, and such tasks cannot be created at this time.",
   "重试原任务清理": "Retry original task cleanup",
+  "外部容器仅查看；Pilot容器通过所属任务停止/恢复，不开放任意Docker命令": "External containers are available for inspection. Use the owning Pilot task to stop or recover its containers.",
+  "镜像由节点 Docker 保存。回收任务容器和工作目录后，共享镜像仍占用节点存储。": "Docker stores images on this node. Shared images still use disk space after task containers and the workspace are removed.",
   "执行器": "actuator",
   "校验通过": "Verification passed",
   "保存拓扑草稿": "Save draft topology",

@@ -410,7 +410,8 @@ window.__ModuleLoader__.load({
         return h('details',{className:'infra-card'},h('summary',null,T('Docker 镜像与容器')),btn(T('读取 Docker 状态'),refresh,busy||!server.enabled),
           error&&h('p',{role:'alert',className:'infra-error'},error),data&&h('section',null,
             h('p',null,'Docker '+data.daemon.version+' · '+data.daemon.root+' · '+(data.daemon.data_disk?T('数据盘'):T('系统盘'))),
-            h('p',{className:'infra-meta'},data.management_boundary),
+            h('p',{className:'infra-meta'},T(data.management_boundary)),
+            data.image_storage?.shared_images_preserved===true&&h('p',{className:'infra-meta'},T('镜像由节点 Docker 保存。回收任务容器和工作目录后，共享镜像仍占用节点存储。')),
             ...data.containers.map(c=>h('section',{key:c.id},h('p',null,c.name+' · '+c.state+' · '+(c.owned?T('本项目 / ')+c.task_id:T('外部容器，仅查看'))),
               c.owned&&c.task_id&&onOpenTask&&btn(T('查看所属任务'),()=>onOpenTask(c),busy))),
             h('details',null,h('summary',null,T('镜像 ')+data.images.length+T(' 项')),...data.images.map(i=>h('p',{key:i.Id},(i.RepoTags??[]).join(', ')+' · '+i.Id+' · '+(i.Size/1024**3).toFixed(2)+' GiB')))))
@@ -830,7 +831,9 @@ window.__ModuleLoader__.load({
             'pilot-comparison-'+report.baseline.run_id+'-'+report.candidate.run_id+'.json')))
       }
       function DistributedPreparation({taskId}) {useLocale();
-        const [data,setData]=useState(null),[error,setError]=useState(''),[revision,setRevision]=useState(0)
+        const [inspection,setInspection]=useState(null),[revision,setRevision]=useState(0)
+        const current=inspection?.revision===revision&&inspection.taskId===taskId?inspection:null
+        const data=current?.data,error=current?.error
         const [importing,setImporting]=useState(false),[importError,setImportError]=useState('')
         const [sampleReport,setSampleReport]=useState(null)
         const [compareRun,setCompareRun]=useState(''),[baselineRun,setBaselineRun]=useState('')
@@ -890,17 +893,16 @@ window.__ModuleLoader__.load({
         }
         useEffect(()=>{
           let active=true
-          setData(null);setError('')
           rpc('distributed-inspect',{task_id:taskId}).then(value=>{
             if(!active)return
             if(value?.task_id!==taskId)throw new Error('返回的准备状态与当前方案不一致。请重新读取。')
-            setData(value)
-          }).catch(e=>{if(active)setError(e.message)})
+            setInspection({taskId,revision,data:value})
+          }).catch(e=>{if(active)setInspection({taskId,revision,error:e.message})})
           return ()=>{active=false}
         },[taskId,revision])
-        return h('section',{'aria-label':T('方案准备状态'),className:'infra-preparation'},
-          h('div',{className:'infra-heading'},h('h3',{ref:heading,tabIndex:-1},T('方案准备状态')),btn(T('重新读取'),()=>setRevision(v=>v+1),!data&&!error)),
-          error?h('p',{role:'alert'},domainDiagnostic(error)):!data||data.task_id!==taskId?h('p',{role:'status'},T('正在读取方案…')):
+        return h('section',{'aria-label':T('方案准备状态'),'aria-busy':!current,className:'infra-preparation'},
+          h('div',{className:'infra-heading'},h('h3',{ref:heading,tabIndex:-1},T('方案准备状态')),btn(T('重新读取'),()=>setRevision(v=>v+1),!current)),
+          !current?h('p',{role:'status'},T('正在读取方案…')):!data?h('p',{role:'alert'},domainDiagnostic(error||'请求失败')):
           data.integrity!==true?h('p',{role:'alert'},T('方案内容与保存的摘要不一致')):h('div',null,
             h('strong',null,data.title),h('p',{className:'infra-meta'},T(data.formal_execution_blocker??'正式跨机推理待验收')),
             data.mode==='sglang_pd'&&h('label',null,T('导入试跑回执'),h('input',{type:'file',accept:'.json,application/json',disabled:importing,onChange:importReceipt})),
