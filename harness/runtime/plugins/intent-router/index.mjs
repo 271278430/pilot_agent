@@ -207,6 +207,15 @@ export function quickRoute(input,version){
     reason:'明确的只读证据查询，按已保存的运行记录回答。'}
   const inventory=/^(?:(?:请|帮我|请帮我)\s*)?(?:只读(?:盘点|清点|查看|检查)|(?:list|inspect)\s+(?:the\s+)?(?:local|registered)\s+(?:assets|images|models)\b)/i.test(text)
   const followUpAction=/(?:然后|接着|随后|再|并且|并|[，。；,;]\s*(?:请|帮我)?|\band\b|\bthen\b)\s*(?:直接|立即)?\s*(?:创建|保存|部署|启动|关闭|停止|修改|删除|安装|下载|授权|create|save|deploy|start|stop|delete|install|download|grant)/i.test(text)
+  const advice=/^(?:(?:请帮我|请|帮我|给我)\s*)?(?:(?:根据|按|基于|结合).{1,100}?)?(?:推荐|建议)|^(?:please\s+)?(?:recommend|suggest)\b/i
+  if(!input.answers.length&&!input.images?.length&&text===input.text&&text.length<=400&&advice.test(text)
+      &&/(?:部署|推理|\b(?:deployment|serving|inference)\b)/i.test(text)
+      &&/(?:已登记|已有|现有|节点|机器|可用.*(?:卡|资源)|\b(?:registered|available|existing|servers?|nodes?)\b)/i.test(text)
+      &&!followUpAction&&!Rules.draftRequested(text)
+      &&!/(?:创建|保存|启动|停掉|重启|部署到|执行命令|下载|安装|\b(?:create|save|start|restart|deploy|run|execute|download|install)\b)/i.test(text)){
+    return {...base,relevance:'related',intent:'observe',topic:'deployment_advice',
+      reason:'按已登记资产、工作负载与目标调用 pilot_infra_distributed_readiness，读取部署建议和待验证的实验。'}
+  }
   if (!input.answers.length && !input.images?.length && inventory
       && /(?:节点|服务器|镜像|模型|assets|images|models)/i.test(text)
       && !followUpAction && !Rules.draftRequested(text)) {

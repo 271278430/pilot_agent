@@ -1,0 +1,412 @@
+"""Serve independent PD observations from the site observer's private state.
+
+Only the observer account and its administrator publish local measurements.
+The original Host run can close observation but cannot publish a restoration sample.
+"""
+
+import hashlib
+import json
+import math
+import os
+import re
+import stat
+import threading
+from pathlib import Path
+
+from .pd_participants import device_partition, prefill_state_requirements
+from .pd_site_capture import MAX_PACKETS, SiteDecodeCapture
+from .pd_site_decode import AUX_SOURCES, CANDIDATE
+from .pd_site_observer_store import PDObserverStore, _private, _read, _site_scope
+from .pd_site_prefill import CONNECTOR, PREFILL_CANDIDATE
+from .pd_site_prefill_capture import SitePrefillCapture, diagnostic_receipt
+from .pd_site_probe import _reject_number, _unique
+from .pd_site_runtime import observe_runtime
+
+
+def observation_digest(value):
+    """Digest the precise JSON inputs of a locally performed inventory inspection."""
+    raw = json.dumps(value, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _read_json(path):
+    return json.loads(_read(path, 128 * 1024), object_pairs_hook=_unique, parse_constant=_reject_number)
+
+
+def _capture_json(folder, name, *, max_bytes=128 * 1024):
+    # The capture publishes these files in an observer-only 0700 directory.
+    # The files themselves may be 0644 depending on the service umask.
+    path = folder / name
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or path.is_symlink() or info.st_nlink != 1
+            or (os.name == "posix" and (info.st_uid != os.geteuid() or info.st_mode & 0o022))):
+        raise ValueError("Invalid observer-owned PD archive")
+    with path.open("rb") as stream:
+        raw = stream.read(max_bytes + 1)
+    if not 0 < len(raw) <= max_bytes:
+        raise ValueError("Invalid PD archive size")
+    return json.loads(raw, object_pairs_hook=_unique, parse_constant=_reject_number)
+
+
+def _sha(value):
+    return isinstance(value, str) and re.fullmatch("[a-f0-9]{64}", value) is not None
+
+
+def _time(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def _gpu_ids(value):
+    return (type(value) is list and 1 <= len(value) <= 8 and all(type(gpu) is int and 0 <= gpu < 128 for gpu in value)
+            and len(set(value)) == len(value))
+
+
+def _inventory_scope(scope):
+    if type(scope) is not dict or set(scope) != {
+            "plan_digest", "role", "server_id", "model_digest", "image_digest", "node_identity", "executor_epoch"}:
+        raise ValueError("Invalid PD inventory scope")
+    _site_scope({**scope, "run_id": "0" * 32, "task_id": "0" * 32, "review_digest": "0" * 64})
+
+
+def _check_inventory(result, scope, body):
+    node = body.get("node")
+    if type(node) is not dict:
+        raise ValueError("Missing PD inventory node")
+    gpus, parallel = node.get("gpu_ids"), body.get("pd_parallel")
+    fields = {"pd_state_manifest"} if scope["role"] == "prefill" else set()
+    if parallel is not None:
+        fields.add("pd_device_partition")
+    if (type(result) is not dict or set(result) != fields or node.get("role") != scope["role"]
+            or node.get("server_id") != scope["server_id"] or not _gpu_ids(gpus)):
+        raise ValueError("Incomplete independent PD inventory")
+    for manifest in result.values():
+        if (type(manifest) is not dict or type(manifest.get("schema_version")) is not int
+                or manifest["schema_version"] != 1 or manifest.get("inspection_complete") is not True
+                or any(manifest.get(k) != scope[k] for k in ("image_digest", "model_digest", "node_identity"))):
+            raise ValueError("Inventory comes from a different model, image or node")
+    if "pd_state_manifest" in fields:
+        prefill_state_requirements(result["pd_state_manifest"], scope, gpus)
+    if parallel is not None:
+        layout = result["pd_device_partition"]
+        groups = device_partition(layout.get("groups"))
+        if (set(layout) != {"schema_version", "inspection_complete", "image_digest", "model_digest", "node_identity",
+                            "executor_epoch", "role", "plan_digest", "physical_gpu_ids", "groups"}
+                or any(layout.get(k) != scope[k] for k in ("role", "plan_digest", "executor_epoch"))
+                or not _gpu_ids(layout["physical_gpu_ids"]) or layout["physical_gpu_ids"] != gpus
+                or type(parallel) is not dict or type(parallel.get("dp_size")) is not int
+                or len(groups) != parallel["dp_size"] or set.union(*groups.values()) != set(range(len(gpus)))):
+            raise ValueError("Device partition differs from the reviewed plan")
+
+
+class PDSiteObserver:
+    """Expose independent observations and close a window for its original Host run."""
+
+    def __init__(self, state_dir, *, await_baseline=False):
+        self.store = PDObserverStore(state_dir)
+        self.await_baseline = await_baseline
+        self.root = self.store.root
+        self._captures = {}
+        self._lock = threading.RLock()
+
+    def close(self):
+        with self._lock:
+            for capture in self._captures.values():
+                capture.close()
+            self._captures.clear()
+
+    def _sample(self, path, scope, *, since=0):
+        _private(path.parent, directory=True)
+        sample = _read_json(path)
+        now = self.store.clock()
+        if (type(sample) is not dict or sample.get("scope") != scope or sample.get("boot_id") != self.store.boot_id()
+                or not _time(sample.get("observed_at")) or not _time(sample.get("valid_until"))
+                or not since <= sample["observed_at"] <= now < sample["valid_until"]):
+            raise ValueError("PD site measurement is stale or belongs to another scope")
+        return sample
+
+    def _inventory(self, scope, body):
+        _inventory_scope(scope)
+        name = scope["plan_digest"] + "-" + scope["role"] + ".json"
+        sample = self._sample(self.root / "inventory" / name, scope)
+        if sample.get("inputs_sha256") != observation_digest(body):
+            raise ValueError("PD inventory inputs changed")
+        result = sample.get("result")
+        _check_inventory(result, scope, body)
+        return result
+
+    def _record(self, scope):
+        record = self.store.record(scope)
+        frozen = record["enrollment"]
+        if (record["lifecycle"] not in {"baselined", "active"} or not frozen
+                or frozen["boot_id"] != self.store.boot_id() or frozen["lease_deadline"] <= self.store.clock()
+                or not any(event["kind"] == "baseline_recorded" for event in record["events"])):
+            raise ValueError("PD observer needs its active original prelaunch enrollment")
+        return record
+
+    def _reserve(self, scope, frozen):
+        with self._lock:
+            for key in list(self._captures):
+                if self._captures[key].closed:
+                    del self._captures[key]
+            key = scope["run_id"]
+            if key in self._captures:
+                return
+            # A fresh service after a crash cannot recreate the same run's
+            # capture. SiteDecodeCapture exclusively claims its directory.
+            role = scope["role"]
+            config = _read_json(self.root / (role + "-channel.json"))
+            if type(config) is not dict or set(config) not in ({"writer_gid"}, {"writer_gid", "channel_root"}):
+                raise ValueError("Missing observer-owned Decode writer group")
+            captures = self.root / "captures"
+            _private(captures, directory=True)
+            published = config.get("channel_root")
+            if "channel_root" in config and (type(published) is not str or not Path(published).is_absolute()
+                    or Path(published).is_relative_to(self.root) or self.root.is_relative_to(Path(published))):
+                raise ValueError("Published Decode channels must be outside the private observation store")
+            capture_type = SiteDecodeCapture if role == "decode" else SitePrefillCapture
+            self._captures[key] = capture_type(
+                captures, scope, frozen["acceptance_probe_id"], frozen["lease_deadline"],
+                writer_gid=config["writer_gid"], channel_root=published)
+
+    def _readiness(self, scope, *, arm=True):
+        record = self._record(scope)
+        frozen = record["enrollment"]
+        first = next(e for e in record["events"] if e["kind"] == "baseline_recorded")
+        sample = self._sample(self.root / "enrollments" / (scope["run_id"] + ".readiness.json"), scope,
+                              since=first["recorded_at"])
+        components = sample.get("components")
+        fields = {"engine", "router"} if scope["role"] == "prefill" else {"engine"}
+        if type(components) is not dict or set(components) != fields:
+            raise ValueError("Missing independently measured site components")
+        common = {key: scope[key] for key in ("run_id", "review_digest", "role", "server_id", "node_identity")}
+        result = {}
+        for name, info in components.items():
+            if type(info) is not dict or info.get("state") not in ("boot", "loading", "failed", "ready"):
+                raise ValueError("Unknown site component status")
+            report = {**common, "state": info["state"]}
+            if info["state"] == "ready":
+                identity = info.get("identity")
+                if (type(identity) is not dict or set(identity) != {"container_id", "runtime_sha256"}
+                        or not all(_sha(v) for v in identity.values()) or info.get("image_digest") != scope["image_digest"]
+                        or type(info.get("health_status")) is not int or info["health_status"] != 200
+                        or observe_runtime(info.get("watch"), info.get("netns")) != identity):
+                    raise ValueError("Site health measurement differs from the live container generation")
+                report.update(identity, image_digest=scope["image_digest"])
+                if name == "router":
+                    if (identity != frozen.get("router_identity") or info["watch"] != frozen.get("router_watch")
+                            or info["netns"] != frozen.get("router_netns") or type(info.get("port")) is not int
+                            or info["port"] != frozen["router_port"]):
+                        raise ValueError("Router differs from the original local enrollment")
+                    report["port"] = info["port"]
+                else:
+                    if info.get("model_digest") != scope["model_digest"] or not _gpu_ids(info.get("gpu_ids")):
+                        raise ValueError("Missing observed model or physical GPU mapping")
+                    report.update(model_digest=scope["model_digest"], gpu_ids=info["gpu_ids"])
+                    if arm and (scope["role"] == "decode" or (self.root / "prefill-channel.json").exists()):
+                        self._arm_engine(scope, frozen, info)
+            result[name] = report
+        return result
+
+    def _arm_engine(self, scope, frozen, info):
+        source = info.get("capture")
+        fields = {"route_pid", "rank_pids", "engine_uid", "parallel", "loaded_sources"}
+        prefill = scope["role"] == "prefill"
+        allowed = (fields, fields | {"review_scope"}) if prefill else (fields,)
+        pins = (PREFILL_CANDIDATE,) if prefill else (CANDIDATE, AUX_SOURCES)
+        if type(source) is not dict or set(source) not in allowed or source["loaded_sources"] not in pins:
+            raise ValueError("Missing observed engine processes and loaded source identities")
+        binding = {**{k: source[k] for k in fields}, "scope": scope, "acceptance_probe_id": frozen["acceptance_probe_id"],
+                   "lease_deadline": frozen["lease_deadline"], "gpu_ids": info["gpu_ids"],
+                   "engine_watch": info["watch"], "engine_netns": info["netns"], "engine_identity": info["identity"]}
+        if prefill:
+            binding["loaded_connector_sha256"] = PREFILL_CANDIDATE[CONNECTOR]
+            if "review_scope" in source:
+                review = source["review_scope"]
+                encoded = json.dumps(review, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
+                if (type(review) is not dict or hashlib.sha256(encoded).hexdigest() != scope["review_digest"]
+                        or review.get("plan_digest") != scope["plan_digest"] or type(review.get("nodes")) is not list):
+                    raise ValueError("Prefill producer map differs from the original Host review")
+                rows = [r for r in review["nodes"] if type(r) is dict and r.get("role") == "prefill"
+                        and all(r.get(k) == scope[k] for k in ("server_id", "node_identity", "executor_epoch",
+                                                               "model_digest", "image_digest"))]
+                if len(rows) != 1:
+                    raise ValueError("No matching Prefill model-state review")
+                manifest = rows[0].get("pd_state_manifest")
+                prefill_state_requirements(manifest, scope, info["gpu_ids"])
+                binding["pd_state_manifest"] = manifest
+        role_pid, pids = source["route_pid"], source["rank_pids"]
+        if (type(role_pid) is not int or type(pids) is not list or len(pids) != len(info["gpu_ids"])
+                or any(type(p) is not int for p in pids) or len(set(pids)) != len(pids) or role_pid in pids
+                or {role_pid, *pids} != set(info["watch"]["role_pids"])
+                or type(source["engine_uid"]) is not int or source["engine_uid"] <= 0
+                or type(source["parallel"]) is not dict or any(type(v) is not int for v in source["parallel"].values())
+                or source["parallel"] != {"tp": len(pids), "dp": 1, "pp": 1}):
+            raise ValueError("Incomplete or unsupported PD producer map")
+        with self._lock:
+            capture = self._captures.get(scope["run_id"])
+            if capture is None or capture.closed or capture.failed:
+                raise ValueError("Original live PD capture is unavailable")
+            if capture.frozen is None:
+                capture.arm(binding)
+            elif capture.frozen != binding:
+                raise ValueError("PD producer enrollment changed during this run")
+
+    def _original_capture(self, scope, body, frozen):
+        marker = frozen["acceptance_probe_id"]
+        if set(body) != {"request_id", "engine_identity"} or body["request_id"] != marker:
+            raise ValueError("Foreign PD archive request")
+        captures = self.root / "captures"
+        folder = captures / scope["run_id"]
+        _private(captures, directory=True)
+        _private(folder, directory=True)
+        claim = _capture_json(folder, "claim.json")
+        if claim != {"scope": scope, "request_id": marker, "lease_deadline": frozen["lease_deadline"]}:
+            raise ValueError("Sealed PD archive differs from the original claim")
+        ready = self._readiness(scope, arm=False)["engine"]
+        if (ready["state"] != "ready" or body["engine_identity"] != {k: ready[k] for k in ("container_id", "runtime_sha256")}):
+            raise ValueError("Original PD engine generation cannot be confirmed")
+        return folder, ready["gpu_ids"]
+
+    def _sealed_decode(self, scope, body, frozen):
+        marker = frozen["acceptance_probe_id"]
+        try:
+            folder, gpus = self._original_capture(scope, body, frozen)
+            summary = _capture_json(folder, "capture.json")
+            result = _capture_json(folder, "result.json")
+        except FileNotFoundError:
+            raise ValueError("Original Decode capture has no sealed result") from None
+        identity = body["engine_identity"]
+        if (type(summary) is not dict or type(result) is not dict
+                or summary.get("scope") != scope or summary.get("request_id") != marker
+                or summary.get("source_sha256") not in (CANDIDATE, AUX_SOURCES)
+                or ("aux_tcp_writes" in result) != (summary["source_sha256"] == AUX_SOURCES)
+                or not _sha(summary.get("packets_sha256"))
+                or summary.get("result_sha256") != observation_digest(result)
+                or summary.get("engine_identity") != identity or result.get("engine_identity") != identity):
+            raise ValueError("Sealed Decode archive differs from the original request or commitment")
+        ranks = result.get("ranks")
+        if (type(ranks) is not list or len(ranks) != len(gpus)
+                or any(type(row) is not dict or row.get("rank") != i or row.get("gpu_id") != gpu
+                       for i, (row, gpu) in enumerate(zip(ranks, gpus, strict=True)))):
+            raise ValueError("Sealed Decode ranks differ from observed physical devices")
+        marks = summary.get("watermarks")
+        if (type(marks) is not dict or set(marks) != {"route", *(f"rank-{i}" for i in range(len(ranks)))}
+                or any(type(v) is not dict or type(v.get("attempts")) is not int or v["attempts"] < 1
+                       or v.get("lost") is not False or v.get("busy") is not False for v in marks.values())
+                or type(summary.get("received_events")) is not int or summary["received_events"] > MAX_PACKETS
+                or summary["received_events"] != sum(v["attempts"] for v in marks.values())):
+            raise ValueError("Sealed Decode capture lacks its complete sender watermarks")
+        return result
+
+    def _sealed_prefill(self, scope, body, frozen):
+        try:
+            folder, gpus = self._original_capture(scope, body, frozen)
+            seal = _capture_json(folder, "diagnostic-seal.json")
+            # Chunk diagnostics may cover all 512 packets across the reviewed ranks.
+            record = _capture_json(folder, "diagnostic.json", max_bytes=2 * 1024**2)
+        except FileNotFoundError:
+            raise ValueError("Original Prefill capture has no sealed diagnostic") from None
+        if (type(record) is not dict or record.get("scope") != scope
+                or record.get("request_id") != frozen["acceptance_probe_id"]
+                or record.get("engine_identity") != body["engine_identity"] or record.get("formal_acceptance") is not False
+                or record.get("status") not in ("observed", "unconfirmed") or record.get("source_sha256") != PREFILL_CANDIDATE
+                or type(seal) is not dict or not _gpu_ids(seal.get("gpu_ids")) or seal["gpu_ids"] != gpus
+                or seal.get("diagnostic_sha256") != observation_digest(record)):
+            raise ValueError("Sealed Prefill diagnostic differs from its original capture")
+        return diagnostic_receipt(record)
+
+    def _collect(self, request):
+        scope = request["scope"]
+        record = self._record(scope)
+        prefill = scope["role"] == "prefill"
+        if prefill and (record["lifecycle"] != "active" or record["probe_state"] != "completed"):
+            raise ValueError("Original Prefill probe has no completed observation")
+        with self._lock:
+            capture = self._captures.get(scope["run_id"])
+        if capture is not None and request["action"] == "collect":
+            with capture.lock:
+                if not capture.closed:
+                    result = diagnostic_receipt(capture.collect_diagnostic(request)) if prefill else capture.collect(request)
+                    self._record(scope)
+                    return result
+        read_seal = self._sealed_prefill if prefill else self._sealed_decode
+        result = read_seal(scope, request["body"], record["enrollment"])
+        self._record(scope)
+        return result
+
+    def _restoration(self, scope):
+        with self._lock:
+            record = self.store.record(scope)
+            if record["lifecycle"] not in {"fenced", "retired"}:
+                raise ValueError("Original observation has not been fenced locally")
+            # A legacy Host can have a local fence but no close notification.
+            self._release_capture(scope["run_id"])
+        end = next(e for e in reversed(record["events"]) if e["kind"] in {"observation_closed", "fenced"})
+        directory = self.root / "enrollments"
+        run_id = scope["run_id"]
+        sample = self._sample(directory / (run_id + ".after.json"), scope, since=end["recorded_at"])
+        raw = _read(directory / (run_id + ".after"), 2 * 1024 * 1024)
+        after = hashlib.sha256(raw).hexdigest()
+        resources = sample.get("owned_resources")
+        if (sample.get("state_sha256") != after or type(resources) is not dict
+                or set(resources) != {"containers", "processes", "listeners", "workspaces", "leases"}
+                or any(type(items) is not list for items in resources.values())):
+            raise ValueError("Incomplete independent post-fence resource inventory")
+        before = None
+        if record["enrollment"]:
+            if record["enrollment"]["boot_id"] != sample["boot_id"]:
+                raise ValueError("Site rebooted since its original baseline")
+            before = hashlib.sha256(self.store.original_baseline(scope)).hexdigest()
+        return {"before_sha256": before, "after_sha256": after, "remaining": {k: len(v) for k, v in resources.items()}}
+
+    def _close_observation(self, scope):
+        # Persist before releasing the live capture. A lost reply can be retried
+        # after restart, and cannot renew a claim or send another HTTP request.
+        with self._lock:
+            self.store.fence(scope)
+            self._release_capture(scope["run_id"])
+            self.store.mark_observation_closed(scope)
+        return {"closed": True}
+
+    def _release_capture(self, run_id):
+        capture = self._captures.get(run_id)
+        if capture is not None:
+            capture.close()
+            del self._captures[run_id]
+
+    def handle(self, request):
+        if (type(request) is not dict or set(request) != {"protocol", "action", "scope", "nonce", "body", "expires_at"}
+                or request["protocol"] != "pilot-pd-site-v1" or type(request["nonce"]) is not str
+                or not re.fullmatch("[a-f0-9]{32}", request["nonce"]) or not _time(request["expires_at"])
+                or request["expires_at"] <= self.store.clock() or type(request["body"]) is not dict):
+            raise ValueError("Invalid or expired PD observer request")
+        action, scope, body = request["action"], request["scope"], request["body"]
+        if action == "inventory":
+            return self._inventory(scope, body)
+        _site_scope(scope)
+        if action == "baseline":
+            result = self.store.baseline(request, await_sample=self.await_baseline)
+            with self._lock:
+                frozen = self._record(scope)["enrollment"]
+                if scope["role"] == "decode" or (self.root / "prefill-channel.json").exists():
+                    self._reserve(scope, frozen)
+                return result
+        if action == "readiness" and not body:
+            return self._readiness(scope)
+        if action == "probe" and scope["role"] == "prefill":
+            self._record(scope)
+            return self.store.probe(request)
+        if action == "read_probe" and scope["role"] == "prefill":
+            record = self._record(scope)
+            frozen = record["enrollment"]
+            if (record["lifecycle"] != "active" or record["probe_state"] != "completed"
+                    or body != {"request_id": frozen["acceptance_probe_id"], "router_identity": frozen["router_identity"]}):
+                raise ValueError("Original router probe has no matching completed receipt")
+            return record["completion"]
+        if action in {"collect", "read_collection"}:
+            return self._collect(request)
+        if action == "close_observation" and not body:
+            return self._close_observation(scope)
+        if action == "restoration" and not body:
+            return self._restoration(scope)
+        raise ValueError("PD observer has no independently verified result for this operation")

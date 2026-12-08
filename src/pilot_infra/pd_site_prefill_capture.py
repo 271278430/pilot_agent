@@ -1,0 +1,122 @@
+"""Record request-scoped Prefill diagnostics from the site-owned credentialed socket."""
+
+import hashlib
+import json
+import math
+import re
+import time
+
+from .pd_site_capture import _SiteCapture, _write_once
+from .pd_site_decode import verify_sender_watermarks
+from .pd_site_prefill import (
+    PREFILL_CANDIDATE,
+    _sequence_contiguous,
+    inspect_site_prefill,
+)
+
+
+def _observed_request(frozen, packets):
+    route_pid, ranks, uid = frozen["route_pid"], frozen["rank_pids"], frozen["engine_uid"]
+    marker = frozen["acceptance_probe_id"]
+    route_events, rank_packets = [], []
+    for packet in packets:
+        event, pid = packet["event"], packet["pid"]
+        if packet["uid"] != uid or pid not in [route_pid, *ranks]:
+            raise ValueError("Foreign Prefill producer")
+        if "seq" in event:
+            raise ValueError("Unexpected self-reported Prefill sequence")
+        event = {**event, "seq": packet["sequence"]}
+        if pid == route_pid:
+            if (set(event) != {"seq", "kind", "room", "path", "marker"} or event["kind"] != "route"
+                    or type(event["room"]) is not int or event["room"] <= 0 or type(event["path"]) is not str):
+                raise ValueError("Invalid Prefill API route observation")
+            route_events.append(event)
+        else:
+            rank_packets.append({**packet, "event": event})
+    routes = [e for e in route_events if e["marker"] == marker]
+    if (len(routes) != 1 or routes[0]["path"] != "/v1/chat/completions" or not _sequence_contiguous(route_events)
+            or sum(e["room"] == routes[0]["room"] for e in route_events) != 1):
+        raise ValueError("Missing or ambiguous Prefill request route")
+    room = routes[0]["room"]
+    bindings = {}
+    for packet in rank_packets:
+        event = packet["event"]
+        if event["kind"] != "request_binding" or event["room"] != room:
+            continue
+        rank = ranks.index(packet["pid"])
+        if (rank in bindings or type(event.get("rank")) is not int or event["rank"] != rank
+                or type(event.get("logical_gpu")) is not int or event["logical_gpu"] != rank
+                or event.get("fake") is not False or type(event.get("rid")) is not str
+                or not event["rid"].strip() or len(event["rid"]) > 128):
+            raise ValueError("Invalid Prefill request-to-rank binding")
+        bindings[rank] = event["rid"]
+    if set(bindings) != set(range(len(ranks))) or len(set(bindings.values())) != 1:
+        raise ValueError("Missing or conflicting original Prefill engine request IDs")
+    for pid in ranks:
+        if not _sequence_contiguous([p["event"] for p in rank_packets if p["pid"] == pid]):
+            raise ValueError("Gap in original Prefill rank sequence")
+    return room, bindings[0], rank_packets
+
+
+class SitePrefillCapture(_SiteCapture):
+    role = "prefill"
+    sources = PREFILL_CANDIDATE
+    counters = True
+
+    def collect_diagnostic(self, request):
+        """Verify all enrolled sender slots independently before correlating the request."""
+        with self.lock:
+            if self.closed or self.thread is None:
+                raise ValueError("Original Prefill diagnostic interval is unavailable")
+            until = request.get("expires_at")
+            if (request.get("protocol") != "pilot-pd-site-v1" or request.get("scope") != self.scope
+                    or request.get("action") != "collect" or type(request.get("nonce")) is not str
+                    or not re.fullmatch(r"[a-f0-9]{32}", request["nonce"]) or type(until) not in (float, int)
+                    or not math.isfinite(until) or until <= time.time()
+                    or request.get("body") != {"request_id": self.marker, "engine_identity": self.frozen["engine_identity"]}):
+                raise ValueError("Foreign request cannot seal the Prefill capture")
+            private = {"scope": self.scope, "request_id": self.marker, "engine_identity": self.frozen["engine_identity"],
+                       "source_sha256": self.sources, "formal_acceptance": False, "producer_tail_verified": False}
+            try:
+                window = self._seal(self.frozen, self.marker)
+                private.update(watermarks=window["watermarks"], packet_count=len(window["packets"]))
+                verify_sender_watermarks(self.frozen, window["packets"], window["watermarks"])
+                private["producer_tail_verified"] = True
+                room, rid, packets = _observed_request(self.frozen, window["packets"])
+                diagnostic = inspect_site_prefill(self.frozen, room, lambda *_: {**window, "room": room, "packets": packets})
+                diagnostic["missing_evidence"].remove("request_marker_and_engine_rid")
+                diagnostic["missing_evidence"].remove("sealed_producer_watermarks")
+                raw = json.dumps(window["packets"], sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
+                if time.time() >= min(until, self.lease):
+                    raise TimeoutError("Prefill diagnostic expired")
+                private.update(status="observed", engine_request_id=rid,
+                               packets_sha256=hashlib.sha256(raw).hexdigest(), diagnostic=diagnostic)
+            except (ValueError, TimeoutError, KeyError, TypeError, OSError):
+                private["status"] = "unconfirmed"
+            finally:
+                self.close()
+            _write_once(self.folder, "diagnostic.json", private)
+            # Written last. A crash before publication leaves an incomplete capture,
+            # including when all diagnostic fields have already reached disk.
+            _write_once(self.folder, "diagnostic-seal.json", {
+                "diagnostic_sha256": diagnostic_digest(private), "gpu_ids": self.frozen["gpu_ids"],
+            })
+            return private
+
+
+def diagnostic_digest(record):
+    data = json.dumps(record, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
+    return hashlib.sha256(data).hexdigest()
+
+
+def diagnostic_receipt(record):
+    """Expose bounded facts for this request; complete event details remain in the private archive."""
+    diagnostic = record.get("diagnostic") or {}
+    rows = [{k: row[k] for k in ("rank", "gpu_id", "complete_direct_kv", "reviewed_state_slots_covered",
+                                  "observed_sync_aux", "aux_tcp_sends")} for row in diagnostic.get("rank_diagnostics", [])]
+    return {"engine_identity": record["engine_identity"], "diagnostic": {
+        "schema": 1, "scope": record["scope"], "status": record["status"], "request_id": record["request_id"],
+        "producer_tail_verified": record["producer_tail_verified"], "diagnostic_sha256": diagnostic_digest(record),
+        "route": ({"marker_source": "user", "observed_marker": record["request_id"], "path": "/v1/chat/completions",
+                   "bootstrap_room": diagnostic["bootstrap_room"]} if diagnostic else None),
+        "engine_request_id": record.get("engine_request_id"), "ranks": rows}}

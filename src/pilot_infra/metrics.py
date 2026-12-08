@@ -71,6 +71,29 @@ def preferred_measurement(metric, pair):
     return "candidate" if candidate_lower == (metric != "output_tokens_per_second") else "baseline"
 
 
+def allocated_gpu_count(identity, gpu_ids):
+    if (type(identity) is not dict or identity.get("passed") is not True or identity.get("runtime") not in ("docker", "remote-docker")
+            or type(identity.get("checks")) is not dict or identity["checks"].get("devices") is not True
+            or type(gpu_ids) is not list or not 1 <= len(gpu_ids) <= 8 or any(type(i) is not int or i < 0 for i in gpu_ids)
+            or len(set(gpu_ids)) != len(gpu_ids)):
+        return None
+    if identity["runtime"] == "remote-docker":
+        observed = identity.get("gpu_ids")
+        if type(observed) is not list or any(type(i) is not int for i in observed) or observed != gpu_ids:
+            return None
+    return len(gpu_ids)
+
+
+def gpu_seconds_per_success(case, count):
+    """Wall-clock allocation during the measured workload, independent of device utilization."""
+    successes, elapsed = case.get("successful"), case.get("elapsed_seconds")
+    if (type(count) is not int or not 1 <= count <= 8 or type(successes) is not int or successes <= 0 or type(elapsed) not in (int, float)
+            or not math.isfinite(elapsed) or elapsed <= 0):
+        return None
+    cost = count * (elapsed / successes)
+    return cost if math.isfinite(cost) else None
+
+
 def target_assessment(cases, complete, ttft_slo_ms):
     if ttft_slo_ms is None:
         return {"status": "inconclusive", "configured": False, "ttft_slo_ms": None,
@@ -89,12 +112,33 @@ def target_assessment(cases, complete, ttft_slo_ms):
             "reason": "按全部负载组的TTFT P95判断；失败请求或不完整测量不能通过。"}
 
 
-def compare_measurements(baseline, candidate, workload):
+def _measured_goodput(case, target, count):
+    """Recompute from the frozen timed batch, excluding warmup and requiring its original SLO."""
+    raw, elapsed, saved = case.get("rows"), case.get("elapsed_seconds"), case.get("ttft_goodput")
+    if (type(target) not in (int, float) or not 0 < target <= 600000 or type(raw) is not list
+            or len(raw) != count or not all(type(r) is dict and r.get("ok") is True for r in raw)
+            or type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed <= 0 or type(saved) is not dict
+            or type(saved.get("ttft_slo_ms")) not in (int, float) or saved["ttft_slo_ms"] != target):
+        return None
+    timings = samples(raw, "ttft_ms")
+    if len(timings) != count:
+        return None
+    met = sum(value <= target for value in timings)
+    rate = met / elapsed
+    if (not math.isfinite(rate) or any(type(saved.get(k)) is not int or saved[k] != v for k, v in (
+            ("met", met), ("exceeded", count - met), ("unmeasured", 0), ("failed", 0)))
+            or type(saved.get("requests_per_second")) not in (int, float) or saved["requests_per_second"] != rate):
+        return None
+    return met, rate
+
+
+def compare_measurements(baseline, candidate, workload, *, ttft_slo_ms=None, gpu_ids=None):
     """Report observed B minus A only for fully paired requests under the frozen matrix."""
     result = {"baseline": baseline["candidate_id"], "candidate": candidate["candidate_id"],
               "jobs": [baseline["job_id"], candidate["job_id"]], "cases": [],
               "status": "not_comparable", "reason": None}
     pair = (baseline, candidate)
+    gpu_counts = [allocated_gpu_count(item.get("identity"), gpu_ids) if item["gates"].get("identity") is True else None for item in pair]
     if any(item["gates"].get("quality") is not True for item in pair):
         return {**result, "reason": "quality_gate_failed"}
     if baseline.get("metrics_protocol") != candidate.get("metrics_protocol"):
@@ -126,5 +170,15 @@ def compare_measurements(baseline, candidate, workload):
                 return {**result, "reason": "missing_metric"}
             first, second = values
             row[metric] = {"baseline": first, "candidate": second, "delta": second - first}
+        costs = [gpu_seconds_per_success(case, n) for case, n in zip((a, b), gpu_counts, strict=True)]
+        if all(cost is not None for cost in costs):
+            row["allocated_gpu_count"] = gpu_counts[0]
+            row["gpu_seconds_per_success"] = {"baseline": costs[0], "candidate": costs[1], "delta": costs[1] - costs[0]}
+        if ttft_slo_ms is not None:
+            before, after = (_measured_goodput(entry, ttft_slo_ms, count) for entry in (a, b))
+            if before is None or after is None:
+                return {**result, "reason": "ttft_goodput_unconfirmed"}
+            row["ttft_goodput"] = {"ttft_slo_ms": ttft_slo_ms, "met": {"baseline": before[0], "candidate": after[0]},
+                                  "requests_per_second": {"baseline": before[1], "candidate": after[1], "delta": after[1] - before[1]}}
         comparisons.append(row)
     return {**result, "status": "paired_observation", "cases": comparisons}

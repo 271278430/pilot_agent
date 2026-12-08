@@ -85,6 +85,65 @@ def target(value):
     return {"proposal_id": value["id"], "expected_digest": value["digest"]}
 
 
+def test_recommended_proposal_binds_originals_and_retries_without_selecting_new_assets(tmp_path):
+    from pilot_infra.store import digest
+
+    _, resources, _ = fixture(tmp_path)
+    path = tmp_path / ".local/infra-assets.json"
+    catalog = json.loads(path.read_text())
+    model, image = catalog["models"][0], catalog["images"][0]
+    model["fleet_asset_revision"], image["fleet_asset_revision"] = 2, 3
+    path.write_text(json.dumps(catalog))
+    evidence = {"model_manifest_sha256": model["manifest_digest"], "image_digest": image["digest"],
+                "observation_digest": resources.latest(plan()["machine_id"])["digest"],
+                "model_revision": 2, "image_revision": 3}
+    request = {"request_id": "review-evidence", "plan": plan(), "reason": "Review the recommended deployment",
+               "recommendation_evidence": evidence}
+    value = resources.propose(request, "review-root")
+    assert value["recommendation_evidence"] == evidence and value["status"] == "pending"
+    assert resources.proposal(target(value), "review-root") == value
+    hashes = {key: evidence[key] for key in ("model_manifest_sha256", "image_digest", "observation_digest")}
+    by_content = resources.propose({**request, "request_id": "review-hashes", "recommendation_evidence": hashes}, "hashes-root")
+    assert by_content["recommendation_evidence"] == hashes
+    previous = {"request_id": "older-proposal", "plan": plan(), "reason": "Review the same assets manually"}
+    manual = resources.propose(previous, "manual-root")
+    expected_payload = ResourceProposal.model_validate(previous).model_dump(exclude={"recommendation_evidence"})
+    assert manual["request_digest"] == digest(expected_payload) and "recommendation_evidence" not in manual
+    resources.observe({"server_id": plan()["machine_id"]})
+    image["digest"] = "sha256:"+"e"*64
+    path.write_text(json.dumps(catalog))
+    assert resources.propose(request, "review-root") == value
+    assert resources.propose({**previous, "recommendation_evidence": None}, "manual-root") == manual
+    with pytest.raises(ValueError, match="请求ID冲突"):
+        resources.propose({**request, "recommendation_evidence": {**evidence, "image_digest": image["digest"]}}, "review-root")
+
+
+@pytest.mark.parametrize("field", ["model_manifest_sha256", "image_digest", "observation_digest", "model_revision", "image_revision"])
+def test_same_ids_with_changed_recommendation_evidence_cannot_create_a_proposal(tmp_path, field):
+    _, resources, _ = fixture(tmp_path)
+    path = tmp_path / ".local/infra-assets.json"
+    catalog = json.loads(path.read_text())
+    model, image = catalog["models"][0], catalog["images"][0]
+    model["fleet_asset_revision"], image["fleet_asset_revision"] = 4, 6
+    evidence = {"model_manifest_sha256": model["manifest_digest"], "image_digest": image["digest"],
+                "observation_digest": resources.latest(plan()["machine_id"])["digest"],
+                "model_revision": 4, "image_revision": 6}
+    if field == "observation_digest":
+        resources.observe({"server_id": plan()["machine_id"]})
+    elif field == "model_manifest_sha256":
+        model["manifest_digest"] = "a"*64
+    elif field == "image_digest":
+        image["digest"] = "sha256:"+"e"*64
+    elif field == "model_revision":
+        model["fleet_asset_revision"] += 1
+    else:
+        image["fleet_asset_revision"] += 1
+    path.write_text(json.dumps(catalog))
+    with pytest.raises(ValueError, match="推荐依据已变化.*"+field):
+        proposal(resources, recommendation_evidence=evidence)
+    assert not resources.context("native-root")
+
+
 def approved(resources, value):
     resources.decide({**target(value), "decision": "allowed-once"}, owner=True)
     return resources.activate(target(value), owner=True)["task"]

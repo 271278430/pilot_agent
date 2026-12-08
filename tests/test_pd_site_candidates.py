@@ -1,0 +1,285 @@
+"""Check the Owner's offline export, including the exact archived SGLang originals when present."""
+
+import hashlib
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+from pilot_host.business_cli import main
+from pilot_infra import pd_site_aux as aux
+from pilot_infra import pd_site_bundle as site_bundle
+from pilot_infra import pd_site_candidates as exporter
+from pilot_infra import pd_site_decode as decode
+from pilot_infra import pd_site_prefill as prefill
+from pilot_infra.store import digest
+
+
+def sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def write_sources(root, contents):
+    for name, raw in contents.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+
+
+@pytest.fixture
+def sample(tmp_path, monkeypatch):
+    raw = {name: f"# fixture for {name}\n".encode() for name in {*prefill.PREFILL_ORIGINAL, *decode.ORIGINAL}}
+    root = tmp_path / "private-owner-directory"
+    write_sources(root, raw)
+    monkeypatch.setattr(prefill, "PREFILL_ORIGINAL", {name: sha(raw[name]) for name in prefill.PREFILL_ORIGINAL})
+    monkeypatch.setattr(decode, "ORIGINAL", {name: sha(raw[name]) for name in (decode.CHAT, decode.DECODE)})
+    monkeypatch.setattr(prefill, "build_site_prefill_sources", lambda data: {k: v + "# prefill\n" for k, v in data.items()})
+    monkeypatch.setattr(decode, "build_site_decode_sources", lambda sources: {k: v + "# decode\n" for k, v in sources.items()})
+    monkeypatch.setattr(aux, "build_receiver", lambda source: source + "# decode\n")
+    return root, raw
+
+
+def argv(owner, root, target):
+    return ["--root", str(owner), "distributed", "export-site-candidates", "--source-root", str(root), "--output", str(target)]
+
+
+def test_export_contains_only_role_candidates_and_reproducible_public_metadata(tmp_path, sample, capsys):
+    root, raw = sample
+    (root / "private.json").write_text("unrelated-local-data", encoding="utf-8")
+    owner, first, second = (tmp_path / name for name in ("unused", "one.zip", "two.zip"))
+    main(argv(owner, root, first))
+    receipt = json.loads(capsys.readouterr().out)
+    assert not owner.exists() and receipt["formal_acceptance"] is False
+    with zipfile.ZipFile(first) as bundle:
+        manifest = json.loads(bundle.read("manifest.json"))
+        assert manifest["formal_acceptance"] is False
+        assert set(manifest["observation_scope"]) == {"prefill", "decode"}
+        assert set(bundle.namelist()) == {*manifest["files"], "manifest.json"}
+        assert receipt["manifest_sha256"] == sha(bundle.read("manifest.json"))
+        assert manifest["files"] == receipt["files"] and len(manifest["files"]) == 6
+        assert manifest["decode_aux_required_originals"] == {aux.CODEC: aux.ORIGINAL_CODEC}
+        for entry, item in manifest["files"].items():
+            role, name = entry.split("/", 1)
+            assert role == item["role"] and name in (prefill.PREFILL_ORIGINAL if role == "prefill" else {*decode.ORIGINAL, aux.CONNECTOR})
+            assert sha(raw[name]) == item["source_sha256"]
+            assert bundle.read(entry) == raw[name] + f"# {role}\n".encode()
+            assert sha(bundle.read(entry)) == item["candidate_sha256"]
+    assert b"unrelated-local-data" not in first.read_bytes() and root.name.encode() not in first.read_bytes()
+    assert exporter.export_site_candidates(root, second) == receipt
+    assert first.read_bytes() == second.read_bytes() and sha(first.read_bytes()) == receipt["archive_sha256"]
+
+
+@pytest.mark.parametrize("defect", ["missing", "newline", "oversize", "directory"])
+def test_exports_require_all_pinned_bytes_before_publishing(tmp_path, sample, defect):
+    root, _ = sample
+    target, path = tmp_path / "result.zip", root / decode.CHAT
+    if defect == "newline":
+        path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+    elif defect == "oversize":
+        with path.open("wb") as stream:
+            stream.truncate(exporter.MAX_SOURCE_BYTES + 1)
+    else:
+        path.unlink()
+        if defect == "directory":
+            path.mkdir()
+    with pytest.raises((ValueError, FileNotFoundError)):
+        exporter.export_site_candidates(root, target)
+    assert list(tmp_path.iterdir()) == [root]
+
+
+@pytest.mark.parametrize("directory", ["source", "nested", "output"])
+def test_directory_alias_cannot_redirect_an_export(tmp_path, sample, directory):
+    root, _ = sample
+    target = tmp_path / "result.zip"
+    if directory == "source":
+        real, alias = root, tmp_path / "link"
+        root = alias
+    elif directory == "nested":
+        alias = root / "srt" / "disaggregation"
+        real = root / "moved"
+        alias.rename(real)
+    else:
+        real, alias = tmp_path / "out", tmp_path / "link"
+        real.mkdir()
+        target = alias / "result.zip"
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(real), str(alias))
+    else:
+        alias.symlink_to(real, target_is_directory=True)
+    with pytest.raises(ValueError):
+        exporter.export_site_candidates(root, target)
+    assert not target.exists()
+
+
+def test_concurrent_export_only_one_writer_can_publish(tmp_path, sample):
+    root, _ = sample
+    target = tmp_path / "race.zip"
+
+    def publish(_):
+        try:
+            return exporter.export_site_candidates(root, target)["archive_sha256"]
+        except FileExistsError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        winners = [value for value in pool.map(publish, range(4)) if value]
+    assert winners == [sha(target.read_bytes())]
+    assert set(tmp_path.iterdir()) == {target, root}
+
+
+def test_write_failure_leaves_no_output_or_partial_zip(tmp_path, sample, monkeypatch):
+    root, _ = sample
+
+    def fail(_):
+        raise OSError("local output unavailable")
+
+    monkeypatch.setattr(exporter.os, "fsync", fail)
+    with pytest.raises(OSError, match="local output unavailable"):
+        exporter.export_site_candidates(root, tmp_path / "result.zip")
+    assert list(tmp_path.iterdir()) == [root]
+
+
+def test_traversal_and_wrong_output_type_are_rejected(tmp_path, sample):
+    root, _ = sample
+    for source, output in [(root / ".." / root.name, tmp_path / "result.zip"), (root, tmp_path / "result.whl")]:
+        with pytest.raises(ValueError):
+            exporter.export_site_candidates(source, output)
+    assert list(tmp_path.iterdir()) == [root]
+
+
+def test_existing_outputs_and_unrelated_owner_options_are_rejected(tmp_path, sample, capsys):
+    root, _ = sample
+    owner, target = tmp_path / "unused", tmp_path / "existing.zip"
+    target.write_bytes(b"owner's original")
+    with pytest.raises(SystemExit) as failure:
+        main(argv(owner, root, target))
+    assert failure.value.code == 2 and "already exists" in capsys.readouterr().err
+    assert target.read_bytes() == b"owner's original" and not owner.exists()
+    for extra in (["--task-id", "task"], ["--file", str(tmp_path / "absent")], ["--run-id", "run"], ["--phase", "cold"]):
+        with pytest.raises(SystemExit) as failure:
+            main(argv(owner, root, target) + extra)
+        assert failure.value.code == 2 and "requires only" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        main(["--root", str(owner), "distributed", "readiness", "--source-root", str(root)])
+    assert "applies to" in capsys.readouterr().err
+    assert set(tmp_path.iterdir()) == {root, target}
+
+
+def test_installed_owner_entry_on_archived_engine_sources():
+    project = Path(__file__).resolve().parents[1]
+    archive = project / "runs/pilot-infra/infra.sqlite3"
+    if not archive.is_file():
+        pytest.skip("Owner's upstream SGLang archive is local only")
+    archive_digest = "7dec068c7ab13f2164bcaeff25d8a0613ccd7bf206064408d6b88cc15ab97da6"
+    with sqlite3.connect(archive.as_uri() + "?mode=ro", uri=True) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='pd_batch_contents'").fetchone():
+            pytest.skip("No original SGLang materials archived")
+        row = db.execute("SELECT raw FROM pd_batch_contents WHERE sha256=?", (archive_digest,)).fetchone()
+        if not row:
+            pytest.skip("This SGLang source archive is unavailable")
+    original = json.loads(row[0])
+    assert digest(original) == archive_digest
+    names = {**prefill.PREFILL_ORIGINAL, **decode.ORIGINAL}
+    pins = {f"{role}/{name}": pin for role, material in (("prefill", prefill.PREFILL_CANDIDATE), ("decode", decode.CANDIDATE))
+            for name, pin in material.items()}
+    pins[f"decode/{aux.CONNECTOR}"] = aux.RECEIVER_PIN
+    cli = Path(sys.executable).with_name("pilot-harness.exe" if os.name == "nt" else "pilot-harness")
+    command = [str(cli)] if cli.is_file() else [sys.executable, "-m", "pilot_host.cli"]
+    with tempfile.TemporaryDirectory() as work:
+        base = Path(work).resolve()
+        root, target = base / "sglang", base / "observations.zip"
+        write_sources(root, {name: original[name].encode() for name in names})
+        args = [*command, "business", *argv(base / "unused-owner", root, target)]
+        result = subprocess.run(args, capture_output=True, text=True, cwd=project, timeout=45, check=True)
+        receipt = json.loads(result.stdout)
+        assert receipt["archive_sha256"] == sha(target.read_bytes())
+        checked = site_bundle.checked_archive(target, receipt["archive_sha256"])
+        assert sha(checked["manifest.json"]) == receipt["manifest_sha256"]
+        with zipfile.ZipFile(target) as bundle:
+            manifest = json.loads(bundle.read("manifest.json"))
+            assert manifest["formal_acceptance"] is False
+            assert len(bundle.namelist()) == 7 and receipt["manifest_sha256"] == sha(bundle.read("manifest.json"))
+            for entry, pin in pins.items():
+                _, name = entry.split("/", 1)
+                assert sha(bundle.read(entry)) == manifest["files"][entry]["candidate_sha256"] == pin
+                assert sha((root / name).read_bytes()) == manifest["files"][entry]["source_sha256"]
+                compile(bundle.read(entry), name, "exec")
+        retry = subprocess.run(args, capture_output=True, text=True, cwd=project, timeout=45)
+        assert retry.returncode == 2 and "already exists" in retry.stderr
+        assert sha(target.read_bytes()) == receipt["archive_sha256"] and set(base.iterdir()) == {root, target}
+    assert not base.exists()
+
+
+def test_installed_runtime_export_and_isolated_role_startup(tmp_path):
+    project = Path(__file__).resolve().parents[1]
+    cli = Path(sys.executable).with_name("pilot-harness.exe" if os.name == "nt" else "pilot-harness")
+    command = [str(cli)] if cli.is_file() else [sys.executable, "-m", "pilot_host.cli"]
+    first, second = tmp_path / "site.pyz", tmp_path / "copy.pyz"
+    unused = tmp_path / "owner"
+    args = [*command, "business", "--root", str(unused), "distributed", "export-site-runtime", "--output", str(first)]
+    proc = subprocess.run(args, cwd=project, capture_output=True, text=True, check=True, timeout=45)
+    receipt = json.loads(proc.stdout)
+    assert not unused.exists() and receipt["archive_sha256"] == sha(first.read_bytes())
+    assert exporter.export_site_runtime(second) == receipt and first.read_bytes() == second.read_bytes()
+    with zipfile.ZipFile(first) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        assert manifest == {"schema": 1, "protocol": "pilot-pd-site-v1", "files": receipt["files"]}
+        assert set(archive.namelist()) == {*manifest["files"], "manifest.json"}
+        for name, checksum in manifest["files"].items():
+            assert name == "__main__.py" or (name.startswith("pilot_infra/") and name.endswith(".py") and name.count("/") == 1)
+            assert sha(archive.read(name)) == checksum
+    code = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from pilot_infra.pd_site_control import PDSiteControl
+from pilot_infra.pd_site_docker import PDSiteDocker
+from pilot_infra.pd_site_observer import PDSiteObserver
+from pilot_infra.pd_site_observer_store import PDObserverStore
+from pilot_infra.pd_site_server import main
+root = Path(sys.argv[2])
+for role in ("control", "observer"):
+    (root / role).mkdir(mode=0o700)
+control = PDSiteControl(root / "control", PDSiteDocker(root / "control"), initialize=True)
+control.sweep_expired()
+PDObserverStore(root / "observer", initialize=True)
+PDSiteObserver(root / "observer").close()
+assert all("site-packages" not in entry for entry in sys.path)
+assert all(sys.argv[1] in obj.__file__ for name, obj in sys.modules.items() if name.startswith("pilot_infra"))
+"""
+    subprocess.run([sys.executable, "-I", "-S", "-B", "-c", code, str(first), str(tmp_path)],
+                   cwd=tmp_path, check=True, timeout=30)
+    help_result = subprocess.run([sys.executable, "-I", "-S", "-B", str(first), "--help"], cwd=tmp_path,
+                                 capture_output=True, text=True, check=True, timeout=30)
+    assert "--client-uid" in help_result.stdout and "--state-dir" in help_result.stdout
+    for command, option in (("attest-node", "--help"), ("fingerprint-model", "--max-bytes"), ("install-candidates", "--sha256"),
+                            ("observer-store", "capture-baseline")):
+        result = subprocess.run([sys.executable, "-I", "-S", "-B", str(first), command, "--help"], cwd=tmp_path,
+                                capture_output=True, text=True, check=True, timeout=30)
+        assert option in result.stdout
+    observer = tmp_path / "private-observer"
+    observer.mkdir(mode=0o700)
+    init = subprocess.run([sys.executable, "-I", "-S", "-B", str(first), "observer-store", "--state-dir",
+                           str(observer), "init"], cwd=tmp_path, capture_output=True, text=True, check=True, timeout=30)
+    assert json.loads(init.stdout) == {"initialized": True} and (observer / "observer.sqlite3").is_file()
+    with pytest.raises(FileExistsError):
+        exporter.export_site_runtime(first)
+    assert sha(first.read_bytes()) == receipt["archive_sha256"]
+
+
+@pytest.mark.parametrize("extra", [["--server-id", "unused"], ["--run-id", "run"], ["--source-root", "."], ["--file", "absent"]])
+def test_runtime_export_rejects_unrelated_owner_arguments_and_suffix(tmp_path, extra):
+    output = tmp_path / "runtime.pyz"
+    with pytest.raises(SystemExit) as error:
+        main(["--root", str(tmp_path), "distributed", "export-site-runtime", "--output", str(output), *extra])
+    assert error.value.code == 2 and not output.exists()
+    with pytest.raises(ValueError, match="pyz"):
+        exporter.export_site_runtime(tmp_path / "wrong.zip")

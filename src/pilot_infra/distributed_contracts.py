@@ -229,6 +229,10 @@ class DistributedInspect(Contract):
     task_id: str = Field(pattern=r"^[a-f0-9]{32}$")
 
 
+class DistributedProbe(DistributedInspect):
+    check: Literal["resources", "site_services"] = "resources"
+
+
 class DistributedPairRetest(DistributedInspect):
     run_id: str = Field(pattern=r"^[a-f0-9]{32}$")
     duration_seconds: int = Field(strict=True, ge=120, le=14400)
@@ -261,20 +265,23 @@ class DistributedDraftCopy(Contract):
 
 class DistributedReadiness(Contract):
     # Empty selects the registered nodes; this is a summary, not a plan.
-    server_ids: list[str] = Field(default_factory=list, max_length=2)
+    server_ids: list[str] = Field(default_factory=list, max_length=50)
     model_asset: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,80}$")
     pd_transport: Literal["rdma", "ssh_tcp"] | None = None
     context_length: int | None = Field(default=None, strict=True, ge=512, le=262144)
     concurrency: int | None = Field(default=None, strict=True, ge=1, le=8)
+    objective: Literal["resource_efficiency", "latency", "throughput"] = "resource_efficiency"
+    ttft_slo_ms: float | None = Field(default=None, strict=True, gt=0, le=600000, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def selection(self):
         import re
 
-        if self.model_asset is None and any(v is not None for v in (self.pd_transport, self.context_length, self.concurrency)):
-            raise ValueError("筛选 PD 方案需指定模型资产 ID")
-        if (self.server_ids and len(self.server_ids) != 2) or len(set(self.server_ids)) != len(self.server_ids):
-            raise ValueError("选择节点时需要两个不同的服务器")
+        if self.model_asset is None and (self.objective != "resource_efficiency"
+                or any(v is not None for v in (self.pd_transport, self.context_length, self.concurrency, self.ttft_slo_ms))):
+            raise ValueError("筛选部署方案需指定模型资产 ID")
+        if len(set(self.server_ids)) != len(self.server_ids):
+            raise ValueError("选择的服务器不能重复")
         if any(not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value) for value in self.server_ids):
             raise ValueError("服务器标识无效")
         return self

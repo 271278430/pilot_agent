@@ -2,18 +2,69 @@
 import json
 import os
 import socket
+import sqlite3
 import subprocess
+import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 import httpx
 
+from pilot_collab.store import Database
+from pilot_host.bridge import HostDomain
 from pilot_host.cli import composition
 from repopilot.harness import dsh_executable
 from repopilot.mock_model import ScriptedModel
 from tests.intent_fixture import with_intent_fixture
 from tests.test_pilot_infra import plan, setup
+
+
+def test_first_infra_view_and_settlement_are_independent_of_the_application_store(tmp_path):
+    setup(tmp_path)
+    operations = ('infra-view', 'infra-asset-monitor', 'infra-view', 'infra-authority-reconcile')
+    ready = threading.Barrier(len(operations))
+
+    def call(operation):
+        ready.wait(timeout=10)
+        return HostDomain(tmp_path).call(operation, 'new-session', 'owner', {})
+
+    with ThreadPoolExecutor(max_workers=len(operations)) as pool:
+        first, monitor, second, _ = pool.map(call, operations)
+    assert first['task'] is None and second['task'] is None and monitor == []
+    assert not (tmp_path / 'runs/collaboration/state.sqlite').exists()
+
+
+def test_application_store_retries_busy_journal_migration_and_keeps_existing_data(tmp_path, monkeypatch):
+    directory = tmp_path / 'runs/collaboration'
+    directory.mkdir(parents=True)
+    connect = sqlite3.connect
+    busy = []
+    with closing(connect(directory / 'state.sqlite')) as writer:
+        writer.execute('CREATE TABLE legacy(value TEXT)')
+        writer.execute("INSERT INTO legacy VALUES('preserved')")
+
+        class OpeningConnection(sqlite3.Connection):
+            def execute(self, sql, *args):
+                try:
+                    return super().execute(sql, *args)
+                except sqlite3.OperationalError as error:
+                    # Release the competing writer after SQLite has actually
+                    # refused to promote this reader to WAL.
+                    if (error.sqlite_errorcode & 0xff) == sqlite3.SQLITE_BUSY:
+                        busy.append(sql)
+                        writer.commit()
+                    raise
+
+        monkeypatch.setattr(sqlite3, 'connect', lambda *a, **kw: connect(*a, **kw, factory=OpeningConnection))
+        store = Database(tmp_path)
+
+    assert busy == ['PRAGMA journal_mode=WAL']
+    with store.connect() as db:
+        assert db.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
+        assert db.execute('SELECT value FROM legacy').fetchone()[0] == 'preserved'
 
 
 def test_native_input_cannot_be_overridden_by_model_generated_plan(tmp_path):

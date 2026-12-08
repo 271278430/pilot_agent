@@ -28,6 +28,11 @@ def seed_browser_image_history(root, draft):
     registry = assets.registry
     node = draft["nodes"][0]
     server = registry.get(node["server_id"])
+    registry.save({"request_id": uuid.uuid4().hex, "server_id": "browser-candidate", "label": "Browser candidate",
+                   "connection": {"transport": "manual"}})
+    model = assets.save({"request_id": uuid.uuid4().hex, "asset_id": "browser-model", "kind": "model",
+                 "server_id": server["id"], "label": "Browser test model",
+                 "source": {"kind": "existing", "location": "/models/browser-fixture"}})
     node_id = "a" * 64
     registry.node_check_result(server["id"], server["revision"], {
         "ready": True, "node_identity": node_id, "received_at": time.time() - 86400,
@@ -56,6 +61,7 @@ def seed_browser_image_history(root, draft):
     with registry.db() as db:
         db.execute("INSERT INTO fleet_operations VALUES(?,?,?,?)",
                    (op_id, uuid.uuid4().hex, image["asset_id"], json.dumps(operation)))
+    return model["asset_id"]
 
 
 @pytest.mark.parametrize(
@@ -271,7 +277,7 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
                         draft = distributed_plan()
                         draft["title"] = "Browser PD readiness"
                         draft["nodes"][0]["server_id"] = "a100-server"
-                        seed_browser_image_history(tmp_path, draft)
+                        model_asset = seed_browser_image_history(tmp_path, draft)
                         task = rpc(client, "distributed-create", draft, "pilot-infra-api")
                         inspection = rpc(client, "distributed-inspect", {"task_id": task["id"]}, "pilot-infra-api")
                         assert inspection["integrity"] and not inspection["ready_for_execution"]
@@ -285,7 +291,8 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
                         subprocess.run(
                             ["node", str(project / "tests/distributed_readiness_browser.mjs")],
                             input=json.dumps({"url": json.loads((home / "entry.json").read_text())["url"],
-                                              "inspection": inspection, "artifacts": str(artifacts)}),
+                                              "inspection": inspection, "modelAsset": model_asset,
+                                              "artifacts": str(artifacts)}),
                             text=True, check=True, timeout=120,
                         )
                     return

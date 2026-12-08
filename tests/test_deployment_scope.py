@@ -54,14 +54,14 @@ def test_source_bundle_omits_untracked_files_caches_and_internal_documents(repo,
     (repo / ".gitignore").write_text("*.scratch\n", encoding="utf-8")
     for name in ("src/new-tool.py", "src/instance.scratch", "src/pilot_host/__pycache__/cli.pyc",
                  "src/pilot_host/.local/key", "src/pilot_host/.env",
-                 "src/project.egg-info/PKG-INFO", "docs/CAPABILITIES.md", "docs/field-run.md",
+                 "src/project.egg-info/PKG-INFO", "docs/PLAN.md", "docs/field-run.md",
                  "docs/architecture/system.svg", "docs/architecture/field-topology.svg",
                  "runs/model.bin", ".local/ssh.env", "scripts/node_modules/file"):
         file = repo / name
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text("fixture")
     git(repo, "add", "docs")
-    assert set(release.sources()) == {"src/entry.py", "docs/CAPABILITIES.md", "docs/architecture/system.svg"}
+    assert set(release.sources()) == {"src/entry.py", "docs/PLAN.md", "docs/architecture/system.svg"}
     assert release.valid_delete("src/retired/driver.py")
 
 

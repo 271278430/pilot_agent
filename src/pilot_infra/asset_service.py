@@ -280,7 +280,7 @@ class AssetService:
         result = reply["value"]
         return {**result, "server_id": server["id"]}
 
-    def node_readiness(self):
+    def node_readiness(self, *, include_model_ids=False):
         from .fleet_transport import worker_current
         from .node_authority import allowed_operations, current_node_check
 
@@ -294,7 +294,8 @@ class AssetService:
                 and executor["server_revision"] == server["revision"]
             )
             current_check = current_node_check(server, executor if active else None, time.time())
-            ready = [a for a in assets if a["server_id"] == server["id"] and a["status"] == "ready"]
+            node_assets = [a for a in assets if a["server_id"] == server["id"]]
+            ready = [a for a in node_assets if a["status"] == "ready"]
             reasons = []
             if not server["enabled"]:
                 reasons.append("服务器已停用")
@@ -323,6 +324,8 @@ class AssetService:
                     "executor_registered": active,
                     "node_check_current": bool(current_check),
                     "ready_assets": len(ready),
+                    **({"registered_model_ids": sorted(a["asset_id"] for a in node_assets if a["kind"] == "model")}
+                       if include_model_ids else {}),
                     "deployment_registered": not reasons,
                     "reasons": reasons,
                 }

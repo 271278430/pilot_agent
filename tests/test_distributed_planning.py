@@ -96,12 +96,54 @@ def test_agent_distributed_readiness_never_uses_stale_or_unknown_gpu_occupancy(t
     resources.clock = lambda: time.time() + 601
     stale = infra.call_tool("distributed_readiness", "agent-root", "infra-lead", {})["nodes"][0]
     assert stale["observation_status"] == "stale" and stale["observed_free_gpu_ids"] is None
-    with pytest.raises(ValidationError):
-        infra.call_tool("distributed_readiness", "agent-root", "infra-lead", {"server_ids": ["a100-server"]})
+    selected = infra.call_tool("distributed_readiness", "agent-root", "infra-lead", {"server_ids": ["a100-server"]})
+    assert [row["server_id"] for row in selected["nodes"]] == ["a100-server"]
     with pytest.raises(ValidationError):
         infra.call_tool("distributed_readiness", "agent-root", "infra-lead", {"server_ids": ["same", "same"]})
     with pytest.raises(ValueError, match="Server is not registered"):
         infra.call_tool("distributed_readiness", "agent-root", "infra-lead", {"server_ids": ["a100-server", "missing"]})
+
+
+def test_registered_model_advice_reaches_agent_and_owner_cli_without_creating_work(tmp_path, capsys):
+    from pilot_host.business_cli import main
+    from pilot_infra.asset_service import AssetService
+    from pilot_infra.presets import tools
+    from pilot_infra.service import READ_ONLY
+    from tests.test_fleet_assets import model_request
+    from tests.test_resource_authority import fixture
+
+    infra, _, _ = fixture(tmp_path)
+    assets = AssetService(tmp_path)
+    requested = model_request("a100-server")
+    assets.save(requested)
+    draft_count = DistributedService(infra).list()
+    initial_asset = assets.asset(requested["asset_id"])
+    query = {"model_asset": requested["asset_id"], "server_ids": ["a100-server"], "context_length": 2048,
+             "concurrency": 2, "objective": "throughput", "pd_transport": "rdma", "ttft_slo_ms": 275.5}
+    agent = infra.call_tool("distributed_readiness", "agent-session", "infra-lead", query)
+    tool = next(tool for tool in tools("infra-lead") if tool["name"] == "infra_distributed_readiness")
+    assert "distributed_readiness" in READ_ONLY and "deployment_advice" in tool["description"]
+    assert set(query) <= set(tool["parameters"])
+    assert not agent["ready_for_execution"] and agent["deployment_advice"]["blocking_checks"]
+    assert agent["deployment_advice"]["experiment_protocol"]["ttft_slo_ms"] == 275.5
+    args = ["--root", str(tmp_path), "distributed"]
+    main([*args, "recommend", "--model-asset", query["model_asset"], "--server-id", "a100-server",
+          "--context-length", "2048", "--concurrency", "2", "--objective", "throughput", "--pd-transport", "rdma",
+          "--ttft-slo-ms", "275.5"])
+    assert json.loads(capsys.readouterr().out)["deployment_advice"] == agent["deployment_advice"]
+    filters = tmp_path / "filters.json"
+    filters.write_text(json.dumps(query), encoding="utf-8")
+    main([*args, "readiness", "--file", str(filters)])
+    assert json.loads(capsys.readouterr().out)["deployment_advice"] == agent["deployment_advice"]
+    assert assets.asset(query["model_asset"]) == initial_asset and DistributedService(infra).list() == draft_count
+    assert not infra.store.list()
+    with pytest.raises(SystemExit):
+        main([*args, "recommend", "--file", str(filters), "--objective", "throughput"])
+    with pytest.raises(SystemExit):
+        main([*args, "site-check", "--server-id", "a100-server", "--server-id", "another-node"])
+    for invalid in ("0", "nan", "600001"):
+        with pytest.raises(SystemExit):
+            main([*args, "recommend", "--model-asset", query["model_asset"], "--ttft-slo-ms", invalid])
 
 
 def test_agent_readiness_does_not_call_an_expired_or_mismatched_node_check_current(tmp_path):
@@ -1055,7 +1097,7 @@ def test_owner_network_policy_rejects_invalid_and_overbroad_ranges():
     from pilot_infra.resource_contracts import Authority
 
     assert Authority(distributed_networks=["100.63.105.0/24"]).distributed_networks == ["100.63.105.0/24"]
-    for value in (["100.63.105.2/24"], ["0.0.0.0/0"], ["2001:db8::/32"],
+    for value in (["192.0.2.17/24"], ["0.0.0.0/0"], ["2001:db8::/32"],
                   ["100.63.105.0/24", "100.63.105.0/24"]):
         with pytest.raises(ValidationError):
             Authority(distributed_networks=value)
@@ -1521,6 +1563,25 @@ def test_live_pd_listener_snapshot_requires_complete_kernel_tables(tmp_path):
     assert listening_ports([ipv4, ipv6]) is None
 
 
+def test_readonly_agent_site_check_is_bound_to_a_visible_pd_plan(tmp_path):
+    infra = setup(tmp_path, machine_id="node-0")
+    distributed = DistributedService(infra)
+    task = distributed.create(plan(), session_id="original-root")
+    query = {"task_id": task["id"], "check": "site_services"}
+    result = infra.call_tool("distributed_probe", "original-root", "infra-lead", query)
+    first, second = result["nodes"]
+    assert result["scope"] == "site_services" and result["ready_for_execution"] is False
+    assert first["server_id"] == "node-0" and first["ssh"] == "unsupported" and first["pins"] == "missing"
+    assert first["endpoints"] == {"control": "unchecked", "observer": "unchecked"}
+    assert second == {"server_id": "node-1", "role": "decode", "status": "unavailable"}
+    assert "address" not in json.dumps(result) and distributed.get(task["id"]) == task
+    for check in ("site_services", "resources"):
+        with pytest.raises(ValueError, match="another session"):
+            infra.call_tool("distributed_probe", "unrelated-root", "infra-lead", {**query, "check": check})
+    with pytest.raises(ValidationError):
+        infra.call_tool("distributed_probe", "original-root", "infra-lead", {**query, "server_id": "other"})
+
+
 @pytest.mark.parametrize("change", ["none", "duplicate", "unreachable", "revision", "identity", "disabled"])
 def test_live_pd_role_probe_reports_partial_results_without_mutation(tmp_path, change):
     from pilot_infra.distributed_probe import probe_plan
@@ -1830,14 +1891,21 @@ def test_unconfigured_runtime_cannot_reserve_or_start(tmp_path, monkeypatch):
     assert service.get(task["id"])["status"] == "draft" and lock_count(service) == 0
 
 
-def test_owner_api_can_save_but_does_not_expose_unimplemented_start(tmp_path):
+def test_owner_api_requires_review_digest_and_configured_site_to_start(tmp_path):
     infra = setup(tmp_path)
     with pytest.raises(ValueError, match="Owner"):
         infra.dispatch("infra-distributed-create", "", "infra-lead", plan())
     task = infra.dispatch("infra-distributed-create", "", "owner", plan())
     assert infra.dispatch("infra-distributed-view", "", "owner", {"task_id": task["id"]})["status"] == "draft"
-    with pytest.raises(ValueError, match="尚未开放"):
+    target = {"task_id": task["id"], "expected_digest": "0" * 64}
+    with pytest.raises(ValueError, match="Owner"):
+        infra.dispatch("infra-distributed-start", "", "infra-lead", target)
+    with pytest.raises(ValidationError, match="expected_digest"):
         infra.dispatch("infra-distributed-start", "", "owner", {"task_id": task["id"]})
+    with pytest.raises(ValueError, match="执行器尚未接入"):
+        infra.dispatch("infra-distributed-start", "", "owner", target)
+    assert infra.dispatch("infra-distributed-view", "", "owner", {"task_id": task["id"]})["status"] == "draft"
+    assert lock_count(infra) == 0
 
 
 def test_concurrent_start_admits_only_one_coordinator(tmp_path, monkeypatch):

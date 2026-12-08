@@ -28,9 +28,8 @@ SOURCE_FILES = ('pyproject.toml', 'requirements.lock', 'README.md', 'AGENTS.md',
 SOURCE_FILES += ('.github/workflows/ci.yml', 'setup.cfg', 'THIRD_PARTY_NOTICES.md',
                  '.gitattributes', '.env.example', 'infra.env.example')
 PUBLIC_DOCS = {
-    'README.md', 'SECURITY.md', 'CAPABILITIES.md', 'CURRENT_GUIDE.md', 'DEVELOPMENT.md',
-    'DEVELOPMENT_LOG.md', 'PLAN.md', 'ARCHITECTURE.md', 'PILOT_ARCHITECTURE_MAP.md',
-    'PILOT_RESOURCES_AND_AUTHORITY.md', 'PILOT_ENGINE_SOURCE.md',
+    'README.md', 'SECURITY.md', 'CURRENT_GUIDE.md', 'DEVELOPMENT.md', 'PLAN.md',
+    'ARCHITECTURE.md', 'PILOT_ARCHITECTURE_MAP.md', 'PILOT_RESOURCES_AND_AUTHORITY.md',
     'assets/README.md', 'assets/architecture.svg', 'assets/preview.webp', 'assets/workflow.gif',
     'architecture/README.md', 'architecture/system.svg', 'architecture/context.svg',
     'architecture/collaboration.svg', 'architecture/entry.svg', 'architecture/execution.svg',

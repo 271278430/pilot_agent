@@ -6,6 +6,7 @@ import os
 import re
 import sys
 import time
+from functools import cached_property
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -36,12 +37,16 @@ from pilot_projects.store import ProjectStore
 class HostDomain:
     def __init__(self, root):
         self.root = Path(root).resolve()
-        self.apps = AppStore(self.root)
-        with self.apps.db.connect() as db:
+
+    @cached_property
+    def apps(self):
+        apps = AppStore(self.root)
+        with apps.db.connect() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS harness_delivery_bindings(
                 session_id TEXT PRIMARY KEY,application_id TEXT NOT NULL,kind TEXT NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS harness_project_bindings(
                 session_id TEXT PRIMARY KEY,project_id TEXT NOT NULL)""")
+        return apps
 
     def project(self, session_id):
         with self.apps.db.connect() as db:

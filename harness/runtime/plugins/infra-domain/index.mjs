@@ -1,9 +1,9 @@
 /** Machine-domain RPC and Job settlement through official Session APIs. */
 import { SessionId } from '@deepseek-ai/dsh-session'
 export const name = 'pilot-infra-domain'
-export const inject = ['connection', 'pilotWorkspace', 'sessionController', 'workspaceRegistry', 'agents', 'subagents', 'agentPresets', 'permissionPresets', 'sandboxPolicy']
+export const inject = ['connection', 'pilotWorkspace', 'pilotHostSettings', 'sessionController', 'workspaceRegistry', 'agents', 'subagents', 'agentPresets', 'permissionPresets', 'sandboxPolicy']
 export function apply(ctx) {
-  const pending = new Set(), checking = new Set(), abort = new AbortController()
+  const pending = new Map(), cleaning = new Set(), checking = new Set(), abort = new AbortController()
   ctx.effect(() => () => abort.abort())
   const bridge = (operation, id, args = {}, signal) => ctx.pilotWorkspace.request('infra-' + operation, id, 'owner', args, signal)
   async function resolveAgent(id) {
@@ -41,6 +41,19 @@ export function apply(ctx) {
       return bridge(endpoint,'',args,signal)
     }
     if (endpoint==='workbench-save-profile') return bridge(endpoint,'',args,signal)
+    if (endpoint==='distributed-start'||endpoint==='distributed-probe-site-lane'){
+      return ctx.pilotHostSettings.withDistributedStart(async()=>{
+        const task=await bridge('distributed-view','',{task_id:args.task_id},signal)
+        if(task?.id!==args.task_id)throw new Error('返回的准备状态与当前方案不一致。请重新读取。')
+        if(task.session_id){
+          const agent=await resolveAgent(task.session_id)
+          if(ctx.agentPresets.composedPreset(agent.ctx)!=='infra-lead'||agent.session.header?.parentSession)throw new Error('Pilot root Session required')
+          await requireIdleTree(agent,signal)
+          if(ctx.sandboxPolicy.resolve({session:agent.session}).mode==='read-only')throw new Error('此方案所属会话仅允许观察，请先切换到审阅执行')
+        }
+        return bridge(endpoint,'',args,signal)
+      })
+    }
     if (endpoint.startsWith('distributed-')) return bridge(endpoint,'',args,signal)
     if (endpoint.startsWith('network-')) {
       let task
@@ -196,15 +209,23 @@ export function apply(ctx) {
   }
   ctx.effect(() => ctx.connection.rpc.handle('/pilot-infra-api', async (endpoint, payload, signal, peer) => {
     if (peer.principal.kind !== 'owner') return { ok: false, error: { code: 'pilot/forbidden', message: 'Owner required', details: {} } }
-    const key = endpoint.startsWith('workspace-') ? 'workspace-'+payload?.request_id : payload?.session_id ?? payload?.task_id ?? 'new-task'
-    const mutation = !['workspace-catalog','runtime-diagnostics','catalog', 'view', 'evidence', 'evidence-download', 'report', 'probe', 'guide', 'architecture', 'evaluation-catalog', 'resource-catalog', 'resource-review', 'resource-assess','asset-catalog','asset-match','asset-refresh','network-catalog','network-view','distributed-catalog','distributed-readiness','distributed-preflight','distributed-inspect','distributed-probe','distributed-workload-result','distributed-paired-settings'].includes(endpoint)
+    const key = endpoint.startsWith('workspace-') ? 'workspace-'+payload?.request_id :
+      endpoint.startsWith('distributed-') && payload?.task_id ? 'distributed-'+payload.task_id : payload?.session_id ?? payload?.task_id ?? 'new-task'
+    const mutation = !['workspace-catalog','runtime-diagnostics','catalog', 'view', 'evidence', 'evidence-download', 'report', 'probe', 'guide', 'architecture', 'evaluation-catalog', 'resource-catalog', 'resource-review', 'resource-assess','asset-catalog','asset-match','asset-refresh','network-catalog','network-view','distributed-catalog','distributed-view','distributed-readiness','distributed-preflight','distributed-inspect','distributed-probe','distributed-site-check','distributed-workload-result','distributed-paired-settings'].includes(endpoint)
+    const cleanup = endpoint==='distributed-stop'||endpoint==='distributed-recover'
     let claimed = false
     try {
-      if (mutation && pending.has(key)) throw new Error('A task operation is still being settled')
-      if (mutation) { pending.add(key); claimed = true }
+      if (mutation) {
+        const active=pending.get(key)
+        // Recovery fences the original run. It must reach the domain while a launch is waiting on a node.
+        if (cleaning.has(key)||(active&&!(cleanup&&active==='distributed-start'))) throw new Error('A task operation is still being settled')
+        if (cleanup) cleaning.add(key)
+        else pending.set(key,endpoint)
+        claimed=true
+      }
       return { ok: true, value: await work(endpoint, payload ?? {}, signal) }
     } catch (error) { return { ok: false, error: { code: 'pilot/rejected', message: String(error.message).slice(0,1500), details: {} } } }
-    finally { if (claimed) pending.delete(key) }
+    finally { if (claimed) (cleanup?cleaning:pending).delete(key) }
   }))
   const roots = new Map()
   ctx.on('agent/created', ({ agent }) => { if (!agent.session.header.parentSession) roots.set(agent.id, agent) })

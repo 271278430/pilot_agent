@@ -79,6 +79,12 @@ def _hybrid_attention_geometry(config):
             "full_attention_kv_bytes_per_token_fp16": 2 * full * kv_heads * head_dim * 2}
 
 
+def model_context_limit(config):
+    text = config.get("text_config")
+    limit = (text if isinstance(text, dict) else config).get("max_position_embeddings")
+    return limit if type(limit) is int and limit > 0 else None
+
+
 def model_requirements(model, context, concurrency):
     if not model:
         return {"known": False, "reason": "尚未选择已登记模型"}
@@ -96,6 +102,8 @@ def model_requirements(model, context, concurrency):
         return {"known": False, "reason": "模型配置或权重大小无法核验"}
     if not isinstance(config, dict):
         return {"known": False, "reason": "模型配置格式无效，容量不能判定通过"}
+    if (limit := model_context_limit(config)) is not None and context > limit:
+        return {"known": False, "check": "check_context_limit", "reason": "请求上下文超过模型声明的长度"}
     text_config = config.get("text_config")
     configurations = [config] + ([text_config] if isinstance(text_config, dict) else [])
     latent = any(part.get("kv_lora_rank") is not None for part in configurations)
@@ -131,6 +139,26 @@ def model_requirements(model, context, concurrency):
         "minimum_gpu_gib": (weights + kv + 2 * GIB) / GIB if kv is not None else None,
         "reason": reason,
     }
+
+
+def suggested_host_limits(policy, cpu, memory, disk):
+    """Reserve experiment quotas within both the current sample and the owner's bounds."""
+    cores = cpu.get("affinity_cores")
+    available = memory.get("available_bytes")
+    space = (disk or {}).get("available_bytes")
+    if type(cores) is not int or cores < 1 or not all(
+        type(v) in (int, float) and math.isfinite(v) and v >= 0 for v in (available, space)
+    ):
+        return None
+    limits = {
+        "cpu_cores": min(4, policy["max_cpu_cores"], cores),
+        "memory_gib": min(16, policy["max_memory_gib"], available / GIB * 0.8),
+        "disk_gib": min(5, policy["max_disk_gib"], space / GIB * 0.8),
+        "duration_seconds": min(2400, policy["max_duration_seconds"]),
+    }
+    if limits["memory_gib"] < 0.5 or limits["disk_gib"] < 0.1 or limits["duration_seconds"] < 120:
+        return None
+    return limits
 
 
 def assess(server, observation, assets, model_id=None, context=4096, concurrency=2, root=None):
@@ -232,27 +260,7 @@ def assess(server, observation, assets, model_id=None, context=4096, concurrency
                 "reason": "整机负载达到逻辑CPU数量；建议减少并发或等待",
             }
         )
-    limits = None
-    if (
-        cpu.get("affinity_cores")
-        and memory.get("available_bytes")
-        and selected_disk
-        and selected_disk.get("available_bytes") is not None
-    ):
-        limits = {
-            "cpu_cores": min(4, policy["max_cpu_cores"], cpu["affinity_cores"]),
-            "memory_gib": min(16, policy["max_memory_gib"], memory["available_bytes"] / GIB * 0.8),
-            "disk_gib": min(
-                5, policy["max_disk_gib"], selected_disk.get("available_bytes", 0) / GIB * 0.8
-            ),
-            "duration_seconds": min(2400, policy["max_duration_seconds"]),
-        }
-        if (
-            limits["memory_gib"] < 0.5
-            or limits["disk_gib"] < 0.1
-            or limits["duration_seconds"] < 120
-        ):
-            limits = None
+    limits = suggested_host_limits(policy, cpu, memory, selected_disk)
     serving = None
     if feasible and requirements["known"]:
         gpu = feasible[0]

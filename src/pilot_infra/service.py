@@ -885,7 +885,7 @@ class InfraService:
             distributed = DistributedService(self)
             return {"distributed_readiness": distributed.readiness,
                     "distributed_inspect": lambda query: distributed.inspect_for_agent(query, session_id=session_id),
-                    "distributed_probe": distributed.probe}[name](args)
+                    "distributed_probe": lambda query: distributed.probe(query, session_id=session_id)}[name](args)
         if name == "distributed_plan":
             from .distributed_service import DistributedService
 
@@ -1231,7 +1231,8 @@ class InfraService:
                     raise ValueError("Comparison measurement protocols differ; retest both candidates")
                 measurements.append(measured)
             comparison = {"candidate_ids": ids, "workload": workload,
-                          **compare_measurements(*measurements, workload),
+                          **compare_measurements(*measurements, workload, ttft_slo_ms=task["plan"].get("ttft_slo_ms"),
+                                                 gpu_ids=owner["plan"].get("gpu_ids")),
                           "policy": "Sequential paired observations on a shared machine; short samples do not establish significance"}
         diagnosis = None
         if task["plan"]["kind"] == "diagnose_repair":
@@ -1336,6 +1337,10 @@ class InfraService:
         if endpoint.startswith("distributed-"):
             if role != "owner":
                 raise ValueError("跨机拓扑管理需要Owner")
+            if endpoint == "distributed-site-check":
+                from .pd_site_check import check_site
+
+                return check_site(self.root, args)
             from .distributed_service import DistributedService
 
             distributed = DistributedService(self)
@@ -1371,16 +1376,36 @@ class InfraService:
                 return (pd_workload.record if action == "record-workload" else pd_workload.details)(distributed, args)
             if action == "probe":
                 return distributed.probe(args)
+            if action == "probe-site-lane":
+                from .distributed_contracts import DistributedInspect
+                from .pd_site_lane_host import probe_reviewed_lane
+
+                return probe_reviewed_lane(distributed, DistributedInspect.model_validate(args).task_id)
             if action == "review":
-                return distributed.review(args["task_id"])
+                from .distributed_contracts import DistributedInspect
+
+                return distributed.review(DistributedInspect.model_validate(args).task_id)
+            if action == "start":
+                from .distributed_contracts import DistributedTarget
+
+                target = DistributedTarget.model_validate(args)
+                return distributed.start(target.task_id, target.expected_digest)
             if action in {"stop", "recover"}:
                 from .distributed_contracts import DistributedInspect
                 from .distributed_recovery import DistributedRecoveryAdapter
 
                 target = DistributedInspect.model_validate(args)
-                distributed.adapter = DistributedRecoveryAdapter(self.root)
+                task = distributed.get(target.task_id)
+                if task["status"] in {"stopped", "failed"} and task.get("restored") is True:
+                    return task
+                # The legacy worker can only account for resources it managed itself.
+                nodes = (task.get("review") or {}).get("scope", {}).get("nodes", [])
+                if not task.get("execution_backend") and not any("pd_site_binding" in n for n in nodes):
+                    distributed.adapter = DistributedRecoveryAdapter(self.root)
+                elif task.get("execution_backend") not in {None, "pd_site_v1"} or not distributed.adapter:
+                    raise ValueError("原运行的站点执行器不可用，保留节点回执和资源锁。")
                 return {"stop": distributed.stop, "recover": distributed.recover}[action](target.task_id)
-            raise ValueError("跨机执行器尚未开放；当前只能保存并预检方案")
+            raise ValueError("未知跨机任务操作")
         if endpoint.startswith("network-"):
             if role != "owner":
                 raise ValueError("网络任务管理需要Owner")

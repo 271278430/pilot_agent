@@ -119,11 +119,20 @@ class ResourceLimits(Contract):
     duration_seconds: int = Field(default=2400, ge=120, le=14400)
 
 
+class RecommendationEvidence(Contract):
+    model_manifest_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    image_digest: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    observation_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    model_revision: int | None = Field(default=None, strict=True, ge=1)
+    image_revision: int | None = Field(default=None, strict=True, ge=1)
+
+
 class ResourceProposal(Contract):
     request_id: str = Field(pattern=r"^[A-Za-z0-9_-]{8,100}$")
     plan: InfraPlan
     limits: ResourceLimits = Field(default_factory=ResourceLimits)
     reason: str = Field(min_length=5, max_length=1600)
+    recommendation_evidence: RecommendationEvidence | None = None
 
     @model_validator(mode="after")
     def reviewed_scope(self):

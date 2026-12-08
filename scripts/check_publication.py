@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 import re
 import sqlite3
 import subprocess
 import sys
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -66,7 +68,53 @@ def check_blob(name: str, data: bytes) -> list[str]:
     return reasons
 
 
-def private_server_markers(root: Path) -> list[bytes]:
+def _observed_interface(address):
+    if not isinstance(address, str):
+        return None
+    try:
+        ip = ipaddress.ip_interface(address).ip
+    except ValueError:
+        return None
+    if (not ip.is_global or ip.is_multicast or ip.is_reserved or ip.is_loopback or ip.is_link_local
+            or ip.is_unspecified or (ip.version == 6 and (ip not in ipaddress.IPv6Network("2000::/3")
+            or ip in ipaddress.IPv6Network("2001:db8::/32") or ip in ipaddress.IPv6Network("3fff::/20")))):
+        return None
+    return ip
+
+
+@lru_cache(maxsize=4)
+def _address_pattern(addresses):
+    # Restrict the scan to known IPv4 literals and the observed IPv6 prefixes.
+    # ip_address below normalizes expanded and compressed IPv6 spellings.
+    parts = []
+    v4 = [re.escape(str(ip).encode()) for ip in addresses if ip.version == 4]
+    if v4:
+        parts.append(rb"(?<![0-9])(?<![0-9]\.)(?:" + b"|".join(v4) + rb")(?![0-9]|\.[0-9])")
+    v6 = {ip.exploded.split(":", 1)[0].encode() for ip in addresses if ip.version == 6}
+    if v6:
+        parts.append(rb"(?<![a-f0-9:])(?:" + b"|".join(sorted(v6))
+                     + rb"):[a-f0-9:]{1,34}(?:\.[0-9]{1,3}){0,3}(?![a-f0-9:]|\.[0-9])")
+    return re.compile(rb"(?P<ip>" + b"|".join(parts) + rb")(?P<cidr>/[0-9]{1,3}(?![a-z0-9_]|[.:][0-9]))?", re.I)
+
+
+def _interface_matches(data, addresses):
+    if not addresses:
+        return
+    for match in _address_pattern(addresses).finditer(data):
+        try:
+            ip = ipaddress.ip_address(match["ip"].decode("ascii"))
+        except ValueError:
+            continue
+        if ip not in addresses:
+            continue
+        if match["cidr"]:
+            prefix = int(match["cidr"][1:])
+            if prefix < ip.max_prefixlen and ip == ipaddress.ip_network((ip, prefix), strict=False).network_address:
+                continue  # A subnet constant, rather than an address assigned to a machine.
+        yield match
+
+
+def private_server_markers(root: Path, *, interfaces=None) -> list[bytes]:
     """Use registered node identities and site-specific aliases without printing their values."""
     path = root / ".local/resources/registry.sqlite3"
     if not path.exists():
@@ -74,7 +122,7 @@ def private_server_markers(root: Path) -> list[bytes]:
     if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
         raise ValueError("Private registry path is invalid")
     markers = set()
-    with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10) as db:
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
         rows = db.execute("SELECT data FROM servers").fetchall()
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if "fleet_executors" in tables:
@@ -89,9 +137,14 @@ def private_server_markers(root: Path) -> list[bytes]:
         alias = server.get("id")
         if isinstance(alias, str) and len(alias) >= 4 and not re.fullmatch(r"(?:a100|s5000|h100|910b)", alias, re.I):
             markers.add(alias.encode("utf-8").lower())
-        observed = (server.get("last_node_check") or {}).get("node_identity")
+        check = server.get("last_node_check") or {}
+        observed = check.get("node_identity")
         if isinstance(observed, str) and re.fullmatch(r"[a-f0-9]{32,64}", observed, re.I):
             markers.add(observed.encode("utf-8").lower())
+        if interfaces is not None:
+            for item in check.get("network_interfaces") or ():
+                if isinstance(item, dict) and (ip := _observed_interface(item.get("address"))):
+                    interfaces.add(ip)
         connection = server.get("connection", {})
         for endpoint in [*(connection.get("jumps") or []), connection.get("target")]:
             if not isinstance(endpoint, dict):
@@ -175,12 +228,14 @@ def local_path_markers(root: Path) -> list[bytes]:
                    for variant in (p, p.replace("\\", "/"), p.replace("\\", "\\\\"))})
 
 
-def public_scan_findings(name, data, markers, credentials, local_paths=()):
+def public_scan_findings(name, data, markers, credentials, local_paths=(), interfaces=frozenset()):
     """Check the exact publication bytes. Return categories, never source values."""
     result = set(check_blob(name, data))
     lower = data.lower()
     lower_name = name.lower().encode("utf-8")
     if any(m in lower or m in lower_name for m in markers):
+        result.add("registered private server identity")
+    if any(_interface_matches(data, interfaces)) or any(_interface_matches(name.encode("utf-8"), interfaces)):
         result.add("registered private server identity")
     if any(m in lower or m in lower_name for m in local_paths):
         result.add("private local path")
@@ -190,12 +245,17 @@ def public_scan_findings(name, data, markers, credentials, local_paths=()):
 
 
 def publication_markers(root: Path):
-    return private_server_markers(root), private_credential_markers(root), local_path_markers(root)
+    interfaces = set()
+    markers = private_server_markers(root, interfaces=interfaces)
+    return markers, private_credential_markers(root), local_path_markers(root), frozenset(interfaces)
 
 
-def _display_name(name, markers, credentials):
+def _display_name(name, markers, credentials, interfaces=frozenset()):
     # A pasted credential or host can occur in a filename as well as its contents.
     raw = name.encode("utf-8")
+    for match in reversed(list(_interface_matches(raw, interfaces))):
+        start, end = match.span("ip")
+        raw = raw[:start] + b"[redacted]" + raw[end:]
     for value in credentials:
         raw = raw.replace(value, b"[redacted]")
     for value in markers:
@@ -273,10 +333,10 @@ def main() -> int:
     commits = _history(revision)
     entries = index_entries(ROOT)
     failures = set()
-    markers, credentials, paths = publication_markers(ROOT)
+    markers, credentials, paths, interfaces = publication_markers(ROOT)
 
     def inspect(name, data, source):
-        failures.update((name, source, reason) for reason in public_scan_findings(name, data, markers, credentials, paths))
+        failures.update((name, source, reason) for reason in public_scan_findings(name, data, markers, credentials, paths, interfaces))
 
     # A blob may appear under both a public filename and a private filename.
     # Deduplicate by (path, object) so that rename-and-delete history is inspected.
@@ -315,7 +375,7 @@ def main() -> int:
         elif path.is_file():
             inspect(name, path.read_bytes(), "worktree")
     for name, source, reason in sorted(failures):
-        print(f"{_display_name(name, [*markers, *paths], credentials)} ({source}): {reason}")
+        print(f"{_display_name(name, [*markers, *paths], credentials, interfaces)} ({source}): {reason}")
     print(f"Publication scan: {len(entries)} index files, {len(candidates)} worktree candidates, {len(failures)} findings")
     if revision is not None:
         print(f"History scan: {len(commits)} commits, {len(seen)} distinct path/blob pairs")

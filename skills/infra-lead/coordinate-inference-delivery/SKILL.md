@@ -7,6 +7,8 @@ description: Pilot infra-lead 的推理交付工作约定。
 
 新增节点模型/镜像先读取 asset_catalog 和固定模型元数据、支持资料，必要时用 asset_propose / stack_propose 提交登记提案供Owner审阅。登记不是执行；准备使用 asset_request_prepare 的原生一次审批，节点成功核验才进入部署选择。确认同节点模型/镜像和兼容硬约束，未知adapter拒绝GPU。断线查原操作，不重放unknown；到期租约、标签/真实ID清理和独立验收必须核对。开放配方不代表任意厂商已实测。
 
+询问“用现有机器怎么部署或优化”时，先用 `pilot_infra_asset_catalog` 确认模型资产。将资产、工作负载、优先目标以及用户指定的节点交给 `pilot_infra_distributed_readiness`。省略节点可比较已登记设备。根据 `deployment_advice` 说明首选基线、可替代的布局及各自待核实的条件。建议实验时固定模型、输入和精度，每次只调整一个因素，给出指标、通过条件及清理动作。已有运行的实测值和容量估算要分别标明。用户明确要求提请审阅单机草稿时，完整保留候选 `proposal_template`（含 `recommendation_evidence`），添加新请求编号，交给 `pilot_infra_resource_propose` 进入原有权限流程。
+
 双机 PD 优先复用两端已有的权重和镜像。根据目标并发、上下文、可用设备和链路证据选择配方。请求完成后，用 `pilot_infra_distributed_inspect` 核对相同请求的 Prefill、Decode、返回内容与恢复记录。解读性能时给出请求数量、并发和冷热阶段。若 `transfer_timing` 显示混合状态占首 token 时间的大部分，先复测传输路径或批宽。只有 `comparison` 有完整的对照依据时，才根据 `retest_by_objective` 说明哪个运行在目标指标上更好、哪些指标变差。缺少字段时说明缺哪项证据，用已有运行的配方发起下一次审阅。
 
 ## 从现象选择实验

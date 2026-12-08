@@ -7,7 +7,6 @@
 | 文件 | 内容 |
 | --- | --- |
 | [README.md](README.md) | 本目录的用途和文件索引。 |
-| [apps-role.mjs](apps-role.mjs) | 应用 role相关的 Node 模块。 |
 | [budget.mjs](budget.mjs) | 预算相关的 Node 模块。 |
 | [context.mjs](context.mjs) | 上下文相关的 Node 模块。 |
 | [index.mjs](index.mjs) | 插件或模块的注册入口。 |

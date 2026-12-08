@@ -1,17 +1,30 @@
 """Bounded assembly of PD observations; this module does not capture or authenticate them.
 
-Only a future authenticated executor should feed it engine-origin records.
-Passing these structural checks alone does not establish their provenance.
+The site adapter supplies engine-origin records from the independently bound
+observer on each node. This accumulator checks their joint request identity.
 """
 
 import copy
 import json
+import re
 
-from .distributed_service import DistributedService
 from .pd_participants import reviewed_device_partitions
 
 MAX_EVENT_BYTES = 512 * 1024
 MAX_EVENTS = 64
+
+
+def ready_component_identity(task, node, component):
+    """Recover the container and process generation from the original readiness receipt."""
+    server_id = node["server_id"]
+    report = (task.get("site_readiness") or {}).get(server_id, {}).get(component) or {}
+    if (report.get("state") != "ready" or report.get("run_id") != task["run_id"]
+            or report.get("server_id") != server_id or report.get("role") != node["role"]
+            or report.get("review_digest") != task["review"]["digest"]
+            or any(not isinstance(report.get(key), str) or not re.fullmatch("[a-f0-9]{64}", report[key])
+                   for key in ("container_id", "runtime_sha256"))):
+        raise ValueError("PD 缺少原运行独立就绪时的容器或进程代次")
+    return {k: report[k] for k in ("container_id", "runtime_sha256")}
 
 
 class PDEvidenceAccumulator:
@@ -69,14 +82,18 @@ class PDEvidenceAccumulator:
                 target[rank] = copy.deepcopy(record)
         self.count += 1
 
-    def finish(self):
+    def finish(self, *, site_generations=None):
         """Return a structurally valid bundle, otherwise retain incomplete status."""
+        from .distributed_service import DistributedService
+
         bundle = {"passed": True, "run_id": self.task.get("run_id"),
                   "review_digest": self.task.get("review", {}).get("digest"), "http": self.http,
                   "kv_transfer": {"backend": "mooncake", "request_id": self.task.get("acceptance_probe_id"),
                                   "route_evidence": list(self.routes.values()),
                                   "source_evidence": list(self.sources.values()),
                                   "destination_evidence": list(self.destinations.values())}}
+        if site_generations is not None:
+            bundle["site_generations"] = site_generations
         if not DistributedService.verified_evidence(self.task, bundle):
             raise ValueError("PD observations are incomplete or inconsistent")
         return copy.deepcopy(bundle)

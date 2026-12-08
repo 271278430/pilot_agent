@@ -275,8 +275,8 @@ def markdown():
         "",
         "静态文档列出业务范围，服务器、模型、执行器及设备配额以 Web 打开说明时读取的当前配置为准。登记状态不是连通、权限批准或业务通过。",
         "",
-        "当前能力和待验证范围见 [能力与边界](CAPABILITIES.md)；系统路线见 [架构](ARCHITECTURE.md)。整机管理见 [资源与权限](PILOT_RESOURCES_AND_AUTHORITY.md)，引擎链路见 [源码交付](PILOT_ENGINE_SOURCE.md)。",
-        "",
-        "各项能力的实现范围与待验证场景见 [能力与边界](CAPABILITIES.md)。",
+        "各项能力的验证进展和下一步工作见[项目计划](PLAN.md)。组件分工见[架构说明](ARCHITECTURE.md)。"
+        "管理节点和核对试跑结果见[服务器、资源与权限](PILOT_RESOURCES_AND_AUTHORITY.md)，"
+        "构建和验收引擎制品见[引擎源码修改与制品交付](#引擎源码修改与制品交付)。",
     ]
     return "\n".join(lines) + "\n"

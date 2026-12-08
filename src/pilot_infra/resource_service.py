@@ -69,7 +69,7 @@ class ResourceService:
         servers = self.registry.catalog()
         from .asset_service import AssetService
 
-        readiness = {v["server_id"]: v for v in AssetService(self.root).node_readiness()}
+        readiness = {v["server_id"]: v for v in AssetService(self.root).node_readiness(include_model_ids=owner)}
         registered = self.assets.read()
         executors = {m["id"]: m.get("executor_available", False) for m in registered["machines"]}
         for server in servers:
@@ -271,6 +271,11 @@ class ResourceService:
         request = ResourceProposal.model_validate({**args, "plan": self.assets.place_plan(
             args.get("plan"), saved["plan"] if saved else None)})
         payload = request.model_dump()
+        if request.recommendation_evidence is None:
+            # Existing request digests were calculated before this optional field existed.
+            del payload["recommendation_evidence"]
+        else:
+            payload["recommendation_evidence"] = request.recommendation_evidence.model_dump(exclude_none=True)
         if previous:
             if saved["request_digest"] != digest(payload):
                 raise ValueError("资源请求ID冲突或跨会话使用")
@@ -287,6 +292,15 @@ class ResourceService:
         self.fresh(server, observation)
         self.within_policy(server, plan, limits)
         frozen = self.snapshot_assets(plan)
+        evidence = payload.get("recommendation_evidence")
+        if evidence:
+            current = {"model_manifest_sha256": frozen["model"].get("manifest_digest"),
+                       "image_digest": frozen["image"].get("digest"), "observation_digest": observation["digest"],
+                       "model_revision": frozen["model"].get("fleet_asset_revision"),
+                       "image_revision": frozen["image"].get("fleet_asset_revision")}
+            changed = [key for key, value in evidence.items() if type(current[key]) is not type(value) or current[key] != value]
+            if changed:
+                raise ValueError("推荐依据已变化，请重新生成部署建议：" + "、".join(changed))
         from .asset_service import AssetService
 
         if server["connection"]["transport"] != "local":
@@ -315,6 +329,8 @@ class ResourceService:
             "assets": frozen,
             "root_session": session_id,
         }
+        if evidence:
+            scope["recommendation_evidence"] = evidence
         if frozen["image"].get("engine", "sglang") == "sglang":
             scope["capacity_rule"] = SGLANG_CAPACITY_RULE
         value = {

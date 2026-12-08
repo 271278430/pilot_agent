@@ -1,4 +1,4 @@
-"""Rank model-matched PD drafts using registered assets and current node conditions."""
+"""Compare model-matched serving placements and PD drafts against current resources."""
 
 import json
 import math
@@ -8,21 +8,22 @@ from itertools import combinations
 from pydantic import ValidationError
 
 from .asset_service import validated_runtime_fingerprint
+from .deployment_advice import advice_result, image_import_checks, pd_option, single_node_candidates
 from .distributed_contracts import DistributedPlan
 from .distributed_preparation import current_observation
 from .fleet_transport import worker_current
 from .node_authority import allowed_operations, current_node_check
 from .pd_baseline_history import baseline_target, matching_baselines
-from .pd_capacity import frozen_fractions, pd_capacity_advice
+from .pd_capacity import frozen_fractions, pd_capacity_advice, sglang_attention_layout
 from .resource_assessment import (
     GIB,
     check_capacity,
     gpu_occupancy_known,
     model_requirements,
     sglang_static_mib,
+    suggested_host_limits,
     workspace_disk,
 )
-from .resource_contracts import ResourceLimits
 from .stack_catalog import select_stacks
 from .store import digest
 
@@ -73,12 +74,16 @@ def _node_inventory(service, server, executor, model_assets, images, signature, 
     quantization = config.get("quantization_config") or {}
     quant = quantization.get("quant_method", "none") if isinstance(quantization, dict) else None
     stack_ids = []
+    import_checks = set()
     for image in images:
         stack = image.get("stack_recipe") or {}
         if (image["server_id"] == node_id and image.get("engine") == "sglang" and "pd" in stack.get("capabilities", [])
                 and model_type in stack.get("model_types", []) and quant in stack.get("quantizations", ["none"])
                 and (not observation or image.get("platform") == observation["accelerator_platform"])):
             if observation:
+                if issues := image_import_checks(image, signature):
+                    import_checks.update(issues)
+                    continue
                 try:
                     candidates = select_stacks([stack], observation, config, ("pd",))
                 except (KeyError, TypeError, ValueError):
@@ -88,6 +93,7 @@ def _node_inventory(service, server, executor, model_assets, images, signature, 
             stack_ids.append(image["id"])
     if not stack_ids:
         checks.append("verify_pd_image")
+        checks.extend(sorted(import_checks))
     return {"server_id": node_id, "model_assets": [{"id": k, "basis": v["basis"]} for k, v in sorted(matches.items())],
             "registered_pd_image_ids": sorted(stack_ids), "idle_authorized_gpu_ids": eligible, "next_checks": checks}, observation
 
@@ -108,7 +114,7 @@ def _last_device_sizes(service, server, executor):
     return sizes if len(sizes) == len(rows) else {}
 
 
-def _role_checks(plan, node, inventory, observation, server, executor, evidence, locks, sizes):
+def _role_checks(plan, node, inventory, observation, server, executor, evidence, locks, sizes, image):
     from .distributed_service import authority_for_node
 
     steps = list(inventory["next_checks"])
@@ -132,8 +138,10 @@ def _role_checks(plan, node, inventory, observation, server, executor, evidence,
         disk = workspace_disk(observation.get("disks") or [], executor["root"])
         if not _available((disk or {}).get("available_bytes"), node.limits.disk_gib * GIB):
             steps.append("verify_workspace_space")
-    model = {"server_id": node.server_id, "manifest": evidence["manifest"]}
-    advice = pd_capacity_advice(plan, node, model, observation if evidence["basis"] == "current" else None)
+    model = {"server_id": node.server_id, "manifest": evidence["manifest"], "manifest_digest": evidence["manifest"]["digest"]}
+    current = evidence["basis"] == "current"
+    layout = sglang_attention_layout(plan, node, model, image) if current else None
+    advice = pd_capacity_advice(plan, node, model, observation if current else None, attention_layout=layout)
     if (advice.get("even_shard_weight_bytes") and all(i in sizes for i in node.gpu_ids)
             and advice["even_shard_weight_bytes"] * len(node.gpu_ids) >
             sum(sizes[i] for i in node.gpu_ids) * advice["mem_fraction_static"]):
@@ -145,7 +153,8 @@ def _role_checks(plan, node, inventory, observation, server, executor, evidence,
         steps.append("review_weight_placement")
     return {"role": node.role, "server_id": node.server_id, "model_asset": node.model_asset, "image_asset": node.image_asset,
             "gpu_ids": node.gpu_ids, "model_basis": evidence["basis"], "draft_mem_fraction_static": advice.get("mem_fraction_static"),
-            "fraction_source": advice.get("fraction_source"), "next_checks": list(dict.fromkeys(steps))}
+            "fraction_source": advice.get("fraction_source"), "next_checks": list(dict.fromkeys(steps)),
+            **({"attention_layout": layout} if layout else {})}
 
 
 def _seed_roles(request, inventory, observations, servers, executors, matches, images):
@@ -153,7 +162,7 @@ def _seed_roles(request, inventory, observations, servers, executors, matches, i
     context, concurrency = request.context_length or 1024, request.concurrency or 1
     viable = {}
     findings = set()
-    limits = ResourceLimits().model_dump()
+    node_limits = {}
     for node_id, row in inventory.items():
         obs, executor = observations[node_id], executors[node_id]
         if row["next_checks"] or not obs or not executor:
@@ -165,7 +174,7 @@ def _seed_roles(request, inventory, observations, servers, executors, matches, i
         model = {"server_id": node_id, "manifest": matches[asset]["manifest"]}
         requirements = model_requirements(model, context, concurrency)
         if not requirements["known"]:
-            findings.add("measure_state_pool" if requirements.get("attention_geometry") else "inspect_cache_layout")
+            findings.add(requirements.get("check") or ("measure_state_pool" if requirements.get("attention_geometry") else "inspect_cache_layout"))
             continue
         if request.pd_transport == "ssh_tcp" and servers[node_id]["connection"]["transport"] not in {"ssh", "ssh_chain", "existing_tunnel"}:
             findings.add("review_peer_network")
@@ -175,19 +184,12 @@ def _seed_roles(request, inventory, observations, servers, executors, matches, i
             continue
         free = {g["index"]: g.get("free_mib") for g in obs["gpus"]}
         ids = sorted((i for i in row["idle_authorized_gpu_ids"] if _available(free.get(i), 0)), key=lambda i: (-free[i], i))
-        if any(policy["max_"+k] < v for k, v in limits.items()):
-            findings.add("review_policy")
-            continue
-        if not _available(obs.get("cpu", {}).get("affinity_cores"), limits["cpu_cores"]):
-            findings.add("verify_cpu_capacity")
-            continue
-        if not _available(obs.get("memory", {}).get("available_bytes"), limits["memory_gib"]*GIB):
-            findings.add("verify_host_memory")
-            continue
         disk = workspace_disk(obs.get("disks") or [], executor["root"])
-        if not _available((disk or {}).get("available_bytes"), limits["disk_gib"] * GIB):
-            findings.add("verify_workspace_space")
+        limits = suggested_host_limits(policy, obs.get("cpu") or {}, obs.get("memory") or {}, disk)
+        if not limits:
+            findings.add("verify_host_limits")
             continue
+        node_limits[node_id] = limits
         for tp in range(1, min(len(ids), 8)+1):
             gpu_ids = sorted(ids[:tp])
             lowest = min(free[gpu] for gpu in gpu_ids)
@@ -205,7 +207,7 @@ def _seed_roles(request, inventory, observations, servers, executors, matches, i
             findings.add("verify_rank_capacity")
     images_by_id = {image["id"]: image for image in images}
     for tp in range(1, 9):
-        nodes = [k for k, size in viable if size == tp]
+        nodes = sorted((k for k, size in viable if size == tp), key=lambda k: (-viable[k, tp][2], k))
         for left, right in combinations(nodes, 2):
             if executors[left].get("node_identity") == executors[right].get("node_identity"):
                 findings.add("verify_node")
@@ -219,6 +221,8 @@ def _seed_roles(request, inventory, observations, servers, executors, matches, i
             for a in inventory[left]["registered_pd_image_ids"]:
                 for b in inventory[right]["registered_pd_image_ids"]:
                     pair = [images_by_id[a], images_by_id[b]]
+                    if tp > 1 and any("tensor_parallel" not in i["stack_recipe"]["capabilities"] for i in pair):
+                        continue
                     if pair[0].get("platform") != pair[1].get("platform"):
                         continue
                     ids = [i.get("digest") for i in pair]
@@ -230,7 +234,8 @@ def _seed_roles(request, inventory, observations, servers, executors, matches, i
                     if ids[0] != ids[1] and (not all(fingerprints) or fingerprints[0]["runtime_sha256"] != fingerprints[1]["runtime_sha256"]):
                         continue
                     return {"basis": "registered_asset_estimate", "tensor_ranks_per_node": tp, "context_length": context,
-                            "max_concurrency": concurrency, "mem_fraction_static": fraction, "limits_per_node": limits,
+                            "max_concurrency": concurrency, "mem_fraction_static": fraction,
+                            "limits_per_node": {k: min(node_limits[left][k], node_limits[right][k]) for k in node_limits[left]},
                             "requested_transport": request.pd_transport,
                             "roles": [{**p, "role": "prefill", "image_asset": a},
                                       {**d, "role": "decode", "image_asset": b}],
@@ -284,11 +289,13 @@ def recommend(service, request, servers):
     result = {"model_asset": target, "nodes": [], "candidates": [], "ready_for_execution": False}
     asset = assets.get(target)
     if not asset:
-        return {**result, "next_checks": ["select_registered_model"]}
+        return {**result, "next_checks": ["select_registered_model"],
+                "deployment_advice": advice_result(request, checks=["select_registered_model"])}
     target_server = registered.get(asset["server_id"]) or service.registry.get(asset["server_id"])
     signature = _model_evidence(service.assets, target_server, asset)
     if not signature:
-        return {**result, "next_checks": ["verify_local_asset"]}
+        return {**result, "next_checks": ["verify_local_asset"],
+                "deployment_advice": advice_result(request, checks=["verify_local_asset"])}
     model_digest = signature["manifest"]["digest"]
     result["model_manifest_digest"] = model_digest
     matches = {}
@@ -297,8 +304,11 @@ def recommend(service, request, servers):
         if server:
             evidence = signature if key == target else _model_evidence(service.assets, server, other)
             if evidence and evidence["manifest"]["digest"] == model_digest:
-                matches[key] = {**evidence, "server_id": server["id"]}
+                matches[key] = {**evidence, "server_id": server["id"], "revision": other.get("revision")}
     _, images = service.assets.projected()
+    pending = {a["asset_id"] for a in registered_assets if a.get("operation_id")}
+    images = [i for i in images if i["id"] not in pending]
+    images_by_node = {(image["server_id"], image["id"]): image for image in images}
     with service.store.db() as db:
         locks = {key for (key,) in db.execute("SELECT resource FROM locks")}
         drafts, result["scan_truncated"] = _owner_drafts(db, request, matches)
@@ -336,7 +346,8 @@ def recommend(service, request, servers):
 
     for task_id, plan in drafts:
         roles = [_role_checks(plan, n, inventory[n.server_id], observations[n.server_id], registered[n.server_id],
-                              executors[n.server_id], matches[n.model_asset], locks, sizes[n.server_id]) for n in plan.nodes]
+                              executors[n.server_id], matches[n.model_asset], locks, sizes[n.server_id],
+                              images_by_node.get((n.server_id, n.image_asset))) for n in plan.nodes]
         gaps = sum(len(n["next_checks"]) for n in roles)
         checked = not gaps and service.preflight(plan.model_dump())["ready_for_review"]
         path_advice = advice_for_draft(plan, result.get("prior_transport_benchmarks", []))
@@ -372,6 +383,28 @@ def recommend(service, request, servers):
         result["asset_proposal"] = proposal
         result["next_checks"] = ["inspect_saved_plan"] if candidates else []
         result["next_checks"].extend(["compose_pair_draft"] if proposal else steps)
+    options, exploratory, blocked = [], [], set()
+    for node_id, row in inventory.items():
+        single, checks = single_node_candidates(request, registered[node_id], row, observations[node_id],
+                                               executors[node_id], matches, images, service.root)
+        options.extend(single)
+        blocked.update(checks)
+    for draft in candidates:
+        if (draft["static_review_passed"] and draft["context_length"] >= (request.context_length or 1024)
+                and draft["max_concurrency"] >= (request.concurrency or 1)):
+            options.append(pd_option(draft["roles"], "reviewed_draft", source_task_id=draft["source_task_id"],
+                                     pd_transport=draft["pd_transport"], context_length=draft["context_length"],
+                                     max_concurrency=draft["max_concurrency"]))
+        else:
+            blocked.update(step for role in draft["roles"] for step in role["next_checks"])
+    if proposal := result.get("asset_proposal"):
+        roles = [{**r, "draft_mem_fraction_static": proposal["mem_fraction_static"]} for r in proposal["roles"]]
+        exploratory.append(pd_option(roles, "capacity_estimate", pd_transport=request.pd_transport,
+                                     required_checks=proposal["next_checks"]))
+        blocked.update(proposal["next_checks"])
+    if not registered:
+        blocked.add("register_server")
+    result["deployment_advice"] = advice_result(request, options, blocked, exploratory)
     return result
 
 

@@ -13,7 +13,11 @@ flowchart TD
     Lead --> Domain[领域服务 · 方案与操作记录]
     Web[Web 任务与审批] <--> Domain
     Domain --> Registry[节点权限 · 设备观测 · 模型与镜像]
-    Registry --> Plan[已审阅的节点与候选]
+    Goal[上下文 · 并发 · 资源或性能目标] --> Advice
+    Registry --> Advice[比较单卡、单机 TP 与 PD 候选]
+    Advice -->|证据不足| Refresh[核验模型、镜像、容量或运行依赖]
+    Refresh --> Registry
+    Advice -->|绑定资产与观测 · 复核权限| Plan[已审阅的节点与候选]
     Plan --> Serve[单机推理容器]
     Plan --> Build[源码与算子容器]
     Plan --> PD[跨机 PD 逐角色准备检查]
@@ -33,7 +37,14 @@ flowchart TD
     Trace --> Retest
     Record --> History[受管双机响应 · 逐 rank 传输与提交 · 恢复状态]
     History -->|匹配节点、权重、基础镜像和传输| Plan
-    PD -.正式部署待接入.-> Deploy[多卡容量与独立运行验收]
+    PD --> Review[Web 或 CLI 审阅并批准当前方案]
+    Review --> Host[Host 记录基线、启动意图和运行编号]
+    Host -->|已登记的 SSH 与控制套接字| Control[站点控制服务 · 容器与租约]
+    Host -->|独立身份| Observer[站点观察服务 · 基线、原请求与封存结果]
+    Control --> Carrier[任务专用网络命名空间 · CPU 通道已实测]
+    Carrier -.模型数据端口待接通.-> KV
+    Control --> Reclaim
+    Observer --> Record
     Request --> AB[匹配实际输入 · TTFT 与输出吞吐差值]
     Serve --> Launch[启动时的权重目录快照]
     Launch --> Weights[复核原节点全文件内容 · 同组共用一次读取]
@@ -56,7 +67,7 @@ flowchart TD
 | 验收 | 核对当前服务、候选和测试结果 | `src/pilot_infra`、`src/pilot_eval` |
 | 兼容业务 | 模型交付、应用、项目管理与独立实验入口 | `src/pilot_delivery`、`src/pilot_apps`、`src/pilot_projects`、`src/repopilot`、`src/infra_pilot` |
 
-业务任务与 Harness 会话分别保存；任务结果不能仅凭模型回复判定。资源登记、访问核验、任务授权和真实验收是不同步骤。可交付范围和未完成项见 [能力边界](CAPABILITIES.md)，模块细图见 [架构图册](PILOT_ARCHITECTURE_MAP.md)。
+业务任务与 Harness 会话分别保存。领域服务按任务核对资源登记、访问核验、操作授权和独立验收记录。各项目标的证据和缺口见[目标验收计划](PLAN.md)，组件与代码入口见[架构图册](PILOT_ARCHITECTURE_MAP.md)。
 
 主控先核对本轮问题。明确的无关话题在本地结束该轮，业务追问则沿用会话目标。业务咨询使用会话选定的模型，涉及操作时再根据意图、任务状态和授权开放工具。模型设置保存供应商目录，推理任务单独绑定目标权重、镜像和设备。
 

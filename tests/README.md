@@ -28,8 +28,8 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [intent_fixture.py](intent_fixture.py) | 为意图测试提供夹具。 |
 | [mcp_fixture.py](mcp_fixture.py) | 为MCP测试提供夹具。 |
 | [native_multimodal_probe.mjs](native_multimodal_probe.mjs) | 原生 多模态 探测相关的 Node 模块。 |
-| [native_scope_probe.mjs](native_scope_probe.mjs) | 原生 范围 探测相关的 Node 模块。 |
 | [node_business_ui.test.mjs](node_business_ui.test.mjs) | 验证节点 业务 界面的交互或插件行为。 |
+| [pd_prefill_cpu_scenario.py](pd_prefill_cpu_scenario.py) | 验证pd prefill CPU scenario相关行为与边界。 |
 | [plan_result_ui.test.mjs](plan_result_ui.test.mjs) | 验证方案 结果 界面的交互或插件行为。 |
 | [preview_transport.test.mjs](preview_transport.test.mjs) | 验证预览 传输的交互或插件行为。 |
 | [request_intent.test.mjs](request_intent.test.mjs) | 验证请求 意图的交互或插件行为。 |
@@ -56,6 +56,7 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_delivery_analysis.py](test_delivery_analysis.py) | 验证交付 分析相关行为与边界。 |
 | [test_delivery_engine_assets.py](test_delivery_engine_assets.py) | 验证交付 引擎 资产相关行为与边界。 |
 | [test_delivery_terminal.py](test_delivery_terminal.py) | 验证交付 终端相关行为与边界。 |
+| [test_deployment_advice.py](test_deployment_advice.py) | 验证登记资源选型、单机资源申请、不同引擎的显存参数与证据不足时的处理。 |
 | [test_deployment_scope.py](test_deployment_scope.py) | 验证部署 范围相关行为与边界。 |
 | [test_directory_readmes.py](test_directory_readmes.py) | 验证directory readmes相关行为与边界。 |
 | [test_distributed_cpu_relay.py](test_distributed_cpu_relay.py) | 验证跨节点 CPU 中继相关行为与边界。 |
@@ -105,6 +106,7 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_pd_batch_comparison.py](test_pd_batch_comparison.py) | 验证批宽归因需要完整引擎树和真实冻结条件，覆盖文件漂移、缺失回执与抽样不符。 |
 | [test_pd_container.py](test_pd_container.py) | 验证pd 容器相关行为与边界。 |
 | [test_pd_engine_inventory.py](test_pd_engine_inventory.py) | 验证节点独立采集器的清单编码，并覆盖文件替换、代次变化、别名与预算限制。 |
+| [test_pd_host_lifecycle.py](test_pd_host_lifecycle.py) | 从 Owner 入口验证双端审阅、一次性批准、原任务恢复和证据查询。 |
 | [test_pd_model_rank_residency.py](test_pd_model_rank_residency.py) | 验证多卡显存矩阵、设备归属、时钟区间和证据不足时的拒绝。 |
 | [test_pd_model_transport_ports.py](test_pd_model_transport_ports.py) | 验证模型传输端口与对应进程、设备及容器的归属，覆盖重绑和观测不完整的情形。 |
 | [test_pd_model_verification.py](test_pd_model_verification.py) | 验证两轮运行能共用一次权重核查，并覆盖额度、内容不符和权限撤回等情形。 |
@@ -116,6 +118,22 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_pd_rehearsal.py](test_pd_rehearsal.py) | 验证pd rehearsal相关行为与边界。 |
 | [test_pd_relay.py](test_pd_relay.py) | 验证pd 中继相关行为与边界。 |
 | [test_pd_runtime_recipe.py](test_pd_runtime_recipe.py) | 验证pd 运行时 recipe相关行为与边界。 |
+| [test_pd_site_adapter.py](test_pd_site_adapter.py) | 验证站点身份、冷启动等待、独立引擎证据和恢复前后对账。 |
+| [test_pd_site_aux.py](test_pd_site_aux.py) | 验证pd site aux相关行为与边界。 |
+| [test_pd_site_bundle.py](test_pd_site_bundle.py) | 验证候选归档、只读权限、失联后重试和并发发布，拒绝源码或文件身份被替换。 |
+| [test_pd_site_candidates.py](test_pd_site_candidates.py) | 验证候选导出、原件校验、文件路径及并发导出的完整性。 |
+| [test_pd_site_check.py](test_pd_site_check.py) | 检查节点诊断的只读权限、套接字身份与登记变更处理。 |
+| [test_pd_site_control.py](test_pd_site_control.py) | 验证并发、未知提交、进程退出、租约到期及原控制回执的恢复。 |
+| [test_pd_site_decode.py](test_pd_site_decode.py) | 验证 Decode 事件的内核发送者、进程代次、设备映射、提交与中止状态。 |
+| [test_pd_site_docker.py](test_pd_site_docker.py) | 验证冻结配方与设备、Docker 容器身份、实际沙箱限制和原运行的故障回收。 |
+| [test_pd_site_lane.py](test_pd_site_lane.py) | 验证双端 CPU 收发摘要、原 Prefill 会话和确认阶段，拦截外来报文和被替换的收据。 |
+| [test_pd_site_observer.py](test_pd_site_observer.py) | 验证独立观测的范围、时效、运行代次、一次性探针、逐 rank 捕获和恢复状态。 |
+| [test_pd_site_observer_store.py](test_pd_site_observer_store.py) | 验证原始基线、并发探针、进程重启、退役及未知回执的持久保存。 |
+| [test_pd_site_overlay.py](test_pd_site_overlay.py) | 验证pd site overlay相关行为与边界。 |
+| [test_pd_site_packages.py](test_pd_site_packages.py) | 验证离线依赖审批、来源、磁盘与时间额度、缓存复用和内容变化的回执。 |
+| [test_pd_site_prefill.py](test_pd_site_prefill.py) | 验证逐块 KV、额外状态与辅助发送各自的结果，以及丢包和未观测的路径。 |
+| [test_pd_site_probe.py](test_pd_site_probe.py) | 用本机 HTTP 服务验证单次模型请求、超时、返回内容和探针作用域。 |
+| [test_pd_site_server.py](test_pd_site_server.py) | 验证站点连接的 UID、帧与期限，覆盖重连、占用和套接字被替换。 |
 | [test_pd_staging_recovery.py](test_pd_staging_recovery.py) | 验证pd staging 恢复相关行为与边界。 |
 | [test_pd_state_batch_material.py](test_pd_state_batch_material.py) | 验证批量写入程序的导出内容、依赖摘要和运行回执。 |
 | [test_pd_transfer_probe.py](test_pd_transfer_probe.py) | 验证pd transfer 探测相关行为与边界。 |

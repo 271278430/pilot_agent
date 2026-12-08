@@ -1,0 +1,577 @@
+"""Host protocol for administrator-managed PD control and observation services."""
+
+import inspect
+import json
+import math
+import re
+import stat
+import time
+import uuid
+from pathlib import Path
+
+from .asset_service import AssetService
+from .distributed_recipes import review_material
+from .distributed_recovery import node_restoration
+from .fleet_transport import FleetTransport
+from .node_authority import require_operation
+from .pd_site_check import ssh_route_status
+from .pd_site_probe import expected_word, probe_body
+from .pd_site_protocol import (
+    ADMISSION,
+    ADMISSION_ISSUES,
+    CONTROL,
+    OBSERVER,
+    PROTOCOL,
+    SITE_TIMEOUTS,
+    AdmissionIssue,
+    check_peer_uid,
+    checked_socket_directory,
+    checked_socket_path,
+    site_socket_path,
+)
+from .resource_registry import ResourceRegistry
+from .store import digest
+
+
+class SiteAdmissionPending(ValueError):
+    """At least one control service has not confirmed the reviewed local enrollment."""
+
+    def __init__(self, server_id, reason=None):
+        self.server_id = server_id
+        self.reason = reason
+        super().__init__(ADMISSION_ISSUES[reason] if reason else "两端控制服务尚未全部确认准入。请核对站点登记、资产、设备与租约后重新审阅。")
+
+
+class SiteReceiptUnavailable(ValueError):
+    """The site operation may already have finished without returning its receipt."""
+
+
+def _unique_dict(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate PD site configuration key")
+        result[key] = value
+    return result
+
+
+def _site_nodes(root):
+    path = Path(root) / ".local" / "pd-site.json"
+    if path.parent.is_symlink() or path.is_symlink():
+        raise ValueError("PD 站点配置路径不能使用符号链接")
+    try:
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise ValueError("PD 站点配置必须是普通文件")
+        with path.open("rb") as stream:
+            data = stream.read(32769)
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        raise ValueError("PD 站点配置无法读取") from None
+    try:
+        if len(data) > 32768:
+            raise ValueError
+        value = json.loads(data, object_pairs_hook=_unique_dict)
+        if (type(value) is not dict or set(value) != {"schema_version", "nodes"}
+                or type(value["schema_version"]) is not int or value["schema_version"] != 1
+                or type(value["nodes"]) is not dict or not 1 <= len(value["nodes"]) <= 64):
+            raise ValueError
+        for name, pins in value["nodes"].items():
+            if (not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) or type(pins) is not dict
+                    or set(pins) != {"control_uid", "observer_uid"}
+                    or any(type(uid) is not int or not 1 <= uid < 2**32 - 1 for uid in pins.values())
+                    or pins["control_uid"] == pins["observer_uid"]):
+                raise ValueError
+        return value["nodes"]
+    except (TypeError, ValueError, RecursionError):
+        raise ValueError("PD 站点配置无效，须登记节点及两个不同的非 root 服务 UID") from None
+
+
+def load_pd_site_adapter(root, **kwargs):
+    if not _site_nodes(root):
+        return None
+    return PDSiteAdapter(root, **kwargs)
+
+
+def _exchange_frame(client, uid, request, deadline):
+    """Authenticate a connected Unix peer and exchange one length-prefixed request and reply."""
+    import json
+    import socket
+    import struct
+    import time
+
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("Duplicate reply key")
+        return result
+
+    def reject_constant(_):
+        raise ValueError("Invalid reply number")
+
+    def budget():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("Site call expired")
+        client.settimeout(left)
+
+    def receive(size):
+        output = bytearray()
+        while len(output) < size:
+            budget()
+            block = client.recv(min(65536, size - len(output)))
+            if not block:
+                raise EOFError("Incomplete site response")
+            output.extend(block)
+        return output
+
+    check_peer_uid(client, uid)
+    data = json.dumps(request, allow_nan=False, separators=(",", ":")).encode()
+    if not 0 < len(data) <= 128 * 1024:
+        raise ValueError("Site request exceeds budget")
+    budget()
+    client.sendall(struct.pack("!I", len(data)) + data)
+    client.shutdown(socket.SHUT_WR)
+    size, = struct.unpack("!I", receive(4))
+    if not 0 < size <= 2 * 1024**2:
+        raise ValueError("Site response exceeds budget")
+    return json.loads(receive(size), object_pairs_hook=unique, parse_constant=reject_constant)
+
+
+def _socket_exchange(path, uid, request, limit):
+    import socket
+    import time
+
+    if limit <= 0:
+        raise TimeoutError("Site call already expired")
+    deadline = time.monotonic() + limit
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(limit)
+        client.connect(path)
+        return _exchange_frame(client, uid, request, deadline)
+
+
+def _relay():
+    """Fixed unprivileged Linux SSH client. Each endpoint has its own service UID."""
+    import json
+    import sys
+    import time
+
+    inputs = json.load(sys.stdin)
+    request = inputs["request"]
+    role = inputs["endpoint"]
+    actions = {"control": {"admit", "lane_probe", "launch", "fence", "settle"},
+               "observer": {"inventory", "baseline", "readiness", "probe", "read_probe", "collect", "read_collection",
+                            "close_observation", "restoration"}}
+    uid = inputs["uid"]
+    if (role not in actions or request["action"] not in actions[role]
+            or type(uid) is not int or uid <= 0 or request["protocol"] != "pilot-pd-site-v1"):
+        raise ValueError("Invalid site operation")
+    path = checked_socket_path(role, uid)
+    limit = min(inputs["timeout"], request["expires_at"] - time.time())
+    reply = _socket_exchange(path, uid, request, limit)
+    sys.stdout.write(json.dumps(reply, allow_nan=False, separators=(",", ":")))
+
+
+class PDSiteAdapter:
+    """Dispatch only reviewed PD recipes through the registered SSH route."""
+
+    def __init__(self, root, *, assets=None, registry=None, transport=None, clock=time.time,
+                 sleep=time.sleep, monotonic=time.monotonic):
+        self.root = Path(root)
+        self.assets = assets or AssetService(root)
+        self.registry = registry or ResourceRegistry(root)
+        self.transport = transport or FleetTransport(root, bounded_submit=True)
+        self.clock = clock
+        self.sleep = sleep
+        self.monotonic = monotonic
+
+    def _binding(self, node, row, *, cleanup=False):
+        server_id = node["server_id"]
+        pins = _site_nodes(self.root).get(server_id)
+        if not pins:
+            raise ValueError("该节点尚未配置正式 PD 站点服务")
+        server = self.registry.get(server_id)
+        executor = self.assets.executor(server_id, cleanup=True) if cleanup else self.assets.executor(server_id)
+        epoch = executor.get("probe", {}).get("executor_epoch")
+        connection = server["connection"]
+        if (server["id"] != server_id or executor.get("server_id") != server_id
+                or row["server_id"] != server_id or row["role"] != node["role"]
+                or ssh_route_status(connection) != "pinned"
+                or not re.fullmatch(r"[a-f0-9]{32}", str(epoch)) or row["executor_epoch"] != epoch
+                or not re.fullmatch(r"[a-f0-9]{64}", str(row["node_identity"]))
+                or row["node_identity"] != executor["node_identity"]):
+            raise ValueError("PD 站点身份或执行器代次不匹配")
+        if not cleanup:
+            if server["revision"] != row["server_revision"] or digest(executor) != row["executor_digest"]:
+                raise ValueError("PD 站点登记已变化，请重新审阅")
+            for operation in ("inference", "containers", "network"):
+                require_operation(server, operation)
+        # Permission flags and revision counters may change after launch. Cleanup still
+        # requires the original host-key chain, physical identity and executor namespace.
+        route = {"server_id": server_id, "connection": server["connection"], "epoch": epoch,
+                 **{k: executor.get(k) for k in ("root", "asset_root", "owner_namespace", "machine_identity",
+                                                  "node_identity", "storage_devices")}}
+        return server, {"protocol": PROTOCOL, "route_digest": digest(route), **pins}
+
+    def _exchange(self, server, binding, action, scope, body, *, lease=None):
+        if action not in CONTROL | OBSERVER:
+            raise ValueError("不支持的 PD 站点操作")
+        endpoint = "control" if action in CONTROL else "observer"
+        now = self.clock()
+        expires = now + SITE_TIMEOUTS[action]
+        if lease is not None:
+            if type(lease) not in (float, int) or not math.isfinite(lease):
+                raise ValueError("PD 站点租约期限无效")
+            expires = min(expires, lease)
+        if expires <= now:
+            raise TimeoutError("PD 站点操作已到期")
+        timeout = max(1, math.ceil(expires - now))
+        request = {"protocol": PROTOCOL, "action": action, "nonce": uuid.uuid4().hex,
+                   "scope": scope, "body": body, "expires_at": expires}
+        if len(json.dumps(request, allow_nan=False, separators=(",", ":")).encode()) > 128 * 1024:
+            raise ValueError("PD 站点请求超过大小上限")
+        client = "\n".join(inspect.getsource(fn) for fn in
+                           (site_socket_path, checked_socket_directory, checked_socket_path, check_peer_uid,
+                            _exchange_frame, _socket_exchange, _relay)) + "\n_relay()"
+        command = ["python3", "-I", "-B", "-c", client]
+        try:
+            # The fixed relay receives no Docker credentials and spawns no site program.
+            reply = self.transport.observe_files(server, command,
+                    {"endpoint": endpoint, "uid": binding[endpoint + "_uid"],
+                     "request": request, "timeout": timeout}, timeout)
+        except TimeoutError:
+            raise TimeoutError(f"PD 站点 {action} 超时，须按原运行核查") from None
+        except Exception:
+            # Remote stderr and endpoint details can be sensitive. Never replay a request
+            # after a lost response, including a probe that may already have generated.
+            raise SiteReceiptUnavailable(f"PD 站点 {action} 未取得可信回执，须按原运行核查") from None
+        if self.clock() >= expires:
+            raise TimeoutError(f"PD 站点 {action} 回执已过期")
+        fields = {"protocol", "action", "nonce", "scope"}
+        if type(reply) is not dict or any(reply.get(key) != request[key] for key in fields):
+            raise ValueError("PD 站点回执未绑定本次操作和节点")
+        if set(reply) == fields | {"error"} and action == "admit":
+            error = reply["error"]
+            if (type(error) is dict and set(error) == {"code", "reason"} and error["code"] == "admission_pending"
+                    and type(error["reason"]) is str and error["reason"] in ADMISSION_ISSUES):
+                raise AdmissionIssue(error["reason"])
+        if set(reply) == fields | {"error"} and reply["error"] == {"code": "operation_unconfirmed"}:
+            raise SiteReceiptUnavailable("PD 站点未确认本次操作，请从原运行核查")
+        if set(reply) != fields | {"result"} or type(reply["result"]) is not dict:
+            raise ValueError("PD 站点回执未绑定本次操作和节点")
+        return reply["result"]
+
+    @staticmethod
+    def _scope(plan_digest, node, row):
+        return {"plan_digest": plan_digest, "role": node["role"], "server_id": node["server_id"],
+                **{k: row[k] for k in ("model_digest", "image_digest", "node_identity", "executor_epoch")}}
+
+    @staticmethod
+    def _inputs(plan, node, row):
+        return {"node": node, "peers": [{k: peer[k] for k in ("role", "server_id", "address", "ports")}
+                                       for peer in plan["nodes"]],
+                "model_path": row["model_path"], "served_model_name": plan["served_model_name"],
+                "transport": plan.get("pd_transport", "rdma"), "duration_seconds": plan["duration_seconds"],
+                "pd_parallel": plan.get("pd_parallel"), "pd_runtime": plan.get("pd_runtime")}
+
+    def inspect_node(self, plan, node, report):
+        if plan["mode"] != "sglang_pd" or node not in plan["nodes"]:
+            raise ValueError("站点协议只支持已审阅的 SGLang PD 节点")
+        server, binding = self._binding(node, report)
+        result = self._exchange(server, binding, "inventory", self._scope(digest(plan), node, report),
+                                self._inputs(plan, node, report))
+        expected = {"pd_state_manifest"} if node["role"] == "prefill" else set()
+        if plan.get("pd_parallel") is not None:
+            expected.add("pd_device_partition")
+        if set(result) != expected or any(type(value) is not dict for value in result.values()):
+            raise ValueError("独立观察端缺少本次节点所需的状态或设备清单")
+        return {"pd_site_binding": binding, **result}
+
+    def _node_recipe(self, task, node, row):
+        recipe = review_material(task["plan"])
+        if digest(recipe) != task["review"]["scope"]["commands_digest"]:
+            raise ValueError("PD 执行配方已变化，请重新审阅")
+        roles = {"prefill", "router"} if node["role"] == "prefill" else {"decode"}
+        material = {section: {k: v for k, v in values.items() if k in roles}
+                    for section, values in recipe.items()}
+        return {**self._inputs(task["plan"], node, row), "material": material,
+                **({"image_python_path": row["image_python_path"]} if row.get("image_python_path") else {}),
+                **({"runtime_packages": row["runtime_packages"]} if "runtime_packages" in row else {})}
+
+    def site_enrollment(self, task):
+        """Host side of each private admin profile. Local attestations are supplied on site."""
+        review = task["review"]
+        rows = {row["server_id"]: row for row in review["scope"]["nodes"]}
+        profiles = []
+        for node in task["plan"]["nodes"]:
+            row = rows[node["server_id"]]
+            profiles.append({"schema": 1, "task_id": task["id"], "review_digest": review["digest"],
+                             **self._scope(task["plan_digest"], node, row), "plan": task["plan"],
+                             "model_path": row["model_path"], "recipe": self._node_recipe(task, node, row)})
+        return {"review_digest": review["digest"], "nodes": profiles}
+
+    def _call(self, task, node, action, body=None, *, with_recipe=False):
+        plan = task["plan"]
+        scope = task["review"]["scope"]
+        if (plan["mode"] != "sglang_pd" or node not in plan["nodes"] or digest(plan) != task["plan_digest"]
+                or scope["plan_digest"] != task["plan_digest"] or digest(scope) != task["review"]["digest"]
+                or not re.fullmatch(r"[a-f0-9]{32}", task["id"])):
+            raise ValueError("PD 站点操作缺少匹配的任务和审阅")
+        rows = [row for row in scope["nodes"] if row["server_id"] == node["server_id"]]
+        if len(rows) != 1:
+            raise ValueError("PD 站点操作缺少唯一的节点审阅")
+        row = rows[0]
+        cleanup = action in {"fence", "settle", "close_observation", "restoration"}
+        server, binding = self._binding(node, row, cleanup=cleanup)
+        if row.get("pd_site_binding") != binding:
+            raise ValueError("PD 站点绑定已变化，无法核验原节点")
+        identity = {**self._scope(task["plan_digest"], node, row), "task_id": task["id"],
+                    "review_digest": task["review"]["digest"]}
+        lease = None
+        if action == "lane_probe":
+            from .pd_site_lane import validate_step
+
+            if task.get("status") != "draft" or task.get("run_id") or plan.get("pd_transport") != "ssh_tcp" or with_recipe:
+                raise ValueError("CPU 通道探测需要尚未启动的 SSH/TCP PD 草稿")
+            _, _, lease = validate_step(identity, body or {}, self.clock())
+        elif action != "admit":
+            if not re.fullmatch(r"[a-f0-9]{32}", str(task.get("run_id", ""))):
+                raise ValueError("缺少正式 PD 运行身份")
+            identity["run_id"] = task["run_id"]
+            if not cleanup:
+                lease = task["deadline"]
+        if with_recipe:
+            body = {**self._node_recipe(task, node, row), **(body or {})}
+        return self._exchange(server, binding, action, identity, body or {}, lease=lease)
+
+    def preflight(self, task, checked):
+        if checked.get("ready_for_review") is not True or checked["nodes"] != task["review"]["scope"]["nodes"]:
+            raise ValueError("PD 站点准入需要与审阅一致的预检")
+        for node in task["plan"]["nodes"]:
+            try:
+                result = self._call(task, node, "admit", with_recipe=True)
+            except AdmissionIssue as error:
+                raise SiteAdmissionPending(node["server_id"], error.code) from error
+            except (ValueError, TimeoutError) as error:
+                raise SiteAdmissionPending(node["server_id"]) from error
+            if set(result) != ADMISSION or any(value is not True for value in result.values()):
+                raise SiteAdmissionPending(node["server_id"])
+
+    def capture_baselines(self, task):
+        snapshots = {}
+        probe_id = task["acceptance_probe_id"]
+        if not re.fullmatch(r"[a-f0-9]{32}", str(probe_id)):
+            raise ValueError("缺少正式 PD 验收请求身份")
+        for node in task["plan"]["nodes"]:
+            baseline = self._call(task, node, "baseline", {"acceptance_probe_id": probe_id,
+                                  "lease_deadline": task["deadline"]}, with_recipe=True)
+            if set(baseline) != {"state_sha256"} or not _sha(baseline["state_sha256"]):
+                raise ValueError("PD 独立观察端未记录运行前状态")
+            snapshots[node["server_id"]] = baseline["state_sha256"]
+        return snapshots
+
+    def launch(self, task, node):
+        baselines = task.get("site_baselines")
+        if (type(baselines) is not dict or set(baselines) != {peer["server_id"] for peer in task["plan"]["nodes"]}
+                or any(not _sha(value) for value in baselines.values())):
+            raise ValueError("PD 两端的原始状态尚未完整留存")
+        baseline = baselines[node["server_id"]]
+        result = self._call(task, node, "launch",
+                            {"baseline_sha256": baseline, "lease_deadline": task["deadline"]},
+                            with_recipe=True)
+        if result != {"submitted": True, "baseline_sha256": baseline} or result["submitted"] is not True:
+            raise ValueError("PD 站点未确认原运行提交")
+
+    def _readiness(self, task, node):
+        components = self._call(task, node, "readiness")
+        expected = {"engine", "router"} if node["role"] == "prefill" else {"engine"}
+        if set(components) != expected:
+            raise ValueError("PD 独立观测缺少本角色的引擎或路由")
+        row = next(row for row in task["review"]["scope"]["nodes"] if row["server_id"] == node["server_id"])
+        identity = {"run_id": task["run_id"], "review_digest": task["review"]["digest"],
+                    "server_id": node["server_id"], "node_identity": row["node_identity"], "role": node["role"]}
+        for name, observation in components.items():
+            if type(observation) is not dict or any(observation.get(k) != v for k, v in identity.items()):
+                raise ValueError("PD 冷启动观测不属于原运行与节点")
+            state = observation.get("state")
+            fields = {"state", *identity}
+            if state == "ready":
+                fields.update({"container_id", "runtime_sha256", "image_digest"})
+                if (not _sha(observation.get("container_id")) or not _sha(observation.get("runtime_sha256"))
+                        or observation.get("image_digest") != row["image_digest"]):
+                    raise ValueError("PD 冷启动观测的容器或镜像身份不匹配")
+                if name == "engine":
+                    fields.update({"model_digest", "gpu_ids"})
+                    devices = observation.get("gpu_ids")
+                    if (observation.get("model_digest") != row["model_digest"] or type(devices) is not list
+                            or any(type(device) is not int for device in devices) or devices != node["gpu_ids"]):
+                        raise ValueError("PD 冷启动观测的引擎模型或设备不匹配")
+                else:
+                    fields.add("port")
+                    if type(observation.get("port")) is not int or observation["port"] != node["ports"]["router"]:
+                        raise ValueError("PD 冷启动观测的路由端口不匹配")
+            elif state not in ("boot", "loading", "failed"):
+                raise ValueError("PD 冷启动状态未知")
+            if set(observation) != fields:
+                raise ValueError("PD 冷启动观测字段无效")
+        return components
+
+    def wait_ready(self, task, still_starting, *, on_change=None):
+        """Poll both owned services without generating until one full round is ready."""
+        deadline = task["deadline"]
+        available = min(task["plan"]["duration_seconds"], deadline - self.clock())
+        end = self.monotonic() + available
+        def remaining():
+            if not still_starting():
+                raise ValueError("原 PD 运行已中断，停止等待冷启动")
+            left = min(deadline - self.clock(), end - self.monotonic())
+            if left <= 0:
+                raise TimeoutError("原 PD 租约已到期，未发起验收请求")
+            return left
+        delay = 1
+        previous = None
+        while True:
+            snapshots = {}
+            for node in task["plan"]["nodes"]:
+                remaining()
+                components = self._readiness(task, node)
+                snapshots[node["server_id"]] = components
+                for name, sample in components.items():
+                    if sample["state"] == "failed":
+                        if on_change is not None:
+                            on_change(snapshots)
+                        raise ValueError(f"PD {node['role']} {name} 冷启动失败")
+            left = remaining()
+            if on_change is not None and snapshots != previous:
+                on_change(snapshots)
+                previous = snapshots
+            if all(item["state"] == "ready" for node in snapshots.values() for item in node.values()):
+                return snapshots
+            self.sleep(min(delay, left))
+            delay = min(8, delay * 2)
+
+    def verify(self, task):
+        return self.verify_and_record(task, lambda _receipt: None)
+
+    def verify_and_record(self, task, publish):
+        from .pd_evidence import PDEvidenceAccumulator, ready_component_identity
+        from .pd_site_collection import auxiliary_tcp_result, check_prefill_diagnostic, valid_buffer
+
+        evidence = PDEvidenceAccumulator(task)
+        nodes = {node["role"]: node for node in task["plan"]["nodes"]}
+        probe_id = task["acceptance_probe_id"]
+        engines = {role: ready_component_identity(task, node, "engine") for role, node in nodes.items()}
+        probe = probe_body(probe_id, task["plan"]["served_model_name"], nodes["prefill"]["ports"]["router"],
+                           ready_component_identity(task, nodes["prefill"], "router"))
+        recovered = []
+        def observe(role, action, body, read_action, read_body):
+            try:
+                return self._call(task, nodes[role], action, body)
+            except (TimeoutError, SiteReceiptUnavailable) as original:
+                # A missing seal or uncertain HTTP outcome must never trigger a
+                # second generation. Read only the already committed observation.
+                try:
+                    receipt = self._call(task, nodes[role], read_action, read_body)
+                except (ValueError, TimeoutError):
+                    raise original from None
+                recovered.append({"role": role, "action": action})
+                return receipt
+
+        http = observe("prefill", "probe", probe, "read_probe",
+                       {"request_id": probe_id, "router_identity": probe["router_identity"]})
+        if (set(http) != {"request_id", "path", "status", "model", "output"}
+                or http["path"] != probe["path"] or http["request_id"] != probe_id or type(http["status"]) is not int
+                or http["status"] != 200 or http["model"] != task["plan"]["served_model_name"]
+                or not isinstance(http["output"], str) or http["output"].strip() != expected_word(probe_id)):
+            raise ValueError("PD 独立请求的输出未通过短答校验")
+        evidence.add("http", http)
+        generations = {"router": probe["router_identity"]}
+        saved = {"run_id": task["run_id"], "review_digest": task["review"]["digest"], "request_id": probe_id,
+                 "http": http, "recovered_receipts": recovered}
+        publish(dict(saved))
+        diagnostic, destination, failures = None, None, []
+        for role in ("decode", "prefill"):
+            node = nodes[role]
+            try:
+                body = {"request_id": probe_id, "engine_identity": engines[role]}
+                observed = observe(role, "collect", body, "read_collection", body)
+                if observed.get("engine_identity") != engines[role]:
+                    raise ValueError("PD 独立节点采集的引擎已变化")
+                if role == "prefill" and set(observed) == {"engine_identity", "diagnostic"}:
+                    check_prefill_diagnostic(task, node, observed["diagnostic"])
+                    diagnostic = observed["diagnostic"]
+                else:
+                    fields = {"route", "ranks", "engine_identity"}
+                    allowed = (fields, fields | {"aux_tcp_writes"}) if role == "decode" else (fields,)
+                    if (set(observed) not in allowed or not isinstance(observed["route"], dict)
+                            or observed["route"].get("role") != role or not isinstance(observed["ranks"], list)
+                            or not 1 <= len(observed["ranks"]) <= len(node["gpu_ids"])):
+                        raise ValueError("PD 独立节点采集与本角色不匹配")
+                    if "aux_tcp_writes" in observed and (type(observed["aux_tcp_writes"]) is not list
+                            or len(observed["aux_tcp_writes"]) > 512
+                            or any(not valid_buffer(s) for s in observed["aux_tcp_writes"])):
+                        raise ValueError("PD 辅助缓冲区回执包含未登记字段或超出限额")
+                    evidence.add("route", observed["route"])
+                    for row in observed["ranks"]:
+                        evidence.add("source" if role == "prefill" else "destination", row)
+                    if role == "decode":
+                        destination = observed
+                generations[role] = observed["engine_identity"]
+                saved[role] = {"status": "collected", "receipt": observed}
+            except (ValueError, TimeoutError) as exc:
+                failures.append(exc)
+                saved[role] = {"status": "unconfirmed"}
+            publish(dict(saved))
+        diagnostic_only = diagnostic is not None or destination is not None and "aux_tcp_writes" in destination
+        if diagnostic_only:
+            saved["auxiliary_tcp"] = auxiliary_tcp_result(task, diagnostic, destination)
+            publish(dict(saved))
+        if failures:
+            raise failures[0]
+        if diagnostic_only:
+            return {"passed": False, "status": "diagnostic_only", "run_id": task["run_id"],
+                    "review_digest": task["review"]["digest"], "request_id": probe_id}
+        return evidence.finish(site_generations=generations)
+
+    def fence(self, task, node):
+        result = self._call(task, node, "fence")
+        if set(result) != {"fenced"} or result["fenced"] is not True:
+            raise ValueError("站点未确认原运行已隔离")
+        return {"server_id": node["server_id"], "run_id": task["run_id"], "fenced": True}
+
+    def settle_control(self, task, node):
+        settled = self._call(task, node, "settle")
+        if (set(settled) != {"fenced", "restored", "submitted", "baseline_sha256"}
+                or settled["fenced"] is not True or settled["restored"] is not True
+                or type(settled["submitted"]) is not bool
+                or (not _sha(settled["baseline_sha256"]) if settled["submitted"] else settled["baseline_sha256"] is not None)):
+            raise ValueError("站点未确认原运行已结算")
+        original = task.get("site_baselines", {}).get(node["server_id"])
+        if settled["submitted"] and original != settled["baseline_sha256"]:
+            raise ValueError("独立观察到的现场与原运行基线不一致")
+        return settled["submitted"]
+
+    def observe_restoration(self, task, node, submitted):
+        closed = self._call(task, node, "close_observation")
+        if set(closed) != {"closed"} or closed["closed"] is not True:
+            raise ValueError("独立观察端未确认本次观察窗口已关闭")
+        check = self._call(task, node, "restoration")
+        if set(check) != {"before_sha256", "after_sha256", "remaining"}:
+            raise ValueError("独立观察端未确认原运行的资源已恢复")
+        observation = node_restoration(task, node["server_id"], {"submitted": submitted, **check},
+                                       required=True)
+        return {"server_id": node["server_id"], "run_id": task["run_id"], "fenced": True,
+                "restored": True, **observation}
+
+    def settle(self, task, node):
+        submitted = self.settle_control(task, node)
+        return self.observe_restoration(task, node, submitted)
+
+    def fence_and_stop(self, task, node):
+        self.fence(task, node)
+        return self.settle(task, node)
+
+
+def _sha(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) is not None

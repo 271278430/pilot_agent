@@ -6,9 +6,8 @@
 
 | 目录 | 内容 |
 | --- | --- |
-| [collaboration](collaboration/README.md) | 主控和专家协作的评测协议。 |
 | [external](external/README.md) | 外部代码修复评测使用的公开素材及其来源信息。 |
-| [infra](infra/README.md) | 环境与推理交付的评测协议和数据来源。 |
+| [infra](infra/README.md) | 环境与推理交付的冻结基准协议。 |
 
 ## 文件
 

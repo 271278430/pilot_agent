@@ -1,9 +1,11 @@
 """The publication guard detects private paths and credential patterns."""
 
+import ipaddress
 import json
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -45,6 +47,31 @@ def test_public_templates_and_explicit_example_urls_are_allowed():
     assert not check_blob("harness/runtime/plugins/workspace/index.mjs", b"export {}")
 
 
+def test_registered_public_interfaces_are_compared_as_addresses_and_redacted(tmp_path):
+    # Generated fixture addresses exist only in this test registry. No network is used.
+    v4 = ipaddress.IPv4Address(bytes([47, 123, 41, 7]))
+    v6 = ipaddress.IPv6Address((0x2c57 << 112) | (7 << 32) | 11)
+    subnet_base = ipaddress.IPv4Address(bytes([47, 123, 42, 0]))
+    private = tmp_path / ".local/resources"
+    private.mkdir(parents=True)
+    ignored = ["0.0.0.0", "127.0.0.1", "10.0.0.1", "224.0.0.1", "169.254.9.1", "fe80::1", "::1", "ff02::1",
+               "192.0.2.17", "198.51.100.41", "203.0.113.9", "2001:db8::1", "3fff:abc::1", "malformed"]
+    observed = [str(v4), v6.exploded.upper() + "/64", str(subnet_base), *ignored]
+    with closing(sqlite3.connect(private / "registry.sqlite3")) as db, db:
+        db.execute("CREATE TABLE servers(data TEXT)")
+        db.execute("INSERT INTO servers VALUES(?)", (json.dumps({
+            "last_node_check": {"network_interfaces": [{"address": val} for val in observed]}}),))
+    markers = check_publication.publication_markers(tmp_path)
+    assert markers[3] == frozenset({v4, v6, subnet_base})
+    for val in (str(v4), f"{v4}/24", f"[{v6}]:443", v6.exploded.upper(), str(subnet_base)+"/32"):
+        assert check_publication.public_scan_findings("result.txt", val.encode(), *markers) == {"registered private server identity"}
+    unrelated = [str(v4)+"1", "1"+str(v4), "1."+str(v4), v6.exploded+"1", str(subnet_base)+"/24", *ignored]
+    assert not check_publication.public_scan_findings("result.txt", "\n".join(unrelated).encode(), *markers)
+    name = f"records/{v4}/{v6.exploded.upper()}.json"
+    assert check_publication.public_scan_findings(name, b"", *markers) == {"registered private server identity"}
+    assert check_publication._display_name(name, [], [], markers[3]) == "records/[redacted]/[redacted].json"
+
+
 def test_guard_scans_staged_and_unstaged_data_without_printing_private_identities(tmp_path, monkeypatch, capsys):
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     (tmp_path / ".gitignore").write_text(".local/\n", encoding="utf-8")
@@ -54,7 +81,7 @@ def test_guard_scans_staged_and_unstaged_data_without_printing_private_identitie
     private = tmp_path / ".local/resources"
     private.mkdir(parents=True)
     host = "server-fixture.example.internal"
-    with sqlite3.connect(private / "registry.sqlite3") as db:
+    with closing(sqlite3.connect(private / "registry.sqlite3")) as db, db:
         db.execute("CREATE TABLE servers(data TEXT)")
         db.execute("INSERT INTO servers VALUES (?)", (json.dumps({"connection": {"target": {"host": host}}}),))
     monkeypatch.setattr(check_publication, "ROOT", tmp_path)
@@ -137,7 +164,7 @@ def test_archivable_index_bytes_and_private_names_are_checked_without_disclosure
     private = tmp_path / ".local/resources"
     private.mkdir(parents=True)
     (tmp_path / ".gitignore").write_text(".local/\n")
-    with sqlite3.connect(private / "registry.sqlite3") as db:
+    with closing(sqlite3.connect(private / "registry.sqlite3")) as db, db:
         db.execute("CREATE TABLE servers(data TEXT)")
         db.execute("INSERT INTO servers VALUES (?)", (json.dumps({"id": alias}),))
     data.write_text(str(tmp_path / "workspace"))

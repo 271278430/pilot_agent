@@ -19,6 +19,7 @@
 | [compatibility_sources.py](compatibility_sources.py) | Bounded domain references. Retrieved text is evidence, never authority. |
 | [container_runtime.py](container_runtime.py) | Frozen OCI runtime contract. Never install host software or fall back to a process. |
 | [contracts.py](contracts.py) | Domain requests, independent of the official Session/turn lifecycle. |
+| [deployment_advice.py](deployment_advice.py) | 按模型、目标负载、设备容量及权限比较单卡、单机 TP 与 PD 候选，生成资源申请参数。 |
 | [diagram.py](diagram.py) | Orthogonal architecture drawings, shared by Web and standalone SVG files. |
 | [distributed_contracts.py](distributed_contracts.py) | Explicit, bounded two-node inference topology; saving it does not run it. |
 | [distributed_preparation.py](distributed_preparation.py) | 整理跨机方案中每个角色的资源、资产与命令检查。 |
@@ -73,11 +74,33 @@
 | [pd_participants.py](pd_participants.py) | 根据已审阅布局核对当前请求实际参与的 DP 设备。 |
 | [pd_peer_data.py](pd_peer_data.py) | 在已授权的两端流之间传递数据帧，核对通道身份、序号、截止时间和可用窗口。 |
 | [pd_peer_report.py](pd_peer_report.py) | 配对核查两端的发送与接收字节、流关闭状态和审阅身份，归档每轮结果。 |
-| [pd_recommend.py](pd_recommend.py) | 按已登记模型清单、节点环境和资源需求比较双机草稿与可用组合。 |
+| [pd_recommend.py](pd_recommend.py) | 核对登记模型、节点身份、镜像和观测，汇总部署建议与已有 PD 实验证据。 |
 | [pd_rehearsal.py](pd_rehearsal.py) | 冻结单机对照或双机 PD 配方，核对引擎与占卡，通过直连或路由提交有标识的生成请求。 |
 | [pd_relay.py](pd_relay.py) | Ordered, bounded data frames for an authenticated PD channel. |
 | [pd_sandbox.py](pd_sandbox.py) | 从节点登记确定容器挂载、写入额度和专属目录，核对远程实际文件系统。 |
 | [pd_sglang_guard.py](pd_sglang_guard.py) | Build a reviewable SGLang source candidate; never edit or launch an engine. |
+| [pd_site_adapter.py](pd_site_adapter.py) | 核对站点身份与冻结配方，协调双机 PD 的启动、独立请求验收和回收。 |
+| [pd_site_aux.py](pd_site_aux.py) | Observe TCP auxiliary buffers after the pinned Mooncake reader has copied them. |
+| [pd_site_bundle.py](pd_site_bundle.py) | 核对候选归档、清单与固定源码，按摘要原子安装，并复核容器使用的只读文件。 |
+| [pd_site_candidates.py](pd_site_candidates.py) | 分别导出站点服务运行包与固定 SGLang 源码的角色观测候选，提供文件和包的 SHA-256。 |
+| [pd_site_capture.py](pd_site_capture.py) | 在独立 Linux 观察进程中限定 Decode 采集窗口，按进程序号、发送计数与代次封存结果。 |
+| [pd_site_check.py](pd_site_check.py) | 从已登记节点只读检查控制与观察套接字、SSH 身份与服务 UID。 |
+| [pd_site_collection.py](pd_site_collection.py) | 按同一请求、角色、rank 和缓冲区逐项匹配发送与实际写入，分别保存已采集和待核实的结果。 |
+| [pd_site_control.py](pd_site_control.py) | 记录本地准入、启动意图和提交结果，隔离迟到的启动，并在租约到期后继续核对回收。 |
+| [pd_site_decode.py](pd_site_decode.py) | 生成固定 SGLang 源码的 Decode 观测候选，按实际进程核对同一请求的路由和逐 rank 提交。 |
+| [pd_site_docker.py](pd_site_docker.py) | 按本站冻结的模型、MUSA 设备和专属中继创建隔离容器，核验容器归属并回收该运行。 |
+| [pd_site_lane.py](pd_site_lane.py) | 在原中继容器内收发固定 CPU 探测包，核对进程、端口、阶段顺序和原报文摘要。 |
+| [pd_site_lane_host.py](pd_site_lane_host.py) | 由 Owner 通过两条已登记 SSH 连接转发探测包，核对两端字节摘要并归档结果。 |
+| [pd_site_observer.py](pd_site_observer.py) | 读取独立采集的节点材料，核验就绪进程、一次性短答、Decode 捕获和恢复记录。 |
+| [pd_site_observer_store.py](pd_site_observer_store.py) | 分别保存两端启动前基线、原路由登记、一次性 HTTP 探针及退役记录。 |
+| [pd_site_overlay.py](pd_site_overlay.py) | 在冻结镜像中定位和核验各角色的上游原件，确定只读候选文件的挂载位置。 |
+| [pd_site_packages.py](pd_site_packages.py) | 冻结镜像的离线依赖来源和预算，从原审批恢复缓存并验证任务的只读挂载。 |
+| [pd_site_prefill.py](pd_site_prefill.py) | 在指定 Mooncake 连接器中分别记录 KV、末块额外状态和辅助发送的字节、返回码及未观测路径。 |
+| [pd_site_prefill_capture.py](pd_site_prefill_capture.py) | 由独立观察进程采集 Prefill 各 rank 对同一请求的逐块传输，封存现场诊断和未确认项。 |
+| [pd_site_probe.py](pd_site_probe.py) | 在原运行的路由网络命名空间内发出一次固定请求并核验模型短答。 |
+| [pd_site_protocol.py](pd_site_protocol.py) | 定义双端站点操作、期限以及 Linux 套接字和对端 UID 的核验规则。 |
+| [pd_site_runtime.py](pd_site_runtime.py) | 使用 Linux 进程代次、网络命名空间和已接受的 TCP 连接核对实际容器与进程归属。 |
+| [pd_site_server.py](pd_site_server.py) | 在 Linux 上以独立账户提供控制或观察套接字，限制请求大小、时间和并发连接数。 |
 | [pd_staging_recovery.py](pd_staging_recovery.py) | 按运行标识、文件摘要和目录身份核查容器创建前留下的暂存文件。 |
 | [pd_state_batch_material.py](pd_state_batch_material.py) | 导出批量写入程序、两份固定依赖和校验清单，供已登记的容器使用。 |
 | [pd_state_batch_worker.py](pd_state_batch_worker.py) | 在单个获准的 MUSA rank 上执行十二块定长缓冲的传输并生成回执。 |

@@ -1,0 +1,637 @@
+"""Contract tests for the registered SSH to site-service boundary."""
+
+import copy
+import io
+import json
+import os
+import socket
+import stat
+import struct
+import sys
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from pilot_infra.distributed_contracts import DistributedPlan
+from pilot_infra.distributed_recipes import review_material
+from pilot_infra.pd_site_adapter import (
+    ADMISSION,
+    CONTROL,
+    PROTOCOL,
+    _relay,
+    _socket_exchange,
+    load_pd_site_adapter,
+)
+from pilot_infra.store import digest
+from tests.test_distributed_planning import _fixture_pd_manifest, plan, simulated_evidence
+
+REMAINING = {"containers", "processes", "listeners", "workspaces", "leases"}
+
+
+def write_config(root, nodes):
+    path = root / ".local" / "pd-site.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({"schema_version": 1, "nodes": nodes}), encoding="utf-8")
+    return path
+
+
+class Site:
+    """Isolated transport double; no actual services, engine or devices."""
+
+    def __init__(self):
+        self.calls = []
+        self.task = {}
+        self.fail = None
+        self.mutate = lambda action, reply: None
+
+    def observe_files(self, server, command, arguments, timeout):
+        assert command[:4] == ["python3", "-I", "-B", "-c"]
+        assert "subprocess" not in command[4] and "exec(" not in command[4]
+        request = arguments["request"]
+        action, scope, body = (request[k] for k in ("action", "scope", "body"))
+        assert request["protocol"] == PROTOCOL and arguments["timeout"] == timeout
+        control = action in CONTROL
+        assert arguments["endpoint"] == ("control" if control else "observer")
+        assert arguments["uid"] == (101 if control else 102)
+        self.calls.append((server["id"], action, copy.deepcopy(request)))
+        if self.fail == action:
+            raise TimeoutError("private-site-data")
+        if action == "inventory":
+            result = ({"pd_state_manifest": _fixture_pd_manifest(body["node"], scope)}
+                      if scope["role"] == "prefill" else {})
+        elif action == "admit":
+            result = dict.fromkeys(ADMISSION, True)
+        elif action == "baseline":
+            result = {"state_sha256": "b" * 64}
+        elif action == "launch":
+            assert "request_id" not in body and "acceptance_probe_id" not in body
+            assert set(body["material"]["commands"]) == (
+                {"prefill", "router"} if scope["role"] == "prefill" else {"decode"})
+            result = {"submitted": True, "baseline_sha256": body["baseline_sha256"]}
+        elif action == "readiness":
+            assert body == {}
+            node = next(n for n in self.task["plan"]["nodes"] if n["server_id"] == scope["server_id"])
+            observed = {k: scope[k] for k in ("run_id", "review_digest", "role", "server_id", "node_identity")}
+            observed.update(state="ready", container_id="e"*64, runtime_sha256="7"*64, image_digest=scope["image_digest"])
+            result = {"engine": {**observed, "model_digest": scope["model_digest"], "gpu_ids": node["gpu_ids"]}}
+            if node["role"] == "prefill":
+                result["router"] = {**observed, "port": node["ports"]["router"]}
+        elif action == "probe":
+            result = simulated_evidence(self.task)["http"]
+            result["output"] = body["messages"][0]["content"].split()[-1].rstrip(".")
+        elif action == "collect":
+            evidence = simulated_evidence(self.task)["kv_transfer"]
+            result = {"route": next(r for r in evidence["route_evidence"] if r["role"] == scope["role"]),
+                      "engine_identity": {"container_id": "e"*64, "runtime_sha256": "7"*64},
+                      "ranks": evidence["source_evidence" if scope["role"] == "prefill" else "destination_evidence"]}
+        elif action in {"read_probe", "read_collection"}:
+            raise ValueError("No stored observation in this fixture")
+        elif action == "fence":
+            result = {"fenced": True}
+        elif action == "settle":
+            result = {"fenced": True, "submitted": True, "restored": True, "baseline_sha256": "b" * 64}
+        elif action == "close_observation":
+            assert body == {}
+            result = {"closed": True}
+        elif action == "restoration":
+            result = {"before_sha256": "b" * 64, "after_sha256": "b" * 64, "remaining": dict.fromkeys(REMAINING, 0)}
+        else:
+            raise AssertionError(action)
+        reply = {k: copy.deepcopy(request[k]) for k in ("protocol", "action", "scope", "nonce")}
+        reply["result"] = result
+        self.mutate(action, reply)
+        return reply
+
+
+@pytest.fixture
+def site(tmp_path):
+    raw = DistributedPlan.model_validate(plan()).model_dump()
+    servers, executors, rows = {}, {}, []
+    write_config(tmp_path, {n["server_id"]: {"control_uid": 101, "observer_uid": 102} for n in raw["nodes"]})
+    for index, node in enumerate(raw["nodes"]):
+        name = node["server_id"]
+        servers[name] = {"id": name, "enabled": True, "revision": 1,
+                         "connection": {"transport": "ssh", "target": {"fingerprint": "SHA256:" + "f" * 43}},
+                         "policy": {"mode": "review", "operations": ["inference", "containers", "network"]}}
+        executor = {"server_id": name, "probe": {"executor_epoch": str(index + 2) * 32}, "root": "/data/pilot-example",
+                    "node_identity": str(index) * 64}
+        executors[name] = executor
+        rows.append({"server_id": name, "role": node["role"], "node_identity": executor["node_identity"],
+                     "executor_epoch": executor["probe"]["executor_epoch"], "executor_digest": digest(executor),
+                     "model_path": "/models/public-fixture", "model_digest": "d" * 64, "image_digest": "sha256:" + "c"*64,
+                     "server_revision": 1})
+    transport = Site()
+    adapter = load_pd_site_adapter(tmp_path, registry=SimpleNamespace(get=servers.__getitem__),
+                                   assets=SimpleNamespace(executor=lambda key, cleanup=False: executors[key]),
+                                   transport=transport)
+    for node, row in zip(raw["nodes"], rows, strict=True):
+        row.update(adapter.inspect_node(raw, node, row))
+    scope = {"nodes": rows, "plan_digest": digest(raw), "commands_digest": digest(review_material(raw))}
+    task = {"id": "a" * 32, "plan": raw, "run_id": "d" * 32, "acceptance_probe_id": "f" * 32,
+            "plan_digest": digest(raw), "review": {"scope": scope, "digest": digest(scope)}, "deadline": time.time() + 900}
+    transport.task = task
+    return adapter, task, transport, servers
+
+
+def test_round_trip_two_roles_and_revoked_execution_authority(site):
+    adapter, task, transport, servers = site
+    adapter.preflight(task, {"ready_for_review": True, "nodes": task["review"]["scope"]["nodes"]})
+    task["site_baselines"] = adapter.capture_baselines(task)
+    for node in task["plan"]["nodes"]:
+        adapter.launch(task, node)
+    task["site_readiness"] = adapter.wait_ready(task, lambda: True)
+    assert set(task["site_readiness"]) == {"node-0", "node-1"}
+    evidence = adapter.verify(task)
+    assert evidence["http"]["output"] == "RED" and evidence["passed"]
+    assert [a for _, a, _ in transport.calls] == [
+        "inventory", "inventory", "admit", "admit", "baseline", "baseline", "launch", "launch",
+        "readiness", "readiness", "probe", "collect", "collect",
+    ]
+    for server in servers.values():
+        server.update(enabled=False, revision=2)
+    with pytest.raises(ValueError):
+        adapter.launch(task, task["plan"]["nodes"][0])
+    task["deadline"] = time.time() - 5
+    for node in task["plan"]["nodes"]:
+        result = adapter.fence_and_stop(task, node)
+        assert result["restored"] and result["before_sha256"] == result["after_sha256"]
+        assert set(result["remaining"]) == REMAINING
+
+
+def test_host_relay_sends_only_reviewed_prelaunch_probe_to_control(site):
+    adapter, task, transport, servers = site
+    task.update(status="draft", run_id=None)
+    task["plan"]["pd_transport"] = "ssh_tcp"
+    for node in task["plan"]["nodes"]:
+        node["rdma_device"] = None
+    task["plan_digest"] = digest(task["plan"])
+    scope = task["review"]["scope"]
+    scope.update(plan_digest=task["plan_digest"], commands_digest=digest(review_material(task["plan"])))
+    task["review"]["digest"] = digest(scope)
+    calls = []
+    def exchange(server, command, arguments, timeout):
+        calls.append(server["id"])
+        request = arguments["request"]
+        assert command[:4] == ["python3", "-I", "-B", "-c"] and '"lane_probe"' in command[4]
+        assert arguments["endpoint"] == "control" and arguments["uid"] == 101 and 0 < timeout <= 10
+        assert request["expires_at"] == body["deadline"] and request["body"] == body
+        assert request["scope"] == {
+            **{k: row[k] for k in ("node_identity", "executor_epoch", "image_digest", "model_digest", "server_id", "role")},
+            "review_digest": task["review"]["digest"], "task_id": task["id"], "plan_digest": task["plan_digest"]}
+        return {**{k: request[k] for k in ("scope", "action", "nonce", "protocol")}, "result": {"fixture": True}}
+    transport.observe_files = exchange
+    node = next(n for n in task["plan"]["nodes"] if n["role"] == "prefill")
+    row = next(r for r in scope["nodes"] if r["role"] == "prefill")
+    body = {"step": "offer", "challenge": "3" * 32, "deadline": int(time.time()) + 10}
+    assert adapter._call(task, node, "lane_probe", body) == {"fixture": True}
+    with pytest.raises(ValueError):
+        adapter._call(task, node, "lane_probe", {**body, "port": 31102})
+    task["run_id"] = "d" * 32
+    with pytest.raises(ValueError):
+        adapter._call(task, node, "lane_probe", body)
+    task["run_id"] = None
+    servers[node["server_id"]]["enabled"] = False
+    with pytest.raises(ValueError):
+        adapter._call(task, node, "lane_probe", body)
+    assert calls == [node["server_id"]]
+
+
+def test_original_route_and_uid_must_match_even_during_recovery(site, tmp_path):
+    adapter, task, transport, servers = site
+    node = task["plan"]["nodes"][0]
+    route = servers[node["server_id"]]["connection"]
+    original = route["target"]
+    route["target"] = {"fingerprint": "SHA256:" + "b" * 43}
+    with pytest.raises(ValueError, match="绑定"):
+        adapter.fence(task, node)
+    route["target"] = original
+    write_config(tmp_path, {node["server_id"]: {"control_uid": 150, "observer_uid": 151}})
+    with pytest.raises(ValueError, match="绑定"):
+        adapter.fence(task, node)
+    assert [a for _, a, _ in transport.calls] == ["inventory", "inventory"]
+
+
+@pytest.mark.parametrize("action", ["launch", "probe", "collect"])
+def test_lost_reply_is_never_resubmitted_and_diagnostic_is_private(site, action):
+    adapter, task, transport, _ = site
+    task["site_baselines"] = adapter.capture_baselines(task)
+    task["site_readiness"] = adapter.wait_ready(task, lambda: True)
+    transport.fail = action
+    with pytest.raises(TimeoutError, match="原运行") as error:
+        adapter.launch(task, task["plan"]["nodes"][0]) if action == "launch" else adapter.verify(task)
+    assert "private-site-data" not in str(error.value)
+    affected = [node for node, entry, _ in transport.calls if entry == action]
+    assert len(affected) == len(set(affected)) == (2 if action == "collect" else 1)
+
+
+def extend_with_tcp_observations(task, reply, defect):
+    scope = reply["scope"]
+    result = reply["result"]
+    room = result["route"]["bootstrap_room"]
+    marker = task["acceptance_probe_id"]
+    samples = [{"room": room, "rank": row["rank"], "buffer_index": i, "aux_index": 5,
+                "buffer_count": 2, "payload_bytes": 4 + i, "payload_sha256": str(i + 1) * 64}
+               for row in result["ranks"] for i in range(2)]
+    if scope["role"] == "decode":
+        if defect == "old_destination":
+            return
+        for row in result["ranks"]:
+            row["engine_request_id"] = "shared-engine-rid"
+        result["aux_tcp_writes"] = samples
+        if defect == "old_source_empty_destination":
+            result["aux_tcp_writes"] = []
+        elif defect == "invalid_hash_contents":
+            samples[0]["payload_sha256"] = {"private_data": "local-sample"}
+        elif defect == "invalid_byte_count":
+            samples[0]["payload_bytes"] = True
+        elif defect == "invalid_aux_index":
+            samples[0]["aux_index"] = 2**31
+        if defect == "wrong_checksum":
+            samples[0]["payload_sha256"] = "0" * 64
+        elif defect == "wrong_slot":
+            samples[0]["aux_index"] += 1
+        elif defect == "wrong_bytes":
+            samples[1]["payload_bytes"] += 1
+        elif defect == "wrong_count":
+            samples[1]["buffer_count"] += 1
+        elif defect == "wrong_room":
+            samples[1]["room"] += 1
+        elif defect == "wrong_rank":
+            samples[1]["rank"] += 1
+        elif defect == "duplicate":
+            samples.append(dict(samples[0]))
+        elif defect == "missing":
+            samples.pop()
+        elif defect == "reordered":
+            samples.reverse()
+        return
+    if defect == "timeout":
+        raise TimeoutError("fixture failure")
+    if defect in ("old_source", "old_source_empty_destination"):
+        return
+    rows = [{"rank": r["rank"], "gpu_id": r["gpu_id"], "complete_direct_kv": True,
+             "reviewed_state_slots_covered": False, "observed_sync_aux": False,
+             "aux_tcp_sends": [s for s in samples if s["rank"] == r["rank"]]} for r in result["ranks"]]
+    observed = defect != "tail_loss"
+    receipt = {"schema": 1, "scope": scope, "request_id": marker, "status": "observed" if observed else "unconfirmed",
+               "producer_tail_verified": observed, "diagnostic_sha256": "a" * 64,
+               "route": {k: result["route"][k] for k in ("marker_source", "observed_marker", "path", "bootstrap_room")} if observed else None,
+               "engine_request_id": ("prefill-local-rid" if defect == "role_local_rids" else "shared-engine-rid") if observed else None,
+               "ranks": rows if observed else []}
+    reply["result"] = {"engine_identity": result["engine_identity"], "diagnostic": receipt}
+
+
+@pytest.mark.parametrize("case", ["matched", "role_local_rids", "wrong_checksum", "wrong_slot", "wrong_bytes", "wrong_count",
+                                  "wrong_room", "wrong_rank", "duplicate", "missing", "reordered", "tail_loss",
+                                  "old_destination", "old_source", "old_source_empty_destination", "timeout"])
+def test_host_checks_both_auxiliary_observers_and_keeps_the_original_checkpoint(site, case):
+    adapter, task, transport, _ = site
+    task["site_readiness"] = adapter.wait_ready(task, lambda: True)
+    transport.mutate = lambda action, reply: extend_with_tcp_observations(task, reply, case) if action == "collect" else None
+    saved = []
+    def publish(row):
+        saved.append(copy.deepcopy(row))
+    if case == "timeout":
+        with pytest.raises(TimeoutError):
+            adapter.verify_and_record(task, publish)
+    else:
+        evidence = adapter.verify_and_record(task, publish)
+        assert evidence["passed"] is False and evidence["status"] == "diagnostic_only"
+    assert [node for node, action, _ in transport.calls if action == "collect"] == [
+        next(n["server_id"] for n in task["plan"]["nodes"] if n["role"] == role) for role in ("decode", "prefill")]
+    assert "prefill" not in saved[1] and saved[1]["decode"]["status"] == "collected"
+    final = saved[-1]
+    audit = final["auxiliary_tcp"]
+    assert (audit["status"] == "matched") == (case in ("matched", "role_local_rids"))
+    if case in ("matched", "role_local_rids"):
+        assert audit["ranks"] == 1 and audit["buffers"] == 2 and audit["payload_bytes"] == 9
+    if case == "timeout":
+        assert final["prefill"]["status"] == "unconfirmed" and final["decode"]["receipt"]["aux_tcp_writes"]
+
+
+@pytest.mark.parametrize("case", ["matched", "missing_rank_writes", "missing_commit", "rank_swapped", "different_gpu", "conflicting_decode_rids"])
+def test_tcp_verdict_requires_all_buffers_and_commits_on_each_physical_rank(site, case):
+    from pilot_infra.pd_site_collection import auxiliary_tcp_result
+
+    _, task, _, _ = site
+    for node in task["plan"]["nodes"]:
+        node["gpu_ids"] = [7, 4] if node["role"] == "prefill" else [2, 5]
+    observed = simulated_evidence(task)["kv_transfer"]
+    bound = {}
+    for role, key in (("decode", "destination_evidence"), ("prefill", "source_evidence")):
+        reply = {"scope": {"role": role}, "result": {"engine_identity": {}, "ranks": observed[key],
+                 "route": next(r for r in observed["route_evidence"] if r["role"] == role)}}
+        extend_with_tcp_observations(task, reply, "matched")
+        bound[role] = reply["result"]
+    dst = bound["decode"]
+    if case == "missing_rank_writes":
+        dst["aux_tcp_writes"] = dst["aux_tcp_writes"][:2]
+    elif case == "missing_commit":
+        dst["ranks"].pop()
+    elif case == "rank_swapped":
+        dst["aux_tcp_writes"][-1]["rank"] = 0
+    elif case == "different_gpu":
+        dst["ranks"][1]["gpu_id"] = 2
+    elif case == "conflicting_decode_rids":
+        dst["ranks"][1]["engine_request_id"] = "another-local-decode-generation"
+    result = auxiliary_tcp_result(task, bound["prefill"]["diagnostic"], dst)
+    assert (result["status"] == "matched") == (case == "matched")
+    if case == "matched":
+        assert result["ranks"] == 2 and result["buffers"] == 4 and result["payload_bytes"] == 18
+
+
+@pytest.mark.parametrize("case", ["invalid_hash_contents", "invalid_byte_count", "invalid_aux_index"])
+def test_malformed_destination_writes_never_reach_host_archives(site, case):
+    adapter, task, transport, _ = site
+    task["site_readiness"] = adapter.wait_ready(task, lambda: True)
+    transport.mutate = lambda action, reply: extend_with_tcp_observations(task, reply, case) if action == "collect" else None
+    saved = []
+    with pytest.raises(ValueError, match="辅助缓冲区"):
+        adapter.verify_and_record(task, lambda row: saved.append(copy.deepcopy(row)))
+    assert saved[-1]["decode"] == {"status": "unconfirmed"}
+    assert saved[-1]["prefill"]["status"] == "collected"
+    assert saved[-1]["auxiliary_tcp"] == {"status": "unconfirmed", "reason": "observation_missing"}
+    assert "local-sample" not in json.dumps(saved)
+
+
+@pytest.mark.parametrize(("action", "mutate"), [
+    ("admit", lambda reply: reply["result"].update(lease_expiry=False)),
+    ("admit", lambda reply: reply.update(nonce="previous_reply")),
+    ("probe", lambda reply: reply["result"].update(output="wrong completion")),
+    ("collect", lambda reply: reply["result"]["ranks"].pop()),
+    ("collect", lambda reply: reply["result"]["route"].update(role="decode")),
+    ("collect", lambda reply: reply["result"]["engine_identity"].update(runtime_sha256="2"*64)),
+    ("collect", lambda reply: reply["result"]["engine_identity"].update(container_id="2"*64)),
+    ("fence", lambda reply: reply["scope"].update(run_id="e" * 32)),
+    ("close_observation", lambda reply: reply["scope"].update(run_id="e" * 32)),
+    ("close_observation", lambda reply: reply["result"].update(closed=1)),
+    ("close_observation", lambda reply: reply["result"].update(restored=True)),
+    ("restoration", lambda reply: reply["result"]["remaining"].update(listeners=1)),
+    ("restoration", lambda reply: reply["result"].update(before_sha256=None)),
+    ("restoration", lambda reply: reply["result"].update(after_sha256="a" * 64)),
+])
+def test_unbound_replies_and_failed_independent_checks_block(site, action, mutate):
+    adapter, task, transport, _ = site
+    task["site_baselines"] = adapter.capture_baselines(task)
+    task["site_readiness"] = adapter.wait_ready(task, lambda: True)
+    transport.mutate = lambda name, reply: mutate(reply) if name == action else None
+    with pytest.raises(ValueError):
+        if action == "admit":
+            adapter.preflight(task, {"ready_for_review": True, "nodes": task["review"]["scope"]["nodes"]})
+        elif action in {"probe", "collect"}:
+            adapter.verify(task)
+        else:
+            adapter.fence_and_stop(task, task["plan"]["nodes"][0])
+
+
+def test_fencing_an_untouched_node_needs_no_launch_or_preexisting_baseline(site):
+    adapter, task, transport, _ = site
+    def untouched(action, reply):
+        if action == "settle":
+            reply["result"].update(submitted=False, baseline_sha256=None)
+        if action == "restoration":
+            reply["result"]["before_sha256"] = None
+    transport.mutate = untouched
+    result = adapter.fence_and_stop(task, task["plan"]["nodes"][0])
+    assert result["submitted"] is False and result["restored"]
+    assert [a for _, a, _ in transport.calls][-4:] == ["fence", "settle", "close_observation", "restoration"]
+
+
+def cold_start_clock(adapter, task, *, available=120):
+    clock = {"now": 1000, "sleeps": []}
+    def sleep(seconds):
+        clock["sleeps"].append(seconds)
+        clock["now"] += seconds
+    adapter.clock = adapter.monotonic = lambda: clock["now"]
+    adapter.sleep = sleep
+    task["deadline"] = clock["now"] + available
+    return clock
+
+
+def pending(observation, state):
+    return {k: state if k == "state" else observation[k] for k in (
+        "run_id", "review_digest", "role", "server_id", "node_identity", "state")}
+
+
+def test_cold_start_waits_for_router_and_rechecks_every_engine_each_round(site):
+    adapter, task, transport, _ = site
+    clock = cold_start_clock(adapter, task)
+    observed = {"prefill": 0, "decode": 0}
+    def loading(action, reply):
+        if action != "readiness":
+            return
+        role = reply["scope"]["role"]
+        observed[role] += 1
+        if role == "prefill" and observed[role] < 6:
+            reply["result"]["router"] = pending(reply["result"]["router"], "loading")
+        if role == "decode" and observed[role] == 1:
+            reply["result"]["engine"] = pending(reply["result"]["engine"], "boot")
+    transport.mutate = loading
+    changes = []
+    ready = adapter.wait_ready(task, lambda: True, on_change=changes.append)
+    assert ready["node-0"]["router"]["state"] == ready["node-1"]["engine"]["state"] == "ready"
+    assert observed == {"prefill": 6, "decode": 6}
+    assert clock["sleeps"] == [1, 2, 4, 8, 8]
+    assert [(s["node-0"]["router"]["state"], s["node-1"]["engine"]["state"]) for s in changes] == [
+        ("loading", "boot"), ("loading", "ready"), ("ready", "ready")]
+    assert not any(action in {"probe", "launch"} for _, action, _ in transport.calls)
+
+
+def test_formerly_ready_engine_may_fail_during_peer_warmup(site):
+    adapter, task, transport, _ = site
+    clock = cold_start_clock(adapter, task)
+    def failure(action, reply):
+        if action == "readiness" and reply["scope"]["role"] == "decode":
+            reply["result"]["engine"] = pending(reply["result"]["engine"], "loading")
+        if action == "readiness" and reply["scope"]["role"] == "prefill" and clock["sleeps"]:
+            reply["result"]["engine"] = pending(reply["result"]["engine"], "failed")
+    transport.mutate = failure
+    changes = []
+    with pytest.raises(ValueError, match="prefill engine 冷启动失败"):
+        adapter.wait_ready(task, lambda: True, on_change=changes.append)
+    assert changes[-1]["node-0"]["engine"]["state"] == "failed"
+    assert sum(action == "readiness" for _, action, _ in transport.calls) == 3
+    assert not any(action in {"probe", "launch"} for _, action, _ in transport.calls)
+
+
+@pytest.mark.parametrize("cause", ["expired", "stopped", "stopped_between_nodes", "unknown", "foreign",
+                                   "wrong_model", "wrong_gpu", "wrong_port", "no_container"])
+def test_cold_start_terminal_conditions_never_send_a_probe(site, cause):
+    adapter, task, transport, _ = site
+    clock = cold_start_clock(adapter, task, available=2.5)
+    def change(action, reply):
+        if action != "readiness":
+            return
+        engine = reply["result"]["engine"]
+        if cause in {"expired", "stopped", "stopped_between_nodes", "unknown"}:
+            reply["result"]["engine"] = pending(engine, "unknown" if cause == "unknown" else "loading")
+        elif cause == "foreign":
+            engine["run_id"] = "c"*32
+        elif cause == "wrong_model":
+            engine["model_digest"] = "0"*64
+        elif cause == "wrong_gpu":
+            engine["gpu_ids"] = [False]
+        elif cause == "no_container":
+            engine["container_id"] = "missing"
+        elif "router" in reply["result"]:
+            reply["result"]["router"]["port"] = 1234
+    transport.mutate = change
+    def active():
+        if cause == "stopped_between_nodes":
+            return not any(a == "readiness" for _, a, _ in transport.calls)
+        return not (cause == "stopped" and clock["sleeps"])
+    with pytest.raises(TimeoutError if cause == "expired" else ValueError):
+        adapter.wait_ready(task, active)
+    if cause == "expired":
+        assert clock["sleeps"] == [1, 1.5]
+    if cause == "stopped_between_nodes":
+        assert sum(a == "readiness" for _, a, _ in transport.calls) == 1
+    assert not any(a in {"probe", "launch"} for _, a, _ in transport.calls)
+
+
+def test_untouched_node_with_persisted_baseline_cannot_lose_or_replace_it(site):
+    adapter, task, transport, _ = site
+    with pytest.raises(ValueError, match="原始状态"):
+        adapter.launch(task, task["plan"]["nodes"][0])
+    task["site_baselines"] = adapter.capture_baselines(task)
+    def changed(action, reply):
+        if action == "settle":
+            reply["result"].update(submitted=False, baseline_sha256=None)
+        if action == "restoration":
+            reply["result"].update(before_sha256="c"*64, after_sha256="c"*64)
+    transport.mutate = changed
+    with pytest.raises(ValueError, match="现场摘要"):
+        adapter.fence_and_stop(task, task["plan"]["nodes"][0])
+
+
+@pytest.mark.parametrize("mode", ["ssh_chain", "existing_tunnel", "local", "manual"])
+def test_authenticated_transports_and_changed_jump_identity(site, mode):
+    adapter, task, transport, servers = site
+    node, row = task["plan"]["nodes"][0], task["review"]["scope"]["nodes"][0]
+    route = servers[node["server_id"]]["connection"]
+    route["transport"] = mode
+    if mode in {"local", "manual"}:
+        with pytest.raises(ValueError, match="站点身份"):
+            adapter.inspect_node(task["plan"], node, row)
+        return
+    if mode == "ssh_chain":
+        route["jumps"] = [{"fingerprint": "SHA256:" + "a"*43}]
+    row.update(adapter.inspect_node(task["plan"], node, row))
+    task["review"]["digest"] = digest(task["review"]["scope"])
+    adapter.fence(task, node)
+    if mode == "ssh_chain":
+        prior = len(transport.calls)
+        route["jumps"][0]["fingerprint"] = "SHA256:" + "b"*43
+        with pytest.raises(ValueError, match="绑定"):
+            adapter.fence(task, node)
+        route["jumps"][0]["fingerprint"] = None
+        with pytest.raises(ValueError, match="站点身份"):
+            adapter.inspect_node(task["plan"], node, row)
+        assert len(transport.calls) == prior
+
+
+def test_no_site_file_and_untrusted_configuration(tmp_path):
+    assert load_pd_site_adapter(tmp_path) is None
+    for node in (
+        {"control_uid": 123, "observer_uid": 123}, {"control_uid": 0, "observer_uid": 123},
+        {"control_uid": True, "observer_uid": 123}, {"control_uid": 1, "observer_uid": 2, "command": "anything"},
+    ):
+        write_config(tmp_path, {"node-0": node})
+        with pytest.raises(ValueError, match="站点配置"):
+            load_pd_site_adapter(tmp_path)
+
+
+@pytest.mark.parametrize("defect", [
+    None, "misrouted", "writable_directory", "socket_owner", "public_socket",
+    "peer_uid", "over_budget", "truncated", "duplicate",
+])
+def test_fixed_ssh_relay_checks_kernel_peer_and_frame_before_return(monkeypatch, defect):
+    # Emulate Linux stat and socket syscalls so these fail-closed cases also run on Windows.
+    request = {"protocol": PROTOCOL, "action": "launch" if defect == "misrouted" else "inventory",
+               "expires_at": time.time() + 20}
+    args = {"request": request, "endpoint": "observer", "uid": 102, "timeout": 10}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(args)))
+    output = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", output)
+    path = "/run/pilot-pd/observer/agent.sock"
+    def lstat(name):
+        if name == path:
+            return SimpleNamespace(st_uid=101 if defect == "socket_owner" else 102,
+                                   st_mode=stat.S_IFSOCK | (0o666 if defect == "public_socket" else 0o660))
+        assert name in {"/run", "/run/pilot-pd", "/run/pilot-pd/observer"}
+        return SimpleNamespace(st_uid=102 if name.endswith("observer") else 0,
+                               st_mode=stat.S_IFDIR | (0o777 if defect == "writable_directory" else 0o755))
+    monkeypatch.setattr(os, "lstat", lstat)
+    monkeypatch.setattr(socket, "AF_UNIX", 1, raising=False)
+    monkeypatch.setattr(socket, "SO_PEERCRED", 17, raising=False)
+    body = b'{"ok":true,"ok":false}' if defect == "duplicate" else b'{"ok":true}'
+    size = 2 * 1024**2 + 1 if defect == "over_budget" else len(body)
+    raw = io.BytesIO(struct.pack("!I", size) + (body[:-1] if defect == "truncated" else body))
+    class Client:
+        def __enter__(self):
+            return self
+        def __exit__(self, *_):
+            return False
+        def settimeout(self, value):
+            assert 0 < value <= 10
+        def connect(self, dest):
+            assert dest == path
+        def getsockopt(self, level, option, length):
+            assert (level, option, length) == (socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+            return struct.pack("3i", 673, 101 if defect == "peer_uid" else 102, 1004)
+        def sendall(self, frame):
+            size, = struct.unpack("!I", frame[:4])
+            assert len(frame) == size + 4 and json.loads(frame[4:]) == request
+        def shutdown(self, how):
+            assert how == socket.SHUT_WR
+        def recv(self, count):
+            return raw.read(min(count, 3))
+    monkeypatch.setattr(socket, "socket", lambda *args: Client())
+    if defect is None:
+        _relay()
+        assert json.loads(output.getvalue()) == {"ok": True}
+    else:
+        with pytest.raises((ValueError, EOFError)):
+            _relay()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux AF_UNIX SO_PEERCRED")
+@pytest.mark.parametrize("case", ["ok", "foreign_uid", "oversize"])
+def test_real_unix_peer_authentication_and_frame_limits(case):
+    # Short paths also work with deeply nested pytest run directories.
+    with tempfile.TemporaryDirectory(prefix="pd-site-") as root, socket.socket(socket.AF_UNIX) as listener:
+        name = root + "/agent.sock"
+        listener.bind(name)
+        listener.listen(1)
+        listener.settimeout(2)
+        received = []
+        def serve():
+            client, _ = listener.accept()
+            with client:
+                client.settimeout(2)
+                with client.makefile("rb") as stream:
+                    header = stream.read(4)
+                    if not header:
+                        return
+                    length, = struct.unpack("!I", header)
+                    received.append(json.loads(stream.read(length)))
+                if case == "oversize":
+                    client.sendall(struct.pack("!I", 2 * 1024**2 + 1))
+                else:
+                    client.sendall(struct.pack("!I", 2) + b"{}")
+        thread = threading.Thread(target=serve)
+        thread.start()
+        try:
+            uid = os.geteuid()
+            if case == "ok":
+                assert _socket_exchange(name, uid, {"op": "test"}, 2) == {}
+            else:
+                with pytest.raises(ValueError):
+                    _socket_exchange(name, uid + int(case == "foreign_uid"), {"op": "test"}, 2)
+        finally:
+            thread.join(3)
+        assert not thread.is_alive()
+        assert received == ([] if case == "foreign_uid" else [{"op": "test"}])

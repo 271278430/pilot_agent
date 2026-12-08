@@ -83,12 +83,30 @@ def sample(request):
             "devices": selected, "address_present": address_present, "tcp_ports": ports, "rdma": rdma}
 
 
-def probe_plan(service, task):
+def probe_plan(service, task, *, check="resources"):
     if task.get("plan_digest") != digest(task["plan"]):
         raise ValueError("跨机草稿与原始摘要不一致")
     plan = DistributedPlan.model_validate(task["plan"])
     if plan.mode != "sglang_pd":
         raise ValueError("在线角色检查只适用于 SGLang PD 草稿")
+    if check == "site_services":
+        from .pd_site_check import check_site
+
+        def inspect_site(node):
+            row = {"role": node.role, "server_id": node.server_id}
+            try:
+                result = check_site(service.root, {"server_id": node.server_id}, registry=service.registry,
+                                    transport=service.assets.transport)
+            except (KeyError, OSError, ValueError):
+                return {**row, "status": "unavailable"}
+            return {**row, "ssh": result["ssh"], "pins": result["pins"], "received_at": result["received_at"],
+                    "endpoints": {k: v["status"] for k, v in result["endpoints"].items()},
+                    "site_peers_verified": result["ready"]}
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            sites = list(pool.map(inspect_site, plan.nodes))
+        return {"task_id": task["id"], "plan_digest": task["plan_digest"], "scope": "site_services",
+                "nodes": sites, "ready_for_execution": False}
     program = "\n".join([node_storage_source(), inspect.getsource(probe_machine), inspect.getsource(gpu_occupancy_known),
                          "import re", inspect.getsource(mapped_paths), inspect.getsource(listening_ports),
                          inspect.getsource(sample), "import json,sys", "print(json.dumps(sample(json.load(sys.stdin))))"])

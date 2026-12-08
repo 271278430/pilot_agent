@@ -44,6 +44,23 @@ test('images participate in intent data but never create text authorization',()=
  assert.equal(api.quickRoute(j,catalog.version).intent,'clarify');assert.equal(j.purpose,'');assert.notEqual(i.anchor,j.anchor)
 })
 
+test('deployment advice against registered assets admits only read tools',async()=>{
+  for(const request of ['请根据已登记节点推荐推理部署方案，目标是吞吐。',
+    'Recommend a serving deployment on the registered nodes for lower latency.']){
+    const f=fixture(request)
+    f.router.config.read_tools.push('pilot_infra_distributed_readiness')
+    const route=await f.router.ensure(f.actor)
+    assert.equal(route.topic,'deployment_advice')
+    assert.equal(f.count(),0)
+    assert.equal(await f.router.allowed(f.actor,'pilot_infra_distributed_readiness'),true)
+    assert.equal(await f.router.allowed(f.actor,'pilot_infra_distributed_plan'),false)
+    assert.equal(await f.router.allowed(f.actor,'pilot_infra_launch'),false)
+  }
+  for(const request of ['请根据现有节点推荐部署方案，然后启动容器','Suggest a serving deployment on existing machines and save a draft.',
+    '请推荐这周看的电影','请看日志：```根据现有节点推荐部署方案```'])
+    assert.notEqual(api.quickRoute(input(request),catalog.version)?.topic,'deployment_advice')
+})
+
 test('auxiliary image reservation uses native visual pricing when provided',()=>{
  const code=readFileSync(new URL('../harness/runtime/plugins/policy/index.mjs',import.meta.url),'utf8').replace(/^import .*$/gm,'').replaceAll('export ','')
  const price=vm.runInNewContext(code+'\nauxiliaryMessageTokens',{})

@@ -105,7 +105,8 @@ def test_matrix_receipt_exposes_goodput_and_rejects_wrong_warmup_counts(tmp_path
     # node manifest determines which token IDs the remote text decoder accepts.
     engine.model = {**engine.model, "server_id": "worker-fixture",
                     "manifest": {"config": {"text_config": {"vocab_size": 37}}}}
-    monkeypatch.setattr(engine, "verify_identity", lambda: {"passed": True})
+    monkeypatch.setattr(engine, "verify_identity", lambda: {"passed": True, "runtime": "remote-docker",
+                        "gpu_ids": list(task["plan"]["gpu_ids"]), "checks": {"devices": True}})
     monkeypatch.setattr(engine, "endpoint", lambda: "http://measurement.invalid")
     quality = iter(["A", "4", "猫", '{"ok":true}'])
     observed = []
@@ -134,6 +135,8 @@ def test_matrix_receipt_exposes_goodput_and_rejects_wrong_warmup_counts(tmp_path
     assert len(set(observed)) == 6 and case["attempted"] == 4 and "warmup" not in case
     assert case["ttft_goodput"]["met"] == 4
     assert case["ttft_goodput"]["requests_per_second"] == pytest.approx(4 / case["elapsed_seconds"])
+    assert case["allocated_gpu_count"] == len(task["plan"]["gpu_ids"])
+    assert case["gpu_seconds_per_success"] == pytest.approx(case["allocated_gpu_count"] * case["elapsed_seconds"] / 4)
     assert result["gates"]["test_complete"] is (not short_warmup)
     assert result["passed"] is (not short_warmup)
     assert result["performance_target"]["status"] == ("failed" if short_warmup else "passed")

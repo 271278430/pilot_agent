@@ -27,6 +27,29 @@ async function fixture(){
  await ctx.plugin(Plugin,{root})
  return {root,ctx,actor,keys,clearProfiles:()=>{providers={}},call:async(op,p={},principal='owner')=>rpc(op,p,undefined,{principal:{kind:principal}}),idle:v=>idle=v,fail:v=>fail=v,close:async()=>{await ctx.fiber.dispose();rmSync(root,{recursive:true})}}
 }
+test('a reviewed launch and a settings sync cannot overlap in either order',async()=>{
+ const f=await fixture()
+ try{
+  const settings=f.ctx.pilotHostSettings
+  let finishStart
+  const starting=settings.withDistributedStart(()=>new Promise(resolve=>finishStart=resolve))
+  assert.equal((await f.call('sync',{expected_revision:0})).ok,false)
+  finishStart();await starting
+
+  let finishSync,preflightReached
+  const preflight=new Promise(resolve=>preflightReached=resolve)
+  f.ctx.pilotWorkspace.request=async()=>{preflightReached();await new Promise(resolve=>finishSync=resolve);return {idle:true}}
+  const syncing=f.call('sync',{expected_revision:0})
+  await preflight
+  let launches=0
+  await assert.rejects(settings.withDistributedStart(()=>launches++),/同步/)
+  finishSync();assert.equal((await syncing).ok,true)
+  await settings.withDistributedStart(()=>launches++)
+  assert.equal(launches,1)
+  await assert.rejects(settings.withDistributedStart(async()=>{throw new Error('lost reply')}),/lost reply/)
+  assert.equal(settings.distributedStarts,0)
+ }finally{await f.close()}
+})
 test('saved parameters and key remain unapplied until idle native sync; failures restore profile and selection',async()=>{
  const f=await fixture();try{
   let r=await f.call('view');assert.equal(r.ok,true);assert.equal(r.value.desired.model.key_configured,true)

@@ -9,7 +9,7 @@
 下方 Python 数字是静态定义数量，参数化后的实际用例数以 pytest 结果为准。
 自动化测试中的模拟和条件跳过不等于真实模型、GPU 或远端业务验收。
 
-Python 测试脚本：113；Node 测试脚本：24；辅助脚本：9。
+Python 测试脚本：131；Node 测试脚本：24；辅助脚本：9。
 
 ## Python 功能与业务回归
 
@@ -32,13 +32,14 @@ Python 测试脚本：113；Node 测试脚本：24；辅助脚本：9。
 - [test_delivery_analysis.py](test_delivery_analysis.py)：2 个测试定义；Ensure the evidence report cannot hide failures or overstate certainty.
 - [test_delivery_engine_assets.py](test_delivery_engine_assets.py)：2 个测试定义；Model version evidence covers the tokenizer assets actually used by inference.
 - [test_delivery_terminal.py](test_delivery_terminal.py)：2 个测试定义
+- [test_deployment_advice.py](test_deployment_advice.py)：9 个测试定义；Exercise the normal fleet selection entry point and its hand-off to resource review.
 - [test_deployment_scope.py](test_deployment_scope.py)：10 个测试定义；Release manifests must reject user/model/private paths before SSH access.
 - [test_directory_readmes.py](test_directory_readmes.py)：4 个测试定义；Directory inventories and Git exclusions must follow the published tree.
 - [test_distributed_cpu_relay.py](test_distributed_cpu_relay.py)：3 个测试定义；Failure boundaries for the isolated experimental two-host CPU relay.
 - [test_distributed_executor_epoch.py](test_distributed_executor_epoch.py)：6 个测试定义；Executor epoch persistence prototype; no GPU or Docker effects.
 - [test_distributed_fencing.py](test_distributed_fencing.py)：20 个测试定义；Experimental node-fence invariants; no Docker or GPU side effects.
-- [test_distributed_planning.py](test_distributed_planning.py)：73 个测试定义；Two-node topology and authorization preflight must fail closed.
-- [test_distributed_recovery.py](test_distributed_recovery.py)：5 个测试定义
+- [test_distributed_planning.py](test_distributed_planning.py)：75 个测试定义；Two-node topology and authorization preflight must fail closed.
+- [test_distributed_recovery.py](test_distributed_recovery.py)：10 个测试定义
 - [test_domain_evaluation.py](test_domain_evaluation.py)：10 个测试定义；Independent scoring, immutable admissions and public evidence boundaries.
 - [test_engine_lifecycle.py](test_engine_lifecycle.py)：5 个测试定义；Real Linux CPU process/sandbox lifecycle; these are not GPU accuracy tests.
 - [test_engine_official_approval.py](test_engine_official_approval.py)：1 个测试定义；Locked Harness native approval outcomes with scripted model; no GPU build/run.
@@ -58,7 +59,7 @@ Python 测试脚本：113；Node 测试脚本：24；辅助脚本：9。
 - [test_host_settings.py](test_host_settings.py)：2 个测试定义；Actual installed Host registry, blank Sessions, CLI and cold restoration.
 - [test_host_settings_contract.py](test_host_settings_contract.py)：7 个测试定义；Applied settings bridge, native profile layering and Owner preflight.
 - [test_inference_controls.py](test_inference_controls.py)：8 个测试定义
-- [test_inference_metrics.py](test_inference_metrics.py)：10 个测试定义
+- [test_inference_metrics.py](test_inference_metrics.py)：12 个测试定义
 - [test_infra.py](test_infra.py)：10 个测试定义
 - [test_infra_benchmark.py](test_infra_benchmark.py)：2 个测试定义
 - [test_infra_download.py](test_infra_download.py)：6 个测试定义
@@ -81,6 +82,7 @@ Python 测试脚本：113；Node 测试脚本：24；辅助脚本：9。
 - [test_pd_batch_comparison.py](test_pd_batch_comparison.py)：6 个测试定义
 - [test_pd_container.py](test_pd_container.py)：18 个测试定义；Exercise the real subprocess and HTTP boundary using CPU fixture packages in place of SGLang.
 - [test_pd_engine_inventory.py](test_pd_engine_inventory.py)：4 个测试定义
+- [test_pd_host_lifecycle.py](test_pd_host_lifecycle.py)：10 个测试定义；Owner Host review, admission and restart with two simulated PD site endpoints.
 - [test_pd_model_rank_residency.py](test_pd_model_rank_residency.py)：6 个测试定义
 - [test_pd_model_transport_ports.py](test_pd_model_transport_ports.py)：11 个测试定义
 - [test_pd_model_verification.py](test_pd_model_verification.py)：4 个测试定义；Owner weight verification reads the registered model once for a pair of runs.
@@ -91,7 +93,23 @@ Python 测试脚本：113；Node 测试脚本：24；辅助脚本：9。
 - [test_pd_peer_report.py](test_pd_peer_report.py)：5 个测试定义；Exercise paired byte accounting, review identity and retention after incomplete transport measurements.
 - [test_pd_rehearsal.py](test_pd_rehearsal.py)：25 个测试定义
 - [test_pd_relay.py](test_pd_relay.py)：11 个测试定义；Socket-level checks for bounded PD stream flow control, without GPUs or SSH.
-- [test_pd_runtime_recipe.py](test_pd_runtime_recipe.py)：22 个测试定义
+- [test_pd_runtime_recipe.py](test_pd_runtime_recipe.py)：25 个测试定义
+- [test_pd_site_adapter.py](test_pd_site_adapter.py)：17 个测试定义；Contract tests for the registered SSH to site-service boundary.
+- [test_pd_site_aux.py](test_pd_site_aux.py)：2 个测试定义；Destination copies and request-bound receipts for Mooncake TCP auxiliary data.
+- [test_pd_site_bundle.py](test_pd_site_bundle.py)：8 个测试定义；Check the installed site archive against the original and candidate bytes pinned in the runtime.
+- [test_pd_site_candidates.py](test_pd_site_candidates.py)：10 个测试定义；Check the Owner's offline export, including the exact archived SGLang originals when present.
+- [test_pd_site_check.py](test_pd_site_check.py)：4 个测试定义；Owner PD site diagnostics, fixed filesystem checks, peer identity and redacted responses.
+- [test_pd_site_control.py](test_pd_site_control.py)：15 个测试定义；Durable node control, partial submissions, expiry and the real Host wire contract.
+- [test_pd_site_decode.py](test_pd_site_decode.py)：9 个测试定义；CPU coverage for the dedicated Decode capture and host process-generation binding.
+- [test_pd_site_docker.py](test_pd_site_docker.py)：20 个测试定义；Exercise the PD Docker lifecycle against daemon-shaped responses without taking a GPU.
+- [test_pd_site_lane.py](test_pd_site_lane.py)：4 个测试定义；Bind the CPU echo to a reviewed task, two original carriers and both byte directions.
+- [test_pd_site_observer.py](test_pd_site_observer.py)：8 个测试定义；Exercise the observer RPC against local enrollments and its original capture.
+- [test_pd_site_observer_store.py](test_pd_site_observer_store.py)：17 个测试定义；Local SQLite enrollment, real loopback HTTP and recovery of site observer evidence.
+- [test_pd_site_overlay.py](test_pd_site_overlay.py)：2 个测试定义；Run the same candidate source guard as the engine against real Python import resolution.
+- [test_pd_site_packages.py](test_pd_site_packages.py)：3 个测试定义；Freeze the per-node package source and budget, and exercise the site's offline cache.
+- [test_pd_site_prefill.py](test_pd_site_prefill.py)：16 个测试定义；KV connector diagnostics, loss handling and offline replay of the pinned Prefill source.
+- [test_pd_site_probe.py](test_pd_site_probe.py)：7 个测试定义；Run the observer probe against a real loopback HTTP server with a fixture ownership record.
+- [test_pd_site_server.py](test_pd_site_server.py)：2 个测试定义；Exercise the node daemon's authenticated single-frame protocol and socket ownership.
 - [test_pd_staging_recovery.py](test_pd_staging_recovery.py)：2 个测试定义
 - [test_pd_state_batch_material.py](test_pd_state_batch_material.py)：5 个测试定义
 - [test_pd_transfer_probe.py](test_pd_transfer_probe.py)：8 个测试定义
@@ -106,12 +124,12 @@ Python 测试脚本：113；Node 测试脚本：24；辅助脚本：9。
 - [test_process_cleanup.py](test_process_cleanup.py)：3 个测试定义
 - [test_project_snapshot.py](test_project_snapshot.py)：4 个测试定义
 - [test_projects.py](test_projects.py)：14 个测试定义；Project admission, persistent identity and actual model-selection boundaries.
-- [test_publication_check.py](test_publication_check.py)：6 个测试定义；The publication guard detects private paths and credential patterns.
+- [test_publication_check.py](test_publication_check.py)：7 个测试定义；The publication guard detects private paths and credential patterns.
 - [test_rdma_topology.py](test_rdma_topology.py)：4 个测试定义
 - [test_recovery.py](test_recovery.py)：5 个测试定义
 - [test_remote_fleet_lifecycle.py](test_remote_fleet_lifecycle.py)：8 个测试定义；Lifecycle effects are owned, bounded and recoverable; scripted GPU reads.
-- [test_request_intent_host.py](test_request_intent_host.py)：1 个测试定义；Adversarial scripted model over the installed native tool admission pipeline.
-- [test_resource_authority.py](test_resource_authority.py)：31 个测试定义；Behavioral authorization and machine decisions, without real GPU effects.
+- [test_request_intent_host.py](test_request_intent_host.py)：3 个测试定义；Adversarial scripted model over the installed native tool admission pipeline.
+- [test_resource_authority.py](test_resource_authority.py)：33 个测试定义；Behavioral authorization and machine decisions, without real GPU effects.
 - [test_resource_official_approval.py](test_resource_official_approval.py)：1 个测试定义；Real installed Harness turn/approval/preset integration; scripted model, no GPU.
 - [test_resource_paths.py](test_resource_paths.py)：2 个测试定义
 - [test_resource_probe_stream.py](test_resource_probe_stream.py)：1 个测试定义；A remote exit status is not a promise that stdout has reached EOF.
@@ -162,7 +180,7 @@ Python 测试脚本：113；Node 测试脚本：24；辅助脚本：9。
 - [intent_fixture.py](intent_fixture.py)
 - [mcp_fixture.py](mcp_fixture.py)
 - [native_multimodal_probe.mjs](native_multimodal_probe.mjs)
-- [native_scope_probe.mjs](native_scope_probe.mjs)
+- [pd_prefill_cpu_scenario.py](pd_prefill_cpu_scenario.py)
 - [sandbox_mcp_fixture.py](sandbox_mcp_fixture.py)
 - [sandbox_stub.mjs](sandbox_stub.mjs)
 

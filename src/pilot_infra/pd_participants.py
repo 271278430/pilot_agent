@@ -3,6 +3,30 @@
 import re
 
 
+def prefill_state_requirements(manifest, scope, gpus):
+    """Bind the independent per-rank state inventory to the reviewed model, image and node."""
+    fields = {"schema_version", "inspection_complete", "image_digest", "model_digest", "node_identity", "ranks"}
+    pins = {"image_digest": r"sha256:[a-f0-9]{64}", "model_digest": r"[a-f0-9]{64}", "node_identity": r"[a-f0-9]{64}"}
+    if (type(manifest) is not dict or set(manifest) != fields or type(manifest["schema_version"]) is not int
+            or manifest["schema_version"] != 1 or manifest["inspection_complete"] is not True
+            or any(not isinstance(scope.get(k), str) or not re.fullmatch(pattern, scope[k])
+                   or manifest[k] != scope[k] for k, pattern in pins.items())
+            or type(manifest["ranks"]) is not list or len(manifest["ranks"]) != len(gpus)):
+        raise ValueError("Incomplete Prefill model-state inventory")
+    result = {}
+    for row in manifest["ranks"]:
+        if type(row) is not dict or set(row) != {"rank", "gpu_id", "required_types"}:
+            raise ValueError("Invalid Prefill rank inventory")
+        rank, types = row["rank"], row["required_types"]
+        if (type(rank) is not int or not 0 <= rank < len(gpus) or rank in result or type(row["gpu_id"]) is not int
+                or row["gpu_id"] != gpus[rank] or type(types) is not list or len(types) > 16
+                or any(type(t) is not str or not re.fullmatch("[A-Za-z0-9_.-]{1,64}", t) for t in types)
+                or len(set(types)) != len(types)):
+            raise ValueError("Invalid Prefill rank or required state types")
+        result[rank] = set(types)
+    return result
+
+
 def device_partition(value):
     """Validate a complete, even partition of logical device indices."""
     if not isinstance(value, list) or not 1 <= len(value) <= 8:

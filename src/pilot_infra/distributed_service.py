@@ -10,9 +10,9 @@ from pathlib import Path
 from .asset_service import AssetService, validated_runtime_fingerprint
 from .distributed_contracts import (
     DistributedDraftCopy,
-    DistributedInspect,
     DistributedInspection,
     DistributedPlan,
+    DistributedProbe,
     DistributedReadiness,
 )
 from .distributed_preparation import (
@@ -24,10 +24,17 @@ from .distributed_preparation import (
     runtime_preparation,
 )
 from .distributed_recipes import render_commands, render_environment, review_material
+from .distributed_recovery import node_restoration
 from .fleet_transport import worker_current
+from .fleet_worker import validate_image_python_path
 from .node_authority import allowed_operations, current_node_check, require_operation
 from .pd_baseline_history import baseline_target, matching_baselines
-from .pd_capacity import frozen_fractions, pd_capacity_advice, role_capacity_inputs
+from .pd_capacity import (
+    frozen_fractions,
+    pd_capacity_advice,
+    role_capacity_inputs,
+    sglang_attention_layout,
+)
 from .pd_participants import reviewed_device_partitions
 from .rdma_topology import mapped_paths
 from .resource_assessment import (
@@ -39,7 +46,8 @@ from .resource_assessment import (
 from .resource_registry import ResourceRegistry
 from .store import digest
 
-FORMAL_EXECUTOR_UNAVAILABLE = "跨机执行器尚未接入正式启动和独立验收。可在此核查试跑记录。"
+FORMAL_EXECUTOR_UNAVAILABLE = "本站 PD 执行器尚未接入。正式启动和独立验收需要登记两端的控制与观察服务。"
+_CONFIGURED_ADAPTER = object()
 
 
 def current_review_material(raw):
@@ -62,11 +70,21 @@ def authority_for_node(server, node):
 
 
 class DistributedService:
-    def __init__(self, infra, clock=time.time, adapter=None):
+    def __init__(self, infra, clock=time.time, adapter=_CONFIGURED_ADAPTER):
         self.infra, self.root, self.store = infra, Path(infra.root), infra.store
         self.registry = ResourceRegistry(self.root)
         self.assets = AssetService(self.root)
         self.clock = clock
+        self.adapter_error = None
+        if adapter is _CONFIGURED_ADAPTER:
+            from .pd_site_adapter import load_pd_site_adapter
+
+            try:
+                adapter = load_pd_site_adapter(self.root)
+            except (ValueError, OSError):
+                # A broken site configuration must not hide drafts or archived receipts.
+                self.adapter_error = "本站 PD 执行器配置无效，请核对本机站点登记。"
+                adapter = None
         self.adapter = adapter
         with self.store.db() as db:
             db.execute(
@@ -100,8 +118,10 @@ class DistributedService:
     @property
     def execution_blocker(self):
         required = ("preflight", "launch", "verify", "fence_and_stop")
+        if callable(getattr(self.adapter, "inspect_node", None)):
+            required += ("capture_baselines", "wait_ready", "fence", "settle")
         if any(not callable(getattr(self.adapter, method, None)) for method in required):
-            return FORMAL_EXECUTOR_UNAVAILABLE
+            return self.adapter_error or FORMAL_EXECUTOR_UNAVAILABLE
         return None
 
     def _planning_blockers(self):
@@ -120,7 +140,7 @@ class DistributedService:
         """
         request = DistributedReadiness.model_validate(args)
         servers = ([self.registry.get(server_id) for server_id in request.server_ids]
-                   if request.server_ids else self.registry.catalog()[:50])
+                   if request.server_ids else self.registry.catalog())
         if request.model_asset is not None:
             from .pd_recommend import recommend
 
@@ -318,7 +338,11 @@ class DistributedService:
                 image = next((i for i in projected["images"] if i["id"] == node.image_asset
                               and i.get("server_id") == node.server_id), None)
                 if plan.mode == "sglang_pd":
-                    report["capacity_advice"] = pd_capacity_advice(plan, node, model, current)
+                    layout = sglang_attention_layout(plan, node, model, image)
+                    if layout:
+                        attention_tp = sizing["attention_tp_size"] = layout["attention_tp_size"]
+                        problems.extend(layout["issues"])
+                    report["capacity_advice"] = pd_capacity_advice(plan, node, model, current, attention_layout=layout)
                 if not model:
                     problems.append("目标节点没有已核验的指定模型")
                 if not image:
@@ -332,6 +356,12 @@ class DistributedService:
                     except ValueError as exc:
                         problems.append(str(exc))
                 if image:
+                    if plan.mode == "sglang_pd":
+                        fixed = validate_image_python_path(image.get("stack_recipe", {}).get("python_path"))
+                        if fixed != (image.get("environment") or {}).get("python_path"):
+                            problems.append("SGLang 镜像内 Python 搜索路径与已核验的兼容栈不一致")
+                        elif fixed:
+                            report["image_python_path"] = fixed
                     required_engine = "vllm" if plan.mode == "vllm_ray" else "sglang"
                     required_capability = "pd" if plan.mode == "sglang_pd" else "tensor_parallel"
                     if image.get("engine") != required_engine or required_capability not in image.get("stack_recipe", {}).get("capabilities", []):
@@ -422,9 +452,12 @@ class DistributedService:
                     "executor_epoch": epoch,
                     "platform": image.get("platform") if image else None,
                 })
+                if plan.mode == "sglang_pd" and image and (image.get("environment") or {}).get("runtime_packages_sha256"):
+                    from .pd_site_packages import reviewed_material
+
+                    report["runtime_packages"] = reviewed_material(image, self.assets.asset(node.image_asset), node)
                 if plan.mode == "sglang_pd" and node.role == "prefill":
-                    # No authenticated model/engine inspector is integrated yet.
-                    # Unknown is deliberately distinct from an empty inventory.
+                    # Only an explicit Owner review may collect the site's inventory.
                     report["pd_state_manifest"] = None
             except (ValueError, KeyError, TypeError) as exc:
                 problems.append(str(exc)[:300] or type(exc).__name__)
@@ -492,10 +525,14 @@ class DistributedService:
             raise ValueError("分布式任务不存在")
         return json.loads(row[0])
 
-    def probe(self, args):
+    def probe(self, args, *, session_id=None):
         from .distributed_probe import probe_plan
 
-        return probe_plan(self, self.get(DistributedInspect.model_validate(args).task_id))
+        request = DistributedProbe.model_validate(args)
+        task = self.get(request.task_id)
+        if session_id is not None and task.get("session_id") not in (None, session_id):
+            raise ValueError("The distributed task belongs to another session")
+        return probe_plan(self, task, check=request.check)
 
     def copy_for_agent(self, args, session_id):
         request = DistributedDraftCopy.model_validate(args)
@@ -510,6 +547,44 @@ class DistributedService:
     def list(self):
         with self.store.db() as db:
             return [json.loads(r[0]) for r in db.execute("SELECT data FROM pd_tasks ORDER BY rowid DESC")]
+
+    def _formal_run_summary(self, task):
+        from .pd_site_probe import expected_word
+
+        run_id = task.get("run_id")
+        if task.get("execution_backend") != "pd_site_v1" or not re.fullmatch(r"[a-f0-9]{32}", str(run_id)):
+            return None
+        evidence = task.get("evidence")
+        accepted = (self.verified_evidence(task, evidence)
+                    and evidence["http"]["output"].strip() == expected_word(task["acceptance_probe_id"]))
+        settlement = {}
+        receipts = task.get("cleanup_receipts") or {}
+        for node in task["plan"]["nodes"]:
+            receipt = receipts.get(node["server_id"], {})
+            settled = (isinstance(receipt, dict) and receipt.get("server_id") == node["server_id"]
+                       and receipt.get("task_id") == task["id"] and receipt.get("run_id") == run_id
+                       and receipt.get("review_digest") == (task.get("review") or {}).get("digest")
+                       and receipt.get("fenced") is True and receipt.get("restored") is True)
+            if settled:
+                try:
+                    node_restoration(task, node["server_id"], receipt, required=True)
+                except ValueError:
+                    settled = False
+            settlement[node["role"]] = settled
+        summary = {"run_id": run_id, "status": task["status"], "request_verified": accepted,
+                   "restored_roles": settlement}
+        collection = task.get("site_collection") or {}
+        if (collection.get("run_id") == run_id and collection.get("request_id") == task.get("acceptance_probe_id")
+                and collection.get("review_digest") == (task.get("review") or {}).get("digest")):
+            summary["collected_roles"] = {role: (collection.get(role) or {}).get("status") == "collected"
+                                          for role in ("prefill", "decode")}
+            if "auxiliary_tcp" in collection:
+                summary["auxiliary_tcp"] = collection["auxiliary_tcp"]
+        if accepted:
+            kv = evidence["kv_transfer"]
+            summary.update(request_id=task["acceptance_probe_id"], evidence_sha256=digest(evidence),
+                           prefill_ranks=len(kv["source_evidence"]), decode_ranks=len(kv["destination_evidence"]))
+        return summary
 
     def inspect_for_agent(self, args, *, session_id=None):
         """Give the agent a bounded summary without node addresses or paths."""
@@ -529,9 +604,13 @@ class DistributedService:
                     "requests_per_setting": [result[key]["requests"] for key in ("baseline", "candidate")],
                     **{key: result[key] for key in ("comparison", "limitations", "retest", "formal_acceptance") if key in result}}
         plan = DistributedPlan.model_validate(task["plan"])
+        formal = self._formal_run_summary(task)
         if request.run_id:
             if plan.mode != "sglang_pd":
                 raise ValueError("A historical PD inspection requires a PD plan")
+            if formal and formal["run_id"] == request.run_id:
+                return {"task_id": request.task_id, "selected_run_id": request.run_id, "integrity": True,
+                        "mode": plan.mode, "formal_run": formal, "ready_for_execution": False}
             return {"task_id": request.task_id, "selected_run_id": request.run_id, "integrity": True,
                     "title": plan.title, "mode": plan.mode, "served_model_name": plan.served_model_name,
                     "ready_for_execution": False, **self._archived_observations(request, task, plan)}
@@ -560,7 +639,9 @@ class DistributedService:
             if (not model or model.get("status") != "ready" or model.get("operation_id") or not projection
                     or not re.fullmatch(r"[a-f0-9]{64}", str(projection.get("manifest_digest")))):
                 projection = None
-            advice = pd_capacity_advice(plan, node, projection, observation)
+            image_projection = projected.get((node.server_id, "image", node.image_asset))
+            layout = sglang_attention_layout(plan, node, projection, image_projection)
+            advice = pd_capacity_advice(plan, node, projection, observation, attention_layout=layout)
             model_sha = projection.get("manifest_digest") if projection else None
             if advice and not projection and server and model and model.get("status") == "registered":
                 historical = self.assets.historical_model_manifest(model, server)
@@ -600,11 +681,13 @@ class DistributedService:
             "pd_transport": plan.pd_transport if plan.mode == "sglang_pd" else None,
             "nodes": nodes,
             **archived,
+            **({"formal_run": formal} if formal else {}),
             **({"prior_single_node_baselines": baselines} if baselines else {}),
             "pd_parallel": plan.pd_parallel.model_dump() if plan.pd_parallel else None,
             "pd_runtime": plan.pd_runtime.model_dump() if plan.pd_runtime else None,
             "ready_for_execution": False,
-            "formal_execution_blocker": self.execution_blocker,
+            "formal_execution_blocker": ("Ray 模型推理仍待接入正式执行器。" if plan.mode != "sglang_pd"
+                                          else self.execution_blocker),
             "limitations": ["准备检查使用已登记资产和整机观测；模型标签是当前登记名称。",
                             "试跑回执用于诊断；正式部署还需受管启动和独立请求验收。"],
         }
@@ -719,26 +802,88 @@ class DistributedService:
             return [json.loads(row[0]) for row in db.execute(
                 "SELECT receipt FROM pd_rehearsal_runs WHERE task_id=? ORDER BY rowid DESC LIMIT 8", (task_id,))]
 
+    @staticmethod
+    def _scope(task, checked):
+        return {"plan_digest": task["plan_digest"], "nodes": checked["nodes"],
+                "commands_digest": digest(current_review_material(task["plan"]))}
+
+    def _inspect_site(self, task, checked):
+        """Add independent observations only after local preflight, outside the DB transaction."""
+        inspect = getattr(self.adapter, "inspect_node", None)
+        if not checked["ready_for_review"] or task["plan"]["mode"] != "sglang_pd" or not callable(inspect):
+            return checked
+        reports = {row["server_id"]: row for row in checked["nodes"]}
+        observed = {}
+        for node in task["plan"]["nodes"]:
+            row = reports[node["server_id"]]
+            fields = {"pd_site_binding"}
+            if node["role"] == "prefill":
+                fields.add("pd_state_manifest")
+            if task["plan"].get("pd_parallel") is not None:
+                fields.add("pd_device_partition")
+            facts = inspect(task["plan"], node, row)
+            if (not isinstance(facts, dict) or set(facts) != fields
+                    or not isinstance(facts["pd_site_binding"], dict) or not facts["pd_site_binding"]):
+                raise ValueError("站点独立观测缺少审阅所需的身份或清单")
+            observed[node["server_id"]] = facts
+        return {**checked, "nodes": [{**row, **observed[row["server_id"]]} for row in checked["nodes"]]}
+
     def review(self, task_id):
-        task = self.get(task_id)
-        if task["status"] != "draft":
-            raise ValueError("只能审阅尚未启动的拓扑")
+        from .pd_site_adapter import SiteAdmissionPending
+
+        with self.store.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT data FROM pd_tasks WHERE id=?", (task_id,)).fetchone()
+            if not row:
+                raise ValueError("分布式任务不存在")
+            task = json.loads(row[0])
+            if task["status"] != "draft":
+                raise ValueError("只能审阅尚未启动的拓扑")
+            # Invalidate the old grant before contacting a site. A failed or
+            # interrupted refresh must not leave it available to another caller.
+            task.pop("review", None)
+            task["review_revision"] = task.get("review_revision", 0) + 1
+            db.execute("UPDATE pd_tasks SET data=? WHERE id=?", (json.dumps(task), task_id))
         if task.get("plan_digest") != digest(task["plan"]):
             raise ValueError("任务拓扑与摘要不一致，不能审阅")
         checked = self.preflight(task["plan"])
         if not checked["ready_for_review"]:
             return {"task": task, "preflight": checked, "review_digest": None}
-        scope = {"plan_digest": task["plan_digest"], "nodes": checked["nodes"],
-                 "commands_digest": digest(current_review_material(task["plan"]))}
+        checked = self._inspect_site(task, checked)
+        scope = self._scope(task, checked)
         review_digest = digest(scope)
+        review = {"digest": review_digest, "scope": scope, "created_at": self.clock()}
+        enrollment = None
+        if any("pd_site_binding" in row for row in scope["nodes"]):
+            candidate = {**task, "review": review}
+            if (self.reviewed_pd_state_requirements(candidate) is None
+                    or task["plan"].get("pd_parallel") is not None and reviewed_device_partitions(candidate) is None):
+                raise ValueError("站点独立观测的模型状态或设备分组与当前草稿不匹配")
+            if self.execution_blocker:
+                raise ValueError(self.execution_blocker)
+            try:
+                self.adapter.preflight(candidate, checked)
+            except SiteAdmissionPending as pending:
+                # The control profile pins this very digest. Let the Owner take the
+                # material to each site without installing a startable review.
+                enrollment = {**self.adapter.site_enrollment(candidate), "unconfirmed_server_id": pending.server_id}
+                if pending.reason:
+                    enrollment["issue_code"] = pending.reason
+                checked = {**checked, "ready_for_execution": False, "execution_blockers": [str(pending)]}
+            else:
+                checked = {**checked, "ready_for_execution": True, "execution_blockers": []}
         with self.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
             current = json.loads(db.execute("SELECT data FROM pd_tasks WHERE id=?", (task_id,)).fetchone()[0])
-            if (current["status"] != "draft" or current["plan_digest"] != task["plan_digest"]
+            if (current["status"] != "draft" or current.get("review_revision") != task["review_revision"]
+                    or current["plan_digest"] != task["plan_digest"]
                     or digest(current["plan"]) != current["plan_digest"]):
                 raise ValueError("任务状态已变化，请重新审阅")
-            current["review"] = {"digest": review_digest, "scope": scope, "created_at": self.clock()}
+            if enrollment is None:
+                current["review"] = review
             db.execute("UPDATE pd_tasks SET data=? WHERE id=?", (json.dumps(current), task_id))
+        if enrollment is not None:
+            return {"task": current, "preflight": checked, "review_digest": None, "site_enrollment": enrollment}
         return {"task": current, "preflight": checked, "review_digest": review_digest}
 
     @staticmethod
@@ -758,8 +903,7 @@ class DistributedService:
     def reviewed_pd_state_requirements(task):
         """Read the reviewed per-rank inventory; never infer an empty one.
 
-        This validates its shape and bindings, not the inspector's provenance.
-        The production inspector and remote adapter are not integrated yet.
+        Site transport authenticates the inspector before these fields enter the review.
         """
         try:
             nodes = task["plan"]["nodes"]
@@ -830,8 +974,7 @@ class DistributedService:
     def verified_evidence(task, evidence):
         """Check correlation of adapter observations; this is not a collector.
 
-        The production adapter is deliberately unavailable until it can obtain
-        these records from the real engine and independently verify them.
+        The site adapter obtains separate observations for each role.
         """
         if not isinstance(evidence, dict) or evidence.get("passed") is not True:
             return False
@@ -889,6 +1032,17 @@ class DistributedService:
                     or http.get("path") != "/v1/chat/completions"):
                 return False
             by_role = {node["role"]: node for node in nodes}
+            if task.get("execution_backend") == "pd_site_v1":
+                from .pd_evidence import ready_component_identity
+                from .pd_site_probe import expected_word
+
+                try:
+                    expected = {role: ready_component_identity(task, node, "engine") for role, node in by_role.items()}
+                    expected["router"] = ready_component_identity(task, by_role["prefill"], "router")
+                except (ValueError, KeyError, AttributeError, TypeError):
+                    return False
+                if evidence.get("site_generations") != expected or http["output"].strip() != expected_word(probe_id):
+                    return False
             partitions = None
             if task["plan"].get("pd_parallel") is not None:
                 partitions = reviewed_device_partitions(task)
@@ -1033,7 +1187,7 @@ class DistributedService:
 
     def start(self, task_id, expected_digest):
         if self.adapter is None:
-            raise ValueError(FORMAL_EXECUTOR_UNAVAILABLE)
+            raise ValueError(self.execution_blocker)
         if not callable(getattr(self.adapter, "fence_and_stop", None)):
             raise ValueError("执行器未提供原运行隔离与清理能力")
         task = self.get(task_id)
@@ -1046,9 +1200,10 @@ class DistributedService:
             raise ValueError("任务拓扑与摘要不一致；请重新审阅")
         if not isinstance(review.get("scope"), dict) or digest(review["scope"]) != expected_digest:
             raise ValueError("审阅内容与摘要不一致；请重新审阅")
-        checked = self.preflight(task["plan"])
-        current_scope = {"plan_digest": task["plan_digest"], "nodes": checked["nodes"],
-                         "commands_digest": digest(current_review_material(task["plan"]))}
+        local_check = self.preflight(task["plan"])
+        local_nodes_digest = digest(local_check["nodes"])
+        checked = self._inspect_site(task, local_check)
+        current_scope = self._scope(task, checked)
         if not checked["ready_for_review"] or digest(current_scope) != expected_digest:
             raise ValueError("节点观测、授权或资产变化；请重新审阅")
         if (task["plan"]["mode"] == "sglang_pd"
@@ -1072,9 +1227,10 @@ class DistributedService:
             # Recheck after taking it, so a change between the initial check
             # and this claim cannot start a task with a stale review.
             locked_check = self.preflight(current["plan"])
-            locked_scope = {"plan_digest": current["plan_digest"], "nodes": locked_check["nodes"],
-                            "commands_digest": digest(current_review_material(current["plan"]))}
-            if not locked_check["ready_for_review"] or digest(locked_scope) != expected_digest:
+            # External observations are already authenticated and compared above.
+            # Under the lock compare every local input again without contacting a node.
+            if (not locked_check["ready_for_review"] or digest(locked_check["nodes"]) != local_nodes_digest
+                    or digest(current_review_material(current["plan"])) != current_scope["commands_digest"]):
                 raise ValueError("节点观测、授权或资产变化；请重新审阅")
             for key in self.resources(current):
                 holder = db.execute("SELECT task_id FROM locks WHERE resource=?", (key,)).fetchone()
@@ -1084,8 +1240,18 @@ class DistributedService:
             current.update(status="starting", restored=False, started_nodes=[], run_id=uuid.uuid4().hex,
                            acceptance_probe_id=uuid.uuid4().hex,
                            deadline=self.clock() + current["plan"]["duration_seconds"])
+            if any("pd_site_binding" in row for row in current_scope["nodes"]):
+                current["execution_backend"] = "pd_site_v1"
             db.execute("UPDATE pd_tasks SET data=? WHERE id=?", (json.dumps(current), task_id))
         try:
+            if current.get("execution_backend") == "pd_site_v1":
+                baselines = self.adapter.capture_baselines(current)
+                if (not isinstance(baselines, dict) or set(baselines) != set(current["server_ids"])
+                        or any(not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value)
+                               for value in baselines.values())):
+                    raise ValueError("未取得两端可复核的运行前状态")
+                current["site_baselines"] = baselines
+                self._save(current, expected="starting")
             # Record each intended effect before submission. Lost replies never
             # cause a new operation to be submitted on retry.
             for node in self.launch_order(current):
@@ -1094,12 +1260,37 @@ class DistributedService:
                 current["started_nodes"].append(node["server_id"])
                 self._save(current, expected="starting")
                 self.adapter.launch(current, node)
+                if current.get("execution_backend") == "pd_site_v1":
+                    current.setdefault("site_submissions", []).append(node["server_id"])
+                    self._save(current, expected="starting")
                 if self.clock() >= current["deadline"]:
                     raise TimeoutError("分布式任务已到期")
-            evidence = self.adapter.verify(current)
+            if current.get("execution_backend") == "pd_site_v1":
+                def still_starting():
+                    latest = self.get(task_id)
+                    return latest.get("run_id") == current["run_id"] and latest["status"] == "starting"
+
+                def save_readiness(observed):
+                    current["site_readiness"] = observed
+                    current["site_readiness_at"] = self.clock()
+                    self._save(current, expected="starting")
+
+                self.adapter.wait_ready(current, still_starting, on_change=save_readiness)
+                if not still_starting() or self.clock() >= current["deadline"]:
+                    raise ValueError("原运行已中断或到期")
+            collect = getattr(self.adapter, "verify_and_record", None)
+            if current.get("execution_backend") == "pd_site_v1" and callable(collect):
+                def save_collection(observed):
+                    current["site_collection"] = observed
+                    self._save(current, expected="starting")
+                evidence = collect(current, save_collection)
+            else:
+                evidence = self.adapter.verify(current)
             if self.clock() >= current["deadline"]:
                 raise TimeoutError("分布式任务验收时已到期")
             if not self.verified_evidence(current, evidence):
+                if isinstance(evidence, dict) and evidence.get("status") == "diagnostic_only":
+                    raise ValueError("已保存本次请求的双端诊断，完整 KV 交付仍待验收")
                 raise ValueError("分布式服务独立验收未通过")
             current.update(status="running", evidence=evidence)
             self._save(current, expected="starting")
@@ -1122,7 +1313,8 @@ class DistributedService:
         with self.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
             previous = json.loads(db.execute("SELECT data FROM pd_tasks WHERE id=?", (task["id"],)).fetchone()[0])
-            if previous["status"] != expected or previous.get("run_id") != task.get("run_id"):
+            if (previous["status"] != expected or previous.get("run_id") != task.get("run_id")
+                    or (expected == "stopping" and previous.get("stop_id") != task.get("stop_id"))):
                 raise ValueError("任务操作已变化，不覆盖当前状态")
             db.execute("UPDATE pd_tasks SET data=? WHERE id=?", (json.dumps(task), task["id"]))
 
@@ -1134,8 +1326,12 @@ class DistributedService:
                        {"starting", "unknown"} if failed else {"running", "unknown"})
             if current["status"] not in allowed or current.get("run_id") != task.get("run_id"):
                 raise ValueError("任务已有其他操作，不能并发清理")
-            if recovering and current["status"] == "starting":
-                failed = True
+            failed = bool(failed or current.get("stop_failed") or (recovering and current["status"] == "starting"))
+            review = current.get("review") or {}
+            if (not isinstance(review.get("scope"), dict) or digest(review["scope"]) != review.get("digest")
+                    or review["scope"].get("plan_digest") != current.get("plan_digest")
+                    or digest(current["plan"]) != current.get("plan_digest")):
+                raise ValueError("无法核实原运行的审阅范围，保留设备和端口锁")
             # Preserve the launch error recorded by the starting caller.
             if failed:
                 current.update(error=task.get("error") or current.get("error"),
@@ -1147,7 +1343,35 @@ class DistributedService:
         # Fence every planned node, including nodes for which the coordinator
         # crashed before persisting an intent. The adapter must durably reject
         # late submissions for this run, then wait for and remove owned effects.
-        ordered = list(reversed(self.launch_order(task)))
+        binding = {"task_id": task["id"], "run_id": task["run_id"], "review_digest": review["digest"]}
+        site_receipt = task.get("execution_backend") == "pd_site_v1" or any(
+            "pd_site_binding" in node for node in review["scope"]["nodes"])
+        previous = task.get("cleanup_receipts")
+        receipts = {}
+        ordered = []
+        for node in reversed(self.launch_order(task)):
+            server_id = node["server_id"]
+            prior = previous.get(server_id) if isinstance(previous, dict) else None
+            if (isinstance(prior, dict) and prior.get("server_id") == server_id and prior.get("fenced") is True
+                    and type(prior.get("restored")) is bool and all(prior.get(k) == v for k, v in binding.items())):
+                if prior["restored"]:
+                    try:
+                        node_restoration(task, server_id, prior, required=site_receipt)
+                    except ValueError:
+                        pass  # A partial observation must be obtained again from the original node.
+                    else:
+                        receipts[server_id] = prior
+                        continue
+                else:
+                    receipts[server_id] = prior
+            ordered.append(node)
+        task["cleanup_receipts"] = receipts
+
+        def checkpoint(server_id, restored, observation=None):
+            receipts[server_id] = {**binding, "server_id": server_id, "fenced": True,
+                                   "restored": restored, "confirmed_at": self.clock(), **(observation or {})}
+            self._save(task, expected="stopping")
+
         two_phase = callable(getattr(self.adapter, "fence", None)) and callable(getattr(self.adapter, "settle", None))
         fenced = []
         if two_phase:
@@ -1155,24 +1379,45 @@ class DistributedService:
             # on the other node must not slip through while Docker settles.
             for node in ordered:
                 server_id = node["server_id"]
+                if server_id not in receipts:
+                    try:
+                        result = self.adapter.fence(task, node)
+                        if (not isinstance(result, dict) or result.get("fenced") is not True
+                                or result.get("run_id") != task["run_id"] or result.get("server_id") != server_id):
+                            raise ValueError("节点运行隔离未确认")
+                    except Exception as exc:
+                        errors.append({"server_id": server_id, "error_type": type(exc).__name__})
+                        continue
+                    checkpoint(server_id, False)
+                fenced.append(node)
+        split_settlement = (site_receipt and two_phase and callable(getattr(self.adapter, "settle_control", None))
+                           and callable(getattr(self.adapter, "observe_restoration", None)))
+        control_results = {}
+        if split_settlement:
+            # Release owned work on both nodes before waiting for either observer.
+            for node in fenced:
                 try:
-                    result = self.adapter.fence(task, node)
-                    if (not isinstance(result, dict) or result.get("fenced") is not True
-                            or result.get("run_id") != task["run_id"] or result.get("server_id") != server_id):
-                        raise ValueError("节点运行隔离未确认")
-                    fenced.append(node)
+                    control_results[node["server_id"]] = self.adapter.settle_control(task, node)
                 except Exception as exc:
-                    errors.append({"server_id": server_id, "error_type": type(exc).__name__})
+                    errors.append({"server_id": node["server_id"], "error_type": type(exc).__name__})
         for node in fenced if two_phase else ordered:
             server_id = node["server_id"]
+            if split_settlement and server_id not in control_results:
+                continue
             try:
-                result = self.adapter.settle(task, node) if two_phase else self.adapter.fence_and_stop(task, node)
+                if split_settlement:
+                    result = self.adapter.observe_restoration(task, node, control_results[server_id])
+                else:
+                    result = self.adapter.settle(task, node) if two_phase else self.adapter.fence_and_stop(task, node)
                 if (not isinstance(result, dict) or result.get("fenced") is not True
                         or result.get("restored") is not True or result.get("run_id") != task["run_id"]
                         or result.get("server_id") != server_id):
                     raise ValueError("节点运行隔离或清理未确认")
+                observation = node_restoration(task, server_id, result, required=site_receipt)
             except Exception as exc:
                 errors.append({"server_id": server_id, "error_type": type(exc).__name__})
+                continue
+            checkpoint(server_id, True, observation)
         with self.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
             current = json.loads(db.execute("SELECT data FROM pd_tasks WHERE id=?", (task["id"],)).fetchone()[0])
@@ -1187,11 +1432,11 @@ class DistributedService:
         return task
 
     def stop(self, task_id):
-        if self.adapter is None:
-            raise ValueError("跨机执行器不可用，不能推断节点已清理")
         task = self.get(task_id)
         if task["status"] in {"stopped", "failed"} and task.get("restored"):
             return task
+        if self.adapter is None:
+            raise ValueError("跨机执行器不可用，不能推断节点已清理")
         if task["status"] not in {"running", "unknown"}:
             raise ValueError("任务没有可清理的已启动操作")
         return self._stop(task, failed=bool(task.get("error") or task.get("stop_failed")))
@@ -1202,11 +1447,12 @@ class DistributedService:
         The adapter must implement durable run fencing and idempotent cleanup
         for *both* nodes. The registered recovery adapter cannot launch services.
         """
-        if self.adapter is None or not callable(getattr(self.adapter, "fence_and_stop", None)):
-            raise ValueError("跨机执行器不能隔离并恢复原运行")
         task = self.get(task_id)
         if task["status"] in {"stopped", "failed"} and task.get("restored"):
             return task
+        if (not callable(getattr(self.adapter, "fence_and_stop", None))
+                and not all(callable(getattr(self.adapter, method, None)) for method in ("fence", "settle"))):
+            raise ValueError("跨机执行器不能隔离并恢复原运行")
         if task["status"] not in {"starting", "stopping", "unknown"}:
             raise ValueError("任务没有需要恢复的未结算操作")
         return self._stop(task, failed=bool(task.get("error") or task.get("stop_failed")), recovering=True)

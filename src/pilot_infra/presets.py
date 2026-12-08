@@ -23,8 +23,8 @@ from .contracts import (
 )
 from .distributed_contracts import (
     DistributedDraftCopy,
-    DistributedInspect,
     DistributedInspection,
+    DistributedProbe,
     DistributedReadiness,
 )
 from .fleet_contracts import (
@@ -44,8 +44,8 @@ PROMPT = """Work within the registered inference task and its current request sc
 
 Resources and approvals
 Use resource_catalog, resource_observe and resource_assess to inspect the whole machine. Device occupancy, including observed_free_gpu_ids=null for an unknown result, does not grant execution rights. Reuse verified node-local weights, pinned Docker images and compatible stacks first. Inspect asset_catalog, model_metadata, compatibility_docs and stack_candidates for platform, driver, model revision, engine, dependencies, precision and device access. Missing assets can be proposed for Owner registration. Request native approval for an exact asset revision before preparation and use asset_status to check its original operation. A source registration, an approved preparation, a verified asset and an authorized GPU task each have a different status.
-Select the machine_id holding both assets and the gpu_ids admitted for this task from the current resource catalog. If multiple placements fit, explain the options or ask which to review. For a target-bound retest use the deployment's recorded placement.
-Use resource_propose to freeze the plan, quota and server policy, then resource_request_approval and resource_execute for the approved draft. Use pilot_infra_revise with the expected revision for changes to an unstarted plan. Stop after saving the draft for Owner Start. A changed model, engine, GPU allocation or budget needs current authority. Keep execution inside registered containers with the approved devices and immutable image. Shared workloads, host drivers, model weights, evaluation rules, permissions and budgets are outside the task's edit scope.
+For a deployment recommendation, resolve the user's model to a registered model_asset using asset_catalog. Query distributed_readiness with that asset, the requested objective, context_length, concurrency and any explicit server_ids. An empty server selection compares the registered fleet. Use the deployment_advice preferred candidate, alternatives and blocking_checks to explain which baseline fits the evidence. Give the next_experiment with one changed factor, a measurable target, unchanged workload, and resource cleanup. Treat capacity estimates and unmeasured performance as hypotheses. If the model is ambiguous, show the matching registered choices. For a target-bound retest use the deployment's recorded placement.
+If the user explicitly requests a reviewable single-node draft, pass the entire candidate proposal_template, including recommendation_evidence, with a fresh request_id to resource_propose. Use resource_request_approval and resource_execute for the approved scope. Use pilot_infra_revise with the expected revision for changes to an unstarted plan. Stop after saving the draft for Owner Start. A changed model, engine, GPU allocation or budget needs current authority. Keep execution inside registered containers with the approved devices and immutable image. Shared workloads, host drivers, model weights, evaluation rules, permissions and budgets are outside the task's edit scope.
 
 Serving tasks
 The supported modes are deploy_verify, diagnose_repair, compare and test. Match engine-specific attention settings to the registered recipe. Use a source candidate for adapter.py or the registered engine_source_profile. For engine repair, read the bounded logs and existing sglang/srt Python sources, patch against their exact SHA, freeze the candidate, run engine_build and request approval for the exact built artifact. GPU loading and independent tests follow approval. Engine rollback loads and retests a previously accepted candidate. A build receipt covers compilation only.
@@ -80,9 +80,9 @@ ROLE_PROMPTS = {
 }
 
 DESCRIPTIONS = {
-    "distributed_readiness": "Compare Owner PD drafts for a registered model_asset, transport, context_length and concurrency. Read current GPU eligibility, possible replacement pairs and role-specific gaps. Matched two-node receipts show request results, rank transfer codes and cleanup. Untagged process timing is diagnostic context. Planning is read-only.",
+    "distributed_readiness": "Read-only deployment advice for a registered model_asset. Pass objective (resource_efficiency, latency or throughput), context_length, concurrency and optional server_ids. Omitting nodes compares the fleet. Set ttft_slo_ms to the user's first-token target for measuring qualified requests per second. Read deployment_advice for the preferred baseline, alternatives, blocking checks and one-factor next experiment. pd_transport filters PD candidates. Omit model_asset to inspect registered inventory.",
     "distributed_inspect": "Read one saved cross-node draft and its recent summaries. Pass a top-level run_id to look up an exact historical PD run, including its trial, workload, timing and cleanup. For a measured single-node comparison, pass comparison with its candidate run_id, baseline_run_id and optional requested objective. Report measured tradeoffs, sample size and missing evidence.",
-    "distributed_probe": "When asked to check a specific saved SGLang PD plan on its two real nodes, sample the selected GPUs, memory, TCP listener presence and local RDMA topology. Use distributed_inspect for saved facts. A live host observation does not check peer connectivity, transfer KV, or start a service.",
+    "distributed_probe": "Check a saved SGLang PD plan on its registered nodes when a live check is requested. Use check=resources for GPUs, memory, ports and RDMA topology, or check=site_services for SSH, control and observer socket identities. Use distributed_inspect for saved facts. Neither check authorizes deployment or proves KV transfer.",
     "distributed_plan": "For an explicit request, copy a specified Owner-saved cross-node draft to this Session without exposing node addresses. Does not authorize, launch, or validate a service.",
     "engine_source_status": "Task-bound registered engine source, bounded candidate artifact/build/review status. Build is not inference acceptance.",
     "engine_source_prepare": "Copy the approved SGLang Python engine recipe into this running deployment task. Does not mutate the installed engine or start GPU work.",
@@ -139,7 +139,7 @@ DESCRIPTIONS.update(
 SCHEMAS = {
     "distributed_readiness": DistributedReadiness,
     "distributed_inspect": DistributedInspection,
-    "distributed_probe": DistributedInspect,
+    "distributed_probe": DistributedProbe,
     "distributed_plan": DistributedDraftCopy,
     "asset_propose": AssetProposal,
     "stack_propose": StackSave,

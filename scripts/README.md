@@ -26,7 +26,6 @@
 | [infra_remote_eval.py](infra_remote_eval.py) | Run one finite evaluation action in the isolated server QA checkout. |
 | [local_entry.py](local_entry.py) | Loopback redirect to the official private owner URL; never print credentials. |
 | [pilot.py](pilot.py) | Run project commands with data-disk paths before importing the product. |
-| [prepare_wasi.py](prepare_wasi.py) | Install a pinned, digest-checked CPython WASI runtime inside this project. |
 | [pytest_scratch.py](pytest_scratch.py) | Allocate one isolated scratch directory for each pytest invocation. |
 | [remote_project.py](remote_project.py) | Project-scoped SSH operations; never print credentials or delete outside this root. |
 | [render_preview.py](render_preview.py) | 将演示界面截图合成为主页预览动画。 |

@@ -179,6 +179,67 @@ def test_preflight_capacity_uses_each_roles_runtime_limits(tmp_path, monkeypatch
                                          "context_length": plan["context_length"], "attention_tp_size": 2}
 
 
+@pytest.mark.parametrize(("architecture", "group", "query", "kv", "blocked"), [
+    ("LlamaForCausalLM", 8, 4, 2, "查询头"), ("Qwen2ForCausalLM", 8, 24, 6, "KV 头"),
+    ("Qwen3ForCausalLM", 4, 4, 2, None), ("Qwen3MoeForCausalLM", 4, 16, 8, None),
+    ("Qwen3ForCausalLM", 4, 12, 3, "KV 头"),
+])
+def test_native_attention_tp_uses_model_group_and_reports_kv_replicas(tmp_path, monkeypatch, architecture, group, query, kv, blocked):
+    from tests.test_distributed_planning import preflight_fixture
+
+    service, _, _, models, images = preflight_fixture(tmp_path, monkeypatch)
+    plan = runtime_plan()
+    plan["pd_parallel"]["dp_size"] = 2
+    for model, image in zip(models, images, strict=True):
+        model["manifest"]["config"].update(architectures=[architecture], num_attention_heads=query,
+            num_key_value_heads=kv, head_dim=64)
+        image["environment"].update(packages={"sglang": "0.5.17"},
+            probe_model={"architectures": [architecture], "manifest_digest": model["manifest_digest"]})
+    checked = service.preflight(plan)
+    for row in checked["nodes"]:
+        advice = row["capacity_advice"]
+        layout = advice["attention_layout"]
+        assert row["capacity_inputs"]["attention_tp_size"] == advice["attention_tp_size"] == group
+        if blocked:
+            assert any(blocked in problem for problem in layout["issues"])
+            assert set(layout["issues"]).issubset(row["issues"]) and not checked["ready_for_review"]
+            assert "inspect_attention_sharding" in advice["next_checks"]
+        else:
+            assert layout["issues"] == [] and layout["query_heads_per_rank"] == query // group
+            assert layout["kv_heads_per_rank"] == max(1, kv // group)
+            assert layout["kv_replication_factor"] == max(1, group // kv)
+
+
+@pytest.mark.parametrize("change", ["valid", "linear-keys", "linear-values", "other-version", "other-class", "stale-probe"])
+def test_hybrid_tp_reports_linear_head_constraints_only_for_profiled_model(tmp_path, monkeypatch, change):
+    from tests.test_distributed_planning import preflight_fixture
+
+    service, _, _, models, images = preflight_fixture(tmp_path, monkeypatch)
+    plan = runtime_plan()
+    plan["pd_parallel"]["dp_size"] = 2
+    for model, image in zip(models, images, strict=True):
+        architecture = "UnknownForCausalLM" if change == "other-class" else "Qwen3_5MoeForConditionalGeneration"
+        config = model["manifest"]["config"]
+        config.update(architectures=[architecture], text_config={"model_type": "qwen3_5_moe_text",
+            "num_hidden_layers": 2, "num_attention_heads": 8, "num_key_value_heads": 2, "hidden_size": 128,
+            "layer_types": ["linear_attention", "full_attention"], "linear_num_key_heads": 6 if change == "linear-keys" else 4,
+            "linear_num_value_heads": 10 if change == "linear-values" else 8})
+        image["environment"].update(packages={"sglang": "0.5.17+vendor" if change == "other-version" else "0.5.17"},
+            probe_model={"architectures": [architecture], "manifest_digest": "0" * 64 if change == "stale-probe" else model["manifest_digest"]})
+    for row in service.preflight(plan)["nodes"]:
+        layout = row["capacity_advice"].get("attention_layout")
+        assert any("额外状态" in problem for problem in row["issues"])
+        if change in {"other-version", "other-class", "stale-probe"}:
+            assert layout is None
+        elif change == "valid":
+            assert layout["issues"] == [] and layout["kv_replication_factor"] == 2
+            assert layout["linear_num_key_heads_per_rank"] == 1 and layout["linear_num_value_heads_per_rank"] == 2
+        else:
+            field = "linear_num_key_heads=6" if change == "linear-keys" else "linear_num_value_heads=10"
+            assert any(field in problem for problem in layout["issues"])
+            assert set(layout["issues"]).issubset(row["issues"])
+
+
 def test_pd_hybrid_role_advice_uses_observed_memory_attention_shards_and_draft_buffers(tmp_path, monkeypatch):
     from tests.test_distributed_planning import preflight_fixture
 
@@ -234,8 +295,7 @@ def test_pd_capacity_unsupported_state_layout_and_partial_recipe_stay_unknown():
     assert pd_capacity_advice(partial, partial.nodes[0], model, None)["next_checks"] == ["complete_runtime_recipe"]
 
 
-@pytest.fixture
-def plan_catalog(tmp_path, monkeypatch):
+def make_plan_catalog(tmp_path, monkeypatch):
     from tests.test_distributed_planning import preflight_fixture
     from tests.test_fleet_assets import recipe
 
@@ -254,6 +314,28 @@ def plan_catalog(tmp_path, monkeypatch):
                                      "status": "ready", "prepared": {"manifest": m["manifest"]}} for m in models]
     service.assets.projected = lambda: (models, images)
     return service, servers, obs, models, images
+
+
+@pytest.fixture
+def plan_catalog(tmp_path, monkeypatch):
+    return make_plan_catalog(tmp_path, monkeypatch)
+
+
+def test_model_recommendation_explains_incompatible_native_attention_group(plan_catalog):
+    service, _, _, models, images = plan_catalog
+    plan = runtime_plan()
+    plan["pd_parallel"]["dp_size"] = 2
+    for model, image in zip(models, images, strict=True):
+        config = model["manifest"]["config"]
+        config.update(architectures=["LlamaForCausalLM"], num_attention_heads=4, num_key_value_heads=2)
+        image["environment"].update(packages={"sglang": "0.5.17"}, probe_model={
+            "architectures": config["architectures"], "manifest_digest": model["manifest_digest"]})
+    draft = service.create(plan)
+    recommendation = service.readiness({"model_asset": "model-0"})["candidates"][0]
+    assert recommendation["source_task_id"] == draft["id"] and not recommendation["static_review_passed"]
+    for role in recommendation["roles"]:
+        assert role["attention_layout"]["attention_tp_size"] == 8
+        assert "inspect_attention_sharding" in role["next_checks"]
 
 
 @pytest.mark.parametrize(("settings", "expected"), [

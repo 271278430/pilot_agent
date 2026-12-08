@@ -11,6 +11,87 @@ from pilot_infra.inference_http import request
 from pilot_infra.metrics import compare_measurements, summarize, target_assessment
 
 
+@pytest.mark.parametrize("defect", ["none", "select_new_target", "target_changed", "missing_raw", "tampered_rate", "missing_ttft",
+                                   "dropped_summary", "failed_request", "warmup_only"])
+def test_slo_comparison_recomputes_goodput_for_the_same_approved_target_and_timed_requests(defect):
+    matrix = {"input_lengths": [64], "concurrency": [2], "requests_per_case": 2}
+    def run(name, times, elapsed):
+        raw = [{"ok": True, "ttft_ms": t, "output_tokens": 8} for t in times]
+        case = {"input_length": 64, "concurrency": 2, "input_payload_digests": ["a" * 64, "b" * 64],
+                "warmup": [{"ok": True, "ttft_ms": 1}], "rows": raw, **summarize(raw, elapsed, ttft_slo_ms=100)}
+        return {"candidate_id": name, "job_id": name, "gates": {"quality": True}, "cases": [case]}
+    a, b = run("first", [70, 110], 2), run("second", [10, 100], 2.5)
+    c = b["cases"][0]
+    if defect == "target_changed":
+        c["ttft_goodput"]["ttft_slo_ms"] = 99
+    elif defect == "tampered_rate":
+        c["ttft_goodput"]["requests_per_second"] = 1
+    elif defect == "missing_raw":
+        del c["rows"]
+    elif defect == "missing_ttft":
+        c["rows"][1]["ttft_ms"] = None
+    elif defect == "dropped_summary":
+        del c["ttft_goodput"]
+    elif defect == "failed_request":
+        c["rows"][0]["ok"] = False
+    elif defect == "warmup_only":
+        c["warmup"], c["rows"] = c["rows"], []
+    verdict = compare_measurements(a, b, matrix, ttft_slo_ms=90 if defect == "select_new_target" else 100)
+    if defect == "none":
+        pair = verdict["cases"][0]["ttft_goodput"]
+        assert verdict["status"] == "paired_observation" and pair["met"] == {"baseline": 1, "candidate": 2}
+        assert pair["ttft_slo_ms"] == 100 and pair["requests_per_second"] == pytest.approx({"baseline": .5, "candidate": .8, "delta": .3})
+    else:
+        assert verdict["status"] == "not_comparable" and verdict["reason"] == "ttft_goodput_unconfirmed" and not verdict["cases"]
+
+
+@pytest.mark.parametrize("defect", ["none", "remote_role", "legacy", "count_only", "device_changed", "bad_ids", "duplicate_ids",
+                                   "bool_id", "unverified", "restarted", "missing_duration", "different_runtime"])
+def test_gpu_allocation_budget_needs_frozen_devices_and_measured_wall_time(defect):
+    from pilot_infra.metrics import allocated_gpu_count, gpu_seconds_per_success
+
+    ids = [7, 4]
+    identity = {"passed": True, "runtime": "docker", "checks": {"devices": True}}
+    case = {"input_length": 64, "concurrency": 2, "input_payload_digests": ["a" * 64, "b" * 64],
+            "attempted": 2, "successful": 2, "metric_samples": {"ttft": 2}, "ttft_p95_ms": 10, "output_tokens_per_second": 3,
+            "elapsed_seconds": 2}
+    a = {"candidate_id": "a", "job_id": "job-a", "gates": {"quality": True, "identity": True}, "identity": identity, "cases": [case]}
+    b = deepcopy(a)
+    b.update(candidate_id="b", job_id="job-b")
+    b["cases"][0]["elapsed_seconds"] = 1.5
+    if defect == "remote_role":
+        b["identity"].update(runtime="remote-docker", gpu_ids=ids)
+    elif defect == "legacy":
+        b.pop("identity")
+    elif defect == "count_only":
+        b["identity"].update(runtime="remote-docker", gpu_count=2)
+    elif defect == "device_changed":
+        b["identity"].update(runtime="remote-docker", gpu_ids=[7, 3])
+    elif defect == "bad_ids":
+        ids = [-1, 4]
+    elif defect == "duplicate_ids":
+        ids = [7, 7]
+    elif defect == "bool_id":
+        ids = [1, 4]
+        b["identity"].update(runtime="remote-docker", gpu_ids=[True, 4])
+    elif defect == "unverified":
+        b["identity"]["checks"]["devices"] = False
+    elif defect == "restarted":
+        b["gates"]["identity"] = False
+    elif defect == "missing_duration":
+        b["cases"][0].pop("elapsed_seconds")
+    elif defect == "different_runtime":
+        b["identity"]["runtime"] = "process"
+    matrix = {"input_lengths": [64], "concurrency": [2], "requests_per_case": 2}
+    paired = compare_measurements(a, b, matrix, gpu_ids=ids)["cases"][0]
+    if defect in ("none", "remote_role"):
+        assert paired["allocated_gpu_count"] == 2
+        assert paired["gpu_seconds_per_success"] == {"baseline": 2, "candidate": 1.5, "delta": -.5}
+    else:
+        assert "gpu_seconds_per_success" not in paired and "allocated_gpu_count" not in paired
+    assert gpu_seconds_per_success({"elapsed_seconds": 2, "successful": 0}, allocated_gpu_count(identity, ids)) is None
+
+
 @pytest.mark.parametrize("defect, reason", [
     (None, None), ("quality", "quality_gate_failed"), ("payload", "unmatched_input_payloads"),
     ("short", "incomplete_measurements"), ("missing", "missing_metric"), ("dropped", "workload_matrix_mismatch"),

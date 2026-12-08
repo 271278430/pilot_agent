@@ -15,11 +15,13 @@ function step(action){
 }
 step('Launch Chromium')
 const browser=await chromium.launch({headless:true,executablePath:process.env.PILOT_TEST_CHROME})
+let page
+const clientErrors=[],consoleErrors=[]
 try{
- const page=await browser.newPage({locale:'en-US',viewport:{width:1280,height:850}})
+ page=await browser.newPage({locale:'en-US',viewport:{width:1280,height:850}})
  page.setDefaultTimeout(15000)
- const clientErrors=[]
  page.on('pageerror',error=>clientErrors.push(error.name+': '+error.message))
+ page.on('console',message=>{if(message.type()==='error')consoleErrors.push(message.text().slice(0,800))})
  step('Open isolated Pilot')
  try{await page.goto(input.url)}catch(error){throw new Error('Opening the isolated entry failed ('+error.name+')')}
  const label=key=>page.evaluate(key=>window.__pilotEnglish[key],key)
@@ -139,8 +141,55 @@ try{
    await target.waitFor({state:'detached'})
   }
  }
+ step('Compare deployment options for one registered node')
+ const adviceSummary=page.getByText(await label('按模型与资源比较部署方案'),{exact:true})
+ await adviceSummary.click()
+ const form=adviceSummary.locator('xpath=ancestor::details[1]')
+ const candidates=form.getByRole('group',{name:await label('候选节点')})
+ const checkboxes=candidates.getByRole('checkbox')
+ await checkboxes.nth(1).waitFor()
+ assert.equal(await checkboxes.count(),2)
+ assert.equal(await candidates.getByRole('checkbox',{checked:true}).count(),0)
+ const model=form.getByLabel(await label('已登记模型资产 ID'),{exact:true})
+ assert.deepEqual(await model.evaluate(el=>Array.from(el.list.options,opt=>opt.value)),[input.modelAsset])
+ await model.fill(input.modelAsset)
+ await form.getByLabel(await label('部署目标'),{exact:true}).selectOption('throughput')
+ await form.getByLabel(await label('目标上下文（可选）'),{exact:true}).fill('2048')
+ await form.getByLabel(await label('目标并发（可选）'),{exact:true}).fill('3')
+ const ttft=form.getByLabel(await label('首 token 延迟目标（毫秒，可选）'),{exact:true})
+ const compare=form.getByRole('button',{name:await label('比较当前条件'),exact:true})
+ await ttft.fill('-1');assert(await compare.isDisabled())
+ await ttft.fill('125.5')
+ await checkboxes.first().check()
+ assert.equal(await candidates.getByRole('checkbox',{checked:true}).count(),1)
+ const evidence=form.locator('section.infra-evidence').filter({has:page.getByRole('heading',{name:await label('部署建议'),exact:true})})
+ async function checkMissingEvidence(objective){
+  await compare.click()
+  await evidence.getByText(await label('现有证据不足以选择部署方案。'),{exact:true}).waitFor()
+  await evidence.getByText(await label('核验本地资产'),{exact:true}).waitFor()
+  const summary=await evidence.innerText()
+  for(const expected of [await label(objective),'2048 tokens',await label('目标并发')+' 3',
+    await label('首 token 延迟目标（毫秒）')+' 125.5'])assert.ok(summary.includes(expected),expected)
+  assert.equal(await form.getByRole('button',{name:await label('下载资源申请草案')}).count(),0)
+  assert.equal(await form.getByRole('alert').count(),0)
+ }
+ await checkMissingEvidence('提高吞吐')
+ step('Compare an explicit pair and the whole fleet')
+ await checkboxes.nth(1).check()
+ assert.equal(await candidates.getByRole('checkbox',{checked:true}).count(),2)
+ await evidence.waitFor({state:'detached'})
+ await form.getByLabel(await label('部署目标'),{exact:true}).selectOption('latency')
+ await checkMissingEvidence('降低延迟')
+ await form.getByRole('button',{name:await label('比较全部节点'),exact:true}).click()
+ assert.equal(await candidates.getByRole('checkbox',{checked:true}).count(),0)
+ await candidates.getByText(await label('当前比较全部已登记节点'),{exact:true}).waitFor()
+ await checkMissingEvidence('降低延迟')
+ await adviceSummary.click()
  step('Inspect distributed plan')
  const draft=page.getByText(input.inspection.title+' · Awaiting review',{exact:true})
+ await draft.locator('..').getByRole('button',{name:await label('重新预检')}).click()
+ await page.getByRole('heading',{name:await label('静态条件待处理')}).waitFor()
+ assert.equal(await page.getByRole('button',{name:await label('批准并启动此方案')}).count(),0)
  await draft.locator('..').getByRole('button',{name:'Inspect plan readiness'}).click()
  const panel=page.getByRole('region',{name:'Plan readiness'})
  await panel.getByText(input.inspection.title,{exact:true}).waitFor()
@@ -155,12 +204,20 @@ try{
   const refresh=panel.getByRole('button',{name:'Reload'})
   await refresh.click()
   await panel.getByText(input.inspection.title,{exact:true}).waitFor()
+  assert.equal(await panel.count(),1,'Reloading a saved plan must keep a single detail panel')
   const nodes=panel.locator('section').filter({has:page.getByRole('heading',{level:4})})
   await nodes.nth(input.inspection.nodes.length-1).waitFor()
   assert.equal(await nodes.count(),input.inspection.nodes.length)
   for(const [index,node] of input.inspection.nodes.entries()){
    const section=nodes.nth(index),receipts=section.locator('dl>div')
    assert.equal(await section.getByRole('heading').innerText(),node.role+' · '+node.server_id+' · GPU '+node.gpu_ids.join(', '))
+   if(node.authority?.registered){
+    const site=section.getByRole('button',{name:'Check PD site services',exact:true})
+    await site.click()
+    // This isolated registry uses a local fixture. No remote probe should run.
+    await section.getByText('This connection type does not support site checks · Register the control and observer service UIDs',{exact:true}).waitFor()
+    assert.equal(await section.locator('time').count(),1)
+   }
    assert.equal(await receipts.count(),node.preparation.length)
    for(const [i,row] of node.preparation.entries()){
     const cell=receipts.nth(i),label=await cell.locator('dt').innerText(),detail=await cell.locator('dd').innerText()
@@ -221,5 +278,12 @@ try{
  step('Completed')
 }catch(error){
  console.error('Browser check failed at '+steps.at(-1).action)
+ if(page&&!page.isClosed()){
+  const visible=await page.evaluate(()=>{
+   const pane=document.querySelector('.infra-pane .infra-scroll')
+   return (pane?.innerText||document.body.innerText).slice(0,3000)
+  }).catch(()=>'Page unavailable')
+  writeFileSync(join(input.artifacts,'workbench-failure.json'),JSON.stringify({clientErrors,consoleErrors,visible}))
+ }
  throw error
 }finally{await browser.close()}

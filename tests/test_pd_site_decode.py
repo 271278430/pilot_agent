@@ -1,0 +1,348 @@
+"""CPU coverage for the dedicated Decode capture and host process-generation binding."""
+
+import copy
+import inspect
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from pilot_infra import pd_site_decode as decode
+from pilot_infra.pd_site_runtime import _inspect
+
+
+@pytest.fixture
+def capture(monkeypatch):
+    scope = {"server_id": "fixture", "role": "decode", "run_id": "a"*32, "task_id": "b"*32,
+             "review_digest": "c"*64, "node_identity": "d"*64, "plan_digest": "d"*64,
+             "model_digest": "e"*64, "image_digest": "sha256:"+"e"*64, "executor_epoch": "f"*32}
+    marker = "0"*32
+    identity = {"container_id": "a"*64, "runtime_sha256": "b"*64}
+    request = {"protocol": "pilot-pd-site-v1", "action": "collect", "nonce": "d"*32,
+               "expires_at": time.time()+60, "scope": scope, "body": {"request_id": marker, "engine_identity": identity}}
+    frozen = {"scope": copy.deepcopy(scope), "acceptance_probe_id": marker, "engine_identity": dict(identity),
+              "engine_watch": {"init_pid": 200, "role_pids": [201, 202, 203]}, "engine_netns": [4,200],
+              "route_pid": 201, "rank_pids": [202,203], "gpu_ids": [7,5], "engine_uid": 1003,
+              "parallel": {"tp": 2,"dp": 1,"pp": 1}, "loaded_sources": dict(decode.CANDIDATE),
+              "lease_deadline": time.time()+61}
+    packets = [{"pid": 201, "uid": 1003, "sequence": 1,
+                "event": {"kind": "route", "marker": marker, "room": 12, "path": "/v1/chat/completions"}}]
+    for rank, pid in enumerate(frozen["rank_pids"]):
+        packets.append({"pid": pid, "uid": 1003, "sequence": 1,
+                        "event": {"kind": "committed", "room": 12, "metadata_room": 12, "rank": rank,
+                                  "logical_gpu": rank, "rid": "engine-received", "output_committed": True,
+                                  "replayed": False, "fake": False, "aborted": False}})
+    window = {"scope": copy.deepcopy(scope), "engine_identity": dict(identity), "request_id": marker,
+              "complete": True, "packets": packets,
+              "watermarks": {slot: {"attempts":1, "lost":False, "busy":False} for slot in ("route","rank-0","rank-1")}}
+    monkeypatch.setattr(decode, "observe_runtime", lambda watch, netns: identity)
+    def collect():
+        return decode.collect_site_decode(request, lambda task, run: frozen, lambda row, probe: window)
+    return request, frozen, window, collect
+
+
+def test_authenticated_decode_window_uses_physical_order_and_actual_request(capture):
+    request, frozen, window, collect = capture
+    window["packets"].append({**window["packets"][0], "sequence": 2, "event": {"kind": "route", "marker": None,
+                                                   "room": 66, "path": "/v1/chat/completions"}})
+    window["watermarks"]["route"]["attempts"] = 2
+    result = collect()
+    assert result["engine_identity"] == frozen["engine_identity"]
+    assert result["route"]["observed_marker"] == request["body"]["request_id"]
+    assert [r["gpu_id"] for r in result["ranks"]] == [7, 5]
+    assert all(r["engine_request_id"] == "engine-received" and r["bootstrap_room"] == 12 for r in result["ranks"])
+
+
+@pytest.mark.parametrize("defect", [
+    "archive", "unsealed", "generation", "before_generation", "after_generation", "unreviewed_source",
+    "foreign_window", "foreign_uid", "foreign_pid", "wrong_rank_process", "extra_dp", "duplicate_room",
+    "foreign_path", "truncated", "duplicate_commit", "wrong_room", "fake", "abort", "missing_abort",
+    "replayed", "not_applied", "foreign_id", "rank_bool", "expired", "final_drop", "no_watermark",
+    "producer_loss", "producer_busy", "seq_gap",
+])
+def test_decode_rejects_unproven_observations(capture, monkeypatch, defect):
+    request, frozen, window, collect = capture
+    packets = window["packets"]
+    event = packets[1]["event"]
+    if defect == "archive":
+        packets[1]["event"] = {"event":"decode_commit","rid":"engine-received","rank":0,"room":12,
+                                "metadata_valid":True,"fake":False}
+    elif defect == "unsealed":
+        window["complete"] = False
+    elif defect == "generation":
+        window["engine_identity"]["runtime_sha256"] = "c"*64
+    elif defect in ("before_generation","after_generation"):
+        results = iter([{}] if defect == "before_generation" else [frozen["engine_identity"], {}])
+        monkeypatch.setattr(decode, "observe_runtime", lambda *_: next(results))
+    elif defect == "unreviewed_source":
+        frozen["loaded_sources"][decode.DECODE] = "0"*64
+    elif defect == "foreign_window":
+        window["scope"]["run_id"] = "c"*32
+    elif defect == "foreign_uid":
+        packets[1]["uid"] = 1004
+    elif defect == "foreign_pid":
+        packets[0]["pid"] = 204
+    elif defect == "wrong_rank_process":
+        packets[1]["pid"] = packets[2]["pid"]
+    elif defect == "extra_dp":
+        frozen["parallel"]["dp"] = 2
+    elif defect == "duplicate_room":
+        packets.append({**packets[0], "event": {**packets[0]["event"], "marker": None}})
+    elif defect == "foreign_path":
+        packets[0]["event"]["path"] = "/generate"
+    elif defect == "truncated":
+        packets.pop()
+    elif defect == "duplicate_commit":
+        packets.append(packets[1])
+    elif defect == "wrong_room":
+        event["metadata_room"] = 13
+    elif defect == "missing_abort":
+        del event["aborted"]
+    elif defect == "expired":
+        request["expires_at"] = time.time()-1
+    elif defect == "no_watermark":
+        window.pop("watermarks")
+    elif defect == "final_drop":
+        window["watermarks"]["rank-1"]["attempts"] += 1
+    elif defect in {"producer_loss","producer_busy"}:
+        window["watermarks"]["route"]["lost" if defect == "producer_loss" else "busy"] = True
+    elif defect == "seq_gap":
+        packets[0]["sequence"] = 2
+    else:
+        key, bad = {"fake": ("fake", True), "abort": ("aborted", True), "replayed": ("replayed", True),
+                    "not_applied": ("output_committed", False), "foreign_id": ("rid","other"),
+                    "rank_bool": ("rank", False)}[defect]
+        event[key] = bad
+    with pytest.raises(ValueError):
+        collect()
+
+
+def test_engine_packaging_refuses_arbitrary_sources_and_does_not_edit_input():
+    sources = dict.fromkeys(decode.ORIGINAL, "print('unrelated')\n")
+    before = dict(sources)
+    with pytest.raises(ValueError, match="Unsupported"):
+        decode.build_site_decode_sources(sources)
+    assert sources == before
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux SCM_CREDENTIALS")
+def test_actual_local_datagram_supplies_kernel_sender_credentials():
+    with tempfile.TemporaryDirectory(prefix="pd-rank-") as root:
+        path = str(Path(root) / "observer.sock")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+            receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            receiver.bind(path)
+            receiver.settimeout(2)
+            sender.sendto(json.dumps({"sequence":1,"event":{"kind":"route"}}).encode(), path)
+            assert decode.read_engine_packet(receiver) == {"pid": os.getpid(), "uid": os.getuid(),
+                                                          "sequence":1, "event":{"kind":"route"}}
+            sender.sendto(b"x"*2049, path)
+            with pytest.raises(ValueError, match="truncated"):
+                decode.read_engine_packet(receiver)
+
+
+def test_generation_changes_after_restart_and_wrong_container_is_refused(tmp_path):
+    container = "a"*64
+    namespace = tmp_path / "net-ns"
+    namespace.touch()
+    stat = namespace.stat()
+    netns = [stat.st_dev, stat.st_ino]
+    boot = tmp_path / "sys/kernel/random/boot_id"
+    boot.parent.mkdir(parents=True)
+    boot.write_text("00000000-0000-0000-0000-111111111111")
+    def process(pid, ticks):
+        base = tmp_path / str(pid)
+        (base / "ns").mkdir(parents=True, exist_ok=True)
+        if not (base / "ns/net").exists():
+            os.link(namespace, base / "ns/net")
+        (base / "stat").write_text(f"{pid} (python (router)) S " + "0 "*18 + str(ticks))
+        (base / "status").write_text(f"NSpid:\t{pid}\t{1 if pid==800 else 3}\n")
+        (base / "cgroup").write_text(f"0::/system.slice/docker-{container}.scope")
+    process(800, 2200)
+    process(801, 2300)
+    watch = {"init_pid":800, "role_pids":[801]}
+    before = _inspect(tmp_path, watch, netns)
+    assert before["container_id"] == container
+    process(801, 2400)
+    assert _inspect(tmp_path, watch, netns)["runtime_sha256"] != before["runtime_sha256"]
+    (tmp_path / "801/cgroup").write_text("0::/docker/" + "b"*64)
+    with pytest.raises(ValueError, match="init identity"):
+        _inspect(tmp_path, watch, netns)
+
+
+@pytest.mark.parametrize("case", ["ok", "lost", "overflow", "earlier_room", "foreign_early", "expired", "tail_drop"])
+def test_capture_thread_seals_only_the_original_window(tmp_path, capture, monkeypatch, case):
+    from pilot_infra import pd_site_capture as site
+
+    request, frozen, window, _ = capture
+    monkeypatch.setattr(site, "_private_root", lambda root: root)
+    monkeypatch.setattr(site, "_sync_directory", lambda _: None)
+    monkeypatch.setattr(site, "observe_runtime", lambda *_: frozen["engine_identity"])
+    # Windows coverage uses real datagram scheduling and storage. The independently
+    # exercised Linux-specific sender credentials are injected at the receive boundary.
+    def bind(path, _):
+        receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        receiver.bind(("127.0.0.1", 0))
+        receiver.setblocking(False)
+        path.touch()
+        return receiver
+    monkeypatch.setattr(site, "_bind", bind)
+    monkeypatch.setattr(site, "read_engine_packet", lambda r: json.loads(r.recv(4096)))
+    if case == "overflow":
+        monkeypatch.setattr(site, "MAX_PACKETS", 2)
+    def reserve():
+        return site.SiteDecodeCapture(tmp_path, frozen["scope"], frozen["acceptance_probe_id"], frozen["lease_deadline"])
+    with reserve() as recording, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        dest = recording.receiver.getsockname()
+        if case == "earlier_room":
+            first = window["packets"][0]
+            sender.sendto(json.dumps({**first, "event": {**first["event"], "marker": None}}).encode(), dest)
+        recording.arm(frozen)
+        if case == "lost":
+            recording.close()
+        else:
+            for packet in window["packets"]:
+                event = packet["event"]
+                slot = "route" if event["kind"] == "route" else f"rank-{event['rank']}"
+                recording.pages[slot][8:16] = packet["sequence"].to_bytes(8, "big")
+                sender.sendto(json.dumps(packet).encode(), dest)
+            if case == "tail_drop":
+                recording.pages["route"][8:16] = (2).to_bytes(8, "big")
+        if case == "expired":
+            monkeypatch.setattr(recording, "_left", lambda: -1)
+        if case == "foreign_early":
+            with pytest.raises(ValueError, match="Foreign"):
+                recording.collect({**request, "nonce": "invalid"})
+        if case in {"ok", "foreign_early"}:
+            result = recording.collect(request)
+            assert json.loads((recording.folder / "result.json").read_text()) == result
+            admitted = json.loads((recording.folder / "capture.json").read_text())
+            assert admitted["received_events"] == 3 and admitted["watermarks"] == window["watermarks"]
+            assert [row["gpu_id"] for row in result["ranks"]] == [7,5]
+        else:
+            with pytest.raises(ValueError):
+                recording.collect(request)
+            assert not (recording.folder / "result.json").exists()
+    assert (recording.folder / "claim.json").is_file() and not recording.socket_path.exists()
+    with pytest.raises(FileExistsError):
+        reserve()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux pathname socket and kernel sender PIDs")
+def test_real_capture_seals_datagrams_from_distinct_processes(capture, monkeypatch):
+    from pilot_infra import pd_site_capture as site
+
+    request, frozen, window, _ = capture
+    monkeypatch.setattr(site, "observe_runtime", lambda *_: frozen["engine_identity"])
+    with tempfile.TemporaryDirectory(prefix="pd-rec-") as tmp, site.SiteDecodeCapture(
+            tmp, frozen["scope"], frozen["acceptance_probe_id"], frozen["lease_deadline"]) as recording:
+        writer = ("import json, sys\n_pilot_site_pages = {}\n_pilot_site_loss = set()\n"
+                  + inspect.getsource(decode._pilot_emit_site_decode).replace("/run/pilot-pd-evidence/",
+                                                                            str(recording.channel_dir) + "/")
+                  + "\nfor line in sys.stdin:\n _pilot_emit_site_decode(sys.argv[1],json.loads(line));print('ok',flush=True)")
+        workers = []
+        try:
+            for slot in ("route","rank-0","rank-1"):
+                workers.append(subprocess.Popen([sys.executable,"-c",writer,slot],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True))
+            pids = [worker.pid for worker in workers]
+            frozen.update(route_pid=pids[0], rank_pids=pids[1:], engine_uid=os.getuid(),
+                          engine_watch={"init_pid":pids[0], "role_pids":pids})
+            recording.arm(frozen)
+            for worker, packet in zip(workers, window["packets"], strict=True):
+                worker.stdin.write(json.dumps(packet["event"]) + "\n")
+                worker.stdin.flush()
+                assert worker.stdout.readline().strip() == "ok"
+            result = recording.collect(request)
+            assert len(result["ranks"]) == 2 and result["route"]["observed_marker"] == frozen["acceptance_probe_id"]
+            for worker, packet in zip(workers, window["packets"], strict=True):
+                worker.stdin.write(json.dumps(packet["event"]) + "\n")
+                worker.stdin.flush()
+                assert worker.stdout.readline().strip() == "ok"
+        finally:
+            for worker in workers:
+                worker.stdin.close()
+                try:
+                    worker.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    worker.kill()
+                    worker.wait(timeout=2)
+                worker.stdout.close()
+
+
+@pytest.mark.parametrize("failure", ["mapping", "lease_timer", "reader_thread"])
+def test_partial_capture_releases_open_handles_and_keeps_run_claim(tmp_path, capture, monkeypatch, failure):
+    from pilot_infra import pd_site_capture as site
+
+    _, frozen, _, _ = capture
+    monkeypatch.setattr(site, "_private_root", lambda root: root)
+    monkeypatch.setattr(site, "_sync_directory", lambda _: None)
+    monkeypatch.setattr(site, "observe_runtime", lambda *_: frozen["engine_identity"])
+    maps, sockets = [], []
+    actual_map = site.mmap.mmap
+    def allocate(fd, size):
+        if failure == "mapping" and len(maps) == 2:
+            raise OSError("injected allocation failure")
+        page = actual_map(fd, size)
+        maps.append(page)
+        return page
+    def bind(path, _):
+        receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        receiver.bind(("127.0.0.1", 0))
+        receiver.setblocking(False)
+        sockets.append(receiver)
+        path.touch()
+        return receiver
+    def fail_start(_):
+        raise RuntimeError("injected thread startup failure")
+    monkeypatch.setattr(site.mmap, "mmap", allocate)
+    monkeypatch.setattr(site, "_bind", bind)
+    monkeypatch.setattr(site, "read_engine_packet", lambda receiver: receiver.recv(4096))
+    if failure == "lease_timer":
+        monkeypatch.setattr(threading.Timer, "start", fail_start)
+    scope, marker, lease = frozen["scope"], frozen["acceptance_probe_id"], frozen["lease_deadline"]
+    with pytest.raises((OSError, RuntimeError), match="injected"):
+        recording = site.SiteDecodeCapture(tmp_path, scope, marker, lease)
+        if failure == "reader_thread":
+            monkeypatch.setattr(threading.Thread, "start", fail_start)
+            recording.arm(frozen)
+    assert maps and all(page.closed for page in maps)
+    assert len(sockets) == (0 if failure == "mapping" else 1)
+    assert all(receiver.fileno() == -1 for receiver in sockets)
+    folder = tmp_path / scope["run_id"]
+    assert not (folder / "channel/events.sock").exists() and not (folder / "result.json").exists()
+    assert (folder / "claim.json").is_file()
+    with pytest.raises(FileExistsError):
+        site.SiteDecodeCapture(tmp_path, scope, marker, lease)
+
+
+@pytest.mark.parametrize("failure", ["closed", "full"])
+def test_engine_returns_normally_and_loss_prevents_acceptance(monkeypatch, capture, failure):
+    _, _, window, collect = capture
+    page = bytearray(16)
+    page[0] = 1
+    monkeypatch.setattr(decode, "_pilot_site_pages", {(os.getpid(), "route"): (page, threading.Lock())})
+    monkeypatch.setattr(decode, "_pilot_site_loss", set())
+    def unavailable(*_):
+        raise FileNotFoundError if failure == "closed" else BlockingIOError
+    monkeypatch.setattr(socket, "AF_UNIX", 1, raising=False)
+    monkeypatch.setattr(socket, "socket", unavailable)
+    def business():
+        decode._pilot_emit_site_decode("route", window["packets"][0]["event"])
+        return "normal response"
+    assert business() == "normal response"
+    assert page[1] == 1 and page[2] == 0
+    # Even when an otherwise complete set of events exists, a missed final
+    # duplicate/negative event cannot silently pass the independent comparison.
+    window["watermarks"]["route"]["lost"] = bool(page[1])
+    with pytest.raises(ValueError, match="failed delivery"):
+        collect()
+    page[0] = 2
+    assert business() == "normal response" and int.from_bytes(page[8:16], "big") == 1

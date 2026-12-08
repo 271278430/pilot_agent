@@ -14,8 +14,8 @@ from pilot_core.docker import docker
 from . import benchmark
 from .inference_http import RequestGuard
 from .inference_http import request as inference_request
+from .metrics import allocated_gpu_count, gpu_seconds_per_success, summarize, target_assessment
 from .metrics import percentile as percentile
-from .metrics import summarize, target_assessment
 from .store import digest
 
 QUALITY = [
@@ -634,6 +634,10 @@ class SGLangEngine:
                 )
         after = self.verify_identity()
         identity = before["passed"] and after["passed"] and before == after
+        count = allocated_gpu_count(after, (self.task.get("plan") or {}).get("gpu_ids")) if identity else None
+        if count is not None:
+            for case in cases:
+                case.update(allocated_gpu_count=count, gpu_seconds_per_success=gpu_seconds_per_success(case, count))
         complete = all(
             c["successful"] == c["attempted"] and all(w["ok"] for w in c["warmup"]) for c in cases
         )

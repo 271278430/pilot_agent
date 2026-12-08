@@ -3,6 +3,7 @@
 import math
 import re
 
+from .distributed_preparation import runtime_preparation
 from .resource_assessment import gpu_occupancy_known, model_requirements
 
 
@@ -33,6 +34,61 @@ def role_capacity_inputs(plan, node):
     requests = (parallel.prefill_max_running_requests if prefill else parallel.decode_max_running_requests) if parallel else plan.max_concurrency
     return {"context_length": plan.context_length, "mem_fraction_static": fraction, "max_running_requests": requests,
             "attention_tp_size": len(node.gpu_ids) // (parallel.dp_size if parallel and parallel.dp_attention else 1)}
+
+
+def sglang_attention_layout(plan, node, model, image):
+    """Static head partition rules of the native SGLang 0.5.17 model classes."""
+    if plan.mode != "sglang_pd" or (plan.pd_parallel and not plan.pd_runtime) or not model or not image:
+        return None
+    environment = image.get("environment") or {}
+    packages = environment.get("packages") if isinstance(environment, dict) else None
+    if (image.get("engine") != "sglang" or not isinstance(packages, dict) or packages.get("sglang") != "0.5.17"
+            or any(row["status"] != "passed" for row in runtime_preparation(environment, model))):
+        return None
+    config = model["manifest"]["config"]
+    architectures = config["architectures"]
+    if len(architectures) != 1:
+        return None
+    architecture = architectures[0]
+    # srt/models/{llama,qwen2}.py select get_parallel().tp_size; the Qwen3
+    # implementations below select get_parallel().attn_tp_size instead.
+    hybrid = {"Qwen3NextForCausalLM", "Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"}
+    if architecture in {"LlamaForCausalLM", "Qwen2ForCausalLM"}:
+        group = len(node.gpu_ids)
+    elif architecture in hybrid | {"Qwen3ForCausalLM", "Qwen3MoeForCausalLM"}:
+        group = role_capacity_inputs(plan, node)["attention_tp_size"]
+    else:
+        return None
+    if architecture in {"Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"}:
+        config = config.get("text_config")
+        if not isinstance(config, dict):
+            return None
+    query, kv = config.get("num_attention_heads"), config.get("num_key_value_heads")
+    issues = []
+    result = {"architecture": architecture, "sglang_version": "0.5.17", "attention_tp_size": group,
+              "issues": issues}
+    if type(query) is int and query > 0:
+        if query % group:
+            issues.append(f"{architecture} 的 {query} 个查询头无法均分给 {group} 个 Attention TP rank")
+        else:
+            result["query_heads_per_rank"] = query // group
+    if type(kv) is int and kv > 0:
+        if kv % group and group % kv:
+            issues.append(f"{architecture} 的 {kv} 个 KV 头无法在 {group} 个 Attention TP rank 间均分或复制")
+        else:
+            result.update(kv_heads_per_rank=max(1, kv // group), kv_replication_factor=max(1, group // kv))
+    layout = config.get("layer_types")
+    if architecture in hybrid and isinstance(layout, list) and "linear_attention" in layout:
+        # These CUDA/MUSA Gated DeltaNet implementations slice both head
+        # counts by attention TP, including their per-rank state tensors.
+        for key in ("linear_num_key_heads", "linear_num_value_heads"):
+            heads = config.get(key)
+            if type(heads) is int and heads > 0:
+                if heads % group:
+                    issues.append(f"{architecture} 的 {key}={heads} 无法均分给 {group} 个 Attention TP rank")
+                else:
+                    result[key + "_per_rank"] = heads // group
+    return result
 
 
 def _device_budget(observation, gpu_ids, fraction):
@@ -76,7 +132,7 @@ def _linear_state(config, geometry, attention_tp, runtime):
             "estimated_bytes_per_rank_per_slot": conv * 2 + temporal * (4 if dtype == "float32" else 2)}
 
 
-def pd_capacity_advice(plan, node, model, observation):
+def pd_capacity_advice(plan, node, model, observation, *, attention_layout=None):
     """Explain a single-request sizing estimate; no result grants admission."""
     if plan.mode != "sglang_pd":
         return None
@@ -85,6 +141,8 @@ def pd_capacity_advice(plan, node, model, observation):
     if not model:
         return {"basis": "planning_estimate", "next_checks": ["verify_local_asset"]}
     inputs = role_capacity_inputs(plan, node)
+    if attention_layout:
+        inputs["attention_tp_size"] = attention_layout["attention_tp_size"]
     attn_tp = inputs["attention_tp_size"]
     config = (model.get("manifest") or {}).get("config") or {}
     text_config = config.get("text_config") if isinstance(config, dict) else None
@@ -94,6 +152,8 @@ def pd_capacity_advice(plan, node, model, observation):
               "fraction_source": "structured_runtime" if plan.pd_runtime or plan.pd_memory_fraction is not None else "static_recipe_default",
               "dp_groups": plan.pd_parallel.dp_size if plan.pd_parallel else 1,
               "ep_size": plan.pd_parallel.ep_size if plan.pd_parallel else 1}
+    if attention_layout:
+        report["attention_layout"] = attention_layout
     budget, issue = _device_budget(observation, node.gpu_ids, inputs["mem_fraction_static"])
     checks = [issue] if issue else []
     if budget:
@@ -122,7 +182,9 @@ def pd_capacity_advice(plan, node, model, observation):
     else:
         kv = None
         checks.append("inspect_cache_layout")
-    if kv and kv_heads and query_heads % attn_tp == 0 and (kv_heads % attn_tp == 0 or attn_tp % kv_heads == 0):
+    if attention_layout and attention_layout["issues"]:
+        checks.append("inspect_attention_sharding")
+    elif kv and kv_heads and query_heads % attn_tp == 0 and (kv_heads % attn_tp == 0 or attn_tp % kv_heads == 0):
         per_token = kv // kv_heads * max(1, kv_heads // attn_tp)
         report["full_kv_bytes_per_token_per_rank_fp16"] = per_token
         report["single_request_full_kv_bytes_per_rank_fp16"] = plan.context_length * per_token

@@ -1,6 +1,6 @@
 # Pilot 项目架构图
 
-更新：2026-12-07；与 Web「设置 → 项目架构」来自同一目录。
+更新：2026-12-08；与 Web「设置 → 项目架构」来自同一目录。
 
 Pilot 通过会话理解需求，在领域服务中保存方案、候选和执行证据。单机推理、算子工作区与跨机方案分别使用自己的验收条件。
 
@@ -349,7 +349,8 @@ Pilot 通过会话理解需求，在领域服务中保存方案、候选和执�
 - Host · 结果和精确身份清理：可信桥保存日志/制品SHA；原始候选再次核验
 
 - 控制模型负责决策，被测推理模型由Worker部署和测试，计量分开。
-- 跨机方案可按角色查看设备、资产和运行入口。正式 PD 交付还需隔离启动及同一请求在两端的 KV、额外状态和 Decode 提交证据。
+- 双机 PD 由不同站点身份控制和观察。Host 保存双端基线、HTTP 短答和各端采集进度，逐项匹配辅助缓冲区。断线后按原请求读取已封存回执，结束时逐端确认恢复。
+- 控制服务先持久记录启动意图，再按固定镜像、设备、命令和租约创建任务容器。观察服务独立保存原始基线、进程代次和请求证据。Host 按原运行核查超时或断线。
 - 模块内部的简单流程合并在同一图中，不再逐层点击；可全屏、缩放、导出查看完整关系。
 - stdio按根会话使用私有容器和原生客户端；MCP临时文件不是业务记忆。管理桥、构建与GPU容器、外部HTTP边界见权限模块。
 - 固定模型版本存入节点 asset_root/model-cache，内容一致的旧目录可继续复用。操作快照保存在执行根；Docker 镜像层由节点 daemon 管理。
@@ -479,9 +480,10 @@ Pilot 通过会话理解需求，在领域服务中保存方案、候选和执�
 
 ### 领域契约与状态机
 
-方案、候选、Job和权限
+资源选型、候选与审批
 
 - InfraPlan 管理单节点部署、诊断、比较和测试。跨机任务冻结双节点方案，经过核验的预置容器可由试跑驱动接管。
+- 推荐入口按登记模型和目标负载比较单卡、单机 TP 与跨机 PD。单机模板绑定模型、镜像和观测摘要；进入审批时重查。测量阶段固定请求和负载，记录质量、TTFT、吞吐与占卡时间。
 - Pilot主控可只读汇总跨机节点、资产检查与未接入的执行阻塞；过期或身份不一致的占用不视为空闲。
 - 镜像检查在隔离容器中验证服务、路由入口和 GPU 映射。双节点预检逐项核对实际配方所需的参数，运行后再采集请求证据。
 - 草稿按节点分别返回当前准备检查和匹配镜像环境的历史单卡回执。清理后的回执用于复查参数和依赖，设备与权限在当前检查中单独判断。
@@ -500,12 +502,12 @@ Pilot 通过会话理解需求，在领域服务中保存方案、候选和执�
 - 镜像ID不同时，跨机预检只接受绑定各自ID的相同镜像层和Docker默认配置摘要；摘要纳入审阅，不证明设备或网络兼容。
 - 兼容栈可按顺序登记多个镜像内Python目录；准备时核验每个目录，运行沿用完全相同的路径顺序。
 - PD 草稿分别冻结 RDMA 和 SSH/TCP 配方。SSH/TCP 试跑使用已认证的现场通道；RDMA 需另外核对逐卡网卡映射、网络隔离和设备权限。
-- PD 试跑核对审阅拓扑、同一请求的逐设备 KV、额外状态与 Decode 提交。正式部署另作独立验收。
+- Owner 批准当前审阅摘要后，控制端按冻结配方部署。两端独立观察服务核验同一请求的逐 rank KV、额外状态及 Decode 提交。
 - SGLang 的额外状态返回值可纳入传输成功判断。试跑对固定源码候选验证摘要，按 rank 记录实际返回和缺失项。
 - 服务校验revision、幂等标识、登记资产、候选身份和任务授权。
 - 业务SQLite和文件保存进度；它们不是另一份对话历史。
 
-代码：[src/pilot_infra/contracts.py](../src/pilot_infra/contracts.py)；[src/pilot_infra/distributed_contracts.py](../src/pilot_infra/distributed_contracts.py)；[src/pilot_infra/distributed_recipes.py](../src/pilot_infra/distributed_recipes.py)；[src/pilot_infra/distributed_service.py](../src/pilot_infra/distributed_service.py)；[src/pilot_infra/distributed_preparation.py](../src/pilot_infra/distributed_preparation.py)；[src/pilot_infra/pd_participants.py](../src/pilot_infra/pd_participants.py)；[src/pilot_infra/distributed_recovery.py](../src/pilot_infra/distributed_recovery.py)；[src/pilot_infra/node_authority.py](../src/pilot_infra/node_authority.py)；[src/pilot_infra/resource_assessment.py](../src/pilot_infra/resource_assessment.py)；[src/pilot_infra/pd_sglang_guard.py](../src/pilot_infra/pd_sglang_guard.py)；[src/pilot_infra/pd_relay.py](../src/pilot_infra/pd_relay.py)；[src/pilot_infra/pd_bridge.py](../src/pilot_infra/pd_bridge.py)；[src/pilot_infra/pd_rehearsal.py](../src/pilot_infra/pd_rehearsal.py)；[src/pilot_infra/pd_container.py](../src/pilot_infra/pd_container.py)；[src/pilot_infra/pd_owned_run.py](../src/pilot_infra/pd_owned_run.py)；[src/pilot_infra/pd_trial.py](../src/pilot_infra/pd_trial.py)；[src/pilot_infra/pd_workload.py](../src/pilot_infra/pd_workload.py)；[src/pilot_infra/pd_batch_comparison.py](../src/pilot_infra/pd_batch_comparison.py)；[src/pilot_infra/pd_engine_inventory.py](../src/pilot_infra/pd_engine_inventory.py)；[src/pilot_infra/pd_pair_retest.py](../src/pilot_infra/pd_pair_retest.py)；[src/pilot_infra/pd_workload_timing.py](../src/pilot_infra/pd_workload_timing.py)；[src/pilot_infra/pd_model_verification.py](../src/pilot_infra/pd_model_verification.py)；[src/pilot_infra/pd_workload_probe.py](../src/pilot_infra/pd_workload_probe.py)；[src/pilot_infra/pd_sandbox.py](../src/pilot_infra/pd_sandbox.py)；[src/pilot_infra/pd_capacity.py](../src/pilot_infra/pd_capacity.py)；[src/pilot_infra/pd_cpu_affinity.py](../src/pilot_infra/pd_cpu_affinity.py)；[src/pilot_infra/pd_recommend.py](../src/pilot_infra/pd_recommend.py)；[src/pilot_infra/metrics.py](../src/pilot_infra/metrics.py)；[src/pilot_infra/pd_accept.py](../src/pilot_infra/pd_accept.py)；[src/pilot_infra/pd_lanes.py](../src/pilot_infra/pd_lanes.py)；[src/pilot_infra/pd_parallel_trace.py](../src/pilot_infra/pd_parallel_trace.py)；[src/pilot_infra/rdma_topology.py](../src/pilot_infra/rdma_topology.py)；[src/pilot_infra/service.py](../src/pilot_infra/service.py)；[src/pilot_infra/store.py](../src/pilot_infra/store.py)；[src/pilot_infra/build_service.py](../src/pilot_infra/build_service.py)
+代码：[src/pilot_infra/contracts.py](../src/pilot_infra/contracts.py)；[src/pilot_infra/distributed_contracts.py](../src/pilot_infra/distributed_contracts.py)；[src/pilot_infra/distributed_recipes.py](../src/pilot_infra/distributed_recipes.py)；[src/pilot_infra/distributed_service.py](../src/pilot_infra/distributed_service.py)；[src/pilot_infra/distributed_preparation.py](../src/pilot_infra/distributed_preparation.py)；[src/pilot_infra/pd_participants.py](../src/pilot_infra/pd_participants.py)；[src/pilot_infra/distributed_recovery.py](../src/pilot_infra/distributed_recovery.py)；[src/pilot_infra/node_authority.py](../src/pilot_infra/node_authority.py)；[src/pilot_infra/resource_assessment.py](../src/pilot_infra/resource_assessment.py)；[src/pilot_infra/deployment_advice.py](../src/pilot_infra/deployment_advice.py)；[src/pilot_infra/pd_sglang_guard.py](../src/pilot_infra/pd_sglang_guard.py)；[src/pilot_infra/pd_relay.py](../src/pilot_infra/pd_relay.py)；[src/pilot_infra/pd_bridge.py](../src/pilot_infra/pd_bridge.py)；[src/pilot_infra/pd_rehearsal.py](../src/pilot_infra/pd_rehearsal.py)；[src/pilot_infra/pd_container.py](../src/pilot_infra/pd_container.py)；[src/pilot_infra/pd_owned_run.py](../src/pilot_infra/pd_owned_run.py)；[src/pilot_infra/pd_trial.py](../src/pilot_infra/pd_trial.py)；[src/pilot_infra/pd_workload.py](../src/pilot_infra/pd_workload.py)；[src/pilot_infra/pd_batch_comparison.py](../src/pilot_infra/pd_batch_comparison.py)；[src/pilot_infra/pd_engine_inventory.py](../src/pilot_infra/pd_engine_inventory.py)；[src/pilot_infra/pd_pair_retest.py](../src/pilot_infra/pd_pair_retest.py)；[src/pilot_infra/pd_workload_timing.py](../src/pilot_infra/pd_workload_timing.py)；[src/pilot_infra/pd_model_verification.py](../src/pilot_infra/pd_model_verification.py)；[src/pilot_infra/pd_workload_probe.py](../src/pilot_infra/pd_workload_probe.py)；[src/pilot_infra/pd_sandbox.py](../src/pilot_infra/pd_sandbox.py)；[src/pilot_infra/pd_capacity.py](../src/pilot_infra/pd_capacity.py)；[src/pilot_infra/pd_cpu_affinity.py](../src/pilot_infra/pd_cpu_affinity.py)；[src/pilot_infra/pd_recommend.py](../src/pilot_infra/pd_recommend.py)；[src/pilot_infra/metrics.py](../src/pilot_infra/metrics.py)；[src/pilot_infra/pd_accept.py](../src/pilot_infra/pd_accept.py)；[src/pilot_infra/pd_lanes.py](../src/pilot_infra/pd_lanes.py)；[src/pilot_infra/pd_parallel_trace.py](../src/pilot_infra/pd_parallel_trace.py)；[src/pilot_infra/rdma_topology.py](../src/pilot_infra/rdma_topology.py)；[src/pilot_infra/service.py](../src/pilot_infra/service.py)；[src/pilot_infra/store.py](../src/pilot_infra/store.py)；[src/pilot_infra/build_service.py](../src/pilot_infra/build_service.py)；[src/pilot_infra/pd_site_adapter.py](../src/pilot_infra/pd_site_adapter.py)；[src/pilot_infra/pd_site_server.py](../src/pilot_infra/pd_site_server.py)；[src/pilot_infra/pd_site_protocol.py](../src/pilot_infra/pd_site_protocol.py)；[src/pilot_infra/pd_site_control.py](../src/pilot_infra/pd_site_control.py)；[src/pilot_infra/pd_site_docker.py](../src/pilot_infra/pd_site_docker.py)；[src/pilot_infra/pd_site_observer.py](../src/pilot_infra/pd_site_observer.py)；[src/pilot_infra/pd_site_probe.py](../src/pilot_infra/pd_site_probe.py)；[src/pilot_infra/pd_site_check.py](../src/pilot_infra/pd_site_check.py)；[src/pilot_infra/pd_site_runtime.py](../src/pilot_infra/pd_site_runtime.py)；[src/pilot_infra/pd_site_observer_store.py](../src/pilot_infra/pd_site_observer_store.py)；[src/pilot_infra/pd_site_decode.py](../src/pilot_infra/pd_site_decode.py)；[src/pilot_infra/pd_site_capture.py](../src/pilot_infra/pd_site_capture.py)；[src/pilot_infra/pd_site_prefill.py](../src/pilot_infra/pd_site_prefill.py)；[src/pilot_infra/pd_site_prefill_capture.py](../src/pilot_infra/pd_site_prefill_capture.py)；[src/pilot_infra/pd_site_candidates.py](../src/pilot_infra/pd_site_candidates.py)；[src/pilot_infra/pd_site_bundle.py](../src/pilot_infra/pd_site_bundle.py)；[src/pilot_infra/pd_site_overlay.py](../src/pilot_infra/pd_site_overlay.py)；[src/pilot_infra/pd_site_lane.py](../src/pilot_infra/pd_site_lane.py)；[src/pilot_infra/pd_site_lane_host.py](../src/pilot_infra/pd_site_lane_host.py)；[src/pilot_infra/pd_site_aux.py](../src/pilot_infra/pd_site_aux.py)；[src/pilot_infra/pd_site_collection.py](../src/pilot_infra/pd_site_collection.py)
 
 ### 调用工具或提交Job
 
@@ -1024,7 +1026,7 @@ Host通过短期SSH转发访问节点私有桥接接口并映射到本机回环�
 
 Owner保存 /连接测试 /同步
 
-- Owner Web/CLI同一版本化desired/applied协调器；工作区根、资源根与供应商/模型目录分别保存。同步前检查跨机运行和清理状态，尚未与未来启动实现原子互斥。供应商下的模型共用连接凭据。
+- Web 和 CLI 共用 Host 设置协调器。同步前检查跨机运行及清理状态，同一 Host 将设置同步与正式 PD 启动互斥执行。
 - 每个稳定模型配置ID映射独立原生provider/API Key/图片能力/容量；旧单模型无损迁移为apps。
 - 输入框复用原生选模，选择写入本会话；Pilot薄适配将全局默认持久化限制为设置操作，专家按原生已记录请求继承。
 - 主控本机资源默认项目resources；服务器资源路径在节点单独核验和登记，已有位置保持，Docker存储由daemon管理。

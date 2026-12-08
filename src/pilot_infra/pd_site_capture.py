@@ -1,0 +1,335 @@
+"""One observer-owned Linux datagram capture for one authorized Decode probe."""
+
+import copy
+import errno
+import hashlib
+import json
+import math
+import mmap
+import os
+import re
+import select
+import socket
+import stat
+import threading
+import time
+from contextlib import ExitStack
+from pathlib import Path
+
+from .pd_site_decode import AUX_SOURCES, CANDIDATE, collect_site_decode, read_engine_packet
+from .pd_site_runtime import observe_runtime
+
+MAX_PACKETS = 512
+
+
+def _sync_directory(folder):
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _write_once(folder, name, value):
+    path = folder / name
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(value, stream, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+        stream.flush()
+        os.fsync(stream.fileno())
+    _sync_directory(folder)
+
+
+def _private_root(root):
+    root = Path(root).absolute()
+    info = root.stat()
+    if (root.resolve(strict=True) != root or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+            or info.st_mode & 0o022):
+        raise ValueError("A private, observer-owned PD capture root is required")
+    return root
+
+
+def _unlink_original(path, identity):
+    try:
+        info = path.lstat()
+        if (info.st_dev, info.st_ino) == identity:
+            path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _remove_published_directory(path, identity):
+    try:
+        info = path.lstat()
+        if stat.S_ISDIR(info.st_mode) and (info.st_dev, info.st_ino) == identity:
+            path.rmdir()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        # A replacement socket, file or unknown child belongs to its new owner.
+        if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+            raise
+
+
+def _published_directory(stack, path, mode):
+    path.mkdir(mode=mode)
+    info = path.lstat()
+    stack.callback(_remove_published_directory, path, (info.st_dev, info.st_ino))
+    path.chmod(mode)
+
+
+def _bind(path, writer_gid):
+    receiver = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    identity = None
+    try:
+        receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        receiver.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 256 * 1024)
+        receiver.bind(os.fspath(path))
+        info = path.lstat()
+        identity = (info.st_dev, info.st_ino)
+        if writer_gid is not None:
+            os.chown(path, -1, writer_gid)
+        path.chmod(0o660)
+        receiver.setblocking(False)
+    except BaseException:
+        receiver.close()
+        if identity is not None:
+            _unlink_original(path, identity)
+        raise
+    return receiver
+
+
+class _SiteCapture:
+    """Reserve before launch, arm before reporting ready, collect after the router probe.
+
+    Mount channel_dir into just this run's Decode container at /run/pilot-pd-evidence.
+    Its engine group may send to the socket and update the fixed-size producer
+    counters; only the observer can replace entries in this directory. Never
+    truncate counter files while the engine lives. The per-run
+    private directory persists as an exclusive claim even after a crash or failed capture.
+    An optional separate channel_root exposes only the transport files to the Docker
+    control account. Normal close removes the original published names without
+    truncating a counter mapped by a running container.
+    """
+
+    def __init__(self, root, scope, marker, lease_deadline, *, writer_gid=None, channel_root=None):
+        if (not isinstance(scope, dict) or scope.get("role") != self.role
+                or any(not isinstance(v, str) or not re.fullmatch(r"[a-f0-9]{32}", v)
+                       for v in (scope.get("task_id"), scope.get("run_id"), marker))
+                or type(lease_deadline) not in (int, float) or not math.isfinite(lease_deadline)
+                or not 0 < lease_deadline - time.time() <= 14400
+                or writer_gid is not None and (type(writer_gid) is not int or not 0 <= writer_gid < 2**32 - 1)):
+            raise ValueError("Invalid PD capture reservation")
+        parent = _private_root(root)
+        published = None
+        if channel_root is not None:
+            if not isinstance(channel_root, (str, Path)) or not Path(channel_root).is_absolute() or not writer_gid:
+                raise ValueError("Published Decode channels need a dedicated group and absolute root")
+            published = _private_root(channel_root)
+            if parent.is_relative_to(published) or published.is_relative_to(parent):
+                raise ValueError("Published Decode channels must be separate from the private capture root")
+        self.folder = parent / scope["run_id"]
+        self.folder.mkdir(mode=0o700)  # Never reuse a previous capture, including after a lost reply.
+        _sync_directory(parent)
+        self.scope, self.marker = copy.deepcopy(scope), marker
+        self.lease = lease_deadline
+        self.end = time.monotonic() + lease_deadline - time.time()
+        _write_once(self.folder, "claim.json", {"scope": scope, "request_id": marker, "lease_deadline": self.lease})
+        channel_run = published / scope["run_id"] if published is not None else self.folder
+        self.channel_dir = channel_run / "channel"
+        self.pages = {}
+        self.mark_files = {}
+        self.enabled_slots = []
+        self.socket_path = self.channel_dir / "events.sock"
+        self.lock = threading.RLock()
+        self.stop = threading.Event()
+        self.thread = None
+        self.failed = False
+        self.closed = False
+        self.frozen = None
+        self.packets = []
+        self.earlier_rooms = set()
+        self.expiry = threading.Timer(max(0, self._left()), self.close)
+        self.expiry.daemon = True
+        # Keep the exclusive run claim after a partial setup, but release every
+        # kernel resource even when allocation fails before __enter__ can run.
+        with self.lock, ExitStack() as acquired:
+            if published is not None:
+                _published_directory(acquired, channel_run, 0o711)
+                _published_directory(acquired, self.channel_dir, 0o750)
+            else:
+                self.channel_dir.mkdir(mode=0o750)
+            if writer_gid is not None:
+                os.chown(self.channel_dir, -1, writer_gid)
+            self.channel_dir.chmod(0o750)
+            for slot in (["route", *(f"rank-{i}" for i in range(8))] if self.counters else []):
+                path = self.channel_dir / slot
+                with path.open("x+b") as stream:
+                    info = os.fstat(stream.fileno())
+                    self.mark_files[slot] = (info.st_dev, info.st_ino)
+                    if published is not None:
+                        acquired.callback(_unlink_original, path, self.mark_files[slot])
+                    stream.write(bytes(16))
+                    stream.flush()
+                    if writer_gid is not None:
+                        os.chown(path, -1, writer_gid)
+                    path.chmod(0o660)
+                    self.pages[slot] = acquired.enter_context(mmap.mmap(stream.fileno(), 16))
+            self.receiver = acquired.enter_context(_bind(self.socket_path, writer_gid))
+            info = self.socket_path.lstat()
+            acquired.callback(_unlink_original, self.socket_path, (info.st_dev, info.st_ino))
+            acquired.callback(self.expiry.cancel)
+            self.expiry.start()
+            self.resources = acquired.pop_all()
+
+    def _left(self):
+        return min(self.lease - time.time(), self.end - time.monotonic())
+
+    def _packet(self):
+        return read_engine_packet(self.receiver)
+
+    def _drain(self, *, earlier=False):
+        while True:
+            if self._left() <= 0:
+                raise TimeoutError("PD capture lease expired")
+            try:
+                packet = self._packet()
+            except BlockingIOError:
+                return
+            if self.count >= MAX_PACKETS:
+                raise ValueError("PD capture exceeded its event budget")
+            self.count += 1
+            if earlier:
+                event = packet["event"]
+                if (not isinstance(event, dict) or type(event.get("room")) is not int
+                        or event["room"] <= 0 or event.get("marker") == self.marker):
+                    raise ValueError("PD capture could not isolate its pre-probe interval")
+                self.earlier_rooms.add(event["room"])
+            else:
+                self.packets.append(packet)
+
+    def _record(self):
+        try:
+            while self._left() > 0 and not self.stop.is_set():
+                readable, _, _ = select.select([self.receiver], [], [], min(0.05, max(0, self._left())))
+                if readable:
+                    self._drain()
+            self._drain()  # Include every queued datagram before sealing, even when the reader was behind.
+        except Exception:
+            self.failed = True
+
+    def arm(self, frozen):
+        with self.lock:
+            if self.closed or self.frozen is not None or self.failed:
+                raise ValueError("PD capture cannot be armed twice")
+            if (frozen.get("scope") != self.scope or frozen.get("acceptance_probe_id") != self.marker
+                    or frozen.get("lease_deadline") != self.lease or frozen.get("loaded_sources") != self.sources
+                    or observe_runtime(frozen["engine_watch"], frozen["engine_netns"]) != frozen.get("engine_identity")):
+                raise ValueError("PD capture cannot bind the observed original engine")
+            try:
+                self.frozen = copy.deepcopy(frozen)
+                self.count = 0
+                self._drain(earlier=True)
+                if (not isinstance(frozen.get("gpu_ids"), list) or not 1 <= len(frozen["gpu_ids"]) <= 8
+                        or any(page[:] != bytes(16) for page in self.pages.values())):
+                    raise ValueError("PD producer watermarks have no clean starting point")
+                self.enabled_slots = ["route", *(f"rank-{i}" for i in range(len(frozen["gpu_ids"])))] if self.counters else []
+                for slot in self.enabled_slots:
+                    self.pages[slot][0] = 1
+                self.thread = threading.Thread(target=self._record, daemon=True, name="pilot-pd-capture")
+                self.thread.start()
+            except BaseException:
+                self.failed = True
+                self.close()
+                raise
+
+    def _seal(self, frozen, marker):
+        # Disable new attempts before waiting for any emitter already in its
+        # nonblocking critical section, then drain queued datagrams.
+        for slot in self.enabled_slots:
+            self.pages[slot][0] = 2
+        limit = time.monotonic() + min(0.25, max(0, self._left()))
+        while any(self.pages[slot][2] for slot in self.enabled_slots) and time.monotonic() < limit:
+            time.sleep(0.002)
+        self.stop.set()
+        self.thread.join(timeout=2)
+        if self.thread.is_alive() or self.failed or self._left() <= 0:
+            raise ValueError("PD capture interval was lost, exceeded its budget or expired")
+        for packet in self.packets:
+            event = packet["event"]
+            if event.get("kind") == "route" and event.get("marker") == marker and event.get("room") in self.earlier_rooms:
+                raise ValueError("PD request room was already in use before capture was armed")
+        marks = {}
+        for slot in self.enabled_slots:
+            info = (self.channel_dir / slot).lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_size != 16
+                    or (info.st_dev, info.st_ino) != self.mark_files[slot]):
+                raise ValueError("PD producer watermark was replaced")
+            page = self.pages[slot]
+            marks[slot] = {"attempts": int.from_bytes(page[8:16],"big"),
+                           "lost": bool(page[1]), "busy": bool(page[2])}
+        self.final_marks = marks
+        return {"scope": self.scope, "request_id": marker, "engine_identity": frozen["engine_identity"],
+                "complete": True, "packets": self.packets, "watermarks": marks}
+
+    def close(self):
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            try:
+                for page in self.pages.values():
+                    page[0] = 2
+                self.stop.set()
+                if self.thread is not None and self.thread.is_alive():
+                    self.thread.join(timeout=2)
+            finally:
+                self.resources.close()
+                self.packets.clear()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
+class SiteDecodeCapture(_SiteCapture):
+    role = "decode"
+    sources = CANDIDATE
+    counters = True
+
+    def arm(self, frozen):
+        with self.lock:
+            if self.frozen is not None or frozen.get("loaded_sources") not in (CANDIDATE, AUX_SOURCES):
+                raise ValueError("Original Decode sources are unavailable or have changed")
+            self.sources = dict(frozen["loaded_sources"])
+            super().arm(frozen)
+
+    def collect(self, request):
+        with self.lock:
+            if self.closed or self.failed or self.thread is None:
+                raise ValueError("PD capture is unavailable for this original run")
+            until = request.get("expires_at")
+            if (request.get("protocol") != "pilot-pd-site-v1" or request.get("scope") != self.scope
+                    or request.get("action") != "collect" or not isinstance(request.get("nonce"), str)
+                    or not re.fullmatch(r"[a-f0-9]{32}", request["nonce"])
+                    or type(until) not in (int, float) or not math.isfinite(until) or until <= time.time()
+                    or request.get("body") != {"request_id": self.marker, "engine_identity": self.frozen["engine_identity"]}):
+                raise ValueError("Foreign request cannot seal a PD capture")
+            try:
+                result = collect_site_decode(request, lambda *_: self.frozen, self._seal)
+                def checksum(value):
+                    data = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+                    return hashlib.sha256(data).hexdigest()
+                # Keep the independent counts and commitments without retaining other
+                # requests' event payloads. Publish the successful result last.
+                _write_once(self.folder, "capture.json", {"scope": self.scope, "request_id": self.marker,
+                            "engine_identity": result["engine_identity"], "source_sha256": self.sources,
+                            "watermarks": self.final_marks, "received_events": len(self.packets),
+                            "packets_sha256": checksum(self.packets), "result_sha256": checksum(result)})
+                _write_once(self.folder, "result.tmp", result)
+                (self.folder / "result.tmp").replace(self.folder / "result.json")
+                _sync_directory(self.folder)
+                return result
+            finally:
+                self.close()

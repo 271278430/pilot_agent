@@ -6,6 +6,181 @@
 
 运行完成后，核对任务自有资源、进程、容器和锁的状态。出现断连或未知副作用时，先检查原操作及其身份，再决定是否恢复或清理。
 
+## 从草稿启动正式 PD
+
+在「推理任务 → 多节点链路」选择已保存的草稿，重新预检并审阅。审阅会从站点读取设备和模型状态清单。两端通过时，页面显示当前可批准的范围。模型、镜像、设备、站点身份或配方变化后，需要重新审阅。命令行也可操作同一份任务和摘要。
+
+```powershell
+$pilot = '.\.venv\Scripts\pilot-harness.exe'
+$task = & $pilot business --root . distributed create --file $planFile | ConvertFrom-Json
+$review = & $pilot business --root . distributed review --task-id $task.id | ConvertFrom-Json
+if ($review.site_enrollment) {
+    $review.site_enrollment.nodes | Select-Object server_id, role, review_digest
+} elseif ($review.preflight.ready_for_execution) {
+    & $pilot business --root . distributed start --task-id $task.id --review-digest $review.review_digest
+}
+& $pilot business --root . distributed view --task-id $task.id
+```
+
+正式启动经过运行中的本机 Host。连接中断后用 `view` 查原任务，`starting`、`stopping` 或 `unknown` 用 `recover --task-id` 核对和回收，`running` 用 `stop --task-id` 结束。核查任务中的 `evidence`、`site_baselines` 和 `cleanup_receipts`。资源锁在两端均确认恢复后释放。
+
+首次登记时，在草稿点「重新预检」。如果页面出现「待登记的站点配方」，可分别下载 Prefill 和 Decode 两份 JSON。页面显示首个未确认节点和本轮摘要。管理员按下方步骤完成本站登记后，在原草稿再次点击「重新预检」核对可批准的启动范围。
+
+### 站点对接
+
+Host 从各节点现有的 SSH 登记取得路径和主机指纹。从本地 `.local/pd-site.json` 读取服务身份。该文件格式为 `{"schema_version":1,"nodes":{"node-a":{"control_uid":1001,"observer_uid":1002},"node-b":{"control_uid":1001,"observer_uid":1002}}}`。示例数字需换成各节点实际运行控制与观察服务的不同非 root UID。
+
+在「服务器与权限」打开节点，或在 PD 草稿的「方案准备状态」中点「检查 PD 站点服务」。命令行入口为 `pilot-harness business --root . distributed site-check --server-id NODE_ID`。每次点击只检查选定节点，分别显示 SSH、两个 UID 的本地登记和两个套接字的状态。启用的观察模式可用。两端显示「已核对套接字对端身份」后，仍需通过草稿的资产、空卡、配方和租约预检。[诊断实现](../src/pilot_infra/pd_site_check.py)
+
+Linux 上每台节点运行两个进程。控制服务根据站点预先核定的配方，在已登记的 MUSA 设备和 SSH/TCP 中继网络命名空间中创建 SGLang 模型容器。Prefill 端另建路由容器。观察服务读取独立采集的现场材料，复核进程身份，发出固定短答请求，并按物理设备核查 Decode 提交。正式验收还需加载真实模型，核对请求使用的全部 KV 层和额外状态的实际交付，并从工作台或 CLI 跑完一次双机生成与恢复。[节点服务](../src/pilot_infra/pd_site_server.py) · [Docker 后端](../src/pilot_infra/pd_site_docker.py) · [独立观察](../src/pilot_infra/pd_site_observer.py)
+
+| 阶段 | 控制服务 | 观察服务 | Host 保存或核对的材料 |
+| --- | --- | --- | --- |
+| 审阅 | `admit` 检查当前资产、空卡、中继隔离、租约和本地审批记录 | `inventory` 返回逐 rank 额外状态清单，按需返回两端分组 | 控制端尚未全部准入时返回待登记配方。双端准入后提供正式启动所需的摘要 |
+| 启动 | `launch` 按原运行身份提交，拒绝重复或已隔离的提交，到期自动退出 | `baseline` 独立采集两端实验前状态 | 两端基线齐全后，依次写入启动意图并提交 Prefill、Decode |
+| 冷启动 | 在原租约内维持两端引擎及路由 | `readiness` 按原容器、模型、GPU 和端口报告启动中、加载中、就绪或失败 | 周期性复核两端和路由。全部就绪后保存运行快照，随后发出唯一的生成探针 |
+| 验收 | 维持已批准的服务 | `probe` 发出一次短答请求。两端的 `collect` 各自核对路由、rank 进程、序号和最终发送计数，Prefill 保留逐块观测，Decode 核查输出提交。 | Host 先归档 Decode，再保存 Prefill 诊断。辅助缓冲区的 TCP 对账独立于完整 KV 验收。 |
+| 退出 | Host 先对两端分别执行 `fence`、`settle`，核对原运行的容器回收 | `close_observation` 关闭本次观察窗口，随后 `restoration` 根据独立样本复核现场 | 两端恢复证据齐全后释放 Host 资源锁。缺失节点恢复连通后可用 `recover` 继续核对 |
+
+### 安装控制与观察服务
+
+在 Owner 电脑从项目根目录导出运行包。目标文件须尚未存在。导出回执包含包和各源码文件的 SHA-256。管理员将同一包分发到两台 Linux 节点，核对摘要，以 Python 3.10 或更高版本运行。包内只含节点程序和清单。
+
+```powershell
+& $pilot business --root . distributed export-site-runtime --output .local\pd-site.pyz
+```
+
+每台节点分配三个身份。SSH 中继用户负责连套接字，控制账户管理获批的 Docker 任务，观察账户持有自己的采集目录。控制与观察账户须为不同的非 root UID。管理员按下表预置目录与访问权限。
+
+| 位置 | 所有者及访问 |
+| --- | --- |
+| `/run/pilot-pd` | root 所有，禁止组和其他用户写入。系统重启后在服务启动前重建运行目录。 |
+| `/run/pilot-pd/{control,observer}` | 各自服务 UID 所有，禁止组和其他用户写入。为中继用户提供目录遍历权限，并通过继承组或进程主组使中继用户可连接服务创建的 `0660` 套接字。 |
+| 两个持久化状态目录 | 各自服务 UID 独有的 `0700` 目录。数据库、身份标记和本地登记随服务重启保留。 |
+| 已登记的执行目录和 Docker | 控制账户须能读执行器登记、操作受管 GPU 锁、访问已核定的本机 Docker 接口。直接访问具有宿主机管理能力的 Docker 守护进程属于站点管理权限，授予该能力前需按本站信任边界部署。 |
+
+在各自的服务账户下分别启动。下例的 `$SITE_RUNTIME` 是已核对的包路径，`$RELAY_UID` 是本站 SSH 中继的数字 UID。两行分别由各自的服务管理器运行。首次初始化时附加 `--initialize`，以后使用原状态目录启动。
+
+```sh
+python3 -I "$SITE_RUNTIME" --role control --state-dir "$CONTROL_STATE" --client-uid "$RELAY_UID" --initialize
+python3 -I "$SITE_RUNTIME" --role observer --state-dir "$OBSERVER_STATE" --client-uid "$RELAY_UID" --initialize --await-baseline
+```
+
+两个服务只监听各自目录下的 `agent.sock`，双向核验内核报告的对端 UID。节点控制器在调用 Docker 前保存启动意图，同一轮启动回执丢失后按原运行编号隔离并核查。租约到期时，运行中的控制服务会主动回收，再次启动后继续检查未结算记录。容器内的租约监督进程另行约束存活时间。[协议与套接字](../src/pilot_infra/pd_site_protocol.py) · [节点控制日志](../src/pilot_infra/pd_site_control.py)
+
+### 登记现场配方
+
+若控制账户读不到 DMI 硬件 UUID，请让节点管理员在当前开机周期从已核对的运行包导出物理节点证明。以 root 执行第一条命令，将输出通过本站配置管理工具原子安装到 `$CONTROL_STATE/node-attestation.json`，所有者为 root，所属组为控制账户的专用组，权限为 `0440`。重启节点后重新采集。控制账户会核对当前 machine-id 摘要、内核 boot ID 和原执行器登记的完整物理节点摘要。能够直接读取有效硬件 UUID 的控制账户会现场计算完整身份。
+
+```sh
+python3 -I -S -B "$SITE_RUNTIME" attest-node
+```
+
+1. 确认本站执行器、镜像和 SSH/TCP 数据通道的管理账户。每个任务需要独享的网络命名空间。Pilot 可使用下方命令创建和回收承载该空间的 CPU 容器；若站点已为本任务专门预置符合协议的中继容器，管理员可登记其冻结身份。
+2. 观察端先发布当前模型、镜像和实际设备的清单。两端观察成功后，Owner 执行 `distributed review`。如有控制端尚未确认准入，结果中的 `site_enrollment.unconfirmed_server_id` 标出首个未确认节点，`site_enrollment.nodes` 提供两端待登记对象。每个对象带有角色、任务、执行器代次、审阅摘要、完整计划、实际命令和模型路径。此时任务保持草稿。
+3. 管理员取与本站匹配的对象，核对并补齐下表的现场字段，以 UTF-8 JSON 保存到控制账户私有的 `docker-approved/TASK_ID.json`。同名登记变更时原子替换文件，沿用审批时核定的计划。Owner 再次执行原任务的 `review`，两端都确认后才能按本次返回的 `review_digest` 提交 `start`。
+
+| 现场字段 | 从哪里取得 |
+| --- | --- |
+| `daemon_id`、`executor_root` | 本机 Docker 守护进程 ID、当前受管执行器的绝对根目录。 |
+| `model_tree_digest` | 在已核准的模型目录运行下方命令。先将返回的 `model_digest` 与 Owner 提供的内容摘要比对，再登记本机文件树摘要。 |
+| `relay_container_id`、`relay_image_digest`、`relay_command_digest` | 本站任务中继的完整容器 ID、镜像 ID，以及租约监督程序所启动的实际命令参数向量摘要。 |
+| `device_templates`、`shared_devices`、`pid_limit` | 现场核过的逐卡设备路径模板、共享 MUSA 设备路径和任务容器 PID 上限。 |
+| `capture` | 需要加载观测候选时填写独立通道根目录 `root`、观察账户 UID `observer_uid` 和生产者组 `writer_gid`。两端各自的根目录和组必须与本站观察配置相同。 |
+
+```sh
+python3 -I -S -B "$SITE_RUNTIME" fingerprint-model --model-path "$MODEL_DIR" --max-bytes "$BYTE_BUDGET"
+```
+
+首次使用 Pilot 创建网络命名空间时，管理员先将第 3 步的任务登记安装为 root 所有、控制账户可读，填入 `daemon_id`、`executor_root` 和 `pid_limit`，暂时省略三个 `relay_*` 字段。在控制账户下执行下方第一条命令。`$RELAY_DEADLINE` 是绝对 Unix 秒数，须覆盖当前任务的完整计划时长和准备时间，上限为距当前 24 小时。命令使用已登记镜像，在只含回环接口的独立网络命名空间启动固定的 CPU 等待进程，并返回容器 ID、镜像 ID 和命令摘要，将三项写回原任务登记即可继续准入。跨机 SSH 转发仍须单独建立并认证。
+
+```sh
+python3 -I -S -B "$SITE_RUNTIME" prepare-relay --state-dir "$CONTROL_STATE" --task-id "$TASK_ID" --deadline "$RELAY_DEADLINE"
+python3 -I -S -B "$SITE_RUNTIME" retire-relay --state-dir "$CONTROL_STATE" --task-id "$TASK_ID"
+```
+
+两条命令分别用于实验准备和实验结束。准备回执丢失时，以同一任务和期限重试，控制账户会核对本地持久记录、唯一标签和 Docker 完整 ID。模型容器与转发方结算后再执行第二条命令。仍有容器引用原网络命名空间时，回收会报告依赖；依赖移除后可重试。已回收的任务保留原记录，下一轮使用新的任务编号。
+
+准入和启动都会重查物理卡、既有锁、模型文件树和中继。容器按完整镜像 ID 在本机创建，模型目录只读挂载。控制器按原运行标签和完整容器 ID 回收容器、逐一核对 GPU 锁，回执未知时保留核查记录。当前 Docker 配方适用 Linux、MUSA 和 SSH/TCP 的 SGLang PD。RDMA、其他设备后端及需要额外引擎配置文件的配方须另行接入。[配方与资源核验](../src/pilot_infra/pd_site_docker.py)
+
+### 验证 Docker 隔离与租约
+
+2026-12-08 在两台 S5000 分别使用本机缓存镜像，按以下顺序核验了 Docker 29.1.3。每台均创建两个临时 CPU 容器，未分配 GPU 或加载模型。
+
+| 现场步骤 | 验收依据 |
+| --- | --- |
+| 记录原资源 | 保存既有容器完整 ID、映像、状态、启动和退出时间、PID、重启次数，以及镜像、网络和卷清单。 |
+| 检查物理节点身份 | 两机的非 root 账户均无法读到完整 DMI 身份。使用 root 采集的本次开机证明后，非 root 进程成功匹配原执行器登记，两机均拒绝错误的预期摘要。 |
+| 创建临时中继容器 | 使用唯一任务标签、固定缓存镜像、`--pull never`、`--network none`、非 root 用户、只读根文件系统、资源上限和 PID 1 绝对租约。控制后端按完整 ID 核验中继，替换任务编号后准入失败。 |
+| 加入原网络命名空间 | 用正式后端的路由容器配置创建 CPU 子进程容器。启动前检查实际 Docker 配置、CPU/内存/PID 限额和设备映射，再用原容器完整 ID 启动。 |
+| 等待租约和复核现场 | 子容器、中继容器均因自己的租约到期退出并由 Docker 自动删除。按完整 ID、任务标签和原资源清单核对，两机既有容器、镜像、网络和卷均与实验前一致，临时证明目录已删除。 |
+
+随后在两台机器分别从同一份 Host 导出的运行包复测管理命令。非 root 控制进程在 Python 3.10 下执行 `prepare-relay`，重复提交返回原容器完整 ID。`retire-relay` 两次确认回收后，使用原任务再次准备会被拒绝。现场复核涵盖两端原容器、镜像、网络、卷和临时任务目录。
+
+双端站点均已准入、模型尚未启动时，Owner 可从运行中的 Pilot Web 对应的 CLI 执行固定 CPU 数据通路测试。
+
+```sh
+pilot-harness business --root . distributed probe-site-lane --task-id TASK_ID
+```
+
+两台 S5000 已从隔离验收工作区的真实 Owner CLI 完成这一操作。Prefill 在专属容器的回环 TCP 会话发出 4096 字节，经已登记的 SSH 和 Owner 到达 Decode 容器。Decode 在收到请求后生成响应，原 Prefill 会话收到 4096 字节。两方向 SHA-256 均与发送端相符。任务的 `last_carrier_probe` 保存参与方、字节数和摘要。使用了临时 CPU 测试资产，GPU 仅作准入时的设备与空闲核对；事后复核两端临时容器、进程、目录以及现场资源清单。[站点端](../src/pilot_infra/pd_site_lane.py) · [Owner 端](../src/pilot_infra/pd_site_lane_host.py)
+
+这轮实机验证覆盖节点身份、Docker 隔离、到期退出与现场恢复。正式跨机传输仍需在启动阶段接通专用的双端 SSH 通道，为模型实际开放的各 rank 端口绑定原容器身份，并在首次生成时关联 Prefill、Decode 的同一请求。试跑流程已提供分离控制与数据通道的端口规则、有界流控，以及模型监听端口的双端复核，正式站点可复用这些组件。[通道规则](../src/pilot_infra/pd_lanes.py) · [有界流控](../src/pilot_infra/pd_relay.py) · [双端端口核对](../src/pilot_infra/pd_model_peer_admission.py)
+
+### 接入独立观测
+
+观察服务的样本来自现场采集器。清单存于 `inventory/PLAN_DIGEST-ROLE.json`，就绪样本存于 `enrollments/RUN_ID.readiness.json`，退出后的原件和资源清单分别存于 `RUN_ID.after` 和 `RUN_ID.after.json`。样本绑定运行范围、内核启动标识、观测时间和有效期。恢复时需实际检查容器、进程、监听端口、工作目录和租约。工作目录检查应包含该运行对模型容器开放的采集通道，尤其在观察进程被强制终止后，核对仍然存在的目录和套接字。[样本结构](../tests/test_pd_site_observer.py)
+
+关闭通知使用原运行身份和空请求体。观察端收回本次捕获窗口后持久记录 `observation_closed` 事件。重复通知保留首次关闭时间。现场采集器在此事件之后采集恢复样本，标记为更早时间的样本会被拒收。若观察服务暂时离线，Host 已先尝试回收两端容器，任务保留待核查状态。通信恢复后重试 `recover`，不会再次发送生成探针。更新现有站点时，先在空闲窗口将两台节点的观察服务升级为支持 `close_observation` 的版本，再更新 Host。旧观察服务无法响应新通知时，Host 将保留资源锁并等待同一运行的独立复核。[关闭与恢复回归](../tests/test_pd_host_lifecycle.py)
+
+Host 分配运行编号、探针编号和租约后，现场采集器通过 `pending-baselines` 读取本次待采样范围。启动前独立采集现场，将原件存为 `enrollments/RUN_ID.baseline`，把原范围、探针编号、模型、租约、系统启动标识、站点网络命名空间及原件摘要存入同目录的 `RUN_ID.before.json`，Prefill 另含路由端口。观察账户调用 `capture-baseline --task-id TASK_ID --run-id RUN_ID` 后，等待中的 Host 请求才能取得原摘要。路由就绪后用 `RUN_ID.json` 补入实际容器、进程与网络命名空间，再调用 `register`。用 `python3 -I -S -B "$SITE_RUNTIME" observer-store --state-dir "$OBSERVER_STATE"` 加以上子命令。[站点登记示例](../tests/test_pd_site_observer_store.py)
+
+两个观察端分别在 `prefill-channel.json` 和 `decode-channel.json` 登记 `writer_gid` 及独立绝对路径 `channel_root`。容器将通道目录只读挂到 `/run/pilot-pd-evidence`，路由和八个 rank 各有单独可写的 16 字节计数文件。实际使用的每个生产者须与登记的 PID、UID 匹配。封存时逐个核对发送次数、连续序号、丢包和忙碌标记。两台 S5000 的普通账户 CPU 实验均拒绝了尾包投递失败、尾包投至其他套接字，以及同一 rank 的两个线程争用发送槽。[Linux 现场回归](../tests/pd_prefill_cpu_scenario.py)
+
+Prefill 将 HTTP 标记、bootstrap room 及各 rank 实际引擎请求编号关联至逐块 KV、额外状态和辅助传输。`components.engine.capture.review_scope` 可以提供完整 Host 审阅范围，观察端按原摘要匹配逐 rank 模型状态清单。站点私有目录 `captures/RUN_ID/diagnostic.json` 留存原诊断。Owner 在原任务的 `site_collection` 可检查双端回执。两端按相同请求标记和唯一 bootstrap room 关联。各后端可分配自己的引擎请求编号，同一后端的各 rank 必须一致。`auxiliary_tcp` 逐 rank 比对发送调用成功后的记录与对端复制函数返回后的记录。缓冲区索引、槽号、数量、字节长度和有效载荷 SHA-256 全部一致才记录 `matched`。缺少完整 KV 和模型状态证据时，任务保留诊断并进入恢复。[站点采集](../src/pilot_infra/pd_site_prefill_capture.py) · [双端对账](../src/pilot_infra/pd_site_collection.py)
+
+在 Prefill 的直接 KV 路径，站点将每个分块实际提交给 Mooncake 的源地址、目标地址和长度，与源端 KV 登记、目标端公布的 KV 指针、层编号及双方请求的有序页映射逐项比对。该检查在原进程内完成，回执只保留映射核对结果及传输计数。判断接收模型是否注册了全部必需层，还需核对其独立模型清单和本轮提交证据。[KV 传输核对](../src/pilot_infra/pd_site_prefill.py)
+
+Prefill 在采集完成后将诊断摘要和物理 GPU 顺序写入同一私有目录的 `diagnostic-seal.json`。通信中断后，原探针已完成、原租约有效且运行仍处于活动状态时，站点可按原请求标记只读取回诊断。读取时重新核对本次系统启动、现场就绪样本、引擎代次、设备顺序及诊断摘要。此操作沿用原取样窗口和原 HTTP 请求。封存缺失、内容变更或运行已经隔离时，站点返回未确认。[封存与回读](../src/pilot_infra/pd_site_observer.py)
+
+Prefill 的 HTTP 探针要求观察进程已位于原路由的网络命名空间。现场应将负责本次请求的观察进程接入已核验的专属中继命名空间，并提供核对路由进程所需的只读可见性。仅在宿主默认网络启动观察进程时，命名空间核对会在发送请求前失败。探针启动后向冻结端口发一次短答，发送正文前从 Linux TCP 表找到已建立连接的服务端 inode，再从登记的路由进程打开的文件描述符确认归属。申请已落盘后遇到断连或超时，可通过 `record` 核对结果。[进程与连接归属](../src/pilot_infra/pd_site_runtime.py)
+
+### 导出现场观测候选
+
+准备一份与受支持版本完全一致的 SGLang 源码副本，`--source-root` 指向含 `srt` 的 Python 包目录。从仓库根运行以下命令，输出文件名须尚未使用。
+
+```powershell
+.\.venv\Scripts\pilot-harness.exe business --root . distributed export-site-candidates --source-root $sglangPackage --output .local\pd-site-candidates.zip
+```
+
+ZIP 的 `manifest.json` 列出每个角色的原件、候选摘要和观测范围。Prefill 候选记录 Mooncake 直传 KV、末块各状态和辅助批次的字节与同步返回码。Mamba 路径另查张量数量、长度及层映射。CPU 回放中，两个登记张量只发送一个时，传输函数仍可能返回成功，诊断会标记覆盖不足。TCP 辅助路径在发送调用返回后记录每个缓冲区的长度和摘要。Decode 的基础候选记录引擎请求与输出提交，具备固定 Mooncake 接收器及编解码器的候选还记录目标缓冲区写入。两者均须由现场观察端核对载入的源码和设备映射，完整模型验收还需取得每个必需 KV 层和状态的交付证据。[候选导出](../src/pilot_infra/pd_site_candidates.py) · [Prefill 诊断](../src/pilot_infra/pd_site_prefill.py) · [Decode 接收端](../src/pilot_infra/pd_site_aux.py)
+
+### 在节点安装观测候选
+
+镜像在准备时若使用了离线 Python 依赖，Owner 审阅配方会绑定该节点已核验的基础镜像、来源容器、包清单摘要、条目和磁盘额度。已有内容按清单核验后复用。缓存已清理时，控制服务账户可从该任务的原审批恢复缓存，`$PREPARE_DEADLINE` 为本次准备的绝对 Unix 到期秒。控制器从来源容器的文件系统只读复制所列依赖，逐文件核对内容，随后从注册缓存只读挂载到任务容器的 `/pilot-packages`。依赖内容或镜像已变更时，回到资产准备流程重新核验。[离线依赖准备与准入](../src/pilot_infra/pd_site_packages.py)
+
+```sh
+python3 -I -S -B "$SITE_RUNTIME" prepare-packages --state-dir "$CONTROL_STATE" --task-id "$TASK_ID" --deadline "$PREPARE_DEADLINE"
+```
+
+将导出的 ZIP 和回执中的 `archive_sha256` 交给两端管理员。各节点以 root 执行下列命令，`$CONTROL_STATE` 使用本站控制服务现有的私有目录。
+
+```sh
+python3 -I -S -B "$SITE_RUNTIME" install-candidates --state-dir "$CONTROL_STATE" --archive "$CANDIDATE_ZIP" --sha256 "$ARCHIVE_SHA256"
+```
+
+安装器核对清单、两个角色的六个候选、上游源码固定摘要，以及 Decode 辅助缓冲区编解码器的原件摘要要求。完整版本原子发布到 `$CONTROL_STATE/docker-candidates/$ARCHIVE_SHA256`。文件归 root 所有，模式为 `0444`。重复安装会复核已发布文件，中途退出后以同一摘要重试即可。控制账户读取原目录时只需能穿越上级目录。[节点安装器](../src/pilot_infra/pd_site_bundle.py)
+
+在对应的本地任务配方中填写 `"candidates": {"archive_sha256": "已核验摘要"}`。启动本站任务的 CPU 中继并登记返回的完整容器 ID 后，使用控制账户执行镜像核对。
+
+```sh
+python3 -I -S -B "$SITE_RUNTIME" check-candidates --state-dir "$CONTROL_STATE" --task-id "$TASK_ID"
+```
+
+`compatible` 和逐文件结果表明固定镜像中，实际解释器是否能按已审阅的搜索路径定位到原件，以及字节摘要是否一致。镜像需要自定义 Python 搜索目录时，Owner 从已核验兼容栈冻结 `recipe.image_python_path`。运行时只向对应引擎只读挂载本站角色的三个候选。解码端还核对原编解码器。进程启动时再次核对导入目标和源码摘要，并隔离镜像中的旧字节码。正式模型请求需由独立观察端记录运行证据。[镜像检查](../src/pilot_infra/pd_site_overlay.py) · [解释器回归](../tests/test_pd_site_overlay.py)
+
+2026-12-08 的双站点 CPU 实验中，登记的两个镜像分别匹配 Prefill 的 3 份原件、Decode 的 4 份原件。两台节点上的另一份缓存镜像均因原件摘要不同被拒绝。两端从原停用容器按固定清单各恢复 123 项离线依赖，在无 GPU 的隔离容器中只读加载依赖和各自的 3 份候选。Prefill 端成功导入路由器。两端导入目标模型类时均报告缺少 `einops`，在双核、4 GiB 配额下，引擎入口导入均超过 65 秒。实验结束后逐台核对了原容器状态、镜像、网络和卷，任务临时目录已回收。
+
 ## 一次跨机试跑留下什么
 
 | 对象 | 绑定依据 | 实验结束时 |

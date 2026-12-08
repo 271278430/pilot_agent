@@ -11,7 +11,7 @@ const english=JSON.parse(readFileSync(new URL('../harness/runtime/plugins/brand/
 function fixture(handler,component,props={},language){
  const values=[],effects=[],calls=[],downloads=[];let cursor=0,plugin,components,subscriptions=0,previousSubscriptions
  const React={createElement:(type,props,...children)=>({type,props:props??{},children}),useState:initial=>{const i=cursor++;if(!(i in values))values[i]=initial;return [values[i],v=>{values[i]=typeof v==='function'?v(values[i]):v}]},useRef:initial=>{const i=cursor++;return values[i]??={current:initial}},useEffect:(fn,deps)=>{const i=cursor++;if(!values[i]||deps.some((v,j)=>v!==values[i][j])){values[i]=deps;effects.push(fn)}},useSyncExternalStore:(_subscribe,read)=>{subscriptions++;return read()}}
- const code=readFileSync(new URL('../harness/runtime/plugins/infra-domain/client.js',import.meta.url),'utf8').replace('function BuildWorkbench(', 'window.capture({TTFTGoodput,SoftwareRecipeForm,DockerControl,AssetWorkbench,NetworkWorkbench,DistributedWorkbench,DistributedPreparation,DistributedLiveProbe,PDRecommendation,PairRetestPreview,ProfileResults,BuildWorkbench,Resources});function BuildWorkbench(')
+ const code=readFileSync(new URL('../harness/runtime/plugins/infra-domain/client.js',import.meta.url),'utf8').replace('function BuildWorkbench(', 'window.capture({WorkloadEfficiency,comparisonDetails,SoftwareRecipeForm,DockerControl,AssetWorkbench,NetworkWorkbench,DistributedWorkbench,DistributedPreparation,DistributedLiveProbe,PDSiteCheck,PDRecommendation,PairRetestPreview,ProfileResults,BuildWorkbench,Resources});function BuildWorkbench(')
  vm.runInNewContext(code,{window:{__pilotEnglish:english,__ModuleLoader__:{load:p=>{plugin=p}},capture:v=>{components=v}},document:{addEventListener(){},removeEventListener(){},createElement:()=>({remove(){},click(){downloads.push({filename:this.download,href:this.href,blob:resolveObjectURL(this.href)})}}),head:{append(){}}},crypto:globalThis.crypto,setInterval:()=>1,clearInterval(){},setTimeout:fn=>fn(),atob:globalThis.atob,structuredClone,Uint8Array,Date,Blob,URL})
  plugin.factory(()=>React).apply({locale:language?{getSnapshot:()=>({active:language}),subscribe:()=>()=>{}}:undefined,effect:fn=>fn(),slots:{inject:(_s,fn)=>fn(),register(){}},sidebarRightTabs:{register(){}},uiConversation:{events:{register(){}}},connection:{rpc:{call:async(_p,op,payload)=>{calls.push({op,payload});return handler(op,payload)}}}})
  return {calls,downloads,render:()=>{
@@ -24,6 +24,29 @@ function fixture(handler,component,props={},language){
  }}
 }
 const server={id:'node-a',label:'Node A',enabled:true,revision:1}
+test('PD site checks are explicit, scoped to the selected node and translated',async()=>{
+ for(const locale of ['zh','en']){
+  let resolve
+  const ui=fixture(()=>new Promise(done=>{resolve=done}),'PDSiteCheck',{serverId:'node-a'},locale)
+  const button=()=>nodes(ui.render()).find(n=>n.type==='button')
+  const check=()=>button().props.onClick()
+  const result={server_id:'node-a',received_at:1800000000,pins:'missing',ssh:'verified',
+    endpoints:{control:{status:'missing'},observer:{status:'unpinned'}}}
+  assert.equal(ui.calls.length,0)
+  const request=check();await check()
+  assert.equal(button().props.disabled,true)
+  assert.deepEqual(ui.calls.map(c=>[c.op,c.payload.server_id]),[['distributed-site-check','node-a']])
+  resolve({ok:true,value:result});await request
+  const body=text(ui.render())
+  for(const value of locale==='en'?['Site directory or socket is missing','Register the control and observer service UIDs','Independent observer','Last checked']:
+   ['缺少站点目录或套接字','请登记控制端和观察端的 UID','独立观察服务','最近检查'])assert.ok(body.includes(value),value)
+  for(const invalid of [{...result,server_id:'node-b'},{...result,endpoints:{}},{...result,received_at:1e100}]){
+   const retry=check();resolve({ok:true,value:invalid});await retry
+   assert.ok(nodes(ui.render()).some(n=>n.props.role==='alert'))
+   assert.ok(!nodes(ui.render()).some(n=>n.type==='time'))
+  }
+ }
+})
 test('server drafts preserve hook order and entered values when SSH endpoints change',async()=>{
  const catalog={servers:[],credentials:[],assets:{models:[],images:[],machines:[]},proposals:[],audit:[]}
  const ui=fixture(()=>({ok:true,value:catalog}),'Resources',{},'zh')
@@ -56,10 +79,13 @@ test('server drafts preserve hook order and entered values when SSH endpoints ch
 })
 test('a distributed plan receipt opens that exact plan and reads per-role diagnostics in English',async()=>{
  const id='c'.repeat(32)
- const view=fixture(op=>({ok:true,value:op==='resource-catalog'?{servers:[],assets:{images:[],models:[]}}:[]}),
+ const view=fixture(op=>({ok:true,value:op==='resource-catalog'?{servers:[],assets:{images:[],models:[]}}:[{id,status:'draft',plan:{title:'Fixture',nodes:[]}}]}),
      'DistributedWorkbench',{taskId:id},'en')
  view.render();await settle()
- const detail=nodes(view.render()).find(n=>n.type?.name==='DistributedPreparation')
+ const workbench=view.render()
+ const keys=workbench.children.map(n=>n?.props?.key).filter(k=>k!==undefined)
+ assert.equal(keys.length,new Set(keys).size,'the selected task and its open detail must have distinct React keys')
+ const detail=nodes(workbench).find(n=>n.type?.name==='DistributedPreparation')
  assert.equal(detail.props.taskId,id)
  const ui=fixture((op,payload)=>({ok:true,value:{task_id:payload.task_id,title:'方案甲',integrity:true,nodes:[
      {role:'prefill',server_id:'node-1',preparation:[{check:'server_cli',status:'blocked',action:'fix_image_dependencies',missing_modules:['sentencepiece']}],
@@ -111,6 +137,72 @@ test('model recommendations compare explicit content and transport without savin
  assert.match(text(ui.render()),/Check available host memory/)
  tree().find(n=>n.type==='button'&&text(n).includes('Inspect plan readiness')).props.onClick()
  assert.deepEqual(opened,[id]);assert.equal(ui.calls.length,1)
+})
+test('deployment advice uses the selected nodes and returns a reviewable baseline without deploying',async()=>{
+ for(const [locale,copy] of [['en',['First configuration to test','Single-node tensor parallelism','Compare goodput at the same latency target','Download resource request draft']],
+                            ['zh',['建议先测的方案','单机张量并行','在相同延迟目标下比较有效吞吐','下载资源申请草案']]]){
+  const servers=['lab-one','lab-two','lab-three'].map((id,i)=>({id,label:'Machine '+i}))
+  let finish
+  const ui=fixture(()=>new Promise(resolve=>{finish=resolve}),'PDRecommendation',{tasks:[],models:[{id:'weights'}],servers,openDraft(){}},locale)
+  const tree=()=>nodes(ui.render()), button=(en,zh)=>tree().find(n=>n.type==='button'&&text(n)===(locale==='en'?en:zh))
+  const model=()=>tree().find(n=>n.type==='input'&&n.props.list)
+  const toggle=(id,checked)=>tree().find(n=>n.props.type==='checkbox'&&n.props.value===id).props.onChange({target:{checked}})
+  const compare=()=>button('Compare current conditions','比较当前条件').props.onClick()
+  model().props.onChange({target:{value:'weights'}})
+  tree().find(n=>n.type==='select'&&n.props.value==='resource_efficiency').props.onChange({target:{value:'throughput'}})
+  toggle('lab-two',true)
+  assert.equal(ui.calls.length,0)
+  let next=compare();await compare()
+  assert.deepEqual(JSON.parse(JSON.stringify(ui.calls[0].payload)),{model_asset:'weights',server_ids:['lab-two'],objective:'throughput'})
+  const node={server_id:'lab-two',role:'engine',gpu_ids:[2,4],model_asset:'weights',image_asset:'verified-image'}
+  const plan={kind:'deploy_verify',machine_id:node.server_id,gpu_ids:node.gpu_ids,model_asset:node.model_asset,image_asset:node.image_asset,
+    serving:{attention_backend:'triton',context_length:2048},workload:{concurrency:[2]}}
+  const evidence={observation_digest:'a'.repeat(64),model_manifest_sha256:'b'.repeat(64),image_digest:'sha256:'+'c'.repeat(64),model_revision:3,image_revision:2}
+  const proposal={plan,limits:{cpu_cores:4,duration_seconds:300},reason:'Measure the fixed workload',recommendation_evidence:evidence}
+  const candidate={topology:'single_node_tp',engine:'sglang',nodes:[node],tensor_parallel_size:2,mem_fraction_static:0.7,memory_parameter:'--mem-fraction-static',total_gpus:2,basis:'capacity_estimate',proposal_template:proposal}
+  const alternative={...candidate,engine:'vllm',nodes:[{...node,image_asset:'verified-vllm'}],proposal_template:null,memory_parameter:'--gpu-memory-utilization'}
+  const result={model_asset:'weights',model_manifest_digest:evidence.model_manifest_sha256,next_checks:['verify_peer_model'],
+    nodes:[{server_id:node.server_id,next_checks:['review_policy']}],deployment_advice:{objective:'throughput',status:'baseline_available',preferred:candidate,alternatives:[alternative],
+    experiment_protocol:{ttft_slo_ms:null,needs_ttft_slo:true},blocking_checks:[],context_length:2048,concurrency:2,next_experiment:'compare_goodput'}}
+  finish({ok:true,value:result});await next
+  for(const label of [...copy,'lab-two','GPU 2, 4','TP 2','0.7','verified-image','triton','--mem-fraction-static','--gpu-memory-utilization',
+    locale==='en'?'Fraction of total device memory':'设备总显存使用比例'])assert.ok(text(ui.render()).includes(label),label)
+  const pd=tree().find(n=>n.type==='details'&&n.children[0].type==='summary'&&text(n.children[0])===(locale==='en'?english['双机 PD 的准备条件与历史记录']:'双机 PD 的准备条件与历史记录'))
+  assert.ok(pd&&!pd.props.open)
+  assert.ok(text(pd).includes(locale==='en'?english['核对节点权限和配额']:'核对节点权限和配额'))
+  const advice=tree().find(n=>n.type==='section'&&n.props.className==='infra-evidence')
+  assert.ok(!text(advice).includes(locale==='en'?english['在另一个节点核验内容相同的模型']:'在另一个节点核验内容相同的模型'))
+  assert.ok(text(advice).includes(locale==='en'?english['请设置首 token 延迟目标，以测量每秒达标请求。']:'请设置首 token 延迟目标，以测量每秒达标请求。'))
+  button('Download resource request draft','下载资源申请草案').props.onClick()
+  assert.deepEqual(JSON.parse(await ui.downloads[0].blob.text()),proposal);assert.equal(ui.calls.length,1)
+  const threshold=()=>tree().find(n=>n.type==='input'&&n.props.max===600000)
+  for(const invalid of ['0','-5','600001']){
+   threshold().props.onChange({target:{value:invalid}})
+   assert.equal(button('Compare current conditions','比较当前条件').props.disabled,true)
+  }
+  threshold().props.onChange({target:{value:'125.5'}})
+  toggle('lab-one',true);toggle('lab-three',true);next=compare()
+  assert.equal(ui.calls[1].payload.ttft_slo_ms,125.5)
+  assert.deepEqual(Array.from(ui.calls[1].payload.server_ids),['lab-two','lab-one','lab-three'])
+  button('Use all nodes','比较全部节点').props.onClick()
+  finish({ok:true,value:result});await next
+  assert.ok(!text(ui.render()).includes(copy[0]),'old three-node query returned after the filter was cleared')
+  next=compare();assert.deepEqual(Array.from(ui.calls[2].payload.server_ids),[])
+  finish({ok:true,value:{model_asset:'weights',deployment_advice:{...result.deployment_advice,experiment_protocol:{ttft_slo_ms:125.5,needs_ttft_slo:false},status:'needs_evidence',preferred:null,
+    alternatives:[],blocking_checks:['verify_serving_image','inspect_cache_layout'],next_experiment:'verify_capacity'}}});await next
+  const body=text(ui.render())
+  assert.ok(body.includes(locale==='en'?'Verify a compatible serving image':'核验兼容的推理镜像'))
+  assert.ok(body.includes(locale==='en'?'Verify device capacity and the model footprint':'核验设备容量与模型占用'))
+  assert.ok(body.includes((locale==='en'?english['首 token 延迟目标（毫秒）']:'首 token 延迟目标（毫秒）')+' 125.5'))
+  assert.ok(!body.includes(copy[0]));assert.deepEqual(ui.calls.map(c=>c.op),Array(3).fill('distributed-readiness'))
+  threshold().props.onChange({target:{value:''}});toggle('lab-one',true)
+  for(const response of [result,{...result,model_manifest_digest:'c'.repeat(64)},
+    {...result,deployment_advice:{...result.deployment_advice,experiment_protocol:{ttft_slo_ms:7}}}]){
+   next=compare();finish({ok:true,value:response});await next
+   assert.ok(tree().some(n=>n.props.role==='alert'));assert.ok(!tree().some(n=>n.type==='button'&&text(n)===copy[3]))
+   if(response===result)toggle('lab-two',true)
+  }
+ }
 })
 test('a model-matched native failure links to its trial and distinguishes single-node output from PD evidence',async()=>{
  const id='d'.repeat(32),opened=[]
@@ -313,11 +405,39 @@ test('mismatched readiness and sample identities show a recoverable error and ne
 test('TTFT target table distinguishes zero goodput, missing timing and historical metrics',()=>{
  const rows=[{input_length:32,concurrency:1,ttft_goodput:{ttft_slo_ms:200,met:0,exceeded:2,unmeasured:0,failed:1,requests_per_second:0}},
    {input_length:64,concurrency:2,ttft_goodput:{ttft_slo_ms:200,met:2,exceeded:0,unmeasured:1,failed:0,requests_per_second:null}}]
- const table=fixture(()=>{},'TTFTGoodput',{cases:rows},'en').render()
+ const table=fixture(()=>{},'WorkloadEfficiency',{cases:rows},'en').render()
  assert.match(text(table),/Requests meeting the TTFT target/)
  const cells=nodes(table).filter(n=>n.type==='td').map(text)
  assert.deepEqual(cells,['200','0','2','0','1','0','200','2','0','1','0','—'])
- assert.equal(fixture(()=>{},'TTFTGoodput',{cases:[{input_length:32,concurrency:1}]},'en').render(),null)
+ assert.equal(fixture(()=>{},'WorkloadEfficiency',{cases:[{input_length:32,concurrency:1}]},'en').render(),null)
+ const measured=[{input_length:32,concurrency:1,allocated_gpu_count:2,gpu_seconds_per_success:0.005},
+   {input_length:256,concurrency:2,allocated_gpu_count:2,gpu_seconds_per_success:null}]
+ for(const locale of ['zh','en']){
+  const cost=fixture(()=>{},'WorkloadEfficiency',{cases:measured},locale).render()
+  assert.ok(text(cost).includes(locale==='en'?'GPU-seconds per successful request':'每个成功请求的 GPU·秒'))
+  assert.deepEqual(nodes(cost).filter(n=>n.type==='td').map(text),['2','0.005','2','—'])
+ }
+ const both=fixture(()=>{},'WorkloadEfficiency',{cases:[{...rows[0],...measured[0]}]},'en').render()
+ assert.ok(text(both).includes('Target attainment and resource efficiency'))
+ assert.deepEqual(nodes(both).filter(n=>n.type==='td').map(text),['200','0','2','0','1','0','2','0.005'])
+})
+test('paired results label the frozen TTFT target, qualified requests and rates in either language',()=>{
+ const metrics={baseline:4,candidate:4,delta:0},base={input_length:128,concurrency:2,requests:4,ttft_p95_ms:metrics,output_tokens_per_second:metrics}
+ const sample={...base,allocated_gpu_count:2,gpu_seconds_per_success:{baseline:2,candidate:1.5,delta:-0.5},
+  ttft_goodput:{ttft_slo_ms:125.5,met:{baseline:0,candidate:2},requests_per_second:{baseline:0,candidate:0.0012,delta:0.0012}}}
+ for(const locale of ['zh','en']){
+  const tr=s=>locale==='en'?english[s]:s
+  const show=(cases,reason=null)=>text(fixture(()=>{},'comparisonDetails',{baseline:'A',candidate:'B',status:reason?'not_comparable':'paired_observation',cases,reason},locale).render())
+  const body=show([sample])
+  assert.ok(body.includes(tr('首 token 目标 (ms)')+' · 125.5'))
+  assert.ok(body.includes(tr('目标内完成')+' · 0 / 4 → 2 / 4'))
+  assert.ok(body.includes(tr('每秒达标请求')+' · 0 → 0.0012 (Δ 0.0012)'))
+  assert.ok(body.includes(tr('实测分配卡数')+' · 2'))
+  assert.ok(body.includes(tr('每个成功请求的 GPU·秒')+' · 2 → 1.5 (Δ -0.5)'))
+  assert.ok(!show([base]).includes(tr('每秒达标请求')))
+  assert.ok(!show([base]).includes(tr('每个成功请求的 GPU·秒')))
+  assert.ok(show([],'ttft_goodput_unconfirmed').includes(tr('无法核验两次测量在同一首 token 目标下的达标吞吐。')))
+ }
 })
 test('a late response for an earlier measurement cannot replace the selected download',async()=>{
  const taskId='a'.repeat(32), ids=['b'.repeat(32),'c'.repeat(32)], pending=new Map()
@@ -648,7 +768,7 @@ test('distributed topology can be reviewed without launching or changing authori
  const request=ui.calls.find(c=>c.op==='distributed-preflight').payload
  assert.equal(request.mode,'sglang_pd');assert.equal(request.nodes[0].role,'prefill');assert.equal(request.nodes[1].role,'decode')
  assert.deepEqual(Array.from(request.nodes[0].gpu_ids),[1]);assert.equal(request.nodes[0].ports.bootstrap,31002)
- assert.match(text(main()),/节点仅允许观察/);assert.match(text(main()),/PD 试跑由 Owner 从受管入口发起/);assert.doesNotMatch(text(main()),/跨机执行和动态端口隔离尚未开放/);assert.match(text(main()),/执行待完成：远端跨机执行器尚未接入/)
+ assert.match(text(main()),/节点仅允许观察/);assert.ok(!nodes(main()).some(n=>n.type==='button'&&text(n)==='批准并启动此方案'));assert.match(text(main()),/执行待完成：远端跨机执行器尚未接入/)
  assert.match(text(main()),/GPU 0 → hca0 · NODE/);assert.match(text(main()),/更近的启用网卡：hca1/);assert.match(text(main()),/不证明实际映射或跨机通信/)
  const transport=nodes(main()).find(n=>n.type==='label'&&text(n).startsWith('PD 传输方式'))
  nodes(transport).find(n=>n.type==='select').props.onChange({target:{value:'ssh_tcp'}})
@@ -703,6 +823,176 @@ test('distributed cleanup remains available for the original uncertain task',asy
  assert.equal(ui.calls.find(c=>c.op==='distributed-recover').payload.task_id,task.id)
  assert.ok(text(ui.render()).includes(english['未确认']))
  assert.ok(!ui.calls.some(c=>c.op==='distributed-start'))
+})
+
+test('site enrollment downloads each reviewed node in the selected language and never enables launch',async()=>{
+ const taskId='a'.repeat(32),planDigest='b'.repeat(64),digest='d'.repeat(64)
+ const plan={title:'运营草稿',nodes:[{server_id:'node-a',role:'prefill'},{server_id:'node-b',role:'decode'}]}
+ const task={id:taskId,status:'draft',plan,plan_digest:planDigest}
+ const profiles=plan.nodes.map(node=>({schema:1,task_id:taskId,plan_digest:planDigest,review_digest:digest,...node,
+   plan,model_path:'/models/example',recipe:{model_path:'/models/example',node,material:{commands:{[node.role]:['python3']}}}}))
+ const blocker='两端控制服务尚未全部确认准入。请核对站点登记、资产、设备与租约后重新审阅。'
+ const pending={task,preflight:{plan,ready_for_review:true,ready_for_execution:false,execution_blockers:[blocker]},
+   review_digest:null,site_enrollment:{unconfirmed_server_id:'node-a',review_digest:digest,nodes:profiles}}
+ for(const language of ['zh','en']){
+   const label=key=>language==='en'?english[key]:key
+   let reply=structuredClone(pending),finish
+   const ui=fixture(op=>{
+     if(op==='resource-catalog')return {ok:true,value:{servers:[],assets:{models:[],images:[]}}}
+     if(op==='distributed-catalog')return {ok:true,value:[task]}
+     assert.equal(op,'distributed-review')
+     return reply?{ok:true,value:reply}:new Promise(resolve=>{finish=resolve})
+   },'DistributedWorkbench',{},language)
+   const button=name=>nodes(ui.render()).find(n=>n.type==='button'&&text(n)===name)
+   const review=()=>button(label('重新预检')).props.onClick()
+   const download=profile=>button(label('下载节点登记配方')+' · '+profile.role+' · '+profile.server_id)
+   ui.render();await settle();await review()
+   for(const key of ['待登记的站点配方','首个未确认节点',blocker])assert.ok(text(ui.render()).includes(label(key)))
+   assert.ok(text(ui.render()).includes(plan.title)&&text(ui.render()).includes(digest))
+   assert.equal(button(label('批准并启动此方案')),undefined)
+   for(const profile of profiles){
+     download(profile).props.onClick()
+     const result=ui.downloads.at(-1)
+     assert.equal(result.filename,'pilot-pd-'+profile.role+'-'+taskId+'.json')
+     assert.deepEqual(JSON.parse(await result.blob.text()),profile)
+   }
+   for(const corrupt of [
+     x=>{x.task.id='c'.repeat(32)},x=>{x.site_enrollment.nodes[0].task_id='c'.repeat(32)},
+     x=>{x.site_enrollment.nodes[1].role='prefill'},x=>{x.site_enrollment.nodes[1].review_digest='c'.repeat(64)},
+     x=>{x.site_enrollment.nodes[1].recipe.node=plan.nodes[0]},x=>{x.site_enrollment.unconfirmed_server_id='foreign'},
+     x=>{x.review_digest=digest;x.task.review={digest};x.preflight.ready_for_execution=true},
+   ]){
+     reply=structuredClone(pending);corrupt(reply);await review()
+     assert.ok(nodes(ui.render()).some(n=>n.props.role==='alert'))
+     assert.equal(download(profiles[0]),undefined)
+     assert.equal(button(label('批准并启动此方案')),undefined)
+   }
+   reply=null
+   const older=review()
+   await button(label('刷新任务状态')).props.onClick()
+   finish({ok:true,value:pending});await older
+   assert.ok(!nodes(ui.render()).some(n=>n.props.role==='alert'))
+   assert.equal(download(profiles[0]),undefined)
+   assert.equal(button(label('批准并启动此方案')),undefined)
+   assert.equal(ui.downloads.length,2)
+   assert.ok(!ui.calls.some(c=>c.op==='distributed-start'))
+ }
+})
+
+test('a reviewed distributed launch shows its actual scope and reconciles a lost reply without a replay',async()=>{
+ const taskId='a'.repeat(32),digest='c'.repeat(64),probeId='d'.repeat(32)
+ const plan={title:'Reviewed service',served_model_name:'example',duration_seconds:900,nodes:[
+   {role:'prefill',server_id:'left',gpu_ids:[1,3],ports:{api:8310,router:8340},image_asset:'image-a',model_asset:'model-a'},
+   {role:'decode',server_id:'right',gpu_ids:[2,4],ports:{api:8410},image_asset:'image-b',model_asset:'model-b'},
+ ]}
+ const task={id:taskId,plan,review:{digest},status:'draft',restored:true}
+ const check={ready_for_review:true,ready_for_execution:true,plan}
+ let reviewMatches=true,ready=true,loseReply,finishRecovery
+ const ui=fixture((op,args)=>{
+   if(op==='resource-catalog')return {ok:true,value:{servers:[],assets:{models:[],images:[]}}}
+   if(op==='distributed-catalog')return {ok:true,value:[task]}
+   if(op==='distributed-review')return {ok:true,value:{task,preflight:{...check,ready_for_execution:ready},review_digest:reviewMatches?digest:'b'.repeat(64)}}
+   if(op==='distributed-recover'){
+     assert.equal(args.task_id,taskId)
+     Object.assign(task,{status:'stopping',cleanup_receipts:{left:{fenced:true,restored:true},right:{fenced:true,restored:false}}})
+     return new Promise(resolve=>{finishRecovery=()=>{task.status='unknown';resolve({ok:true,value:task})}})
+   }
+   assert.equal(op,'distributed-start');assert.equal(args.task_id,taskId);assert.equal(args.expected_digest,digest)
+   Object.assign(task,{status:'starting',restored:false,run_id:probeId,started_nodes:['left'],execution_backend:'pd_site_v1',site_readiness_at:1760000000,
+     site_readiness:{left:{engine:{state:'loading'},router:{state:'boot'}}}})
+   return new Promise(resolve=>{loseReply=()=>{
+     resolve({ok:false,error:{message:'Lost connection'}})
+   }})
+ },'DistributedWorkbench',{},'en')
+ const button=name=>nodes(ui.render()).find(n=>n.type==='button'&&text(n)===english[name])
+ ui.render();await settle()
+ assert.equal(button('批准并启动此方案'),undefined)
+ ready=false;await button('重新预检').props.onClick();assert.equal(button('批准并启动此方案'),undefined)
+ ready=true;reviewMatches=false;await button('重新预检').props.onClick();assert.equal(button('批准并启动此方案'),undefined)
+ reviewMatches=true;await button('重新预检').props.onClick()
+ const scope=text(ui.render())
+ for(const value of [digest,'example','900','1, 3','2, 4','8310','8410','image-a','model-b'])assert.ok(scope.includes(value))
+ const start=button('批准并启动此方案'),submitted=start.props.onClick()
+ await start.props.onClick()
+ assert.equal(button('刷新任务状态').props.disabled,false)
+ await button('刷新任务状态').props.onClick()
+ assert.ok(text(ui.render()).includes(english['启动中']))
+ assert.ok(text(ui.render()).includes(english['已记录启动意图的节点']+' · left'))
+ const progress=nodes(ui.render()).find(n=>n.props['aria-label']===english['冷启动最近观测'])
+ assert.equal(nodes(progress).find(n=>n.type==='time').props.dateTime,new Date(1760000000*1000).toISOString())
+ assert.ok(text(progress).includes('prefill · left · engine Loading · Router Booting'))
+ assert.ok(text(progress).includes('decode · right · engine Awaiting observation'))
+ const recover=button('中止启动并恢复两端')
+ assert.equal(recover.props.disabled,false)
+ const recovering=recover.props.onClick()
+ await recover.props.onClick()
+ await button('刷新任务状态').props.onClick()
+ assert.ok(!text(ui.render()).includes(english['正在执行已审阅的部署，可刷新任务状态查看进度。']))
+ loseReply();await submitted
+ assert.equal(button('重试原任务清理').props.disabled,true)
+ finishRecovery();await recovering
+ assert.equal(ui.calls.filter(call=>call.op==='distributed-recover').length,1)
+ assert.equal(ui.calls.filter(call=>call.op==='distributed-start').length,1)
+ assert.equal(button('批准并启动此方案'),undefined);assert.ok(button('重试原任务清理'))
+ const receipts=nodes(ui.render()).find(n=>n.type==='details'&&text(n).includes(english['运行与恢复回执']))
+ assert.ok(text(receipts).includes(probeId))
+ assert.ok(text(receipts).includes('prefill · left · '+english['已确认']))
+ assert.ok(text(receipts).includes('decode · right · '+english['已隔离，等待确认恢复']))
+ await button('刷新任务状态').props.onClick()
+ assert.equal(ui.calls.filter(call=>call.op==='distributed-start').length,1)
+ assert.equal(ui.calls.filter(call=>call.op==='resource-catalog').length,1)
+})
+
+test('request receipts survive refresh and distinguish auxiliary buffers from full model acceptance',async()=>{
+ for(const language of ['zh','en']){
+   const label=key=>language==='en'?english[key]:key
+   const task={id:'a'.repeat(32),run_id:'b'.repeat(32),acceptance_probe_id:'c'.repeat(32),
+     plan:{title:'PD',served_model_name:'test-model'},review:{digest:'d'.repeat(64)},status:'failed',restored:true}
+   const sample=task.site_collection={run_id:task.run_id,review_digest:task.review.digest,request_id:task.acceptance_probe_id,
+     http:{request_id:task.acceptance_probe_id,path:'/v1/chat/completions',status:200,model:'test-model'},decode:{status:'collected'}}
+   const ui=fixture(op=>({ok:true,value:op==='distributed-catalog'?[task]:{servers:[],assets:{models:[],images:[]}}}),'DistributedWorkbench',{},language)
+   const button=name=>nodes(ui.render()).find(n=>n.type==='button'&&text(n)===label(name))
+   ui.render();await settle()
+   assert.ok(text(ui.render()).includes('Decode · '+label('已保存站点回执')))
+   assert.ok(text(ui.render()).includes('Prefill · '+label('等待观测')))
+   sample.prefill={status:'collected'}
+   sample.auxiliary_tcp={status:'matched',ranks:2,buffers:4,payload_bytes:16,samples_sha256:'1'.repeat(64)}
+   await button('刷新任务状态').props.onClick()
+   assert.ok(text(ui.render()).includes(label('辅助 TCP 缓冲区已逐项匹配')))
+   button('下载本次采集回执').props.onClick()
+   const exported=ui.downloads.at(-1)
+   assert.equal(exported.filename,'pilot-pd-collection-'+task.run_id+'.json')
+   assert.deepEqual(JSON.parse(await exported.blob.text()),sample)
+   sample.auxiliary_tcp.status='unconfirmed'
+   assert.ok(text(ui.render()).includes(label('辅助 TCP 缓冲区尚未确认')))
+   sample.request_id='e'.repeat(32)
+   assert.ok(text(ui.render()).includes(label('请求采集记录与本次运行不一致，请刷新后核查。')))
+   assert.equal(button('下载本次采集回执'),undefined)
+   assert.ok(ui.calls.every(c=>['distributed-catalog','resource-catalog'].includes(c.op)))
+ }
+})
+
+test('site errors and TP layout diagnostics localize their protocol fields and preserve user text',async()=>{
+ const cases=[
+   ['PD 站点 readiness 超时，须按原运行核查','PD site operation readiness timed out. Check the original run.'],
+   ['PD 站点 collect 未取得可信回执，须按原运行核查','PD site operation collect returned no trusted receipt. Check the original run.'],
+   ['PD 站点 close_observation 超时，须按原运行核查','PD site operation close_observation timed out. Check the original run.'],
+   ['PD 站点 probe 回执已过期','The receipt for PD site operation probe has expired.'],
+   ['PD prefill router 冷启动失败','Cold start failed for the PD prefill router.'],
+   ['node-a: Qwen3ForCausalLM 的 7 个查询头无法均分给 3 个 Attention TP rank','node-a: Qwen3ForCausalLM cannot evenly split 7 query heads across 3 attention TP ranks.'],
+   ['Qwen2ForCausalLM 的 2 个 KV 头无法在 3 个 Attention TP rank 间均分或复制','Qwen2ForCausalLM cannot evenly split or replicate 2 KV heads across 3 attention TP ranks.'],
+   ['Qwen3NextForCausalLM 的 linear_num_key_heads=4 无法均分给 3 个 Attention TP rank','Qwen3NextForCausalLM cannot evenly split linear_num_key_heads=4 across 3 attention TP ranks.'],
+   ['node-a: 独立观察到的现场与原运行基线不一致','node-a: The independent observation does not match the original pre-run baseline.'],
+   ['用户说 PD 站点 probe 回执已过期','用户说 PD 站点 probe 回执已过期'],
+ ]
+ const rows=cases.map(([error],i)=>({id:String(i),status:'failed',restored:true,error,plan:{title:'用户项目 '+i}}))
+ for(const language of ['en','zh']){
+   const ui=fixture(op=>({ok:true,value:op==='distributed-catalog'?rows:{servers:[],assets:{images:[],models:[]}}}),'DistributedWorkbench',{},language)
+   ui.render();await settle()
+   const tree=ui.render()
+   assert.deepEqual(nodes(tree).filter(n=>n.props.className==='infra-error').map(text),cases.map(pair=>pair[language==='en'?1:0]))
+   for(const row of rows)assert.ok(text(tree).includes(row.plan.title))
+ }
 })
 
 test('distributed preflight localizes maintained blockers and keeps user text unchanged',async()=>{

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -12,6 +13,8 @@ from dotenv import dotenv_values
 from repopilot.storage import now, redact
 
 from .contracts import Message, NewRun
+
+DB_TIMEOUT = 20
 
 
 def clean(value):
@@ -48,6 +51,19 @@ class Database:
         self.base.mkdir(parents=True, exist_ok=True)
         self.path = self.base / "state.sqlite"
         with self.connect() as db:
+            # Two first opens can both hold a read lock while switching journal
+            # mode. SQLite can return BUSY immediately to break that deadlock.
+            db.execute("PRAGMA busy_timeout=0")
+            deadline = time.monotonic() + DB_TIMEOUT
+            while True:
+                try:
+                    db.execute("PRAGMA journal_mode=WAL").fetchone()
+                    break
+                except sqlite3.OperationalError as error:
+                    if (error.sqlite_errorcode & 0xff) != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.025)
+            db.execute(f"PRAGMA busy_timeout={DB_TIMEOUT * 1000}")
             db.executescript("""
             CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, request_id TEXT UNIQUE,
                 title TEXT, goal TEXT, controller TEXT, status TEXT, control TEXT,
@@ -62,10 +78,8 @@ class Database:
 
     @contextmanager
     def connect(self):
-        db = sqlite3.connect(self.path, timeout=20)
+        db = sqlite3.connect(self.path, timeout=DB_TIMEOUT)
         db.row_factory = sqlite3.Row
-        db.execute("PRAGMA journal_mode=WAL")
-        db.execute("PRAGMA busy_timeout=20000")
         try:
             yield db
             db.commit()
