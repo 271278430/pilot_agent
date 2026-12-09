@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import vm from 'node:vm'
 import * as Intent from '../harness/plugin/intent.mjs'
+const english=JSON.parse(readFileSync(new URL('../harness/runtime/plugins/brand/en.json',import.meta.url),'utf8'))
 
 function rpcFixture(handler, additions = {}) {
   let rpc
@@ -17,6 +18,62 @@ function rpcFixture(handler, additions = {}) {
   vm.runInNewContext(code + '\napply(ctx)', { ctx, AbortController, setInterval: () => ({ unref() {} }), clearInterval() {} })
   return (endpoint, session = 'root', args = {}, kind = 'owner') => rpc(endpoint, { ...args, session_id: session }, undefined, { principal: { kind } })
 }
+
+test('current service checks admit only an idle reviewed Owner root and the exact launch',async()=>{
+  const root={id:'root',ctx:{},status:'idle',session:{header:{}}},child={id:'child',status:'idle'}
+  let permission='review',mode='workspace-write',preset='infra-lead',release,submissions=0,prompts=0
+  const args={candidate_id:'c1',launch_job_id:'a'.repeat(32)}
+  const rpc=rpcFixture(async(op,id,role,payload)=>{
+    if(op==='infra-asset-monitor')return []
+    if(op==='infra-view')return {task:{state:{status:'paused'}},actions:['test-current-service']}
+    assert.equal(op,'infra-test-current-service');assert.equal(id,'root');assert.equal(role,'owner')
+    assert.deepEqual({...payload},args);submissions++
+    await new Promise(done=>{release=done})
+    return {job_id:'original-job'}
+  },{
+    sessionController:{resolveAgent:async()=>({agent:root}),prompt:async()=>{prompts++}},
+    agents:{get:id=>id==='child'?child:root},subagents:{listChildren:async()=>[child]},
+    agentPresets:{composedPreset:()=>preset},permissionPresets:{current:()=>permission},sandboxPolicy:{resolve:()=>({mode})},
+  })
+  const endpoint='test-current-service'
+  assert.equal((await rpc(endpoint,'root',args,'agent')).ok,false)
+  for(const invalid of [{candidate_id:'c1'},{...args,gpu_ids:[7]},{...args,launch_job_id:''}]){
+    assert.equal((await rpc(endpoint,'root',invalid)).ok,false)
+  }
+  for(const [set,reset] of [
+    [()=>{permission='observe'},()=>{permission='review'}],[()=>{mode='read-only'},()=>{mode='workspace-write'}],
+    [()=>{preset='repo-expert'},()=>{preset='infra-lead'}],[()=>{root.session.header.parentSession='parent'},()=>{delete root.session.header.parentSession}],
+    [()=>{root.status='running'},()=>{root.status='idle'}],[()=>{child.status='running'},()=>{child.status='idle'}],
+  ]){
+    set()
+    assert.equal((await rpc(endpoint,'root',args)).ok,false)
+    assert.equal((await rpc('view','root')).value.actions.includes(endpoint),false)
+    reset()
+  }
+  assert.equal(submissions,0)
+  assert.ok((await rpc('view','root')).value.actions.includes(endpoint))
+  const pending=rpc(endpoint,'root',args)
+  await new Promise(setImmediate)
+  assert.equal((await rpc(endpoint,'root',args)).ok,false)
+  release()
+  assert.equal((await pending).value.job_id,'original-job')
+  assert.equal(submissions,1);assert.equal(prompts,0)
+})
+
+test('idle settlement reads skip live service verification',async()=>{
+  const reads=[]
+  const agent={id:'root',status:'idle',session:{header:{}}}
+  const rpc=rpcFixture(async(op,id,role,args)=>{
+    if(op==='infra-asset-monitor')return []
+    assert.equal(op,'infra-view')
+    reads.push({...args})
+    return {task:{id:'task',state:{status:'paused'}},actions:[]}
+  },{agents:{get:()=>agent},agentPresets:{composedPreset:()=> 'infra-lead'},sandboxPolicy:{resolve:()=>({mode:'workspace-write'})}})
+  assert.ok((await rpc('view','root',{verify_service:true})).ok)
+  await new Promise(setImmediate)
+  assert.equal(reads.filter(r=>r.verify_service===true).length,1)
+  assert.equal(reads.filter(r=>r.verify_service===false).length,1)
+})
 
 test('architecture Owner read ignores stale selection and does not compete with task mutations',async()=>{
   let release,started=false
@@ -49,6 +106,21 @@ test('runtime diagnostics are owner-only and do not acquire a mutation claim',as
   release();assert.equal((await pending).ok,true)
 })
 
+test('deployment comparison is an Owner read independent of the selected session',async()=>{
+  const jobs={baseline_job_id:'b'.repeat(32),candidate_job_id:'c'.repeat(32)},calls=[]
+  let release
+  const rpc=rpcFixture(async(op,id,role,args)=>{
+    if(op==='infra-budget'){await new Promise(done=>{release=done});return {}}
+    calls.push({op,id,role,args:{...args}});return {status:'not_comparable'}
+  },{sessionController:{resolveAgent:()=>{throw new Error('Comparison must not load a Session')}}})
+  const active=rpc('budget','old-root')
+  assert.equal((await rpc('compare-deployments','old-root',jobs,'agent')).ok,false)
+  assert.equal((await rpc('compare-deployments','old-root',jobs)).value.status,'not_comparable')
+  assert.deepEqual(calls,[{op:'infra-compare-deployments',id:'',role:'owner',args:jobs}])
+  assert.equal((await rpc('budget','old-root')).ok,false)
+  release();assert.ok((await active).ok)
+})
+
 test('a two-node settings preview uses the existing Owner read channel during another operation',async()=>{
   let release
   const gate=new Promise(resolve=>{release=resolve}),calls=[]
@@ -79,6 +151,34 @@ test('pause interrupts the actual native catalog child id before cancelling the 
     sessionController:{cancel:async()=>{stopped.push('root')}}})
   assert.equal((await rpc('pause','root')).ok,true)
   assert.deepEqual(stopped,['native-child','root'])
+})
+
+test('Owner start and resume direct the bound root to its current deployment candidate and evidence', async () => {
+  const calls=[], prompts=[]
+  const task={id:'task',plan:{kind:'deploy_verify'},state:{status:'running'}}
+  const rpc=rpcFixture(async operation=>{
+    calls.push(operation)
+    return {task}
+  },{
+    sessionController:{resolveAgent:async()=>({agent:{session:{}}}),prompt:async input=>prompts.push(input)},
+    sandboxPolicy:{resolve:()=>({mode:'workspace-write'})},
+  })
+  for (const endpoint of ['start','resume']) {
+    const reply=await rpc(endpoint,'root',{request_id:endpoint+'-request',expected_revision:1})
+    assert.equal(reply.ok,true)
+    assert.deepEqual(calls.splice(0),['infra-view','infra-bind','infra-'+endpoint])
+    const prompt=prompts.pop()
+    assert.equal(prompt.sessionId,'root')
+    assert.equal(prompt.requestId,'infra-control-'+endpoint+'-request')
+    assert.equal(prompt.mode,'queue')
+    assert.match(prompt.content[0].text,/baseline_candidate.*pilot_infra_candidate.*pilot_infra_launch.*pilot_infra_test/)
+    assert.match(prompt.content[0].text,/reconcile an unknown result/)
+  }
+  for (const plan of [{kind:'diagnose_repair'},{kind:'deploy_verify',engine_source_profile:'engine'}]) {
+    task.plan=plan
+    assert.equal((await rpc('resume','root',{request_id:'resume-other',expected_revision:2})).ok,true)
+    assert.doesNotMatch(prompts.pop().content[0].text,/baseline_candidate/)
+  }
 })
 
 test('native settlement notification contains only a Job reference and preserves raw evidence', async () => {
@@ -277,7 +377,7 @@ test('new chat always creates a fresh native root and never offers a bound blank
 
 function receiptFixture({ handler, selected = null, navigation = new AbortController(), locale } = {}) {
   let plugin, definition, active
-  const slots = new Map(), opened = [], listeners = new Map(), requests = []
+  const slots = new Map(), opened = [], listeners = new Map(), requests = [], timers=new Set()
   const storage = new Map(selected ? [['pilot-infra-selected', selected]] : [])
   const React = { createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
     useSyncExternalStore: (_subscribe, snapshot) => snapshot(),
@@ -296,11 +396,11 @@ function receiptFixture({ handler, selected = null, navigation = new AbortContro
     },
   }
   vm.runInNewContext(readFileSync(new URL('../harness/runtime/plugins/infra-domain/client.js', import.meta.url), 'utf8'), {
-    window: { __ModuleLoader__: { load: value => { plugin = value } } },
+    window: { __pilotEnglish:english, __ModuleLoader__: { load: value => { plugin = value } } },
     document: { createElement: () => ({ remove() {} }), head: { append() {} },
       addEventListener: (name, fn) => listeners.set(name, fn), removeEventListener: name => listeners.delete(name) },
     localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) },
-    setInterval: () => 1, clearInterval() {},
+    setInterval: fn=>{timers.add(fn);return fn}, clearInterval:fn=>timers.delete(fn),
   })
   plugin.factory(() => React).apply({
     effect: fn => fn(),
@@ -342,7 +442,7 @@ function receiptFixture({ handler, selected = null, navigation = new AbortContro
     render()
     return { render, tree: () => tree }
   }
-  return { replay, render, opened, listeners, requests, mount, storage, slots, main: () => slots.get('main:pilot-infra-workbench')(),settings:()=>slots.get('pilot.history.page:evaluations')() }
+  return { replay, render, opened, listeners, requests, mount, storage, slots, timers, main: () => slots.get('main:pilot-infra-workbench')(),settings:()=>slots.get('pilot.history.page:evaluations')() }
 }
 
 test('evaluation page shows empty catalog and failed reads without starting tasks', async()=>{
@@ -396,7 +496,175 @@ const nodes = tree => Array.isArray(tree) ? tree.flatMap(nodes) : !tree || typeo
 const text = tree => Array.isArray(tree) ? tree.map(text).join(' ') : typeof tree === 'string' ? tree : tree && typeof tree === 'object' ? tree.children.map(text).join(' ') : ''
 const settleUi = async () => { for (let i = 0; i < 12; i++) await Promise.resolve() }
 
-async function mountEngineView({ current = false, tampered = false, measurements = {}, ttft_slo_ms = null } = {}) {
+test('periodic refresh lets a slow task read finish',async()=>{
+  let unblock
+  const ui=receiptFixture({selected:'root',handler:async method=>{
+    if(method==='catalog')return {assets:{ready:true},tasks:[]}
+    assert.equal(method,'view')
+    await new Promise(resolve=>{unblock=resolve})
+    return {task:{id:'original-task'}}
+  }})
+  const body=ui.mount(ui.main())
+  await settleUi()
+  for(let i=0;i<3;i++)for(const poll of ui.timers)poll()
+  assert.deepEqual(ui.requests.map(r=>r.method),['catalog','view'])
+  assert.ok(ui.requests.every(r=>r.payload.verify_service===false))
+  unblock();await settleUi()
+  assert.equal(nodes(body.render()).find(n=>n.type?.name==='Task').props.view.task.id,'original-task')
+})
+test('an explicit service verification follows the selected receipt and discards stale answers',async()=>{
+  for(const language of ['zh','en']){
+    const session='selected-root',candidate='c1',job='test-job',launch='launch-job'
+    const receipt={verification:'recorded',current:false,job_id:job,launch_job_id:launch,observed_at:1800000000,passed:true}
+    const last={candidate_id:candidate,job_id:job,passed:true,gates:{identity:true},cases:[]}
+    const view={task:{...task,plan:{...task.plan,kind:'deploy_verify',gpu_ids:[0],serving:{context_length:512},workload:{input_lengths:[16],concurrency:[1]}},
+      state:{status:'paused',session_id:session,experiments:[last],hypotheses:[],strategy:{mode:'single'},strategy_history:[]}},
+      actions:[],service_candidate:candidate,current_acceptance:receipt,candidates:[],events:[],budget:{used_tokens:0,requests:0}}
+    let respond
+    const ui=receiptFixture({selected:session,locale:{getSnapshot:()=>({active:language})},handler:async(method,payload)=>{
+      if(method==='catalog')return {assets:{ready:true},tasks:[view]}
+      assert.equal(method,'view')
+      if(!payload.verify_service)return view
+      assert.equal(payload.session_id,session)
+      return new Promise(done=>{respond=done})
+    }})
+    const body=ui.mount(ui.main());await settleUi()
+    const element=nodes(body.render()).find(n=>n.type?.name==='Task')
+    const panel=ui.mount(element),button=()=>nodes(panel.render()).find(n=>n.type==='button'&&text(n)===(language==='zh'?'核验当前实例':'Verify running instance'))
+    const times=()=>nodes(panel.render()).filter(n=>n.type==='time').map(n=>n.props.dateTime)
+    const proof={...receipt,verification:'verified',current:true,verified_at:1800000010}
+    const initial=times()
+    assert.equal(initial.length,1)
+    const first=button().props.onClick()
+    await button().props.onClick()
+    assert.equal(ui.requests.filter(r=>r.payload.verify_service===true).length,1)
+    respond({...view,current_acceptance:proof});await first
+    assert.deepEqual(times(),[...initial,new Date(proof.verified_at*1000).toISOString()])
+    for(const changed of [{current:false},{current:'false'},{job_id:'another'},{launch_job_id:'another'},{verified_at:null}]){
+      const retry=button().props.onClick();assert.deepEqual(times(),initial)
+      respond({...view,current_acceptance:{...proof,...changed}});await retry
+      assert.ok(nodes(panel.render()).some(n=>n.props.role==='alert'));assert.deepEqual(times(),initial)
+    }
+    for(const changed of [{service_candidate:'another'}, {task:{...view.task,id:'another'}},
+      {task:{...view.task,state:{...view.task.state,session_id:'another'}}}]){
+      const retry=button().props.onClick()
+      respond({...view,...changed,current_acceptance:proof});await retry
+      assert.ok(nodes(panel.render()).some(n=>n.props.role==='alert'));assert.deepEqual(times(),initial)
+    }
+    const late=button().props.onClick()
+    view.current_acceptance={...receipt,launch_job_id:'restarted'}
+    panel.render()
+    respond({...view,current_acceptance:proof});await late
+    assert.deepEqual(times(),initial)
+    const stopped=button().props.onClick()
+    view.service_candidate=null;view.current_acceptance={current:false}
+    panel.render();respond({...view,service_candidate:candidate,current_acceptance:proof});await stopped
+    assert.equal(button(),undefined);assert.deepEqual(times(),[])
+  }
+})
+
+test('cross-task deployment comparisons use selected original jobs and discard stale reports',async()=>{
+  const id=letter=>letter.repeat(32)
+  for(const language of ['zh','en']){
+    const session='selected-root'
+    const deployment=(name,job,extra={})=>({task:{id:name,plan:{title:name,kind:'deploy_verify',gpu_ids:[0],serving:{context_length:512},workload:{input_lengths:[16],concurrency:[1]},...extra},
+      state:{status:'completed',session_id:session,experiments:[{job_id:id(job),candidate_id:name+'-candidate',passed:true,cases:[]}],hypotheses:[],strategy:{mode:'single'},strategy_history:[]}},
+      actions:[],candidates:[],events:[],budget:{used_tokens:0,requests:0}})
+    const view=deployment('current','c'),baseline=deployment('baseline','a'),alternative=deployment('alternative','b')
+    view.actions=['start','resume','edit','test-current-service','report']
+    view.engine_source={manual_mutation:true};view.service_launch_job_id='launch';view.service_candidate='current-candidate'
+    const tasks=[view,baseline,alternative, deployment('source','d',{engine_source_profile:'build'}), deployment('child','e',{target_task_id:'parent'}),deployment('repair','f',{kind:'diagnose_repair'})]
+    baseline.task.state.experiments.push({job_id:id('0'),candidate_id:'rollback',rollback:{retested:true}},{candidate_id:'legacy'})
+    const pending=[]
+    const ui=receiptFixture({selected:session,locale:{getSnapshot:()=>({active:language})},handler:async(method,payload)=>{
+      if(method==='catalog')return {assets:{ready:false,models:[],images:[]},tasks}
+      if(method==='view')return view
+      assert.equal(method,'compare-deployments')
+      assert.deepEqual(Object.keys(payload).sort(),['baseline_job_id','candidate_job_id'])
+      return new Promise(resolve=>pending.push(resolve))
+    }})
+    const body=ui.mount(ui.main());await settleUi()
+    const page=nodes(body.render())
+    assert.ok(page.some(n=>n.props.className==='infra-task-record'))
+    assert.ok(!page.some(n=>n.type==='button'&&text(n)===(language==='zh'?'手动填写方案':'Manually fill in the plan')))
+    const taskUi=ui.mount(page.find(n=>n.type?.name==='Task'))
+    const controls=nodes(taskUi.render()).filter(n=>n.type==='button').map(text)
+    assert.ok(controls.includes(language==='zh'?'下载验收报告':'Download acceptance report'))
+    for(const label of ['开始任务','继续任务','验收当前服务','编辑方案','Start task','continue task','Test current service','Edit plan'])assert.ok(!controls.includes(label))
+    assert.equal(nodes(taskUi.tree()).find(n=>n.type?.name==='EnginePanel').props.canDeploy,false)
+    const element=nodes(taskUi.render()).find(n=>n.type?.name==='DeploymentComparison'),panel=ui.mount(element)
+    const find=type=>nodes(panel.render()).find(n=>n.type===type)
+    const choose=name=>{find('select').props.onChange({target:{value:id(name)}});panel.render()}
+    const expectNoMetrics=()=>assert.equal(nodes(panel.render()).filter(n=>n.type==='table').length,0)
+    const call=()=>find('button').props.onClick()
+    assert.equal(find('button').props.disabled,true)
+    assert.deepEqual(nodes(panel.render()).filter(n=>n.type==='option').map(n=>n.props.value),['',id('a'),id('b')])
+    choose('a');for(const tick of ui.timers)tick();await settleUi()
+    assert.equal(pending.length,0)
+    const first=call();await call();assert.equal(pending.length,1)
+    assert.equal(ui.requests.at(-1).payload.candidate_job_id,id('c'))
+    const side=(job,task)=>({job_id:id(job),task_id:task,candidate_id:task+'-candidate',tp_size:1,gpu_count:1})
+    const measurements={successful:4,attempted:4,gpu_count:1,ttft_p95_ms:102.21,latency_p95_ms:721.9,output_tokens_per_second:38.57,gpu_seconds_per_success:1.14}
+    const report={status:'paired_observation',rank_execution_verified:false,baseline:side('a','baseline'),candidate:{...side('c','current'),tp_size:2,gpu_count:2},
+      cases:[{input_length:462,expected_output_tokens:48,concurrency:1,baseline:measurements,candidate:{...measurements,gpu_count:2,gpu_seconds_per_success:2.67}}]}
+    choose('b');pending.shift()(report);await first
+    expectNoMetrics()
+    const wrong=call();pending.shift()(report);await wrong
+    assert.ok(nodes(panel.render()).some(n=>n.props.role==='alert'));expectNoMetrics()
+    choose('a');const wrongTask=call();pending.shift()({...report,candidate:{...report.candidate,task_id:'different'}});await wrongTask
+    assert.ok(nodes(panel.render()).some(n=>n.props.role==='alert'));expectNoMetrics()
+    const accepted=call();pending.shift()(report);await accepted
+    const table=find('table'), tableText=text(table)
+    for(const value of ['4 / 4','102.21','721.9','38.57','1.14','2.67','462 / 48'])assert.ok(tableText.includes(value))
+    assert.match(text(panel.render()),language==='zh'?/同负载实测对照/:/Paired workload measurements/)
+    assert.match(text(panel.render()),language==='zh'?/正式测量批次的分配卡时/:/during the measured batch/)
+    assert.match(text(panel.render()),language==='zh'?/各 TP rank 的独立执行仍待核验/:/each TP rank still needs verification/)
+    const incomplete=call();pending.shift()({status:'not_comparable',reason:'workload_mismatch',side:'baseline',baseline:{job_id:id('a')},candidate:{job_id:id('c')},cases:[]});await incomplete
+    assert.match(text(panel.render()),language==='zh'?/负载组或逐请求输入与冻结方案不符/:/per-request inputs differ from the frozen plan/);expectNoMetrics()
+    const switched=call()
+    element.props.task=alternative.task;element.props.candidate=alternative.task.state.experiments[0];panel.render()
+    pending.shift()(report);await switched
+    assert.ok(!nodes(panel.render()).some(n=>n.props.role==='alert'));expectNoMetrics()
+    element.props.task=view.task;element.props.candidate=view.task.state.experiments[0];panel.render()
+    const vanished=call();element.props.tasks=[view];panel.render()
+    pending.shift()(report);await vanished
+    assert.equal(find('button'),undefined);expectNoMetrics()
+    view.task.plan.engine_source_profile='custom-source'
+    assert.equal(nodes(taskUi.render()).find(n=>n.type?.name==='DeploymentComparison'),undefined)
+  }
+})
+
+test('paused deployment tests submit the current candidate and launch from the task in either language',async()=>{
+  const action='test-current-service',launch='a'.repeat(32)
+  for(const [locale,label] of [['zh','验收当前服务'],['en','Test current service']]){
+    let stale=false
+    const view={task:{...task,plan:{...task.plan,kind:'deploy_verify',gpu_ids:[0],serving:{context_length:512},workload:{input_lengths:[16],concurrency:[1]}},
+      state:{status:'paused',experiments:[],hypotheses:[],strategy:{mode:'single'},strategy_history:[]}},
+      actions:[action],service_candidate:'current',service_launch_job_id:launch,candidates:[],events:[],budget:{used_tokens:1000,requests:1}}
+    const ui=receiptFixture({selected:'original-root',locale:{getSnapshot:()=>({active:locale})},handler:async(method,payload)=>{
+      if(method==='catalog')return {assets:{ready:true},tasks:[view]}
+      if(method==='view')return view
+      assert.equal(method,action)
+      assert.deepEqual({...payload},{session_id:'original-root',candidate_id:'current',launch_job_id:launch})
+      if(stale)throw new Error('Current service differs from the reviewed launch')
+      return {job_id:'verified-job'}
+    }})
+    const body=ui.mount(ui.main());await settleUi()
+    const panel=ui.mount(nodes(body.render()).find(n=>n.type?.name==='Task'))
+    const button=()=>nodes(panel.render()).find(n=>n.type==='button'&&text(n)===label)
+    assert.ok(button())
+    await button().props.onClick()
+    assert.deepEqual(ui.requests.map(r=>r.method).filter(m=>!['catalog','view'].includes(m)),[action])
+    stale=true;await button().props.onClick()
+    assert.match(text(nodes(body.render()).find(n=>n.props.role==='alert')),locale==='zh'?/当前服务与已审阅的启动作业不符/:/Current service differs from the reviewed launch/)
+    view.service_launch_job_id=null;assert.equal(button(),undefined)
+    view.service_launch_job_id=launch;view.actions=[];view.task.state.active_job='verified-job'
+    assert.equal(button(),undefined)
+    assert.match(text(panel.render()),locale==='zh'?/对话已暂停，可在本任务中查看当前作业/:/The conversation is paused/)
+  }
+})
+
+async function mountEngineView({ current = false, tampered = false, measurements = {}, ttft_slo_ms = null, language='zh' } = {}) {
   const last = { candidate_id: 'c1', passed: true, gates: { identity: true, quality: true, test_complete: true, performance: true }, cases: [], ...measurements }
   const view = { task: { ...task, plan: { ...task.plan, kind: 'deploy_verify', machine_id: 'server', gpu_ids: [7],serving:{context_length:4096},workload:{input_lengths:[128],concurrency:[1],requests_per_case:2,max_new_tokens:24} },
     state: { status: 'running', execution_mode: 'manual', active_job: null, experiments: [last], hypotheses: [], repairs: 0,
@@ -406,7 +674,7 @@ async function mountEngineView({ current = false, tampered = false, measurements
       candidates: [{ candidate_id: 'c1', build: tampered ? 'unverified' : 'passed', changed_files: [], active: true,
         source_digest: 'source', decision: 'allowed-once', ...(tampered ? { error: 'Installed artifact changed' } : {}) }] } }
   view.task.plan.ttft_slo_ms=ttft_slo_ms
-  const ui = receiptFixture({ selected: 'engine-root', handler: async method => method === 'view' ? view : { assets: { ready: true }, tasks: [view] } })
+  const ui = receiptFixture({ selected: 'engine-root', locale:{getSnapshot:()=>({active:language})}, handler: async method => method === 'view' ? view : { assets: { ready: true }, tasks: [view] } })
   const body = ui.mount(ui.main()); await settleUi()
   const taskUi = ui.mount(nodes(body.render()).find(n => n.type?.name === 'Task'))
   const engineUi = ui.mount(nodes(taskUi.tree()).find(n => n.type?.name === 'EnginePanel'))
@@ -421,6 +689,26 @@ test('performance target is unconfigured without SLO and old missing metrics nev
   assert.match(text(noTarget.taskUi.tree()),/TPOT估算 P95/)
   const target=await mountEngineView({current:true,ttft_slo_ms:100})
   assert.match(text(target.taskUi.tree()),/性能目标 · 通过/)
+})
+
+test('token count mismatches preserve phase denominators and suppress zero-success token throughput',async()=>{
+  const mismatch={input_tokens:464,output_tokens:46,requests:2}
+  const c={input_length:464,expected_output_tokens:48,concurrency:1,attempted:4,successful:0,warmup_attempted:2,
+    output_tokens_per_second:0,requests_per_second:0,token_count_mismatches:{warmup:[mismatch],measured:[{...mismatch,requests:4}]}}
+  for(const language of ['zh','en']){
+    const {taskUi}=await mountEngineView({language,measurements:{cases:[c]}})
+    const tree=taskUi.tree()
+    const tables=nodes(tree).filter(n=>n.type==='table')
+    const mismatches=tables.find(t=>text(t).includes(language==='zh'?'请求 token 数与方案不符':'Request token counts differ'))
+    const rows=nodes(mismatches).filter(n=>n.type==='tr').slice(1).map(text)
+    assert.deepEqual(rows,[(language==='zh'?'预热请求':'Warm-up requests')+' 1 464 48 464 46 2 / 2',
+      (language==='zh'?'正式请求':'Measured requests')+' 1 464 48 464 46 4 / 4'])
+    const metrics=tables.find(t=>text(t).includes('E2E P95(ms)'))
+    const values=nodes(metrics).filter(n=>n.type==='td').map(text)
+    assert.deepEqual(values.slice(-2),['0.0',language==='zh'?'缺测':'Not measured'])
+  }
+  const {taskUi}=await mountEngineView({measurements:{cases:[{...c,warmup_attempted:undefined,token_count_mismatches:undefined}]}})
+  assert.match(text(taskUi.tree()),/缺测/);assert.doesNotMatch(text(taskUi.tree()),/请求 token 数与方案不符/)
 })
 
 test('matrix fields accept Chinese commas and submit current values without relying on blur',async()=>{
@@ -443,11 +731,11 @@ test('matrix fields accept Chinese commas and submit current values without rely
   assert.equal(field().props.value,'128,')
 })
 
-async function mountNewEditor(assets) {
-  const ui=receiptFixture({handler:async()=>({assets:{...assets,ready:true},tasks:[]})})
+async function mountNewEditor(assets,language='zh') {
+  const ui=receiptFixture({locale:{getSnapshot:()=>({active:language})},handler:async()=>({assets:{...assets,ready:true},tasks:[]})})
   const body=ui.mount(ui.main())
   await settleUi()
-  nodes(body.render()).find(n=>n.type==='button'&&text(n)==='手动填写方案').props.onClick()
+  nodes(body.render()).find(n=>n.type==='button'&&text(n)===(language==='zh'?'手动填写方案':'Manually fill in the plan')).props.onClick()
   const element=nodes(body.render()).find(n=>n.type?.name==='Editor')
   const saved=[]
   const editor=ui.mount({...element,props:{...element.props,onSave:plan=>saved.push(plan)}})
@@ -456,6 +744,23 @@ async function mountNewEditor(assets) {
   const submit=()=>editor.tree().props.onSubmit({preventDefault(){}})
   return {editor,field,change,saved,submit}
 }
+
+test('deployment editor can set and clear the optional JIT compile jobs in either language',async()=>{
+  const assets={machines:[{id:'fixture',transport:'local',allowed_gpu_ids:[0]}],models:[{id:'model'}],images:[{id:'engine',engine:'sglang'}]}
+  for(const language of ['zh','en']){
+    const {editor,field,saved,submit}=await mountNewEditor(assets,language)
+    const label=language==='zh'?'JIT 编译并发（1–4，可留空）':'JIT compile jobs (1–4, optional)'
+    const control=()=>field(label,'input')
+    const input=control().props
+    assert.deepEqual([input.type,input.min,input.max,input.step,input.value],['number',1,4,1,''])
+    assert.ok(!input.required)
+    for(const value of ['1','4','']){
+      control().props.onChange({target:{value}});editor.render()
+      assert.equal(control().props.value,value===''?'':Number(value))
+      submit();assert.equal(saved.at(-1).serving.jit_compile_jobs,value===''?null:Number(value))
+    }
+  }
+})
 
 test('deployment editor selects supported node-local images and updates memory, attention and source profile on switches',async()=>{
   const machines=[{id:'unsupported',transport:'ssh'},{id:'host',transport:'local',allowed_gpu_ids:[1]},
@@ -490,6 +795,30 @@ test('deployment editor selects supported node-local images and updates memory, 
   assert.match(text(editor.tree()),/此节点尚无已核验的模型/)
   submit()
   assert.equal(saved.length,1)
+})
+
+test('SGLang KV page size uses an explicit one-token option, clears on vLLM, and follows the selected node',async()=>{
+  const assets={machines:[{id:'local',transport:'local',allowed_gpu_ids:[0]},{id:'remote',transport:'ssh',allowed_gpu_ids:[0]}],
+    models:[{id:'a'},{id:'b'},{id:'remote',server_id:'remote'}],
+    images:[{id:'sglang'},{id:'vllm',engine:'vllm'},{id:'vllm',server_id:'remote',engine:'vllm'}]}
+  for(const language of ['zh','en']){
+    const {editor,field,change,saved,submit}=await mountNewEditor(assets,language)
+    const translated=key=>language==='zh'?key:english[key]
+    const label=translated('SGLang KV 缓存页大小')
+    assert.deepEqual(nodes(field(label)).filter(n=>n.type==='option').map(n=>[n.props.value,text(n)]),
+      [['',translated('沿用镜像默认值')],['1','1 token']])
+    assert.equal(field(label).props.value,'')
+    submit();assert.ok(!Object.hasOwn(saved.at(-1).serving,'page_size'))
+    change(label,'1');change(translated('模型资产'),'b')
+    submit();assert.equal(saved.at(-1).serving.page_size,1)
+    change(label,'');submit();assert.ok(!Object.hasOwn(saved.at(-1).serving,'page_size'))
+    change(label,'1');change(translated('Docker引擎镜像'),'vllm')
+    submit();assert.ok(!Object.hasOwn(saved.at(-1).serving,'page_size'));assert.ok(!text(editor.tree()).includes(label))
+    change(translated('Docker引擎镜像'),'sglang');assert.equal(field(label).props.value,'')
+    change(label,'1');change(translated('目标机器'),'remote')
+    submit();assert.ok(!Object.hasOwn(saved.at(-1).serving,'page_size'));assert.ok(!text(editor.tree()).includes(label))
+    change(translated('目标机器'),'local');assert.equal(field(label).props.value,'')
+  }
 })
 
 test('an empty machine catalog cannot select legacy host assets or save a phantom machine',async()=>{
@@ -724,6 +1053,22 @@ test('observation-only Session rejects domain mutations before reaching Python',
   assert.deepEqual(operations, [])
   await tools.get('pilot_infra_resource_observe').execute({}, { agent: { id: 'root' } })
   assert.deepEqual(operations, ['infra-tool'])
+})
+
+test('resource approval shows the reviewed container PID limit and SGLang KV page size',async()=>{
+  let tool,reason
+  const review={id:'proposal',digest:'digest',server_id:'node',reason:'Review this deployment',limits:{cpu_cores:4},
+    plan:{gpu_ids:[0,1],model_asset:'model',image_asset:'image',serving:{}}}
+  const ctx={effect:fn=>fn(),tools:{register:definition=>{tool=definition}},sandboxPolicy:{resolve:()=>({mode:'workspace-write'})},
+    approval:{request:async value=>{reason=value.displayReason;return 'allowed-once'}},pilotWorkspace:{rootId:()=>'root',ensure:async()=>({}),
+      intent:()=>Intent.classify('帮我部署Qwen3'),request:async op=>op==='infra-tool'?review:{...review,decision:'allowed-once'}}}
+  const code=readFileSync(new URL('../harness/runtime/plugins/workspace/index.mjs',import.meta.url),'utf8').replace(/^import .*$/gm,'').replaceAll('export ','')
+  vm.runInNewContext(code+'\nregisterTools(ctx,{role:"infra-lead",tools:[{name:"infra_resource_request_approval"}]})',{ctx,Intent,Service:class {},defineTool:v=>v})
+  const request=()=>tool.execute({}, {agent:{id:'root'},callId:'call',concludeTurn(){}})
+  await request();assert.doesNotMatch(reason,/KV cache page size/);assert.match(reason,/Container PID limit: 512 \(default\)/)
+  review.plan.serving.page_size=1;review.limits.pid_limit=768
+  await request();assert.match(reason,/SGLang KV cache page size: 1 token/);assert.match(reason,/Container PID limit: 768\n/)
+  review.limits.pid_limit=512;await request();assert.match(reason,/Container PID limit: 512\n/)
 })
 
 test('asset approval shows the exact source to the Owner but redacts the model result', async () => {

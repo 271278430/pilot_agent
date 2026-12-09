@@ -1,9 +1,9 @@
 """Domain requests, independent of the official Session/turn lifecycle."""
 
 import re
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 
 class Contract(BaseModel):
@@ -17,6 +17,17 @@ class ServingConfig(Contract):
     attention_backend: str = Field(default='triton',pattern=r'^[a-z0-9_]{1,40}$')
     max_new_tokens: int = Field(default=96, ge=8, le=1024)
     stop: list[str] = Field(default_factory=list, max_length=4)
+    jit_compile_jobs: int | None = Field(default=None, strict=True, ge=1, le=4)
+    page_size: Annotated[int, Field(strict=True, ge=1, le=1, json_schema_extra={"enum": [1]})] | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler):
+        fields = handler(self)
+        if self.jit_compile_jobs is None:
+            fields.pop("jit_compile_jobs", None)
+        if self.page_size is None:
+            fields.pop("page_size", None)
+        return fields
 
 
 class Workload(Contract):
@@ -130,6 +141,10 @@ class AdapterEdit(Contract):
 
 class JobRequest(Contract):
     candidate_id: str = Field(pattern=r"^c[1-9][0-9]*$")
+
+
+class CurrentServiceTest(JobRequest):
+    launch_job_id: str = Field(pattern=r"^[a-f0-9]{32}$")
 
 
 class EngineSourceRead(Contract):

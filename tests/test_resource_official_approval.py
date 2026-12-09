@@ -15,13 +15,14 @@ from pilot_host.cli import composition
 from repopilot.harness import dsh_executable
 from repopilot.mock_model import ScriptedModel
 from tests.intent_fixture import with_intent_fixture
+from tests.test_host_settings import wait_for_host
 from tests.test_resource_authority import fixture, proposal, target
 
 
 @pytest.mark.parametrize("outcome", ["allowed-once", "rejected", "cancelled", "unavailable"])
 def test_native_approval_audit_and_task_authority(tmp_path, outcome):
     project = Path(__file__).resolve().parents[1]
-    infra, resources, _ = fixture(tmp_path)
+    infra, resources, observation = fixture(tmp_path)
     home = tmp_path / ".local/harness-web"
     home.mkdir()
     inbox = tmp_path / "runs/harness-inbox"
@@ -112,20 +113,7 @@ def test_native_approval_audit_and_task_authority(tmp_path, outcome):
             )
         client = httpx.Client(timeout=35, follow_redirects=True)
         try:
-            for _ in range(180):
-                assert process.poll() is None, (home / "host.log").read_text(errors="replace")
-                if (home / "entry.json").is_file():
-                    try:
-                        if (
-                            client.get(
-                                json.loads((home / "entry.json").read_text())["url"]
-                            ).status_code
-                            == 200
-                        ):
-                            break
-                    except httpx.TransportError:
-                        pass
-                time.sleep(0.2)
+            wait_for_host(home, process, client)
             stale = rpc(
                 client,
                 "resource-catalog",
@@ -143,7 +131,18 @@ def test_native_approval_audit_and_task_authority(tmp_path, outcome):
             )
             assert not denied["ok"]
             session_id = rpc(client, "new-session", {}, "pilot-infra-api")["sessionId"]
-            pending = proposal(resources, session_id)
+            if outcome == "allowed-once":
+                server = resources.registry.get("a100-server")
+                ceiling = rpc(client, "resource-policy", {
+                    "server_id": server["id"], "expected_revision": server["revision"],
+                    "policy": {**server["policy"], "max_pid_limit": 768},
+                }, "pilot-infra-api")
+                assert ceiling["policy"]["max_pid_limit"] == 768
+                observation["cpu"].update(affinity_cores=4, affinity_ids=[0, 1, 32, 33])
+                resources.observe({"server_id": "a100-server"})
+                pending = proposal(resources, session_id, limits={"cpu_ids": [32, 0], "pid_limit": 768})
+            else:
+                pending = proposal(resources, session_id)
             # Owner mode is the official permission-presets service, not a
             # duplicated boolean in domain state.
             rpc(
@@ -207,6 +206,10 @@ def test_native_approval_audit_and_task_authority(tmp_path, outcome):
             assert value["decision"] == outcome and value["decision_source"] == "native-approval"
             if outcome == "allowed-once":
                 task = infra.store.get(value["task_id"])
+                assert '"cpu_ids":[0,32]' in asked[0]["data"]["reason"]
+                assert "Container PID limit: 768\n" in asked[0]["data"]["reason"]
+                limits = resources.check_task(task, "launch")["limits"]
+                assert limits["cpu_ids"] == [0, 32] and limits["pid_limit"] == 768
                 assert task["state"]["status"] == "draft" and not task["state"]["active_job"]
                 assert task["state"]["session_id"] == session_id
                 # Backend materialization precedes official tool/turn commit.

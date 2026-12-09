@@ -8,7 +8,7 @@ from pathlib import Path
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("category", choices=["software", "network", "distributed"])
+    parser.add_argument("category", choices=["software", "network", "distributed", "deployment"])
     parser.add_argument("action")
     parser.add_argument("--file", type=Path)
     parser.add_argument("--task-id")
@@ -23,9 +23,25 @@ def main(argv=None):
     parser.add_argument("--run-id")
     parser.add_argument("--phase", choices=["warm", "cold"])
     parser.add_argument("--baseline-id")
+    parser.add_argument("--baseline-job", help="Completed baseline test Job for a TP comparison")
+    parser.add_argument("--candidate-job", help="Completed candidate test Job for a TP comparison")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--source-root", type=Path, help="Installed SGLang package directory for candidate export")
     args = parser.parse_args(argv)
+    if args.category == "deployment":
+        allowed = {"root", "category", "action", "baseline_job", "candidate_job"}
+        if (args.action != "compare" or not args.baseline_job or not args.candidate_job
+                or any(value is not None for key, value in vars(args).items() if key not in allowed)):
+            parser.error("deployment compare requires --baseline-job ID and --candidate-job ID")
+        from pilot_infra.service import InfraService
+
+        result = InfraService(args.root).dispatch("compare-deployments", "", "owner", {
+            "baseline_job_id": args.baseline_job, "candidate_job_id": args.candidate_job,
+        })
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+    if args.baseline_job or args.candidate_job:
+        parser.error("--baseline-job and --candidate-job apply only to deployment compare")
     advice = args.category == "distributed" and args.action in ("recommend", "readiness")
     filters = {key: value for key, value in (
         ("model_asset", args.model_asset), ("context_length", args.context_length), ("concurrency", args.concurrency),

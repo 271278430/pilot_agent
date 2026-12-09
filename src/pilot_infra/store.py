@@ -35,6 +35,12 @@ class InfraStore:
             CREATE TABLE IF NOT EXISTS bindings(session_id TEXT PRIMARY KEY, task_id TEXT, kind TEXT);
             CREATE TABLE IF NOT EXISTS controls(task_id TEXT, request_id TEXT, payload TEXT, PRIMARY KEY(task_id, request_id));
             CREATE TABLE IF NOT EXISTS operations(id TEXT PRIMARY KEY, task_id TEXT, action TEXT, status TEXT, data TEXT);
+            CREATE INDEX IF NOT EXISTS deployment_task_placement ON tasks(
+                json_extract(plan,'$.machine_id'),json_extract(plan,'$.model_asset'),
+                json_extract(plan,'$.image_asset'),json_extract(plan,'$.gpu_ids')
+            ) WHERE json_valid(plan);
+            CREATE INDEX IF NOT EXISTS deployment_task_operations ON operations(task_id)
+                WHERE action IN ('launch','rollback','test');
             CREATE TABLE IF NOT EXISTS locks(resource TEXT PRIMARY KEY, task_id TEXT);
             """)
 
@@ -60,6 +66,15 @@ class InfraStore:
             """SELECT DISTINCT r.task_id FROM pd_rehearsal_runs r
                WHERE json_type(r.receipt, '$.container_cleanup_confirmed') IS NOT 'true'
                   OR EXISTS (SELECT 1 FROM locks WHERE task_id = 'pd-rehearsal-' || r.id)""")}
+
+    def require_available_assets(self, *identities):
+        from .asset_service import AssetService
+        from .resource_registry import ResourceRegistry
+
+        if (self.root / ".local/resources/registry.sqlite3").is_file():
+            with ResourceRegistry(self.root).db() as registry:
+                for identity in set(identities):
+                    AssetService.require_available_registration(registry, "asset", identity)
 
     def directory(self, task_id):
         if not re.fullmatch(r"[a-f0-9]{32}", task_id):
@@ -122,6 +137,7 @@ class InfraStore:
                 raise ValueError("Request ID reused with different plan")
             task_id = previous["id"]
         else:
+            self.require_available_assets(payload["model_asset"], payload["image_asset"])
             task_id = uuid.uuid4().hex
             self.directory(task_id).mkdir(parents=True)
             state = {
@@ -192,6 +208,7 @@ class InfraStore:
                     raise ValueError("Plan revision conflict; reload current task")
                 if state["status"] != "draft":
                     raise ValueError("Only an unstarted draft can be revised")
+                self.require_available_assets(request.plan.model_asset, request.plan.image_asset)
                 c.execute(
                     "UPDATE tasks SET plan=?, revision=revision+1 WHERE id=?",
                     (request.plan.model_dump_json(), task_id),
@@ -299,6 +316,110 @@ class InfraStore:
             ]
         return [self.operation(i) for i in ids]
 
+    @staticmethod
+    def service_launch(db, task_id, candidate_id):
+        row = db.execute(
+            "SELECT id,action,status,data FROM operations WHERE task_id=? "
+            "AND action IN ('launch','rollback','stop') AND json_extract(data,'$.dispatch_state') IS NOT 'not_started' "
+            "ORDER BY rowid DESC LIMIT 1", (task_id,)
+        ).fetchone()
+        if not row or row["action"] != "launch" or row["status"] != "completed":
+            return None
+        data = json.loads(row["data"])
+        identity = data.get("result", {}).get("identity") or {}
+        if (data.get("consumer_task_id") == task_id and data.get("candidate_id") == candidate_id
+                and identity.get("passed") is True and identity.get("container_id")):
+            return row["id"]
+
+    @staticmethod
+    def owner_test_job(db, task_id, launch_id):
+        return db.execute(
+            "SELECT id,status FROM operations WHERE task_id=? AND action='test' "
+            "AND json_extract(data,'$.owner_launch_job_id')=? AND json_extract(data,'$.dispatch_state') IS NOT 'not_started'",
+            (task_id, launch_id),
+        ).fetchone()
+
+    @staticmethod
+    def current_test_blocker(db, task_id, state, plan):
+        if state["status"] != "paused" or time.time() >= state.get("deadline_epoch", 0):
+            return "Current service requires a paused task with a valid deadline"
+        if state.get("active_job") or db.execute(
+            "SELECT 1 FROM operations WHERE task_id=? AND status IN ('submitted','running','unknown')", (task_id,)
+        ).fetchone():
+            return "Existing job must settle before testing the current service"
+        locks = {r[0] for r in db.execute("SELECT resource FROM locks WHERE task_id=?", (task_id,))}
+        if not all(f"{plan['machine_id']}:gpu:{gpu}" in locks for gpu in plan["gpu_ids"]):
+            return "Original deployment no longer owns all approved devices"
+
+    def claim_current_test(self, task_id, request):
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT state,plan FROM tasks WHERE id=?", (task_id,)).fetchone()
+            state, plan = json.loads(row["state"]), json.loads(row["plan"])
+            if (plan["kind"] != "deploy_verify" or plan.get("engine_source_profile")
+                    or state.get("service_candidate") != request.candidate_id
+                    or self.service_launch(db, task_id, request.candidate_id) != request.launch_job_id):
+                raise ValueError("Current service differs from the reviewed launch")
+            existing = self.owner_test_job(db, task_id, request.launch_job_id)
+            if existing:
+                return existing["id"], False
+            blocker = self.current_test_blocker(db, task_id, state, plan)
+            if blocker:
+                raise ValueError(blocker)
+            operation = uuid.uuid4().hex
+            data = {"consumer_task_id": task_id, "candidate_id": request.candidate_id,
+                    "owner_launch_job_id": request.launch_job_id}
+            db.execute("INSERT INTO operations VALUES(?,?,?,?,?)",
+                       (operation, task_id, "test", "submitted", json.dumps(data)))
+            state["active_job"] = operation
+            db.execute("UPDATE tasks SET state=? WHERE id=?", (json.dumps(state), task_id))
+            db.execute("INSERT INTO events(task_id,kind,data,created) VALUES(?,?,?,?)",
+                       (task_id, "job_submitted", json.dumps({**data, "id": operation, "action": "test"}), now()))
+        return operation, True
+
+    def record_worker(self, operation_id, pid):
+        with self.db() as db:
+            db.execute("UPDATE operations SET data=json_set(data,'$.pid',?,'$.submitted_epoch',?,'$.dispatch_state','started') "
+                       "WHERE id=? AND status IN ('submitted','running')", (pid, time.time(), operation_id))
+
+    def fail_worker_start(self, operation_id, stage):
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT task_id,action,data FROM operations WHERE id=? AND status='submitted' "
+                             "AND json_extract(data,'$.pid') IS NULL", (operation_id,)).fetchone()
+            if not row:
+                return
+            owner_id = row["task_id"]
+            data = json.loads(row["data"])
+            task_id = data.get("consumer_task_id", owner_id)
+            failure = {"dispatch_state": "not_started", "dispatch_stage": stage, "error": "Worker failed to start"}
+            data.update(failure, ended_epoch=time.time())
+            db.execute("UPDATE operations SET status='failed',data=? WHERE id=?", (json.dumps(data), operation_id))
+            db.execute("UPDATE tasks SET state=json_set(state,'$.active_job',null) "
+                       "WHERE id IN (?,?) AND json_extract(state,'$.active_job')=?", (owner_id, task_id, operation_id))
+            db.execute("DELETE FROM locks WHERE task_id=? AND EXISTS (SELECT 1 FROM tasks WHERE id=? "
+                       "AND json_extract(state,'$.service_candidate') IS NULL AND json_extract(state,'$.active_job') IS NULL)",
+                       (owner_id, owner_id))
+            receipt = {"id": operation_id, "action": row["action"], "candidate_id": data.get("candidate_id"), **failure}
+            db.execute("INSERT INTO events(task_id,kind,data,created) VALUES(?,?,?,?)",
+                       (task_id, "job_start_failed", json.dumps(receipt), now()))
+
+    def reconcile_worker(self, operation_id, missing=False):
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            job = db.execute("SELECT task_id,status,data FROM operations WHERE id=?", (operation_id,)).fetchone()
+            data = json.loads(job["data"])
+            scope = (job["task_id"], data.get("consumer_task_id", job["task_id"]), operation_id)
+            if job["status"] in {"completed", "failed", "cancelled"}:
+                db.execute("UPDATE tasks SET state=json_set(state,'$.active_job',null) "
+                           "WHERE id IN (?,?) AND json_extract(state,'$.active_job')=?", scope)
+            elif missing and job["status"] in {"submitted", "running"}:
+                db.execute("UPDATE operations SET status='unknown',data=json_set(data,'$.error',?) WHERE id=?",
+                           ("Worker absent; container effects require inspect/recovery", operation_id))
+                db.execute("UPDATE tasks SET state=json_set(state,'$.status','paused','$.error',?) "
+                           "WHERE id IN (?,?) AND json_extract(state,'$.active_job')=?",
+                           ("执行器意外退出，原操作状态待核对。保留 Job 并禁止自动重放。", *scope))
+
     def latest_test(self, owner_id, consumer_id, candidate_id):
         with self.db() as db:
             row = db.execute(
@@ -327,8 +448,7 @@ class InfraStore:
         """Publish the terminal Job state, ownership changes and event together."""
         if status not in {"completed", "failed", "cancelled", "unknown"}:
             raise ValueError("Invalid Job settlement state")
-        event = {"id": operation_id, "action": action, "candidate_id": candidate_id,
-                 "status": status, "result": result, "evidence": f"jobs/{operation_id}/result.json"}
+        measurement_recorded = False
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             operation = db.execute("SELECT * FROM operations WHERE id=?", (operation_id,)).fetchone()
@@ -339,19 +459,33 @@ class InfraStore:
                     or data.get("candidate_id") != candidate_id):
                 raise ValueError("Original Job scope changed before settlement")
             data.update(result=result, ended_epoch=time.time())
-            db.execute("UPDATE operations SET status=?,data=? WHERE id=?",
-                       (status, json.dumps(data), operation_id))
             states = {}
             for identity in {owner_id, task_id}:
                 row = db.execute("SELECT state FROM tasks WHERE id=?", (identity,)).fetchone()
                 if not row:
                     raise ValueError("Job task disappeared before settlement")
                 state = json.loads(row["state"])
+                if data.get("owner_launch_job_id"):
+                    state["notified_jobs"] = sorted({*(state.get("notified_jobs") or []), operation_id})
+                if identity == task_id and status == "completed" and action in {"test", "rollback"}:
+                    expected_state = "paused" if data.get("owner_launch_job_id") else "running"
+                    if (state["status"] == expected_state and state.get("active_job") == operation_id
+                            and data["ended_epoch"] < state.get("deadline_epoch", 0)):
+                        state["experiments"].append(result)
+                        measurement_recorded = True
+                        if not data.get("owner_launch_job_id"):
+                            state["phase"] = "review"
+                    else:
+                        status = "cancelled"
                 if status != "unknown" and state.get("active_job") == operation_id:
                     state["active_job"] = None
                 states[identity] = state
                 db.execute("UPDATE tasks SET state=? WHERE id=?", (json.dumps(state), identity))
             owner_state = states[owner_id]
+            db.execute("UPDATE operations SET status=?,data=? WHERE id=?",
+                       (status, json.dumps(data), operation_id))
+            event = {"id": operation_id, "action": action, "candidate_id": candidate_id,
+                     "status": status, "result": result, "evidence": f"jobs/{operation_id}/result.json"}
             if status != "unknown" and not owner_state.get("service_candidate") and not owner_state.get("active_job"):
                 db.execute("DELETE FROM locks WHERE task_id=?", (owner_id,))
             db.execute("INSERT INTO events(task_id,kind,data,created) VALUES(?,?,?,?)",
@@ -359,6 +493,7 @@ class InfraStore:
         self.sync({"id": owner_id})
         if task_id != owner_id:
             self.sync({"id": task_id})
+        return measurement_recorded
 
     def operation(self, operation_id, status=None, **values):
         with self.db() as c:
@@ -487,8 +622,10 @@ class AssetRegistry:
             raise ValueError("Engine has no admitted container adapter")
         if not cleanup:
             from .container_runtime import admit_backend
+            from .fleet_worker import sglang_page_size
 
             admit_backend(image, plan.serving.attention_backend)
+            sglang_page_size(plan.serving.page_size, image.get("engine", "sglang"))
         if cleanup:
             pass
         elif plan.authorization_id:

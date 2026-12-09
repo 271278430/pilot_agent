@@ -18,7 +18,7 @@ def main(argv=None):
     file_commands = {
         "save": "save", "stack": "save_stack", "executor": "configure_executor", "check-executor": "inspect_executor",
         "prepare": "prepare", "register-proposal": "register_proposal", "retire-registration": "retire_registration",
-        "preview-packages": "preview_packages",
+        "review-retirement": "review_retirement", "preview-packages": "preview_packages",
     }
     for name in file_commands:
         p = sub.add_parser(name)

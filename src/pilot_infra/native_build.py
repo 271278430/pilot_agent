@@ -18,6 +18,7 @@ from . import native_build_guest, native_build_worker
 from .asset_service import AssetService
 from .fleet_transport import FleetTransport
 from .node_authority import current_node_check, require_operation
+from .store import InfraStore
 
 RECIPE = "mooncake-te-musa4-0.3.14"
 
@@ -180,12 +181,19 @@ class NativeBuild:
 
     def plan(self, *, server_id, image_asset_id, task_id, python="/usr/bin/python3"):
         directory = self.directory(task_id)
-        scope, server = self._scope(server_id, image_asset_id, task_id, python)
+        store = InfraStore(self.layout.root)
+        with store.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            scope, server = self._scope(server_id, image_asset_id, task_id, python)
+            self._save_plan(directory, scope, server)
+        return scope
+
+    def _save_plan(self, directory, scope, server):
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         with closing(sqlite3.connect(directory / "owner.lock.sqlite3")) as lock:
             lock.execute("BEGIN IMMEDIATE")
             if (directory / "scope.json").exists():
-                if self.load(task_id) != scope:
+                if self.load(scope["task_id"]) != scope:
                     raise ValueError("Native task ID already binds a different review")
             else:
                 for label, module in (
@@ -198,7 +206,6 @@ class NativeBuild:
                     (directory / (label + ".py")).write_bytes(content)
                 atomic_json(directory / "node.json", server)
                 atomic_json(directory / "scope.json", scope)
-        return scope
 
     def load(self, task_id):
         return json.loads((self.directory(task_id) / "scope.json").read_text(encoding="utf-8"))

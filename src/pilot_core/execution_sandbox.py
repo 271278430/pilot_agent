@@ -10,7 +10,7 @@ import time
 import uuid
 from pathlib import Path
 
-from repopilot.storage import replace_with_retry
+from repopilot.storage import atomic_temp_path, replace_with_retry
 
 from .docker import docker
 
@@ -45,7 +45,7 @@ CONTROL_ENV = {
 def atomic(path, value):
     if path.is_symlink():
         raise ValueError("Sandbox metadata cannot be a symbolic link")
-    temp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+    temp = atomic_temp_path(path)
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:

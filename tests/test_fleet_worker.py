@@ -599,8 +599,8 @@ def test_remote_launch_rejects_path_not_checked_with_image(tmp_path, monkeypatch
         worker.launch(tmp_path, request, uuid.uuid4().hex)
 
 
-@pytest.mark.parametrize("corrupt", [False, True, "low_disk"])
-def test_fixed_download_checks_bytes_hash_and_reuses_verified_cache(tmp_path, monkeypatch, corrupt):
+@pytest.mark.parametrize(("corrupt", "slow"), [(False, False), (True, False), ("low_disk", False), (False, True)])
+def test_fixed_download_checks_bytes_hash_and_reuses_verified_cache(tmp_path, monkeypatch, corrupt, slow):
     contents = {
         "config.json": b'{"model_type":"llama"}',
         "tokenizer.json": b"{}",
@@ -617,6 +617,19 @@ def test_fixed_download_checks_bytes_hash_and_reuses_verified_cache(tmp_path, mo
     }
     monkeypatch.setattr(worker, "resolve_model", lambda *_: manifest)
     calls = []
+    snapshots = []
+    if slow:
+        from itertools import count
+        from types import SimpleNamespace
+
+        clock = count(0, 3)
+        monkeypatch.setattr(worker, "time", SimpleNamespace(time=time.time, sleep=time.sleep, monotonic=lambda: next(clock)))
+        save = worker.atomic
+        def capture(path, value):
+            if "progress" in value:
+                snapshots.append(dict(value["progress"]))
+            return save(path, value)
+        monkeypatch.setattr(worker, "atomic", capture)
     if corrupt == "low_disk":
         from types import SimpleNamespace
 
@@ -629,7 +642,11 @@ def test_fixed_download_checks_bytes_hash_and_reuses_verified_cache(tmp_path, mo
         name = request.full_url.rsplit("/", 1)[-1]
         calls.append(name)
         data = contents[name]
-        return io.BytesIO(b"x" * len(data) if corrupt is True else data)
+        class SlowResponse(io.BytesIO):
+            def read(self, size=-1):
+                return super().read(min(4, size))
+        response = SlowResponse if slow else io.BytesIO
+        return response(b"x" * len(data) if corrupt is True else data)
 
     monkeypatch.setattr(worker.urllib.request, "urlopen", fetch)
     op = uuid.uuid4().hex
@@ -654,6 +671,10 @@ def test_fixed_download_checks_bytes_hash_and_reuses_verified_cache(tmp_path, mo
         assert not list((tmp_path / "assets").rglob("*.safetensors"))
     else:
         first = worker.download_model(tmp_path, request, op)
+        if slow:
+            assert any(row["downloaded_bytes"] < row["received_bytes"] < row["expected_bytes"] for row in snapshots)
+            assert snapshots[-1] == {"downloaded_bytes": manifest["bytes"], "received_bytes": manifest["bytes"],
+                                     "expected_bytes": manifest["bytes"]}
         monkeypatch.setattr(worker, "resolve_model", lambda *_: pytest.fail("upstream metadata accessed"))
         with monkeypatch.context() as patch:
             patch.setattr(worker.shutil, "disk_usage", lambda *_: pytest.fail("cache hit requested storage"))

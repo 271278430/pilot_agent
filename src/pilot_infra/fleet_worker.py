@@ -789,13 +789,14 @@ def musa_device_bindings(gpu_ids, templates, shared=(), *, sys_root=Path("/sys")
     return {"devices": devices, "groups": sorted(groups), "visible_ids": [str(i) for i in range(len(gpu_ids))]}
 
 
-def docker(args, **kwargs):
+def docker(args, *, merge_streams=False, **kwargs):
     prefix, password = docker_access()
     check = kwargs.pop("check", True)
     result = subprocess.run(
         [*prefix, *args],
         input=password + "\n" if password else None,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT if merge_streams else subprocess.PIPE,
         text=True,
         env=docker_environment(),
         timeout=kwargs.pop("timeout", 30),
@@ -803,13 +804,14 @@ def docker(args, **kwargs):
     )
     if password:
         result.stdout = result.stdout.replace(password, "[REDACTED]")
-        result.stderr = result.stderr.replace(password, "[REDACTED]")
+        if result.stderr is not None:
+            result.stderr = result.stderr.replace(password, "[REDACTED]")
     if check and result.returncode:
         raise ValueError(
             "Node Docker operation failed (exit "
             + str(result.returncode)
             + "): "
-            + result.stderr[-800:].strip()
+            + (result.stdout if merge_streams else result.stderr)[-800:].strip()
         )
     return result
 
@@ -1363,6 +1365,14 @@ def download_model(root, request, operation_id):
                 raise ValueError("Node disk insufficient for missing model files")
             base.mkdir(parents=True, exist_ok=True, mode=0o755)
         downloaded = 0
+        def report_transfer(received):
+            row = json.loads(journal(root, operation_id).read_text())
+            row["progress"] = {"received_bytes": received, "downloaded_bytes": downloaded, "expected_bytes": required}
+            atomic(journal(root, operation_id), row)
+
+        last_report = time.monotonic()
+        if missing:
+            report_transfer(0)
         for file in missing:
             check()
             path = path_in(base, file["path"])
@@ -1388,6 +1398,10 @@ def download_model(root, request, operation_id):
                         upstream.update(chunk)
                         if sha256 is not upstream:
                             sha256.update(chunk)
+                        observed = time.monotonic()
+                        if observed - last_report >= 2:
+                            report_transfer(downloaded + count)
+                            last_report = observed
                 if count != file["bytes"] or upstream.hexdigest() != file["hash"]:
                     raise AssetIntegrityError("Downloaded file hash mismatch")
                 temporary.replace(path)
@@ -1396,9 +1410,8 @@ def download_model(root, request, operation_id):
                 temporary.unlink(missing_ok=True)
             expected[file["path"]] = sha256.hexdigest()
             downloaded += count
-            row = json.loads(journal(root, operation_id).read_text())
-            row["progress"] = {"downloaded_bytes": downloaded, "expected_bytes": required}
-            atomic(journal(root, operation_id), row)
+            report_transfer(downloaded)
+            last_report = time.monotonic()
         local = inspect_model()
         if {f["path"]: f["sha256"] for f in local["files"]} != expected:
             raise AssetIntegrityError("Model tree differs from fixed source manifest")
@@ -1929,7 +1942,279 @@ def state_path(root, task_id):
     return path_in(root, "services/" + task_id + ".json")
 
 
-def service_identity(root, task_id):
+def launch_labels(root, task_id, candidate_digest, operation_id):
+    return {
+        "pilot.node.root": digest(str(root)),
+        "pilot.infra.task": task_id,
+        "pilot.infra.candidate": candidate_digest,
+        "pilot.infra.launch": operation_id,
+    }
+
+
+def cpu_ids(value):
+    result = set()
+    if not isinstance(value, str) or len(value) > 65536 or not value:
+        raise ValueError("Unknown Linux CPU list")
+    for part in value.strip().split(","):
+        match = re.fullmatch(r"([0-9]{1,4})(?:-([0-9]{1,4}))?", part)
+        if not match:
+            raise ValueError("Invalid Linux CPU list")
+        start, end = int(match[1]), int(match[2] or match[1])
+        if not 0 <= start <= end < 8192:
+            raise ValueError("Unsupported Linux CPU range")
+        result.update(range(start, end + 1))
+    return sorted(result)
+
+
+def cpu_ranges(values):
+    parts = []
+    for number in sorted(set(values)):
+        if parts and number == parts[-1][1] + 1:
+            parts[-1][1] = number
+        else:
+            parts.append([number, number])
+    return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in parts)
+
+
+def startup_text(path):
+    try:
+        if path.is_symlink():
+            return None
+        with path.open("rb") as stream:
+            raw = stream.read(4097)
+        if len(raw) <= 4096:
+            return raw.decode("ascii", errors="replace").strip()
+    except OSError:
+        pass
+    return None
+
+
+def init_cgroup(proc, cgroups, pid, container_id):
+    process = proc / str(pid)
+    status = startup_text(process / "stat") or ""
+    fields = status.rpartition(")")[2].split()
+    if (not status.startswith(f"{pid} (") or len(fields) < 20 or fields[0] in {"Z", "X", "x"}
+            or not re.fullmatch(r"[0-9]{1,20}", fields[19])):
+        return None
+    rows = (startup_text(process / "cgroup") or "").splitlines()
+    paths = [row[3:] for row in rows if row.startswith("0::")]
+    if len(paths) != 1 or not paths[0].startswith("/") or "\\" in paths[0]:
+        return None
+    parts = paths[0][1:].split("/")
+    if any(part in {"", ".", ".."} for part in parts) or parts[-1] not in {container_id, f"docker-{container_id}.scope"}:
+        return None
+    leaf = cgroups.joinpath(*parts)
+    try:
+        base = cgroups.resolve(strict=True)
+        resolved = leaf.resolve(strict=True)
+        if not (base / "cgroup.controllers").is_file() or not resolved.is_relative_to(base) or resolved != base.joinpath(*parts):
+            return None
+        info = leaf.stat()
+        if stat.S_ISDIR(info.st_mode) and info.st_ino:
+            return leaf, {"path": paths[0], "device": info.st_dev, "inode": info.st_ino, "init_start_ticks": int(fields[19])}
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
+def cgroup_counter(path):
+    text = startup_text(path)
+    if not text:
+        return None
+    if ".events" in path.name:
+        counts = {}
+        for line in text.splitlines():
+            fields = line.split()
+            if (len(fields) != 2 or not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", fields[0])
+                    or not re.fullmatch(r"[0-9]{1,20}", fields[1]) or fields[0] in counts or len(counts) >= 24):
+                return None
+            counts[fields[0]] = int(fields[1])
+        return counts
+    if path.name == "pids.max" and text == "max":
+        return text
+    return int(text) if re.fullmatch(r"[0-9]{1,20}", text) else None
+
+
+def cpu_set_args(limits):
+    selected = limits.get("cpu_ids")
+    if selected is None:
+        return []
+    if (not isinstance(selected, list) or not 1 <= len(selected) <= min(256, limits["cpu_cores"])
+            or any(type(cpu) is not int or not 0 <= cpu < 8192 for cpu in selected)
+            or selected != sorted(set(selected))):
+        raise ValueError("Invalid reviewed CPU set")
+    if not hasattr(os, "sched_getaffinity") or not set(selected) <= os.sched_getaffinity(0):
+        raise ValueError("Reviewed CPU set is unavailable on this node")
+    return ["--cpuset-cpus", cpu_ranges(selected)]
+
+
+def pid_budget(value):
+    if value is None:
+        return 512
+    if type(value) is not int or not 64 <= value <= 1024:
+        raise ValueError("pid_limit must be an integer between 64 and 1024")
+    return value
+
+
+def pid_limit_matches(identity, expected):
+    if not isinstance(identity, dict):
+        return False
+    checks = identity.get("checks", {})
+    if not isinstance(checks, dict):
+        return False
+    if expected is None:
+        return "effective_pid_limit" not in identity and "pid_limit" not in checks
+    effective = identity.get("effective_pid_limit")
+    return type(effective) is int and effective == pid_budget(expected) and checks.get("pid_limit") is True
+
+
+def live_container_cgroup(obj, proc, cgroups):
+    cid = obj.get("Id")
+    state = obj.get("State") or {}
+    pid = state.get("Pid")
+    if (not isinstance(cid, str) or not re.fullmatch(r"[0-9a-f]{64}", cid)
+            or state.get("Running") is not True or type(pid) is not int or pid <= 1):
+        return None
+    return init_cgroup(proc, cgroups, pid, cid)
+
+
+def container_cpu_ids(obj, *, proc=Path("/proc"), cgroups=Path("/sys/fs/cgroup")):
+    identity = live_container_cgroup(obj, proc, cgroups)
+    if identity is None:
+        return None
+    try:
+        configured = cpu_ids((obj.get("HostConfig") or {}).get("CpusetCpus"))
+        effective = cpu_ids(startup_text(identity[0] / "cpuset.cpus.effective"))
+    except ValueError:
+        return None
+    if configured == effective and identity == live_container_cgroup(obj, proc, cgroups):
+        return effective
+
+
+def container_pid_limit(obj, inspect_current, *, proc=Path("/proc"), cgroups=Path("/sys/fs/cgroup")):
+    identity = live_container_cgroup(obj, proc, cgroups)
+    configured = (obj.get("HostConfig") or {}).get("PidsLimit")
+    state = obj.get("State") or {}
+    cid, pid, started = obj.get("Id"), state.get("Pid"), state.get("StartedAt")
+    if identity is None or type(configured) is not int or not isinstance(started, str) or not started:
+        return None
+    effective = cgroup_counter(identity[0] / "pids.max")
+    if type(effective) is not int or effective != configured:
+        return None
+    current = inspect_current() or {}
+    live = current.get("State") or {}
+    pids = (current.get("HostConfig") or {}).get("PidsLimit")
+    if (current.get("Id") == cid and live.get("StartedAt") == started and live.get("Pid") == pid
+            and type(pids) is int and pids == configured
+            and identity == live_container_cgroup(current, proc, cgroups)):
+        return effective
+
+
+def startup_cgroup_sample(obj, receipt, *, proc=Path("/proc"), cgroups=Path("/sys/fs/cgroup")):
+    cid = receipt.get("container_id")
+    state = obj.get("State") or {}
+    pid = state.get("Pid")
+    if (not isinstance(cid, str) or not re.fullmatch(r"[a-f0-9]{64}", cid) or not owned_container(obj, receipt)
+            or state.get("Running") is not True or type(pid) is not int or pid < 1
+            or not isinstance(state.get("StartedAt"), str) or not state["StartedAt"]):
+        return None
+    original = init_cgroup(proc, cgroups, pid, cid)
+    if original is None:
+        return None
+    leaf, binding = original
+    counters = {key: cgroup_counter(leaf / key) for key in (
+        "pids.current", "pids.max", "pids.peak", "pids.events", "pids.events.local", "memory.events", "memory.events.local"
+    )}
+    if all(value is None for value in counters.values()) or original != init_cgroup(proc, cgroups, pid, cid):
+        return None
+    return {"container_id": cid, "started_at": state["StartedAt"], "init_pid": pid, **binding}, {
+        "observed_at": time.time(), "counters": counters,
+    }
+
+
+def archive_startup_cgroup(root, obj, receipt):
+    try:
+        labels = receipt["labels"]
+        operation = labels["pilot.infra.launch"]
+        path = journal(root, operation)
+        row = json.loads(path.read_text())
+        request = row["request"]
+        expected = launch_labels(root, request["task_id"], request["candidate"]["digest"], operation)
+        if (labels != expected or row.get("operation_id") != operation or request["action"] != "launch"
+                or row.get("status") != "running" or row.get("request_digest") != digest(request)
+                or request["boot_id"] != receipt["boot_id"] or request["machine_identity"] != receipt["machine_identity"]):
+            return
+        sample = startup_cgroup_sample(obj, receipt)
+        if sample is None:
+            return
+        binding, observed = sample
+        previous = row.get("startup_cgroup_v2")
+        if previous and (previous["binding"] != binding or previous["labels"] != expected or previous["boot_id"] != request["boot_id"]):
+            return
+        row["startup_cgroup_v2"] = {
+            "binding": binding, "labels": expected, "boot_id": request["boot_id"],
+            "first": previous["first"] if previous else observed, "latest": observed,
+            "sample_count": previous["sample_count"] + 1 if previous else 1,
+        }
+        atomic(path, row)
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+
+
+def sglang_page_size(value, engine):
+    if value is not None and (type(value) is not int or value != 1 or engine != "sglang"):
+        raise ValueError("Explicit page_size requires SGLang and the integer 1")
+    return value
+
+
+def checked_page_size(serving, planned, engine):
+    requested = sglang_page_size(serving.get("page_size"), engine)
+    if requested != sglang_page_size(planned, engine):
+        raise ValueError("Candidate page_size differs from the reviewed task")
+    return requested
+
+
+def sglang_server_page_size(address, port):
+    for route in ("/server_info", "/get_server_info"):
+        connection = http.client.HTTPConnection(address, port, timeout=3)
+        try:
+            connection.request("GET", route)
+            response = connection.getresponse()
+            if response.status == 404:
+                continue
+            if response.status != 200:
+                return None
+            raw = response.read(262145)
+            if len(raw) > 262144:
+                return None
+            info = json.loads(raw)
+            size = info.get("page_size") if isinstance(info, dict) else None
+            return size if type(size) is int and size >= 1 else None
+        except (OSError, ValueError, http.client.HTTPException, RecursionError):
+            return None
+        finally:
+            connection.close()
+
+
+def read_effective_page_size(address, port, container, inspect_current):
+    started = container["State"].get("StartedAt")
+    if not container.get("Id") or not started or container["State"].get("Running") is not True:
+        raise RuntimeError("Missing container identity during page_size verification")
+    size = sglang_server_page_size(address, port)
+    current = inspect_current()
+    if (not current or current.get("Id") != container["Id"] or current.get("State", {}).get("Running") is not True
+            or current["State"].get("StartedAt") != started):
+        raise RuntimeError("Container changed during page_size verification")
+    return size
+
+
+def waiting_for_page_size(identity):
+    checks = identity.get("checks") or {}
+    return (checks.get("page_size") is False and identity.get("effective_page_size") is None
+            and all(value is True for name, value in checks.items() if name != "page_size"))
+
+
+def service_identity(root, task_id, *, startup_receipt=None, initializing=False):
     p = state_path(root, task_id)
     if not p.is_file():
         return {"passed": False, "error": "No node launch intent"}
@@ -1937,6 +2222,8 @@ def service_identity(root, task_id):
     obj = inspect(receipt["name"])
     if not obj:
         return {"passed": False, "error": "Node container absent", "receipt": receipt}
+    if startup_receipt is not None:
+        archive_startup_cgroup(root, obj, startup_receipt)
     expected = receipt["labels"]
     cfg = obj["Config"]
     host = obj["HostConfig"]
@@ -1954,7 +2241,7 @@ def service_identity(root, task_id):
         in ({"no-new-privileges"}, {"no-new-privileges:true"})
         and host.get("PidMode", "") != "host"
         and host.get("IpcMode", "") != "host"
-        and host.get("PidsLimit") == 512,
+        and type(host.get("PidsLimit")) is int and host["PidsLimit"] == pid_budget(receipt.get("pid_limit")),
         "user": cfg["User"] == "65534:65534",
         "device_groups": sorted(host.get("GroupAdd") or []) == sorted(str(g) for g in receipt.get("device_groups", [])),
         "command": cfg.get("Entrypoint") == ["python3"]
@@ -1978,6 +2265,10 @@ def service_identity(root, task_id):
             for k, v in receipt["environment"].items()
         ),
     }
+    effective_cpus = None
+    if receipt.get("cpu_ids") is not None:
+        effective_cpus = container_cpu_ids(obj)
+        checks["cpu_set"] = effective_cpus == receipt["cpu_ids"]
     if receipt["platform"] == "cuda" and receipt.get("cuda_mode", "nvidia") == "nvidia":
         requests = host.get("DeviceRequests") or []
         checks["devices"] = (
@@ -2018,6 +2309,22 @@ def service_identity(root, task_id):
     checks["private_endpoint"] = (len(ports) == 1 and ports[0]["HostIp"] == "127.0.0.1") or (
         not ports and bridge_endpoint
     )
+    pid_receipt = {}
+    if receipt.get("pid_limit") is not None:
+        effective = None
+        if all(checks.values()) and receipt.get("container_id") == obj["Id"]:
+            effective = container_pid_limit(obj, lambda: inspect(receipt["name"]))
+        pid_receipt["effective_pid_limit"] = effective
+        checks["pid_limit"] = type(effective) is int and effective == pid_budget(receipt["pid_limit"])
+    port = int(ports[0]["HostPort"]) if ports else 30000
+    address = "127.0.0.1" if ports else binding.get("IPAddress")
+    page = {}
+    if receipt.get("page_size") is not None and not initializing:
+        observed = None
+        if all(checks.values()) and receipt.get("container_id") == obj["Id"]:
+            observed = read_effective_page_size(address, port, obj, lambda: inspect(receipt["name"]))
+        page["effective_page_size"] = observed
+        checks["page_size"] = observed == sglang_page_size(receipt["page_size"], receipt["engine"])
     return {
         "passed": all(checks.values()),
         "checks": checks,
@@ -2031,10 +2338,14 @@ def service_identity(root, task_id):
         "runtime": "remote-docker",
         "engine": receipt["engine"],
         "gpu_ids": receipt["gpu_ids"],
-        "port": int(ports[0]["HostPort"]) if ports else 30000,
-        "address": "127.0.0.1" if ports else binding.get("IPAddress"),
+        "port": port,
+        "address": address,
         "deadline": receipt["deadline"],
         "launch_operation": receipt["labels"]["pilot.infra.launch"],
+        **page,
+        **pid_receipt,
+        **({"jit_compile_jobs": receipt["jit_compile_jobs"]} if "jit_compile_jobs" in receipt else {}),
+        **({"effective_cpu_ids": effective_cpus} if receipt.get("cpu_ids") is not None else {}),
     }
 
 
@@ -2072,14 +2383,30 @@ def stop_service(root, task_id, expected_launch=None):
     return {"passed": True, "stopped": True, "task_id": task_id}
 
 
+def jit_compile_jobs(serving, cpu_cores):
+    jobs = serving.get("jit_compile_jobs")
+    if jobs is not None and (type(jobs) is not int or not 1 <= jobs <= min(4, cpu_cores)):
+        raise ValueError("JIT compile jobs exceed the admitted CPU limit")
+    return jobs
+
+
 def launch(root, request, operation_id):
     task_id = request["task_id"]
+    cpu_args = cpu_set_args(request.get("limits", {}))
+    selected_pid_limit = request.get("limits", {}).get("pid_limit")
+    pids = pid_budget(selected_pid_limit)
+    if selected_pid_limit is not None or "pid_limit_grant_id" in request:
+        if (selected_pid_limit is None or request.get("distributed_run") is not None
+                or request.get("recipe", {}).get("engine") not in {"sglang", "vllm"}
+                or not re.fullmatch(r"[a-f0-9]{32}", str(request.get("pid_limit_grant_id")))):
+            raise ValueError("Explicit pid_limit requires an ordinary deployment grant")
     recipe = request["recipe"]
     candidate = request["candidate"]
     python_path = validate_image_python_path(recipe.get("python_path"))
     if request["image"].get("environment", {}).get("python_path") != python_path:
         raise ValueError("Image Python path differs from its non-root probe")
     s = candidate["serving"]
+    page_size = checked_page_size(s, request.get("reviewed_page_size"), recipe.get("engine"))
     if candidate.get("engine_source"):
         raise ValueError("Remote engine-source loading needs a separately admitted recipe")
     image = json.loads(docker(["image", "inspect", request["image"]["digest"]]).stdout)[0]
@@ -2123,12 +2450,7 @@ def launch(root, request, operation_id):
         raise ValueError(
             "Authorized device is occupied or lacks memory; never stop the existing service"
         )
-    labels = {
-        "pilot.node.root": digest(str(root)),
-        "pilot.infra.task": task_id,
-        "pilot.infra.candidate": candidate["digest"],
-        "pilot.infra.launch": operation_id,
-    }
+    labels = launch_labels(root, task_id, candidate["digest"], operation_id)
     name = "pilot-node-" + task_id[:16] + "-" + candidate["id"]
     network_name = name + "-net"
     if inspect(name):
@@ -2256,6 +2578,8 @@ def launch(root, request, operation_id):
             "--attention-backend",
             s["attention_backend"],
         ]
+        if page_size is not None:
+            cmd.extend(["--page-size", str(page_size)])
         if s["disable_cuda_graph"]:
             cmd += ["--disable-cuda-graph"]
     else:
@@ -2282,7 +2606,7 @@ def launch(root, request, operation_id):
         "OMP_NUM_THREADS": cpu_threads,
         "OPENBLAS_NUM_THREADS": cpu_threads,
         "MKL_NUM_THREADS": cpu_threads,
-        "MAX_JOBS": str(min(4, int(limits["cpu_cores"]))),
+        "MAX_JOBS": str(jit_compile_jobs(s, limits["cpu_cores"]) or min(4, int(limits["cpu_cores"]))),
         "HOME": "/jit",
         "XDG_CACHE_HOME": "/jit/cache",
         "USER": "pilot",
@@ -2325,8 +2649,12 @@ def launch(root, request, operation_id):
         "command": cmd,
         "memory_bytes": memory,
         "cpu_nanos": cpu,
+        **({"cpu_ids": limits["cpu_ids"]} if cpu_args else {}),
+        **({"pid_limit": pids} if selected_pid_limit is not None else {}),
         "deadline": request["deadline"],
         "environment": environment,
+        **({"jit_compile_jobs": s["jit_compile_jobs"]} if s.get("jit_compile_jobs") is not None else {}),
+        **({"page_size": page_size} if page_size is not None else {}),
         "network": network_name,
     }
     atomic(state_path(root, task_id), record)
@@ -2367,13 +2695,14 @@ def launch(root, request, operation_id):
         "--security-opt",
         "no-new-privileges",
         "--pids-limit",
-        "512",
+        str(pids),
         "--memory",
         str(memory),
         "--memory-swap",
         str(memory),
         "--cpus",
         str(limits["cpu_cores"]),
+        *cpu_args,
         "--shm-size",
         "2g",
         "--network",
@@ -2400,10 +2729,23 @@ def launch(root, request, operation_id):
     record["container_id"] = docker([*docker_args, image["Id"], *cmd[1:]]).stdout.strip()
     atomic(state_path(root, task_id), record)
     docker(["start", record["container_id"]])
+    return wait_for_model(root, request, operation_id, record)
+
+
+def wait_for_model(root, request, operation_id, record):
+    next_sample = 0
     while not cancelled(root, operation_id, request["deadline"]):
-        result = service_identity(root, task_id)
-        if not result["passed"]:
+        now = time.monotonic()
+        sample_due = now >= next_sample
+        result = service_identity(root, request["task_id"], startup_receipt=record if sample_due else None, initializing=True)
+        if sample_due:
+            next_sample = now + 2
+        if (not result["passed"] or result["launch_operation"] != operation_id
+                or result["container_id"] != record["container_id"] or result["config_digest"] != record["candidate_digest"]):
             raise ValueError("Node launch contract failed")
+        expected_pids = request.get("limits", {}).get("pid_limit")
+        if not pid_limit_matches(result, expected_pids):
+            raise ValueError("Node pid_limit receipt differs from the requested limit")
         try:
             conn = http.client.HTTPConnection(result["address"], result["port"], timeout=3)
             conn.request("GET", "/v1/models")
@@ -2413,6 +2755,19 @@ def launch(root, request, operation_id):
             if response.status == 200 and any(
                 m.get("id") == request["model"]["id"] for m in data.get("data", [])
             ):
+                if record.get("page_size") is not None:
+                    verified = service_identity(root, request["task_id"])
+                    if (verified.get("launch_operation") != operation_id
+                            or verified.get("container_id") != result["container_id"] or verified.get("started_at") != result["started_at"]):
+                        raise RuntimeError("Container changed during SGLang page_size verification")
+                    if waiting_for_page_size(verified):
+                        time.sleep(0.5)
+                        continue
+                    if not verified["passed"]:
+                        raise RuntimeError("SGLang effective page_size does not match the reviewed configuration")
+                    if not pid_limit_matches(verified, expected_pids):
+                        raise RuntimeError("Node pid_limit receipt differs from the requested limit")
+                    result = verified
                 return {"passed": True, "identity": result}
         except (OSError, ValueError):
             pass
@@ -2461,6 +2816,8 @@ def run_operation(root, operation_id):
         if row["status"] != "submitted" or not alive(row):
             raise ValueError("Operation claim unavailable")
         row.update(status="running")
+        if request["action"] == "launch":
+            row.setdefault("startup_cgroup_v2", None)
         atomic(p, row)
         if request["machine_identity"] != identity() or request["boot_id"] != boot():
             raise ValueError("Node identity/boot changed")
@@ -2493,15 +2850,20 @@ def run_operation(root, operation_id):
                         fcntl.flock(lock, fcntl.LOCK_EX)
                         if intent.is_file():
                             receipt = json.loads(intent.read_text())
-                            if receipt["labels"]["pilot.infra.launch"] != operation_id:
+                            expected = launch_labels(root, request["task_id"], request["candidate"]["digest"], operation_id)
+                            if receipt.get("labels") != expected:
                                 raise ValueError("Original launch has different ownership")
-                            obj = inspect(receipt["name"])
-                            if obj:
-                                if not owned_container(obj, receipt):
-                                    raise ValueError("Foreign launch logs/cleanup denied")
-                                row["engine_log"] = docker(
-                                    ["logs", "--tail", "200", obj["Id"]], check=False
-                                ).stdout[-20000:]
+                            try:
+                                obj = inspect(receipt["name"])
+                                if obj:
+                                    if (not re.fullmatch(r"[a-f0-9]{64}", receipt.get("container_id") or "")
+                                            or not owned_container(obj, receipt)):
+                                        raise ValueError("Original launch log identity unavailable")
+                                    row["engine_log"] = docker(
+                                        ["logs", "--tail", "200", obj["Id"]], merge_streams=True, encoding="utf-8", errors="replace"
+                                    ).stdout[-20000:]
+                            except Exception as log_error:
+                                row["engine_log_error"] = type(log_error).__name__
                             stop_service(root, request["task_id"], expected_launch=operation_id)
             except Exception as cleanup:
                 row.update(status="unknown", cleanup_error=type(cleanup).__name__)

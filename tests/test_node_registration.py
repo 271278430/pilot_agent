@@ -112,6 +112,46 @@ def test_storage_check_suggests_real_data_mount_and_does_not_create_files(monkey
     assert all(p["data_disk"] for p in value["paths"].values())
 
 
+def test_inventory_observes_daemon_identity_and_missing_root_without_disclosing_the_raw_id(monkeypatch):
+    from pilot_infra.docker_inventory import image_storage, inventory
+
+    storage_fixture(monkeypatch)
+    info = {"ServerVersion": "fixture", "ID": "daemon-one", "DockerRootDir": "/mnt/nvme0/docker"}
+    calls = []
+
+    def run(command, **kwargs):
+        args = command[command.index("docker") + 1:]
+        calls.append(args)
+        if args == ["info", "--format", "{{json .}}"]:
+            return SimpleNamespace(returncode=0, stdout=json.dumps(info))
+        assert args in (["image", "ls", "-q", "--no-trunc"], ["ps", "-aq", "--no-trunc"])
+        return SimpleNamespace(returncode=0, stdout="")
+
+    monkeypatch.setattr("subprocess.run", run)
+    monkeypatch.delenv("PILOT_NODE_DOCKER_SUDO_PASSWORD", raising=False)
+    monkeypatch.delenv("PILOT_NODE_DOCKER_USE_SUDO", raising=False)
+    first = inventory({})
+    identity = first["daemon"]["identity_sha256"]
+    assert len(identity) == 64 and "daemon-one" not in json.dumps(first)
+    assert image_storage(first)["isolation"]["docker_root_on_data_disk"] is True
+    info["ID"] = "daemon-two"
+    assert inventory({})["daemon"]["identity_sha256"] != identity
+    with monkeypatch.context() as hidden:
+        def denied(path):
+            raise PermissionError()
+
+        hidden.setattr("pathlib.Path.stat", denied)
+        info["ID"] = "unexpected private daemon metadata"
+        hidden_inventory = inventory({})
+        assert hidden_inventory["daemon"]["data_disk"] is None
+        assert hidden_inventory["daemon"]["identity_sha256"] is None and "private daemon" not in json.dumps(hidden_inventory)
+    info.pop("DockerRootDir")
+    info.pop("ID")
+    unknown = image_storage(inventory({}))["isolation"]
+    assert unknown["status"] == "unverified" and unknown["daemon_identity_sha256"] is None
+    assert unknown["docker_root_on_data_disk"] is None and len(calls) == 12
+
+
 def test_node_check_records_revision_and_does_not_enable_executor_or_policy(tmp_path):
     service, transport, server = fleet(tmp_path)
     before = service.registry.get(server["id"])

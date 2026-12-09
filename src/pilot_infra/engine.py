@@ -6,12 +6,22 @@ import json
 import subprocess
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 
 from pilot_core.docker import docker
 
 from . import benchmark
+from .fleet_worker import (
+    checked_page_size,
+    container_pid_limit,
+    pid_budget,
+    pid_limit_matches,
+    read_effective_page_size,
+    sglang_page_size,
+    waiting_for_page_size,
+)
 from .inference_http import RequestGuard
 from .inference_http import request as inference_request
 from .metrics import allocated_gpu_count, gpu_seconds_per_success, summarize, target_assessment
@@ -120,6 +130,7 @@ class SGLangEngine:
 
     def command(self):
         s = self.candidate["serving"]
+        page = checked_page_size(s, self.task["plan"].get("serving", {}).get("page_size"), "sglang")
         args = [
             "python3",
             "-m",
@@ -143,6 +154,8 @@ class SGLangEngine:
             "--served-model-name",
             self.model["id"],
         ]
+        if page is not None:
+            args.extend(["--page-size", str(page)])
         if s["disable_cuda_graph"]:
             args.append("--disable-cuda-graph")
         return args
@@ -154,7 +167,10 @@ class SGLangEngine:
         }
 
     def limits(self):
-        return self.task.get("_resource_limits", {})
+        limits = self.task.get("_resource_limits", {})
+        if limits.get("pid_limit") is not None and not self.task["plan"].get("authorization_id"):
+            raise ValueError("Explicit pid_limit requires an ordinary deployment grant")
+        return limits
 
     def paths(self):
         from .store import InfraStore
@@ -180,9 +196,13 @@ class SGLangEngine:
     def layout(self, nonce):
         from .container_runtime import gpu_spec
         from .engine_source import file_sha
+        from .fleet_worker import jit_compile_jobs
 
         base, state, auth = self.paths()
         devices, drivers, env = gpu_spec(self.image, self.task["plan"]["gpu_ids"])
+        jobs = jit_compile_jobs(self.candidate["serving"], self.limits().get("cpu_cores", 8))
+        if jobs is not None:
+            env["MAX_JOBS"] = str(jobs)
         env.update(
             HOME="/state",
             TMPDIR="/tmp",
@@ -294,16 +314,18 @@ class SGLangEngine:
     def verify_identity(self, ready=True):
         try:
             return self._verify_identity(ready)
-        except (ValueError, OSError, KeyError, TypeError) as error:
+        except (ValueError, OSError, KeyError, TypeError, RuntimeError) as error:
             return {"passed": False, "error": str(error)}
 
-    def _verify_identity(self, ready=True):
+    def _verify_identity(self, ready=True, *, initializing=False):
         from .container_runtime import contract_checks
+        from .fleet_worker import container_cpu_ids
 
         obj = self.inspect()
         if not obj:
             return {"passed": False, "error": "Task container absent"}
-        nonce = self.receipt(obj)["launch_nonce"]
+        receipt = self.receipt(obj)
+        nonce = receipt["launch_nonce"]
         devices, mounts, command, env = self.layout(nonce)
         checks = contract_checks(
             obj,
@@ -314,6 +336,7 @@ class SGLangEngine:
             command,
             env,
             self.network_name(),
+            True,
         )
         checks.update(
             frozen_assets=self.registered_identity(),
@@ -357,6 +380,25 @@ class SGLangEngine:
             "runtime": "docker",
             "engine": self.image.get("engine", "sglang"),
         }
+        if self.limits().get("cpu_ids") is not None:
+            result["effective_cpu_ids"] = container_cpu_ids(obj)
+            checks["cpu_set"] = result["effective_cpu_ids"] == self.limits()["cpu_ids"]
+        limit = self.limits().get("pid_limit")
+        if limit is not None or "pid_limit" in receipt:
+            effective = None
+            if (limit is not None and type(receipt.get("pid_limit")) is int and receipt["pid_limit"] == pid_budget(limit)
+                    and all(checks.values()) and receipt.get("container_id") == obj["Id"]):
+                effective = container_pid_limit(obj, self.inspect)
+            result["effective_pid_limit"] = effective
+            checks["pid_limit"] = limit is not None and type(effective) is int and effective == pid_budget(limit)
+        page = self.candidate["serving"].get("page_size")
+        if page is not None and not initializing:
+            observed = None
+            if all(checks.values()) and receipt.get("container_id") == obj["Id"]:
+                endpoint = urlsplit(self.endpoint())
+                observed = read_effective_page_size(endpoint.hostname, endpoint.port, obj, self.inspect)
+            result["effective_page_size"] = observed
+            checks["page_size"] = observed == sglang_page_size(page, self.image.get("engine", "sglang"))
         if ready and self.candidate.get("engine_source"):
             artifact = self.artifact()
             loaded = json.loads((self.paths()[1] / "engine-loaded.json").read_text())
@@ -399,9 +441,27 @@ class SGLangEngine:
             raise ValueError("Endpoint must be localhost-only")
         return f"http://{address}:30000"
 
+    def page_size_matches(self, identity):
+        if not isinstance(identity, dict):
+            return False
+        expected = self.candidate.get("serving", {}).get("page_size")
+        checks = identity.get("checks") or {}
+        if not isinstance(checks, dict):
+            return False
+        if expected is None:
+            return "effective_page_size" not in identity and "page_size" not in checks
+        observed = identity.get("effective_page_size")
+        return (self.image.get("engine", "sglang") == "sglang" and type(expected) is int and expected == 1
+                and type(observed) is int and observed == expected and checks.get("page_size") is True)
+
+    def pid_limit_matches(self, identity):
+        return pid_limit_matches(identity, self.limits().get("pid_limit"))
+
     def live_acceptance(self, accepted):
+        if not self.page_size_matches(accepted) or not self.pid_limit_matches(accepted):
+            return False
         current = self.verify_identity(ready=False)
-        return current.get("passed", False) and all(
+        return current.get("passed", False) and self.pid_limit_matches(current) and all(
             current.get(k) == accepted.get(k)
             for k in ("container_id", "started_at", "image", "config_digest")
         )
@@ -424,7 +484,8 @@ class SGLangEngine:
                 raise ValueError(
                     "Unsettled container creation; reconcile original job before another launch"
                 )
-            if not self.verify_identity()["passed"]:
+            existing = self.verify_identity()
+            if not existing["passed"] and not waiting_for_page_size(existing):
                 raise ValueError("Existing container identity differs; do not replay")
         else:
             from .resource_assessment import check_gpu_occupancy
@@ -442,19 +503,16 @@ class SGLangEngine:
             base, state, auth = self.paths()
             (auth / "allow.json").unlink(missing_ok=True)
             record = base / "container.json"
-            atomic_json(
-                record,
-                {
-                    "name": self.name,
-                    "launch_nonce": nonce,
-                    "candidate_digest": self.candidate["digest"],
-                },
-            )
+            limits = self.limits()
+            intent = {"name": self.name, "launch_nonce": nonce, "candidate_digest": self.candidate["digest"]}
+            if limits.get("pid_limit") is not None:
+                intent["pid_limit"] = pid_budget(limits["pid_limit"])
+            atomic_json(record, intent)
             args = base_args(
                 self.name,
                 self.image,
                 {**self.labels(), "pilot.infra.launch": nonce},
-                self.limits(),
+                limits,
                 mounts,
                 command,
                 env,
@@ -464,20 +522,12 @@ class SGLangEngine:
             # Device flags must precede the immutable image and command.
             args[-len(command) :] = [*devices, *args[-len(command) :]]
             created = docker(args, timeout=60).stdout.strip()
-            atomic_json(
-                record,
-                {
-                    "name": self.name,
-                    "container_id": created,
-                    "launch_nonce": nonce,
-                    "candidate_digest": self.candidate["digest"],
-                },
-            )
+            atomic_json(record, {**intent, "container_id": created})
             if cancelled():
                 raise InterruptedError("Cancelled before container start")
             docker(["start", created], timeout=30)
             obj = self.inspect()
-            if not obj or obj["Id"] != created or not self.verify_identity(ready=False)["passed"]:
+            if not obj or obj["Id"] != created or not self._verify_identity(ready=False, initializing=True)["passed"]:
                 raise ValueError("Created container contract differs")
             if self.candidate.get("engine_source"):
                 expected = json.loads(command[5])
@@ -500,6 +550,9 @@ class SGLangEngine:
             try:
                 if httpx.get(self.endpoint() + "/health", timeout=3).status_code == 200:
                     identity = self.verify_identity()
+                    if waiting_for_page_size(identity):
+                        time.sleep(2)
+                        continue
                     if not identity["passed"]:
                         raise ValueError("Container readiness identity failed")
                     return {"endpoint": self.endpoint(), "identity": identity}
@@ -602,11 +655,8 @@ class SGLangEngine:
                 def send(payload, length=length):
                     guard.check()
                     row = self.request(payload, native=True, timeout=workload["timeout_seconds"], guard=guard)
-                    row["ok"] = bool(
-                        row["ok"]
-                        and row.get("input_tokens") == length
-                        and row.get("output_tokens") == workload["max_new_tokens"]
-                    )
+                    if row["ok"] and (row.get("input_tokens") != length or row.get("output_tokens") != workload["max_new_tokens"]):
+                        row.update(ok=False, token_count_mismatch=True, error="Token counts differ from the frozen workload")
                     return row
                 warmup = [send(prepared(f"warmup-{n}")) for n in range(2)]
                 payloads = [prepared(f"sample-{n}") for n in range(workload["requests_per_case"])]
@@ -620,9 +670,17 @@ class SGLangEngine:
                 finally:
                     executor.shutdown(wait=True, cancel_futures=True)
                 elapsed = time.perf_counter() - begin
+                mismatches = {}
+                for phase, samples in (("warmup", warmup), ("measured", rows)):
+                    counts = benchmark.token_count_mismatches(samples)
+                    if counts:
+                        mismatches[phase] = counts
                 cases.append(
                     {
                         "input_length": length,
+                        "expected_output_tokens": workload["max_new_tokens"],
+                        "warmup_attempted": len(warmup),
+                        **({"token_count_mismatches": mismatches} if mismatches else {}),
                         "concurrency": concurrency,
                         "cache_mode": workload.get("cache_mode", "legacy_repeated"),
                         "input_payload_digests": [digest(p) for p in payloads],
@@ -682,6 +740,7 @@ class SGLangEngine:
 class VLLMEngine(SGLangEngine):
     def command(self):
         s = self.candidate["serving"]
+        sglang_page_size(s.get("page_size"), "vllm")
         args = [
             "python3",
             "-m",

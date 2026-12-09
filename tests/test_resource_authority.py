@@ -150,6 +150,258 @@ def approved(resources, value):
     return resources.activate(target(value), owner=True)["task"]
 
 
+def test_optional_pid_budget_is_strict_and_preserves_old_request_digests(tmp_path):
+    from pilot_infra.resource_contracts import Authority, DeploymentResourceLimits, ResourceLimits
+
+    for model, key in [(Authority, "max_pid_limit"), (DeploymentResourceLimits, "pid_limit")]:
+        assert key not in model().model_dump()
+        assert model(**{key: None}).model_dump() == model().model_dump()
+        for limit in (64, 512, 1024):
+            assert model(**{key: limit}).model_dump()[key] == limit
+        for invalid in (63, 1025, 512.0, True, "512"):
+            with pytest.raises(ValueError):
+                model(**{key: invalid})
+    with pytest.raises(ValueError):
+        ResourceLimits(pid_limit=640)
+    _, resources, _ = fixture(tmp_path)
+    original = proposal(resources, request_id="old-deployment")
+    assert "pid_limit" not in original["limits"]
+    assert proposal(resources, request_id="old-deployment", limits={"pid_limit": None}) == original
+    with pytest.raises(ValueError, match="请求ID冲突"):
+        proposal(resources, request_id="old-deployment", limits={"pid_limit": 512})
+    with pytest.raises(ValueError, match="pid_limit"):
+        proposal(resources, root="larger", limits={"pid_limit": 513})
+
+
+def test_pid_budget_requires_owner_ceiling_and_exact_ordinary_grant(tmp_path):
+    infra, resources, _ = fixture(tmp_path)
+    server_id = plan()["machine_id"]
+    legacy = infra.create({"request_id": "baseline-pids", "plan": plan()})["task"]
+    assert resources.check_task(legacy, "launch") is None
+    def set_ceiling(limit):
+        server = resources.registry.get(server_id)
+        resources.registry.policy({"server_id": server_id, "expected_revision": server["revision"],
+                                   "policy": {**server["policy"], "max_pid_limit": limit}})
+        resources.observe({"server_id": server_id})
+    set_ceiling(128)
+    with pytest.raises(ValueError, match="pid_limit"):
+        resources.check_task(legacy, "launch")
+    with pytest.raises(ValueError, match="pid_limit"):
+        proposal(resources)
+    low = approved(resources, proposal(resources, root="low-budget", limits={"pid_limit": 128}))
+    assert resources.check_task(low, "launch")["limits"]["pid_limit"] == 128
+    set_ceiling(640)
+    with pytest.raises(ValueError, match="版本变化"):
+        resources.check_task(low, "launch")
+    assert resources.check_task(legacy, "launch") is None
+    with pytest.raises(ValueError, match="pid_limit"):
+        proposal(resources, limits={"pid_limit": 641})
+    value = proposal(resources, limits={"pid_limit": 640})
+    task = approved(resources, value)
+    grant = resources.check_task(task, "launch")
+    assert value["limits"]["pid_limit"] == grant["limits"]["pid_limit"] == 640
+    assert resources.execution_limits(task, grant) == grant["limits"]
+    task = start(infra, task)
+    with pytest.raises(ValueError, match="pid_limit"):
+        infra.candidate(task, {"request_id": "pid-bypass", "reason": "通过候选更改部署参数",
+                               "serving": {**task["plan"]["serving"], "pid_limit": 641}})
+
+
+@pytest.mark.parametrize(("phase", "changed"), [("review", None), ("activate", 128), ("launch", None), ("launch", 64)])
+def test_changed_or_missing_approved_pid_budget_prevents_execution(tmp_path, phase, changed):
+    _, resources, _ = fixture(tmp_path)
+    value = proposal(resources, limits={"pid_limit": 512})
+    decision = {**target(value), "decision": "allowed-once"}
+    if phase != "review":
+        resources.decide(decision, owner=True)
+    if phase == "launch":
+        task = resources.activate(target(value), owner=True)["task"]
+        table, key = "resource_grants", task["plan"]["authorization_id"]
+    else:
+        table, key = "resource_proposals", value["id"]
+    with resources.store.db() as db:
+        record = json.loads(db.execute(f"SELECT data FROM {table} WHERE id=?", (key,)).fetchone()[0])
+        if changed is None:
+            del record["limits"]["pid_limit"]
+        else:
+            record["limits"]["pid_limit"] = changed
+        db.execute(f"UPDATE {table} SET data=? WHERE id=?", (json.dumps(record), key))
+    if phase == "review":
+        with pytest.raises(ValueError, match="摘要不符"):
+            resources.decide(decision, owner=True)
+    elif phase == "activate":
+        with pytest.raises(ValueError, match="摘要不符"):
+            resources.activate(target(value), owner=True)
+    else:
+        with pytest.raises(ValueError, match="配额与获批方案不符"):
+            resources.check_task(task, "launch")
+        assert resources.check_task(task, "stop") is None
+
+
+def test_optional_container_cpu_ids_preserve_old_requests_and_validate_exact_ids(tmp_path):
+    from pilot_infra.resource_contracts import DeploymentResourceLimits, ResourceLimits
+
+    _, resources, _ = fixture(tmp_path)
+    request = {"request_id": "original-cpu-quota", "plan": plan(), "reason": "Review the default CPU quota"}
+    original = resources.propose(request, "default-cpus")
+    assert original["limits"] == ResourceLimits().model_dump()
+    assert resources.propose({**request, "limits": {"cpu_ids": None}}, "default-cpus") == original
+    assert resources.propose({**request, "limits": {**original["limits"], "cpu_ids": None}}, "default-cpus") == original
+    with pytest.raises(ValueError, match="请求ID冲突"):
+        resources.propose({**request, "limits": {**original["limits"], "disk_gib": 6}}, "default-cpus")
+    for ids in ([], [0, 0], [-1], [8192], [False], [1.0], ["1"], [0, 1, 2, 3, 4]):
+        with pytest.raises(ValueError):
+            DeploymentResourceLimits(cpu_ids=ids)
+    with pytest.raises(ValueError):
+        ResourceLimits(cpu_ids=[1])
+    assert DeploymentResourceLimits(cpu_ids=[8191, 0]).model_dump()["cpu_ids"] == [0, 8191]
+    with pytest.raises(ValueError, match="缺少完整的 CPU"):
+        proposal(resources, limits={"cpu_ids": [1]})
+
+
+def test_container_cpu_set_is_frozen_and_rechecked_at_review_activation_and_use(tmp_path):
+    _, resources, observation = fixture(tmp_path)
+    selected = [0, 1, 32, 33]
+    node = {"server_id": plan()["machine_id"]}
+    def refresh(ids):
+        observation["cpu"].update(affinity_cores=len(ids), affinity_ids=ids)
+        resources.observe(node)
+
+    refresh(selected)
+    assert resources.assessment(node)["cpu"]["affinity_ids"] == selected
+    request = {"limits": {"cpu_cores": 4, "cpu_ids": selected[::-1]}, "request_id": "pinned-cpu-lease"}
+    value = proposal(resources, **request)
+    assert value["limits"]["cpu_ids"] == selected
+    assert proposal(resources, request_id=request["request_id"], limits={**request["limits"], "cpu_ids": selected}) == value
+    decision = {**target(value), "decision": "allowed-once"}
+    refresh([0, 1, 31, 32])
+    with pytest.raises(ValueError, match="超出当前观测"):
+        resources.decide(decision, owner=True)
+    refresh(selected)
+    resources.decide(decision, owner=True)
+    refresh([0, 1, 31, 32])
+    with pytest.raises(ValueError, match="超出当前观测"):
+        resources.activate(target(value), owner=True)
+    refresh(selected)
+    task = resources.activate(target(value), owner=True)["task"]
+    resources.clock = lambda: time.time() + 601
+    assert resources.check_task(task, "launch")["limits"]["cpu_ids"] == selected
+    refresh([0, 1, 31, 32])
+    with pytest.raises(ValueError, match="超出当前观测"):
+        resources.check_task(task, "launch")
+    assert resources.check_task(task, "stop") is None
+
+
+@pytest.mark.parametrize("available,count", [([0, 0], 2), ([0], 2), ([0, True], 2), ([0, 1], True)])
+def test_incomplete_affinity_observation_cannot_authorize_cpu_binding(tmp_path, available, count):
+    _, resources, observation = fixture(tmp_path)
+    observation["cpu"].update(affinity_cores=count, affinity_ids=available)
+    resources.observe({"server_id": plan()["machine_id"]})
+    with pytest.raises(ValueError, match="缺少完整的 CPU"):
+        proposal(resources, limits={"cpu_ids": [0]})
+
+
+def test_jit_jobs_are_optional_in_old_plans_and_bound_by_the_reviewed_cpu_allocation(tmp_path):
+    from pilot_infra.contracts import ServingConfig
+
+    infra, resources, _ = fixture(tmp_path)
+    assert "jit_compile_jobs" not in plan()["serving"]
+    for invalid in (True, 1.5, "1", 0, 5):
+        with pytest.raises(ValueError):
+            ServingConfig(jit_compile_jobs=invalid)
+    proposed = plan()
+    proposed["serving"]["jit_compile_jobs"] = 2
+    with pytest.raises(ValueError, match="JIT"):
+        proposal(resources, plan=proposed, limits={"cpu_cores": 1})
+    proposed["serving"]["jit_compile_jobs"] = 1
+    baseline_task = infra.create({"request_id": "jit-in-baseline", "plan": proposed})["task"]
+    with pytest.raises(ValueError, match="JIT"):
+        resources.check_task(baseline_task, "candidate", {"serving": {**proposed["serving"], "jit_compile_jobs": 2}})
+    task = start(infra, approved(resources, proposal(resources, plan=proposed)))
+    baseline = infra.call_tool("status", task["state"]["session_id"], "infra-lead", {})["baseline_candidate"]
+    assert baseline["serving"]["jit_compile_jobs"] == 1
+    for changed in (None, 2):
+        with pytest.raises(ValueError, match="JIT"):
+            infra.candidate(task, {**baseline, "serving": {**baseline["serving"], "jit_compile_jobs": changed}})
+    assert infra.candidate(task, baseline)["serving"]["jit_compile_jobs"] == 1
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_page_size_is_frozen_for_reviewed_and_baseline_candidates(tmp_path, explicit):
+    from pilot_infra.contracts import ServingConfig
+
+    infra, resources, _ = fixture(tmp_path)
+    for invalid in (0, 2, 64, True, 1.0, "1"):
+        with pytest.raises(ValueError):
+            ServingConfig(page_size=invalid)
+    assert "page_size" not in ServingConfig(page_size=None).model_dump()
+    proposed = plan()
+    if explicit:
+        proposed["serving"]["page_size"] = 1
+    changed = {**proposed["serving"], "page_size": None if explicit else 1}
+    original = infra.create({"request_id": "legacy-page-plan", "plan": proposed})["task"]
+    with pytest.raises(ValueError, match="page_size"):
+        resources.check_task(original, "candidate", {"serving": changed})
+    task = start(infra, approved(resources, proposal(resources, plan=proposed)))
+    baseline = infra.call_tool("status", task["state"]["session_id"], "infra-lead", {})["baseline_candidate"]
+    assert ("page_size" in baseline["serving"]) is explicit
+    with pytest.raises(ValueError, match="page_size"):
+        infra.candidate(task, {**baseline, "serving": changed})
+    candidate = infra.candidate(task, baseline)
+    assert candidate["serving"] == task["plan"]["serving"]
+
+
+def test_reviewed_start_and_resume_offer_one_executable_baseline_for_the_bound_root(tmp_path):
+    infra, resources, _ = fixture(tmp_path)
+    task = approved(resources, proposal(resources))
+    session = task["state"]["session_id"]
+
+    def status():
+        return infra.call_tool("status", session, "infra-lead", {})
+
+    def control(action):
+        return infra.dispatch("infra-" + action, session, "owner", {
+            "request_id": uuid.uuid4().hex, "expected_revision": infra.task(session)["revision"],
+        })
+
+    assert "baseline_candidate" not in status()
+    control("start")
+    template = status()["baseline_candidate"]
+    assert template["serving"] == task["plan"]["serving"]
+    assert "baseline_candidate" not in infra.call_tool("status", session, "infra-expert", {})
+    context = infra.dispatch("infra-context", session, "infra-lead", {})["text"]
+    facts = json.loads(context.split(": ", 1)[1])
+    assert facts["baseline_candidate"] == template
+    assert facts["authority"] == {"valid": True, "kind": "reviewed-proposal"}
+    assert facts["current_acceptance"]["current"] is False
+    control("pause")
+    assert "baseline_candidate" not in status()
+    control("resume")
+    assert status()["baseline_candidate"] == template
+    candidate = infra.call_tool("candidate", session, "infra-lead", template)
+    assert candidate["model_asset"] == task["plan"]["model_asset"]
+    assert candidate["image_asset"] == task["plan"]["image_asset"]
+    assert infra.call_tool("candidate", session, "infra-lead", template)["id"] == candidate["id"]
+    assert "baseline_candidate" not in status()
+    job = infra.call_tool("launch", session, "infra-lead", {"candidate_id": candidate["id"]})
+    assert status()["task"]["state"]["active_job"] == job["job_id"]
+
+
+def test_changed_image_with_the_same_registration_withdraws_the_baseline_template(tmp_path):
+    infra, resources, _ = fixture(tmp_path)
+    task = start(infra, approved(resources, proposal(resources)))
+    session = task["state"]["session_id"]
+    template = infra.call_tool("status", session, "infra-lead", {})["baseline_candidate"]
+    path = tmp_path / ".local/infra-assets.json"
+    assets = json.loads(path.read_text())
+    assets["images"][0]["digest"] = "sha256:" + "f" * 64
+    path.write_text(json.dumps(assets))
+    status = infra.call_tool("status", session, "infra-lead", {})
+    assert not status["authority"]["valid"] and "baseline_candidate" not in status
+    with pytest.raises(ValueError, match="已变化"):
+        infra.call_tool("candidate", session, "infra-lead", template)
+
+
 def test_model_resource_catalog_omits_connection_and_docker_configuration(tmp_path):
     _, resources, _ = fixture(tmp_path)
     resources.registry.save({

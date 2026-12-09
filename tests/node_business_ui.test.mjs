@@ -24,6 +24,28 @@ function fixture(handler,component,props={},language){
  }}
 }
 const server={id:'node-a',label:'Node A',enabled:true,revision:1}
+test('asset download progress separates arriving bytes from verified files and handles legacy workers',async()=>{
+ for(const language of ['zh','en']){
+  const asset={kind:'model',asset_id:'model-a',label:'Fixed model',server_id:server.id,revision:1,status:'preparing',source:{kind:'huggingface',location:'sample/model'},operation_id:'transfer'}
+  const operation={id:'transfer',asset_id:asset.asset_id,status:'running',node:{progress:{received_bytes:900,downloaded_bytes:400,expected_bytes:999}}}
+  const catalog={assets:[asset],operations:[operation],stacks:[]},ui=fixture(op=>({ok:true,value:op==='asset-catalog'?catalog:{servers:[server]}}),'AssetWorkbench',{},language)
+  ui.render();await settle()
+  const areas=()=>{const tree=nodes(ui.render());return [tree.find(n=>n.type==='section'&&n.props.key===asset.asset_id),tree.find(n=>n.type==='details'&&n.props.key===operation.id).children[0]].map(text)}
+  const received=language==='zh'?'已接收（含当前文件）':'Received (including the current file)',verified=language==='zh'?'已核验完整文件':'Verified complete files'
+  const total=language==='zh'?'本次需下载':'Total to download',legacy=language==='zh'?'执行器未上报传输中的字节数':'The worker did not report bytes in transit'
+  for(const content of areas())for(const match of [received+' 900 B',verified+' 400 B',total+' 999 B'])assert.ok(content.includes(match))
+  operation.node.progress.received_bytes=960
+  for(const content of areas()){assert.ok(content.includes(received+' 960 B'));assert.ok(content.includes(verified+' 400 B'))}
+  delete operation.node.progress.received_bytes
+  for(const content of areas()){assert.ok(content.includes(verified+' 400 B'));assert.ok(content.includes(legacy));assert.ok(!content.includes(received))}
+  operation.node.progress={received_bytes:0,downloaded_bytes:true,expected_bytes:2**53}
+  for(const content of areas()){assert.ok(content.includes(received+' 0 B'));assert.ok(!content.includes(verified));assert.ok(!content.includes(total))}
+  const raw=nodes(ui.render()).find(n=>n.type==='pre')
+  assert.doesNotMatch(text(raw),/downloaded_bytes|expected_bytes/)
+  operation.node.progress={scanned_bytes:9,expected_bytes:10}
+  for(const content of areas())for(const match of [received,verified,total,legacy])assert.ok(!content.includes(match))
+ }
+})
 test('PD site checks are explicit, scoped to the selected node and translated',async()=>{
  for(const locale of ['zh','en']){
   let resolve
@@ -231,6 +253,50 @@ test('deployment advice uses the selected nodes and returns a reviewable baselin
    assert.ok(tree().some(n=>n.props.role==='alert'));assert.ok(!tree().some(n=>n.type==='button'&&text(n)===copy[3]))
    if(response===result)toggle('lab-two',true)
   }
+ }
+})
+test('deployment recommendations show original matching measurements and keep incomplete jobs separate',async()=>{
+ for(const language of ['en','zh']){
+  const tr=key=>language==='zh'?key:english[key]
+  const node={server_id:server.id,role:'serve',gpu_ids:[2],model_asset:'weights',image_asset:'image'}
+  const evidence={model_manifest_sha256:'a'.repeat(64),image_digest:'sha256:'+'b'.repeat(64),observation_digest:'c'.repeat(64)}
+  const workload={input_lengths:[128],concurrency:[1],max_new_tokens:48}
+  const plan={kind:'deploy_verify',machine_id:node.server_id,gpu_ids:[2],model_asset:'weights',image_asset:'image',workload}
+  const row={topology:'single_gpu',basis:'capacity_estimate',engine:'sglang',tensor_parallel_size:1,total_gpus:1,nodes:[node],
+   proposal_template:{limits:{},plan,reason:'Baseline',recommendation_evidence:evidence}}
+  const sample={input_length:128,concurrency:1,expected_output_tokens:48,attempted:4,successful:4,warmup_attempted:2,
+   gpu_count:1,elapsed_seconds:3.75,ttft_p95_ms:41,latency_p95_ms:351,output_tokens_per_second:51.2,gpu_seconds_per_success:0.9375}
+  const observed={status:'measured',action:'test',server_id:node.server_id,gpu_ids:[2],model_manifest_sha256:evidence.model_manifest_sha256,
+   image_digest:evidence.image_digest,task_id:'1'.repeat(32),job_id:'2'.repeat(32),evidence_sha256:'3'.repeat(64),
+   launch_job_id:'4'.repeat(32),launch_evidence_sha256:'5'.repeat(64),tp_size:1,quality:{attempted:4,passed:4},cases:[sample]}
+  const advice={context_length:1024,concurrency:1,objective:'resource_efficiency',status:'baseline_available',preferred:row,
+   alternatives:[],blocking_checks:[],next_experiment:'measure_baseline'}
+  const ui=fixture(()=>({ok:true,value:{model_asset:'weights',model_manifest_digest:evidence.model_manifest_sha256,deployment_advice:advice}}),
+   'PDRecommendation',{tasks:[],servers:[server],models:[{id:'weights'}],openDraft(){}},language)
+  const tree=()=>nodes(ui.render())
+  tree().find(n=>n.type==='input'&&n.props.list).props.onChange({target:{value:'weights'}})
+  async function display(record){
+   row.observed_baseline=record
+   await tree().find(n=>n.type==='button'&&text(n)===tr('比较当前条件')).props.onClick()
+   return text(ui.render())
+  }
+  const success=await display(observed)
+  for(const value of [tr('同配置部署实测'),tr('质量检查')+' 4/4',tr('计时请求')+' 4/4','TTFT P95 41 ms','51.2',observed.job_id])assert.ok(success.includes(value),value)
+  for(const invalid of [{gpu_ids:[1]},{server_id:'other'},{image_digest:evidence.model_manifest_sha256},{cases:[{...sample,input_length:64}]},
+   {cases:[{...sample,successful:0}]},{cases:[{...sample,attempted:1,successful:1}]},{quality:{passed:1,attempted:1}},
+   {cases:[{...sample,latency_p95_ms:9}]},{launch_evidence_sha256:null}])assert.ok(!(await display({...observed,...invalid})).includes(tr('同配置部署实测')))
+  const failed=await display({...observed,status:'incomplete',reason:'job_failed',action:'launch',cases:undefined})
+  assert.ok(failed.includes(tr('最近同配置作业缺少完整测量'))&&failed.includes(tr('作业执行失败'))&&failed.includes(observed.job_id)&&!failed.includes('TTFT P95 41 ms'))
+  tree().find(n=>n.type==='input'&&n.props.max===600000).props.onChange({target:{value:'35'}})
+  plan.ttft_slo_ms=35
+  advice.experiment_protocol={ttft_slo_ms:35}
+  const goodput={ttft_slo_ms:35,met:3,exceeded:1,unmeasured:0,failed:0,requests_per_second:0.8}
+  const measured={...observed,ttft_target_met:false,ttft_slo_ms:35,cases:[{...sample,ttft_goodput:goodput}]}
+  const withTarget=await display(measured)
+  for(const value of ['P95 '+tr('超过目标'),tr('目标内完成')+' 3/4',tr('每秒达标请求')+' 0.8'])assert.ok(withTarget.includes(value),value)
+  for(const invalid of [{ttft_target_met:true},{cases:[sample]},{cases:[{...sample,ttft_goodput:{...goodput,met:4}}]}])
+   assert.ok(!(await display({...measured,...invalid})).includes(tr('同配置部署实测')))
+  assert.ok(ui.calls.every(call=>call.op==='distributed-readiness'))
  }
 })
 test('hybrid capacity explains the weight files and conventional KV estimate for this model and load',async()=>{
@@ -756,6 +822,9 @@ for(const language of ['zh','en'])for(const kind of ['model','image','stack']){
     {recipe:{id,label:'Fixture stack',platform:'musa',engine:'sglang',evidence_note:'Fixture reference'}}
   const p={kind:asset?'asset':'stack',id:'1'.repeat(32),digest:'a'.repeat(64),status:'pending',root_session:'fixture-root',payload:{...payload,expected_revision:0}}
   const catalog={assets:[],stacks:[],operations:[],proposals:[p]},request={proposal_id:p.id,expected_digest:p.digest}
+  const tasks=asset?[{task_id:'2'.repeat(32),status:'completed',lease_status:'revoked',server_id:server.id},
+    {task_id:'3'.repeat(32),status:'cancelled',lease_status:'expired',server_id:server.id}]:[]
+  const review={task_ids:tasks.map(t=>t.task_id),digest:'b'.repeat(64)}
   let referenced=true
   const ui=fixture((op,body)=>{
    if(op==='asset-catalog')return {ok:true,value:catalog}
@@ -767,8 +836,12 @@ for(const language of ['zh','en'])for(const kind of ['model','image','stack']){
     entries.push({...payload,status:'registered',revision:1})
     return {ok:true,value:p}
    }
+   if(op==='asset-review-retirement'){
+    assert.deepEqual({...body},{...request,expected_revision:1})
+    return {ok:true,value:{...request,kind:p.kind,registration_id:id,expected_revision:1,tasks,consumer_review:review}}
+   }
    assert.equal(op,'asset-retire-registration')
-   assert.deepEqual({...body},{...request,expected_revision:1})
+   assert.deepEqual(JSON.parse(JSON.stringify(body)),{...request,expected_revision:1,consumer_review:review})
    if(referenced)return {ok:false,error:{message:'资产仍被分布式任务引用'}}
    catalog.assets=[];catalog.stacks=[];p.status='retired'
    return {ok:true,value:{retired:true,registration_id:id}}
@@ -778,19 +851,42 @@ for(const language of ['zh','en'])for(const kind of ['model','image','stack']){
   assert.equal(button('退役实验登记'),undefined)
   await button('登记为实验').props.onClick()
   assert.ok(text(ui.render()).includes(label('已登记为实验')))
-  button('退役实验登记').props.onClick()
+  await button('退役实验登记').props.onClick()
   const confirm=nodes(ui.render()).find(n=>n.props.role==='group'&&n.props['aria-label']===label('退役实验登记'))
   assert.ok(text(confirm).includes(label('退役将从资产目录移除此登记。服务器文件、镜像和实验记录保留。')))
+  for(const task of tasks)assert.ok(text(confirm).includes(task.task_id))
   button('取消').props.onClick()
   assert.equal(ui.calls.filter(c=>c.op==='asset-retire-registration').length,0)
-  button('退役实验登记').props.onClick();await button('确认退役').props.onClick()
-  assert.ok(text(nodes(ui.render()).find(n=>n.props.role==='alert')).includes(label('资产仍被分布式任务引用')))
+  await button('退役实验登记').props.onClick();await button('确认退役').props.onClick()
+  assert.ok(text(ui.render()).includes(label('资产仍被分布式任务引用')))
   assert.equal(p.status,'registered')
-  referenced=false;await button('确认退役').props.onClick()
+  referenced=false;await button('重新核对任务引用').props.onClick();await button('确认退役').props.onClick()
   assert.ok(text(ui.render()).includes(label('实验登记已退役')))
   assert.equal(button('退役实验登记'),undefined)
  })
 }
+test('a cancelled or mismatched retirement review cannot confirm another task set',async()=>{
+ const id='trial-model',original={proposal_id:'1'.repeat(32),expected_digest:'a'.repeat(64),expected_revision:1}
+ const payload={asset_id:id,kind:'model',label:'Trial model',server_id:server.id,source:{kind:'existing',location:'fixture'},expected_revision:0}
+ const proposal={id:original.proposal_id,digest:original.expected_digest,kind:'asset',status:'registered',experiment:true,root_session:'root',payload}
+ let finish
+ const ui=fixture(op=>{
+  if(op==='asset-catalog')return {ok:true,value:{assets:[{...payload,status:'registered',revision:1}],stacks:[],operations:[],proposals:[proposal]}}
+  if(op==='resource-catalog')return {ok:true,value:{servers:[server]}}
+  assert.equal(op,'asset-review-retirement');return new Promise(resolve=>{finish=resolve})
+ },'AssetWorkbench',{},'zh')
+ const button=name=>nodes(ui.render()).find(n=>n.type==='button'&&text(n)===name)
+ ui.render();await settle()
+ let pending=button('退役实验登记').props.onClick()
+ assert.equal(button('确认退役'),undefined);button('取消').props.onClick()
+ const preview={...original,kind:'asset',registration_id:id,tasks:[],consumer_review:{task_ids:[],digest:'b'.repeat(64)}}
+ finish({ok:true,value:preview});await pending
+ assert.equal(button('确认退役'),undefined)
+ pending=button('退役实验登记').props.onClick()
+ finish({ok:true,value:{...preview,consumer_review:{task_ids:['2'.repeat(32)],digest:'b'.repeat(64)}}});await pending
+ assert.ok(text(ui.render()).includes('引用核对结果与当前登记不一致。'));assert.equal(button('确认退役'),undefined)
+ assert.equal(ui.calls.some(c=>c.op==='asset-retire-registration'),false)
+})
 test('ordinary, edited, running and prepared registrations cannot be retired from their cards',async()=>{
  const payload={asset_id:'fixture-model',label:'Fixture model',server_id:server.id,kind:'model',source:{kind:'existing',location:'fixture'},expected_revision:1}
  const p={kind:'asset',id:'2'.repeat(32),digest:'b'.repeat(64),status:'pending',root_session:'fixture-root',payload}
@@ -853,6 +949,22 @@ test('Docker view offers no mutation to an external container',async()=>{
  assert.deepEqual(nodes(tree).filter(n=>n.type==='button').map(text),['读取 Docker 状态'])
  assert.equal(ui.calls.length,1);assert.equal(ui.calls[0].op,'asset-docker-inventory')
 })
+test('Docker storage isolation only presents observed scope and never leaks runtime identifiers',async()=>{
+ const digest='a'.repeat(64)
+ for(const locale of ['zh','en']){
+  for(const isolation of [undefined,{status:'unverified',observed_external_containers:0,inventory_complete:true,daemon_identity_sha256:digest,docker_root_on_data_disk:true},
+    {status:'external_containers_observed',observed_external_containers:2,inventory_complete:false,daemon_identity_sha256:null,docker_root_on_data_disk:null}]){
+   const data={daemon:{version:'test',root:'/fixture/private-root',data_disk:null},image_storage:{shared_images_preserved:true,isolation},management_boundary:'',containers:[],images:[]}
+   const ui=fixture(()=>({ok:true,value:data}),'DockerControl',{server},locale)
+   nodes(ui.render()).find(n=>n.type==='button').props.onClick();await settle()
+   const output=text(ui.render()),external=isolation?.observed_external_containers===2
+   assert.ok(output.includes(external?(locale==='zh'?'已观察到外部容器':'External containers observed'):(locale==='zh'?'运行时独占性未核验':'Dedicated runtime unverified')))
+   if(isolation)assert.ok(output.includes(locale==='zh'?'已观察到的外部容器数 '+isolation.observed_external_containers:'External containers observed '+isolation.observed_external_containers))
+   if(!isolation?.docker_root_on_data_disk)assert.ok(output.includes(locale==='zh'?'存储位置未核验':'Storage location unverified'))
+   assert.ok(!output.includes('private-root')&&!output.includes(digest))
+  }
+ }
+})
 test('owned Docker container opens its task without issuing a Docker mutation',async()=>{
  let selected
  const ui=fixture(()=>({ok:true,value:{daemon:{version:'1',root:'/data/docker',data_disk:true},management_boundary:'外部仅查看',containers:[{id:'own',name:'pilot',state:'running',owned:true,kind:'software',task_id:'a'.repeat(32)},{id:'foreign',name:'production',state:'running',owned:false}],images:[]}}),'DockerControl',{server,onOpenTask:c=>{selected=c}})
@@ -871,6 +983,121 @@ test('inference container navigation resolves the existing task session',async()
  await docker.props.onOpenTask({kind:'inference',task_id:'a'.repeat(32)})
  assert.deepEqual(opened,{id:'existing-session',show:true})
  assert.equal(ui.calls.at(-1).op,'open');assert.equal(ui.calls.at(-1).payload.task_id,'a'.repeat(32))
+})
+async function resourceReviewForm(language) {
+  const servers=['a','b'].map(id=>({...server,id,label:'Node '+id,executor_available:true,connection:{transport:'local'},
+   policy:{mode:'review',approvable_gpu_ids:[0],network_ports:[],distributed_networks:[]},
+   observation:{received_at:1,identity:{},cpu:{affinity_cores:4,affinity_ids:[0,1,32,33]},memory:{},gpus:[],gpu_processes:[]}}))
+  const limits={cpu_cores:4,memory_gib:16,disk_gib:5,duration_seconds:2400}
+  const catalog={servers,assets:{machines:servers,models:[{id:'model'}],images:[{id:'image'}]},proposals:[],audit:[]}
+  const ui=fixture((op,args)=>{
+   if(op==='resource-policy'){
+    const node=servers.find(s=>s.id===args.server_id)
+    assert.equal(args.expected_revision,node.revision)
+    node.policy={...args.policy};node.revision++
+    return {ok:true,value:node}
+   }
+   return {ok:true,value:op==='resource-catalog'?catalog:op==='resource-assess'?{
+   server_id:args.server_id,requirements:{reason:'review'},suggested_gpu_ids:[0],suggested_limits:limits,
+   engines:[{id:'image',compatible:true}],limitations:[],recommendation_ready:true}:{root_session:'session'}}
+  },'Resources',{onTask(){}},language)
+  const label=key=>{if(language==='zh')return key;assert.ok(english[key],key);return english[key]}
+  const button=key=>nodes(ui.render()).find(n=>n.type==='button'&&text(n)===label(key))
+  const input=key=>nodes(nodes(ui.render()).find(n=>n.type==='label'&&n.children[0]===label(key))).find(n=>n.type==='input')
+  const editor=()=>nodes(ui.render()).find(n=>n.type?.name==='Editor')
+  const change=(key,value)=>input(key).props.onChange({target:{value}})
+  const plan=async()=>{await button('分析整机与适配方案').props.onClick();button('制定资源审批方案').props.onClick()}
+  const proposals=()=>ui.calls.filter(c=>c.op==='resource-propose')
+  for(let i=0;i<3;i++){ui.render();await settle()}
+  return {ui,servers,catalog,label,button,input,editor,change,plan,proposals}
+}
+test('resource review freezes only explicit supported CPU IDs and clears the editor on a node change',async()=>{
+ for(const language of ['zh','en']){
+  const {ui,servers,label,button,input,editor,change,plan,proposals}=await resourceReviewForm(language)
+  const field='固定容器 CPU 编号（可留空）'
+  await plan()
+  assert.ok(text(ui.render()).includes(label('当前允许的 CPU 编号')+' · 0, 1, 32, 33'))
+  for(const invalid of ['2','1,1','2-1','0-8192','0-4','32,','1e0','-1']){
+   change(field,invalid)
+   assert.equal(editor().props.saveBlocked,true)
+   assert.ok(nodes(ui.render()).find(n=>n.props.role==='alert'))
+   await editor().props.onSave(editor().props.initial);assert.equal(proposals().length,0)
+  }
+  change(field,'32-33，0-1');change('CPU核心','3')
+  assert.equal(editor().props.saveBlocked,true)
+  change('CPU核心','4');assert.equal(editor().props.saveBlocked,false)
+  await editor().props.onSave(editor().props.initial)
+  assert.deepEqual(Array.from(proposals()[0].payload.limits.cpu_ids),[0,1,32,33])
+  button('制定资源审批方案').props.onClick();change(field,'33')
+  nodes(ui.render()).find(n=>n.type==='button'&&text(n)==='Node b').props.onClick()
+  ui.render();ui.render();delete servers[1].observation.cpu.affinity_ids
+  await plan();assert.equal(input(field).props.value,'')
+  change(field,'0');assert.equal(editor().props.saveBlocked,true)
+  change(field,'');assert.equal(editor().props.saveBlocked,false)
+  await editor().props.onSave(editor().props.initial)
+  assert.ok(!Object.hasOwn(proposals()[1].payload.limits,'cpu_ids'))
+ }
+})
+test('owner PID ceilings and deployment requests enforce saved node policy in both languages',async()=>{
+ for(const language of ['zh','en']){
+  const {ui,servers,catalog,label,button,input,editor,change,plan,proposals}=await resourceReviewForm(language)
+  const ceiling='普通部署 PID 配额上限（可留空）',field='本次部署 PID 配额（可留空）'
+  const save=()=>button('保存权限上限'),submit=()=>editor().props.onSave(editor().props.initial)
+  assert.equal(input(ceiling).props.value,'')
+  await plan()
+  assert.equal(input(field).props.value,'')
+  assert.ok(text(ui.render()).includes(label('已登记的节点 PID 上限')+' · 512'))
+  for(const value of ['63','-1','1025','512.0','1e3','0x200','none']){
+   change(ceiling,value);change(field,value)
+   assert.equal(save().props.disabled,true);assert.equal(editor().props.saveBlocked,true)
+   assert.ok(text(ui.render()).includes(label('PID 配额须为 64–1024 的整数。')))
+   await save().props.onClick();await submit()
+  }
+  assert.equal(ui.calls.filter(c=>c.op==='resource-policy').length,0);assert.equal(proposals().length,0)
+  change(ceiling,'1024');change(field,'768')
+  assert.ok(text(ui.render()).includes(label('申请的 PID 配额超过已登记的节点上限。')))
+  assert.equal(editor().props.saveBlocked,true);await submit();assert.equal(proposals().length,0)
+  await save().props.onClick();ui.render()
+  assert.equal(servers[0].policy.max_pid_limit,1024)
+  assert.equal(editor(),undefined)
+  await plan()
+  assert.equal(input(field).props.value,'')
+  for(const value of ['1024','512','']){
+   change(field,value);assert.equal(editor().props.saveBlocked,false)
+   await submit()
+   const payload=proposals().at(-1).payload.limits
+   assert.equal(Object.hasOwn(payload,'pid_limit'),Boolean(value))
+   if(value)assert.equal(payload.pid_limit,Number(value))
+   button('制定资源审批方案').props.onClick()
+  }
+  change(field,'1000');change(ceiling,'900')
+  servers[1].policy.max_pid_limit=64
+  nodes(ui.render()).find(n=>n.type==='button'&&text(n)==='Node b').props.onClick()
+  ui.render();ui.render();await plan()
+  assert.equal(input(ceiling).props.value,64);assert.equal(input(field).props.value,'')
+  assert.equal(editor().props.saveBlocked,true);await submit()
+  change(field,'65');assert.equal(editor().props.saveBlocked,true)
+  change(field,'64');assert.equal(editor().props.saveBlocked,false);await submit()
+  assert.equal(proposals().length,4);assert.equal(proposals().at(-1).payload.limits.pid_limit,64)
+  change(ceiling,'');await save().props.onClick();ui.render()
+  assert.ok(!Object.hasOwn(servers[1].policy,'max_pid_limit'))
+  await plan();assert.equal(editor().props.saveBlocked,false)
+  const pending={id:'frozen',plan:{title:'Frozen draft',gpu_ids:[0]},status:'pending',review_expires_at:1}
+  catalog.proposals.push({...pending,limits:{pid_limit:768}},{...pending,id:'legacy',limits:{}})
+  for(const frozen of ['768',label('512（默认）')])assert.ok(text(ui.render()).includes(label('容器 PID 配额')+' · '+frozen))
+ }
+})
+test('owner resource review displays the frozen SGLang page size in both languages',async()=>{
+ for(const locale of ['zh','en']){
+  const plan={title:'Reviewed deployment',gpu_ids:[0],serving:{page_size:1}}
+  const proposal={id:'frozen',plan,status:'pending',review_expires_at:1}
+  const catalog={assets:{models:[],images:[],machines:[]},servers:[],proposals:[proposal],audit:[]}
+  const ui=fixture(()=>({ok:true,value:catalog}),'Resources',{},locale)
+  ui.render();await settle()
+  const label=(locale==='zh'?'SGLang KV 缓存页大小':'SGLang KV cache page size')+' · 1 token'
+  assert.ok(text(ui.render()).includes(label))
+  delete plan.serving.page_size;assert.ok(!text(ui.render()).includes(label))
+ }
 })
 test('Restored software task downloads its complete archive without a remote mutation',async()=>{
  const task={id:'a'.repeat(32),plan:{title:'Archived code',goal:'Keep complete source'},status:'restored',restored:true,candidates:[{candidate_id:'c1',source_archive:'local/c1.tar.gz'}],results:[]}

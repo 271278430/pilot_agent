@@ -131,7 +131,7 @@ class DistributedService:
             blockers.insert(0, reason)
         return blockers
 
-    def readiness(self, args):
+    def readiness(self, args, *, owner=False, session_id=None):
         """Summarize registered facts without contacting or mutating nodes.
 
         This is intentionally weaker than a plan-specific preflight: it does
@@ -144,7 +144,7 @@ class DistributedService:
         if request.model_asset is not None:
             from .pd_recommend import recommend
 
-            return recommend(self, request, servers)
+            return recommend(self, request, servers, owner=owner, session_id=session_id)
         readiness = {item["server_id"]: item for item in self.assets.node_readiness()}
         assets = self.assets.rows("fleet_assets")
         executors = {item["server_id"]: item for item in self.assets.executors()}
@@ -509,6 +509,7 @@ class DistributedService:
                 if session_id and task.get("session_id") != session_id:
                     raise ValueError("跨机草稿属于其他会话")
                 return task
+            self.store.require_available_assets(*(node[k] for node in plan["nodes"] for k in ("image_asset", "model_asset")))
             task = {"id": uuid.uuid4().hex, "plan": plan, "plan_digest": request_digest,
                     "server_ids": [n["server_id"] for n in plan["nodes"]], "status": "draft",
                     "restored": True, "created_at": self.clock()}

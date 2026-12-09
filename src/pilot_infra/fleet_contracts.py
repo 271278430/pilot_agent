@@ -1,7 +1,7 @@
 """Owner-reviewed node assets and extensible compatibility contracts."""
 
 from pathlib import PurePosixPath
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from pydantic import Field, model_validator
@@ -177,10 +177,19 @@ class AssetStatus(Contract):
     operation_id: str = Field(pattern=r"^[a-f0-9]{32}$")
 
 
-class RegistrationRetirement(Contract):
+class RegistrationRetirementReview(Contract):
     proposal_id: str = Field(pattern=r"^[a-f0-9]{32}$")
     expected_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
     expected_revision: int = Field(strict=True, ge=1)
+
+
+class RetirementConsumers(Contract):
+    task_ids: list[Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]] = Field(max_length=32)
+    digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class RegistrationRetirement(RegistrationRetirementReview):
+    consumer_review: RetirementConsumers | None = None
 
 
 class StackMatch(Contract):

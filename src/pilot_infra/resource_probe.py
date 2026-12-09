@@ -216,11 +216,14 @@ def probe_machine(*, accelerators_only=False):
             }
         ]
     raw["cpu"] = command(["lscpu", "-J"])
+    try:
+        affinity = sorted(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        affinity = None
     cpu = {
         "logical_cores": os.cpu_count(),
-        "affinity_cores": len(os.sched_getaffinity(0))
-        if hasattr(os, "sched_getaffinity")
-        else os.cpu_count(),
+        "affinity_cores": len(affinity) if affinity is not None else os.cpu_count(),
+        "affinity_ids": affinity,
         "load_average": list(os.getloadavg()) if hasattr(os, "getloadavg") else None,
     }
     if raw["cpu"]["exit_code"] == 0:

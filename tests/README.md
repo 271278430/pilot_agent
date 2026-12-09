@@ -15,6 +15,7 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [BUSINESS_TEST_MATRIX.md](BUSINESS_TEST_MATRIX.md) | 业务功能与相关测试脚本的映射。 |
 | [chat_history_browser.mjs](chat_history_browser.mjs) | 从原生 Web 侧栏重开历史会话并核对对话内容。 |
 | [conftest.py](conftest.py) | 为 pytest 提供共享配置和测试夹具。 |
+| [current_service_browser.mjs](current_service_browser.mjs) | 从真实浏览器为暂停任务提交当前服务的验收，核对原任务详情。 |
 | [distributed_readiness_browser.mjs](distributed_readiness_browser.mjs) | 在真实浏览器核对两种屏宽下的当前准备项、历史镜像证据与授权缺口。 |
 | [domain_authorization.test.mjs](domain_authorization.test.mjs) | 验证领域 权限的交互或插件行为。 |
 | [execution_sandbox.test.mjs](execution_sandbox.test.mjs) | 验证执行 沙箱的交互或插件行为。 |
@@ -152,6 +153,7 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_publication_check.py](test_publication_check.py) | 验证publication 检查相关行为与边界。 |
 | [test_rdma_topology.py](test_rdma_topology.py) | 验证rdma topology相关行为与边界。 |
 | [test_recovery.py](test_recovery.py) | 验证恢复相关行为与边界。 |
+| [test_registration_retirement.py](test_registration_retirement.py) | 复核跨会话实验登记的全部消费任务、租约、并发变动和退役回执。 |
 | [test_remote_fleet_lifecycle.py](test_remote_fleet_lifecycle.py) | 验证远端 远端节点 生命周期相关行为与边界。 |
 | [test_request_intent_host.py](test_request_intent_host.py) | 验证请求 意图 主控相关行为与边界。 |
 | [test_resource_authority.py](test_resource_authority.py) | 验证资源 授权相关行为与边界。 |

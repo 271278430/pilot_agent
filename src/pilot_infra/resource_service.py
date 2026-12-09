@@ -8,6 +8,7 @@ import uuid
 from repopilot.storage import now
 
 from .contracts import CreateTask, InfraPlan
+from .fleet_worker import checked_page_size, jit_compile_jobs, pid_budget, sglang_page_size
 from .resource_assessment import assess, check_capacity, check_gpu_occupancy
 from .resource_contracts import (
     AssessRequest,
@@ -16,6 +17,7 @@ from .resource_contracts import (
     ResourceDecision,
     ResourceProposal,
     RevokeGrant,
+    check_cpu_affinity,
 )
 from .resource_registry import ResourceRegistry, ResourceVault
 from .resource_transport import ConnectionFailure, ResourceTransport
@@ -218,14 +220,20 @@ class ResourceService:
         if not 0 <= age <= 600:
             raise ValueError("整机观测已过期，需重新观测和制定方案")
 
-    def within_policy(self, server, plan, limits):
+    def within_policy(self, server, plan, limits, observation=None):
         from .node_authority import require_operation
 
         require_operation(server, "inference")
         require_operation(server, "containers")
+        jit_compile_jobs(plan["serving"], limits["cpu_cores"])
+        if limits.get("cpu_ids") is not None:
+            current = observation if observation is not None else self.latest(server["id"])
+            check_cpu_affinity(limits, current.get("cpu"))
         policy = server["policy"]
         if not server["enabled"] or policy["mode"] != "review":
             raise ValueError("该服务器仅允许观测或已停用")
+        if pid_budget(limits.get("pid_limit")) > pid_budget(policy.get("max_pid_limit")):
+            raise ValueError("容器 pid_limit 超过所有者上限，请重新制定资源方案")
         if plan.get("engine_source_profile") and not policy["allow_source_edit"]:
             raise ValueError("所有者未允许引擎源码任务")
         if not set(plan["gpu_ids"]).issubset(policy["approvable_gpu_ids"]):
@@ -250,6 +258,7 @@ class ResourceService:
         )
         if not model or not image:
             raise ValueError("执行方案必须选择已登记模型和引擎")
+        sglang_page_size(plan["serving"].get("page_size"), image.get("engine", "sglang"))
         value = {"model": model, "image": image, "adapter_image": assets.get("adapter_image")}
         if plan.get("engine_source_profile"):
             from .engine_source import profile
@@ -277,6 +286,9 @@ class ResourceService:
         else:
             payload["recommendation_evidence"] = request.recommendation_evidence.model_dump(exclude_none=True)
         if previous:
+            for key in ("memory_gib", "disk_gib"):
+                if payload["limits"][key] == saved["limits"][key]:
+                    payload["limits"][key] = saved["limits"][key]
             if saved["request_digest"] != digest(payload):
                 raise ValueError("资源请求ID冲突或跨会话使用")
             return saved
@@ -290,7 +302,7 @@ class ResourceService:
         server = self.registry.get(plan["machine_id"])
         observation = self.latest(server["id"])
         self.fresh(server, observation)
-        self.within_policy(server, plan, limits)
+        self.within_policy(server, plan, limits, observation)
         frozen = self.snapshot_assets(plan)
         evidence = payload.get("recommendation_evidence")
         if evidence:
@@ -391,6 +403,10 @@ class ResourceService:
         if (value.get("assets", {}).get("image", {}).get("engine", "sglang") == "sglang"
                 and value.get("capacity_rule") != SGLANG_CAPACITY_RULE):
             raise ValueError("SGLang容量预检规则已变化，请重新观测和制定方案")
+        fields = ("plan", "limits", "server_id", "server_revision", "policy_revision", "observation_id",
+                  "observation_digest", "assets", "root_session", "recommendation_evidence", "capacity_rule")
+        if digest({k: value[k] for k in fields if k in value}) != value["digest"]:
+            raise ValueError("资源方案摘要不符，请重新审阅配额")
         if (
             server["revision"] != value["server_revision"]
             or server["policy_revision"] != value["policy_revision"]
@@ -524,17 +540,32 @@ class ResourceService:
         require_operation(server, "inference")
         require_operation(server, "containers")
         grant_id = plan.get("authorization_id")
+        if candidate:
+            checked_page_size(candidate["serving"], plan["serving"].get("page_size"), "sglang")
         if not grant_id:
             if not set(plan["gpu_ids"]).issubset(server["baseline_gpu_ids"]):
                 raise ValueError("此任务需要绑定资源审批，不能扩大原执行配额")
+            if pid_budget(None) > pid_budget(server["policy"].get("max_pid_limit")):
+                raise ValueError("默认容器 pid_limit 超过所有者上限，请申请有界任务配额")
+            cpu_cores = min(4, server["policy"]["max_cpu_cores"])
+            planned = jit_compile_jobs(plan["serving"], cpu_cores)
+            if candidate:
+                requested = jit_compile_jobs(candidate["serving"], cpu_cores)
+                if planned is not None and requested != planned:
+                    raise ValueError("候选的 JIT 编译并发与任务方案不符")
             if action == "source_write" and not server["policy"]["allow_source_edit"]:
                 raise ValueError("所有者已关闭源码修改权限")
             return None
         with self.store.db() as db:
-            row = db.execute("SELECT data FROM resource_grants WHERE id=?", (grant_id,)).fetchone()
+            row = db.execute(
+                "SELECT g.data, json_extract(p.data,'$.limits') FROM resource_grants g "
+                "LEFT JOIN resource_proposals p ON p.id=g.proposal_id WHERE g.id=?", (grant_id,)
+            ).fetchone()
         if not row:
             raise ValueError("任务授权不存在")
         grant = json.loads(row[0])
+        if row[1] is None or digest(grant["limits"]) != digest(json.loads(row[1])):
+            raise ValueError("授权的资源配额与获批方案不符")
         frozen_plan = {**plan, "authorization_id": None}
         if (
             grant["task_id"] != task["id"]
@@ -556,6 +587,8 @@ class ResourceService:
             raise ValueError("此授权不允许源码修改")
         if candidate:
             serving = candidate["serving"]
+            if serving.get("jit_compile_jobs") != plan["serving"].get("jit_compile_jobs"):
+                raise ValueError("候选的 JIT 编译并发与获批方案不符")
             for key in ("context_length", "mem_fraction_static", "max_new_tokens"):
                 if serving[key] > plan["serving"][key]:
                     raise ValueError("候选超出获批方案：" + key)

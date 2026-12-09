@@ -31,6 +31,7 @@ known_hosts
 *.egg-info/
 *.pem
 *.key
+*.fernet
 *.p12
 *.pfx
 *.ppk

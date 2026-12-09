@@ -79,9 +79,11 @@ def seed_browser_image_history(root, draft):
 @pytest.mark.parametrize(
     "repo_repair,chat_plan",
     [(False, False), (True, False), ("both", False), (False, True), (False, "workbench"),
-     (False, "distributed")],
+     (False, "distributed"), (False, "current-service")],
 )
-def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_repair, chat_plan):
+def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_repair, chat_plan, monkeypatch):
+    if chat_plan == "current-service" and not os.environ.get("PILOT_TEST_PLAYWRIGHT"):
+        pytest.skip("Chromium and Playwright are required for the Owner acceptance workflow")
     project = Path(__file__).resolve().parents[1]
     service = setup(tmp_path)
     if chat_plan == "workbench":
@@ -207,6 +209,7 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
                     "DSH_HOME": str(home),
                     "REPOPILOT_API_KEY": "fixture-key",
                     "PYTHONPATH": str(project / "src"),
+                    **({"DOCKER_HOST": "tcp://127.0.0.1:1", "DOCKER_CONTEXT": ""} if chat_plan == "current-service" else {}),
                 },
             )
         client = httpx.Client(follow_redirects=True, timeout=90)
@@ -222,6 +225,50 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
                         pass
                 time.sleep(0.2)
             assert "@pilot/infra-domain" in html.text
+            if chat_plan == "current-service":
+                from pilot_infra.worker import run
+                from tests.test_pilot_infra import FakeEngine, start
+
+                title = "Browser service acceptance"
+                created = rpc(client, "create", {"request_id": "browser-service", "plan": plan(title=title)}, "pilot-infra-api")
+                task, session = created["task"], created["sessionId"]
+                task = start(service, service.store.get(task["id"]))
+                candidate = service.candidate(task, {"request_id": "browser-frozen", "serving": task["plan"]["serving"], "reason": title})
+                launch = service.submit(task, "launch", candidate["id"])["job_id"]
+                monkeypatch.setattr("pilot_infra.worker.machine_probe", lambda: {"scripted": True})
+                run(tmp_path, launch, FakeEngine)
+                service.control(task["id"], "pause", {"request_id": "browser-pause", "expected_revision": task["revision"]})
+                before = rpc(client, "view", {"session_id": session}, "pilot-infra-api")
+                assert "test-current-service" in before["actions"] and before["service_launch_job_id"] == launch
+                subprocess.run(["node", str(project / "tests/current_service_browser.mjs")],
+                               input=json.dumps({"url": json.loads((home / "entry.json").read_text())["url"], "title": title}),
+                               text=True, check=True, timeout=100)
+                expected = {"candidate_id": candidate["id"], "launch_job_id": launch, "session_id": session}
+                submitted = [e["data"] for e in service.store.events(task["id"]) if e["kind"] == "job_submitted" and e["data"]["action"] == "test"]
+                assert len(submitted) == 1 and submitted[0]["owner_launch_job_id"] == launch
+                job = submitted[0]["id"]
+                assert rpc(client, "test-current-service", expected, "pilot-infra-api")["job_id"] == job
+                deadline = time.monotonic() + 35
+                while service.store.operation(job)["status"] in {"submitted", "running"} and time.monotonic() < deadline:
+                    time.sleep(0.2)
+                assert service.store.operation(job)["status"] == "failed"
+                after = rpc(client, "view", {"session_id": session}, "pilot-infra-api")
+                assert sum(e["kind"] == "job_submitted" and e["data"]["action"] == "test" for e in after["events"]) == 1
+                assert after["task"]["state"]["status"] == "paused" and after["budget"] == before["budget"] and not seen
+                assert "test-current-service" not in after["actions"]
+                task = service.store.update(task["id"], execution_mode="manual")
+                task = service.control(task["id"], "resume", {"request_id": "verify-fixture", "expected_revision": task["revision"]})["task"]
+                recorded = service.submit(task, "test", candidate["id"])["job_id"]
+                run(tmp_path, recorded, FakeEngine, lambda *args: {})
+                task = service.store.get(task["id"])
+                service.control(task["id"], "pause", {"request_id": "pause-verified-fixture", "expected_revision": task["revision"]})
+                receipt = rpc(client, "view", {"session_id": session, "verify_service": False}, "pilot-infra-api")["current_acceptance"]
+                assert receipt["verification"] == "recorded" and receipt["job_id"] == recorded
+                subprocess.run(["node", str(project / "tests/current_service_browser.mjs")],
+                               input=json.dumps({"url": json.loads((home / "entry.json").read_text())["url"], "title": title, "recordedJob": recorded}),
+                               text=True, check=True, timeout=100)
+                assert not seen
+                return
             if chat_plan:
                 root_id = rpc(client, "new-session", {}, "pilot-infra-api")["sessionId"]
                 if chat_plan == "distributed":

@@ -140,6 +140,45 @@ def test_matrix_receipt_exposes_goodput_and_rejects_wrong_warmup_counts(tmp_path
     assert result["gates"]["test_complete"] is (not short_warmup)
     assert result["passed"] is (not short_warmup)
     assert result["performance_target"]["status"] == ("failed" if short_warmup else "passed")
+    assert case["expected_output_tokens"] == 8
+    if short_warmup:
+        assert case["token_count_mismatches"] == {"warmup": [{"input_tokens": 32, "output_tokens": 7, "requests": 1}]}
+        assert result["cases"][0]["warmup"][0]["error"] == "Token counts differ from the frozen workload"
+    else:
+        assert "token_count_mismatches" not in case
+
+
+@pytest.mark.parametrize(("length", "expected_output", "passed"), [(464, 46, False), (462, 48, True)])
+def test_saved_sglang_workload_keeps_its_counts_and_all_failed_samples(tmp_path, monkeypatch, length, expected_output, passed):
+    from pilot_infra.service import result_summary
+
+    service = setup(tmp_path)
+    proposal = plan(serving={"context_length": 512}, workload={"input_lengths": [length], "concurrency": [1],
+                    "requests_per_case": 4, "max_new_tokens": 48})
+    task = start(service, create(service, plan=proposal))
+    candidate = service.candidate(task, {"request_id": "frozen-context-case", "serving": proposal["serving"],
+                                         "reason": "Validate the frozen token counts"})
+    engine = SGLangEngine(service.assets, task, candidate)
+    monkeypatch.setattr(engine, "verify_identity", lambda: {"passed": True})
+    quality = iter(["A", "4", "猫", '{"ok":true}'])
+
+    def request(payload, *, native=False, **kwargs):
+        if not native:
+            return {"ok": True, "output": next(quality)}
+        assert len(payload["input_ids"]) == length and payload["sampling_params"]["max_new_tokens"] == 48
+        return {"ok": True, "input_tokens": length, "output_tokens": expected_output}
+
+    monkeypatch.setattr(engine, "request", request)
+    result = engine.test({})
+    case = result_summary(result)["cases"][0]
+    assert result["gates"]["quality"] and result["gates"]["test_complete"] is passed
+    assert result["passed"] is passed and case["attempted"] == 4
+    assert case["failed"] == (0 if passed else 4)
+    if not passed:
+        assert case["token_count_mismatches"] == {
+            "warmup": [{"input_tokens": 464, "output_tokens": 46, "requests": 2}],
+            "measured": [{"input_tokens": 464, "output_tokens": 46, "requests": 4}],
+        }
 
 
 def test_comparison_requires_distinct_candidates_at_schema_and_finish(tmp_path, monkeypatch):

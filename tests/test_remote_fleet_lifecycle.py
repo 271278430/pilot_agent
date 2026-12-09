@@ -14,11 +14,148 @@ from types import SimpleNamespace
 import pytest
 
 from pilot_infra import fleet_worker as worker
-from pilot_infra.remote_engine import RemoteEngine
+from pilot_infra.remote_engine import RemoteEngine, launch_cgroup_receipt
 
 
-@pytest.mark.parametrize(("cores", "expected"), [(2, "1"), (8, "4")])
-def test_launch_bounds_each_rank_blas_threads_to_the_cpu_allocation(tmp_path, monkeypatch, cores, expected):
+@pytest.mark.parametrize(("value", "changed", "expected"), [
+    (1, None, 1), (64, None, 64), (True, None, None), (1.0, None, None), ("1", None, None),
+    (None, None, None), (1, "id", None), (1, "start", None), (1, "stopped", None),
+])
+def test_sglang_server_info_observes_an_integer_on_the_same_container(monkeypatch, value, changed, expected):
+    obj = {"Id": "original", "State": {"StartedAt": "start", "Running": True}}
+    current = {"Id": "replacement" if changed == "id" else "original",
+               "State": {"StartedAt": "new" if changed == "start" else "start", "Running": changed != "stopped"}}
+    routes = []
+    class Connection:
+        def __init__(self, address, port, timeout):
+            assert (address, port, timeout) == ("127.0.0.1", 17900, 3)
+        def request(self, method, route):
+            assert method == "GET"
+            routes.append(route)
+        def getresponse(self):
+            return SimpleNamespace(status=404 if len(routes) == 1 else 200,
+                                   read=lambda limit: json.dumps({"page_size": value}).encode()[:limit])
+        def close(self):
+            pass
+    monkeypatch.setattr(worker.http.client, "HTTPConnection", Connection)
+    if changed:
+        with pytest.raises(RuntimeError, match="Container changed"):
+            worker.read_effective_page_size("127.0.0.1", 17900, obj, lambda: current)
+    else:
+        assert worker.read_effective_page_size("127.0.0.1", 17900, obj, lambda: current) == expected
+    assert routes == ["/server_info", "/get_server_info"]
+
+
+@pytest.mark.parametrize(("value", "checked", "passed"), [
+    (1, True, True), (None, None, False), (64, True, False), (True, True, False),
+    (1.0, True, False), (1, 1, False), (1, False, False),
+])
+def test_remote_launch_and_current_identity_require_effective_page_receipt(value, checked, passed):
+    engine = object.__new__(RemoteEngine)
+    engine.task = {"id": "task"}
+    engine.candidate = {"digest": "cand", "serving": {"page_size": 1}}
+    engine.image, engine.model = {"digest": "image"}, {"manifest_digest": "weights"}
+    engine.limits = lambda: {}
+    engine.registered_identity = lambda: True
+    receipt = {"config_digest": "cand", "image": "image", "model_manifest": "weights", "passed": True}
+    if checked is not None:
+        receipt.update(effective_page_size=value, checks={"page_size": checked})
+    engine.call = lambda *_: dict(receipt)
+    engine.operation = lambda *_: {"passed": True, "identity": dict(receipt)}
+    assert engine.verify_identity(ready=False)["passed"] is passed
+    if passed:
+        assert engine.launch()["identity"] == receipt
+    else:
+        with pytest.raises(ValueError, match="page_size"):
+            engine.launch()
+
+
+def test_node_rejects_unapproved_or_wrong_engine_page_size_before_inspection(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "docker", lambda *_: pytest.fail("unexpected Docker operation"))
+    payload = {"task_id": "task", "recipe": {"engine": "sglang"}, "image": {"environment": {}},
+               "candidate": {"serving": {"page_size": 1}}, "limits": {}}
+    for approved, engine in [(None, "sglang"), (True, "sglang"), (1, "vllm")]:
+        payload["recipe"]["engine"] = engine
+        with pytest.raises(ValueError, match="page_size"):
+            worker.launch(tmp_path, {**payload, "reviewed_page_size": approved}, "launch")
+
+
+@pytest.mark.parametrize(("limit", "grant", "distributed", "engine"), [
+    (640, None, False, "sglang"), (640, "invalid", False, "vllm"), (640, "a" * 32, True, "sglang"),
+    (None, "a" * 32, False, "sglang"), (640, "a" * 32, False, "other"), (640.0, "a" * 32, False, "sglang"),
+])
+def test_node_rejects_unreviewed_or_misplaced_pid_budget_before_inspection(tmp_path, monkeypatch, limit, grant, distributed, engine):
+    monkeypatch.setattr(worker, "docker", lambda *_: pytest.fail("unexpected Docker operation"))
+    request = {"task_id": "task", "limits": {}, "recipe": {"engine": engine}}
+    if limit is not None:
+        request["limits"]["pid_limit"] = limit
+    if grant is not None:
+        request["pid_limit_grant_id"] = grant
+    if distributed:
+        request["distributed_run"] = {"run": "other"}
+    with pytest.raises(ValueError, match="pid_limit"):
+        worker.launch(tmp_path, request, "launch")
+
+
+@pytest.mark.parametrize(("limit", "effective", "checked", "passed"), [
+    (None, None, None, True), (None, 512, True, False), (512, None, None, False),
+    (640, 640, True, True), (640, 512, True, False), (640, True, True, False),
+    (640, 640.0, True, False), (640, 640, 1, False), (640, 640, False, False),
+])
+def test_remote_pid_acceptance_matches_current_and_historical_proof(limit, effective, checked, passed):
+    engine = object.__new__(RemoteEngine)
+    engine.task, engine.candidate = {"id": "task"}, {"digest": "candidate", "serving": {}}
+    engine.image, engine.model = {"digest": "image"}, {"manifest_digest": "weights", "path": "/weights"}
+    engine.limits = lambda: {} if limit is None else {"pid_limit": limit}
+    engine.registered_identity = lambda: True
+    receipt = {"config_digest": "candidate", "image": "image", "model_manifest": "weights", "passed": True}
+    if checked is not None:
+        receipt.update(effective_pid_limit=effective, checks={"pid_limit": checked})
+    engine.call = lambda action, _: {"digest": "weights"} if action == "manifest" else dict(receipt)
+    engine.operation = lambda *_: {"passed": True, "identity": dict(receipt)}
+    assert engine.verify_identity()["passed"] is passed
+    assert engine.live_acceptance(receipt) is passed
+    if passed:
+        assert engine.launch()["identity"] == receipt
+    else:
+        with pytest.raises(ValueError, match="pid_limit"):
+            engine.launch()
+
+
+@pytest.mark.parametrize(("cpus", "jobs", "checked", "expected"), [
+    ([0, 1], 1, True, True),
+    ([False, 1], 1, True, False),
+    ([0, True], 1, True, False),
+    ([0, 1.0], 1, True, False),
+    ([0, 1], True, True, False),
+    ([0, 1], 1.0, True, False),
+    ([0, 1], 1, 1, False),
+])
+def test_remote_identity_requires_exact_types_for_approved_cpu_settings(cpus, jobs, checked, expected):
+    engine = object.__new__(RemoteEngine)
+    engine.task = {"id": "task"}
+    engine.candidate = {"digest": "candidate", "serving": {"jit_compile_jobs": 1}}
+    engine.model = {"manifest_digest": "weights", "path": "/model"}
+    engine.image = {"digest": "image"}
+    engine.limits = lambda: {"cpu_ids": [0, 1]}
+    engine.registered_identity = lambda: True
+    calls = []
+
+    def call(action, payload):
+        calls.append(action)
+        if action == "identity":
+            return {"passed": True, "config_digest": "candidate", "image": "image", "model_manifest": "weights",
+                    "effective_cpu_ids": cpus, "jit_compile_jobs": jobs, "checks": {"cpu_set": checked}}
+        assert action == "manifest" and payload == {"path": "/model"}
+        return {"digest": "weights"}
+
+    engine.call = call
+    assert engine.verify_identity()["passed"] is expected
+    assert calls == (["identity", "manifest"] if expected else ["identity"])
+
+
+@pytest.mark.parametrize(("cores", "expected", "jobs"), [(2, "1", None), (8, "4", None), (4, "2", 1)])
+def test_launch_bounds_each_rank_blas_threads_to_the_cpu_allocation(tmp_path, monkeypatch, cores, expected, jobs):
     """The saved launch contract must constrain pools before any container is created."""
     task, op = uuid.uuid4().hex, uuid.uuid4().hex
     image_id = "sha256:" + "a" * 64
@@ -32,12 +169,24 @@ def test_launch_bounds_each_rank_blas_threads_to_the_cpu_allocation(tmp_path, mo
         "model": {"id": "model", "path": "/fixture/model"},
         "limits": {"cpu_cores": cores, "memory_gib": 8},
     }
+    if jobs is not None:
+        request["candidate"]["serving"]["jit_compile_jobs"] = jobs
+        request["candidate"]["serving"]["page_size"] = 1
+        request["reviewed_page_size"] = 1
+        request["limits"]["cpu_ids"] = [0, 1, 32, 33]
+        request["limits"]["pid_limit"] = 640
+        request["pid_limit_grant_id"] = uuid.uuid4().hex
+        monkeypatch.setattr(worker.os, "sched_getaffinity", lambda _: set(range(64)), raising=False)
     effects = []
 
     def docker(args, **kwargs):
         effects.append(args)
-        assert args[:2] == ["image", "inspect"]
-        return SimpleNamespace(stdout=json.dumps([{"Id": image_id}]))
+        if args[:2] == ["image", "inspect"]:
+            return SimpleNamespace(stdout=json.dumps([{"Id": image_id}]))
+        if args[:2] == ["network", "create"]:
+            return SimpleNamespace(stdout="network")
+        assert args[0] == "create"
+        raise Captured
 
     def command(args, **kwargs):
         if "--query-compute-apps=gpu_uuid,pid" in args:
@@ -52,8 +201,8 @@ def test_launch_bounds_each_rank_blas_threads_to_the_cpu_allocation(tmp_path, mo
     records = []
 
     def capture(_path, value):
-        records.append(value)
-        raise Captured
+        if "environment" in value:
+            records.append(copy.deepcopy(value))
 
     def manifest(_path, *, check_cancelled):
         assert callable(check_cancelled)
@@ -67,6 +216,10 @@ def test_launch_bounds_each_rank_blas_threads_to_the_cpu_allocation(tmp_path, mo
     monkeypatch.setattr(worker, "identity", lambda: "machine")
     monkeypatch.setattr(worker, "boot", lambda: "boot")
     monkeypatch.setattr(worker, "atomic", capture)
+    monkeypatch.setattr(worker.subprocess, "Popen", lambda *_a, **_kw: SimpleNamespace(pid=42))
+    read_text = Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda path, *a, **kw: "42 (watch) S " + "0 " * 20
+                        if path.as_posix() == "/proc/42/stat" else read_text(path, *a, **kw))
     with pytest.raises(Captured):
         worker.launch(tmp_path.resolve(), request, op)
     assert {name: records[0]["environment"][name] for name in
@@ -75,11 +228,19 @@ def test_launch_bounds_each_rank_blas_threads_to_the_cpu_allocation(tmp_path, mo
     assert records[0]["environment"]["TORCH_EXTENSIONS_DIR"] == "/jit/torch_extensions"
     assert records[0]["environment"]["HOME"] == "/jit"
     assert records[0]["environment"]["XDG_CACHE_HOME"] == "/jit/cache"
-    assert records[0]["environment"]["MAX_JOBS"] == str(min(cores, 4))
-    assert len(effects) == 1
+    assert records[0]["environment"]["MAX_JOBS"] == str(jobs or min(cores, 4))
+    assert records[0].get("jit_compile_jobs") == jobs
+    assert ("--page-size" in records[0]["command"]) is (jobs is not None)
+    if jobs is not None:
+        args = records[0]["command"]
+        assert records[0]["page_size"] == 1 and args[args.index("--page-size") + 1] == "1"
+    assert records[0].get("cpu_ids") == request["limits"].get("cpu_ids")
+    assert records[0].get("pid_limit") == request["limits"].get("pid_limit")
+    assert effects[-1][effects[-1].index("--pids-limit") + 1] == ("640" if jobs is not None else "512")
 
 
-def test_compensating_stop_uses_distinct_stable_id_and_original_deadline(monkeypatch):
+@pytest.mark.parametrize("pids", [None, 640])
+def test_compensating_stop_uses_distinct_stable_id_and_original_deadline(monkeypatch, pids):
     engine = object.__new__(RemoteEngine)
     engine.task = {
         "id": uuid.uuid4().hex,
@@ -93,7 +254,8 @@ def test_compensating_stop_uses_distinct_stable_id_and_original_deadline(monkeyp
     engine.executor = {"machine_identity": "fixture", "probe": {
         "worker_sha256": hashlib.sha256(Path(worker.__file__).read_bytes()).hexdigest()
     }}
-    engine.limits = lambda: {}
+    engine.limits = lambda: {} if pids is None else {"pid_limit": pids}
+    engine.task["plan"]["authorization_id"] = uuid.uuid4().hex
     jobs, submits = {}, []
 
     def call(action, payload):
@@ -118,6 +280,9 @@ def test_compensating_stop_uses_distinct_stable_id_and_original_deadline(monkeyp
     assert len(submits) == 2 and submits[0]["operation_id"] != submits[1]["operation_id"]
     assert submits[1]["request"]["action"] == "stop"
     assert submits[1]["request"]["expected_launch"] == "a" * 32
+    launch = submits[0]["request"]
+    assert launch.get("pid_limit_grant_id") == (engine.task["plan"]["authorization_id"] if pids is not None else None)
+    assert launch["limits"].get("pid_limit") == pids and "pid_limit_grant_id" not in submits[1]["request"]
 
 
 def test_stop_binds_cleanup_to_the_observed_launch_and_checks_worker(monkeypatch):
@@ -310,3 +475,375 @@ def test_dead_model_operation_can_be_explicitly_reconciled(tmp_path, monkeypatch
     monkeypatch.setattr(worker, "alive", lambda _: True)
     with pytest.raises(ValueError, match="still alive"):
         worker.dispatch(tmp_path, "reconcile", {"operation_id": op})
+
+
+@pytest.fixture
+def startup_node(tmp_path, monkeypatch):
+    task, obj, receipt, network = contract(tmp_path, monkeypatch)
+    op = receipt["labels"]["pilot.infra.launch"]
+    labels = worker.launch_labels(tmp_path, task, "a" * 64, op)
+    cid = "b" * 64
+    receipt.update(container_id=cid, labels=labels, candidate_digest="a" * 64)
+    obj.update(Id=cid)
+    obj["State"]["Pid"] = 42
+    obj["Config"]["Labels"] = dict(labels)
+    network.update(Labels=dict(labels), Containers={cid: {}})
+    worker.atomic(worker.state_path(tmp_path, task), receipt)
+    request = {"action": "launch", "task_id": task, "candidate": {"digest": "a" * 64},
+               "boot_id": "boot", "machine_identity": "machine", "deadline": time.time() + 60}
+    journal = worker.journal(tmp_path, op)
+    worker.atomic(journal, {"operation_id": op, "request": request, "request_digest": worker.digest(request),
+                            "pid": 1, "boot_id": request["boot_id"], "status": "running"})
+    proc, cgroups = tmp_path / "proc", tmp_path / "cgroup"
+    process = proc / "42"
+    process.mkdir(parents=True)
+    (process / "stat").write_text("42 (init (x)) S " + "0 " * 18 + "12345")
+    relative = f"system.slice/docker-{cid}.scope"
+    (process / "cgroup").write_text(f"0::/{relative}\n")
+    leaf = cgroups / relative
+    leaf.mkdir(parents=True)
+    (cgroups / "cgroup.controllers").write_text("pids memory")
+    (leaf.parent / "pids.events").write_text("max 99")
+    (leaf.parent / "memory.events").write_text("oom_kill 98")
+    (leaf / "pids.current").write_text("4")
+    (leaf / "pids.max").write_text("max")
+    (leaf / "pids.events").write_text("max 0")
+    (leaf / "memory.events").write_text("oom 0\noom_kill 0")
+    sample = worker.startup_cgroup_sample
+    monkeypatch.setattr(worker, "startup_cgroup_sample", lambda obj, record: sample(obj, record, proc=proc, cgroups=cgroups))
+    return SimpleNamespace(task=task, op=op, obj=obj, receipt=receipt, journal=journal, leaf=leaf,
+                           process=process, cgroups=cgroups)
+
+
+def test_explicit_cpu_set_is_bounded_by_quota_and_the_current_node(monkeypatch):
+    monkeypatch.setattr(worker.os, "sched_getaffinity", lambda _: {0, 1, 32, 33}, raising=False)
+    assert worker.cpu_set_args({"cpu_cores": 4}) == []
+    assert worker.cpu_set_args({"cpu_cores": 4, "cpu_ids": [0, 1, 32, 33]}) == ["--cpuset-cpus", "0-1,32-33"]
+    for cpus in ([], [1, 0], [1, 1], [0, 1, 32, 33, 34], [2], [False], [-1]):
+        with pytest.raises(ValueError, match="CPU set"):
+            worker.cpu_set_args({"cpu_cores": 4, "cpu_ids": cpus})
+
+
+@pytest.mark.parametrize("defect", [None, "daemon", "kernel", "different_container", "missing"])
+def test_cpu_set_identity_uses_the_effective_container_leaf(tmp_path, startup_node, monkeypatch, defect):
+    node = startup_node
+    node.receipt["cpu_ids"] = [0, 1, 32, 33]
+    worker.atomic(worker.state_path(tmp_path, node.task), node.receipt)
+    node.obj["HostConfig"]["CpusetCpus"] = "0-3" if defect == "daemon" else "0,1,32,33"
+    if defect != "missing":
+        (node.leaf / "cpuset.cpus.effective").write_text("0-1" if defect == "kernel" else "0-1,32-33")
+    if defect == "different_container":
+        (node.process / "cgroup").write_text("0::/unrelated")
+    read_ids = worker.container_cpu_ids
+    monkeypatch.setattr(worker, "container_cpu_ids", lambda obj: read_ids(obj, proc=node.process.parent, cgroups=node.cgroups))
+    identity = worker.service_identity(tmp_path, node.task)
+    assert identity["checks"]["cpu_set"] is (defect is None)
+    assert identity["effective_cpu_ids"] == (None if defect else [0, 1, 32, 33])
+
+
+@pytest.mark.parametrize("defect", [
+    None, "docker", "docker-float", "missing", "unlimited", "parent", "wrong-leaf", "replacement",
+    "restarted", "different-init", "reused-init", "changed-cgroup", "current-float",
+])
+def test_pid_budget_reads_the_bound_container_leaf_and_rechecks_its_identity(tmp_path, startup_node, monkeypatch, defect):
+    node = startup_node
+    node.receipt["pid_limit"] = 640
+    worker.atomic(worker.state_path(tmp_path, node.task), node.receipt)
+    node.obj["HostConfig"]["PidsLimit"] = {"docker": 512, "docker-float": 640.0}.get(defect, 640)
+    counter = node.leaf / "pids.max"
+    counter.write_text({"unlimited": "max", "parent": "512"}.get(defect, "640"))
+    (node.leaf.parent / "pids.max").write_text("640")
+    if defect == "missing":
+        counter.unlink()
+    if defect == "wrong-leaf":
+        (node.process / "cgroup").write_text("0::/system.slice")
+    read_limit = worker.container_pid_limit
+    def read(obj, inspect_current):
+        def current():
+            live = copy.deepcopy(inspect_current())
+            if defect == "replacement":
+                live["Id"] = "c" * 64
+            elif defect == "restarted":
+                live["State"]["StartedAt"] = "later"
+            elif defect == "current-float":
+                live["HostConfig"]["PidsLimit"] = 640.0
+            elif defect == "different-init":
+                other = node.process.with_name("43")
+                other.mkdir()
+                (other / "cgroup").write_text((node.process / "cgroup").read_text())
+                (other / "stat").write_text((node.process / "stat").read_text().replace("42 (", "43 ("))
+                live["State"]["Pid"] = 43
+            elif defect == "reused-init":
+                (node.process / "stat").write_text("42 (init) S " + "0 " * 18 + "12346")
+            elif defect == "changed-cgroup":
+                node.leaf.rename(node.leaf.with_name("old-leaf"))
+                node.leaf.mkdir()
+                (node.leaf / "pids.max").write_text("640")
+            return live
+        return read_limit(obj, current, proc=node.process.parent, cgroups=node.cgroups)
+    monkeypatch.setattr(worker, "container_pid_limit", read)
+    identity = worker.service_identity(tmp_path, node.task)
+    assert identity["passed"] is (defect is None)
+    assert identity["checks"]["pid_limit"] is (defect is None)
+    assert identity["effective_pid_limit"] == (None if defect else 640)
+
+
+def test_legacy_node_pid_limit_requires_only_the_original_docker_check(tmp_path, startup_node, monkeypatch):
+    node = startup_node
+    monkeypatch.setattr(worker, "container_pid_limit", lambda *_: pytest.fail("unexpected cgroup read"))
+    for daemon_value in (512, 512.0, 640, None):
+        node.obj["HostConfig"]["PidsLimit"] = daemon_value
+        result = worker.service_identity(tmp_path, node.task)
+        assert result["passed"] is (type(daemon_value) is int and daemon_value == 512)
+        assert "effective_pid_limit" not in result and "pid_limit" not in result["checks"]
+
+
+@pytest.mark.parametrize("status", ["completed", "failed"])
+def test_startup_cgroup_records_only_bound_samples_and_keeps_first_and_latest(tmp_path, startup_node, status):
+    node = startup_node
+    assert worker.service_identity(tmp_path, node.task)["passed"]
+    assert "startup_cgroup_v2" not in json.loads(node.journal.read_text())
+    assert worker.service_identity(tmp_path, node.task, startup_receipt=node.receipt)["passed"]
+    first = json.loads(node.journal.read_text())["startup_cgroup_v2"]
+    assert first["sample_count"] == 1 and first["first"] == first["latest"]
+    assert first["binding"] == {"container_id": node.obj["Id"], "started_at": "start", "init_pid": 42,
+                                "init_start_ticks": 12345, "path": "/system.slice/" + node.leaf.name,
+                                "device": node.leaf.stat().st_dev, "inode": node.leaf.stat().st_ino}
+    assert first["labels"] == node.obj["Config"]["Labels"] and first["boot_id"] == "boot"
+    assert first["first"]["counters"] == {"pids.current": 4, "pids.max": "max", "pids.events": {"max": 0},
+        "pids.peak": None, "pids.events.local": None, "memory.events": {"oom": 0, "oom_kill": 0}, "memory.events.local": None}
+    (node.leaf / "pids.current").write_text("511")
+    (node.leaf / "pids.max").write_text("512")
+    (node.leaf / "pids.peak").write_text("512")
+    (node.leaf / "pids.events").write_text("max 5")
+    (node.leaf / "pids.events.local").write_text("max 3")
+    (node.leaf / "memory.events.local").write_text("oom_kill 1\nprivate_host_marker 89")
+    identity = worker.service_identity(tmp_path, node.task, startup_receipt=node.receipt)
+    row = json.loads(node.journal.read_bytes())
+    second = row["startup_cgroup_v2"]
+    assert second["sample_count"] == 2 and second["first"] == first["first"]
+    assert second["latest"]["counters"] == {"pids.current": 511, "pids.max": 512, "pids.peak": 512,
+        "pids.events": {"max": 5}, "pids.events.local": {"max": 3},
+        "memory.events": {"oom": 0, "oom_kill": 0}, "memory.events.local": {"oom_kill": 1, "private_host_marker": 89}}
+    row.update(status=status, result={"identity": identity} if status == "completed" else None)
+    worker.atomic(node.journal, row)
+    stored = worker.dispatch(tmp_path, "lookup", {"operation_id": node.op})
+    display = launch_cgroup_receipt(stored, node.op, row["request"], str(tmp_path))
+    assert display["sample_count"] == 2
+    assert display["first"]["counters"]["pids.events"] == {"max": 0}
+    assert display["latest"]["counters"]["pids.events"] == {"max": 5}
+    assert display["latest"]["counters"]["memory.events.local"] == {"oom_kill": 1}
+    assert not any(field in json.dumps(display) for field in ("container_id", "init_pid", "private_host_marker", "system.slice"))
+
+
+@pytest.mark.parametrize("change", [
+    "root_group", "v1", "ancestor", "other_leaf", "parent_traversal", "duplicate", "other_container", "other_candidate",
+    "other_task", "other_launch", "wrong_request_digest", "boot", "absent_pid", "zombie", "pid_reused",
+    "cgroup_replaced", "process_moved_during_read", "container_restart", "exited", "no_observable_counters",
+])
+def test_cgroup_unprovable_ownership_never_overwrites_latest_valid_sample(tmp_path, startup_node, monkeypatch, change):
+    node = startup_node
+    worker.archive_startup_cgroup(tmp_path, node.obj, node.receipt)
+    original = json.loads(node.journal.read_text())["startup_cgroup_v2"]
+    member = node.process / "cgroup"
+    if change in {"root_group", "ancestor", "other_leaf", "parent_traversal", "duplicate", "v1"}:
+        group = member.read_text().strip()
+        member.write_text({"root_group": "0::/", "ancestor": "0::/system.slice", "other_leaf": "0::/docker/" + "c" * 64,
+                           "parent_traversal": "0::/foo/../" + node.leaf.name, "duplicate": group + "\n" + group,
+                           "v1": "2:pids:" + group[3:]}[change])
+    elif change == "other_container":
+        node.obj["Id"] = "c" * 64
+    elif change in {"other_candidate", "other_task", "other_launch"}:
+        node.obj["Config"]["Labels"]["pilot.infra." + change.removeprefix("other_")] = "d" * 64
+    elif change == "wrong_request_digest":
+        worker.atomic(node.journal, {**json.loads(node.journal.read_text()), "request_digest": "c" * 64})
+    elif change == "boot":
+        node.receipt["boot_id"] = "different-boot"
+    elif change == "absent_pid":
+        node.obj["State"]["Pid"] = None
+    elif change == "zombie":
+        (node.process / "stat").write_text((node.process / "stat").read_text().replace(" S ", " Z "))
+    elif change == "pid_reused":
+        (node.process / "stat").write_text((node.process / "stat").read_text().replace("12345", "54321"))
+    elif change == "cgroup_replaced":
+        node.leaf.rename(node.leaf.with_name("removed-leaf"))
+        node.leaf.mkdir()
+        (node.leaf / "pids.events").write_text("max 15")
+    elif change == "process_moved_during_read":
+        original_counter = worker.cgroup_counter
+        def moved(path):
+            member.write_text("0::/other")
+            return original_counter(path)
+        monkeypatch.setattr(worker, "cgroup_counter", moved)
+    elif change == "container_restart":
+        node.obj["State"]["StartedAt"] = "restarted"
+    elif change == "exited":
+        node.obj["State"].update(Pid=0, Running=False)
+    elif change == "no_observable_counters":
+        for path in node.leaf.iterdir():
+            path.unlink()
+    worker.archive_startup_cgroup(tmp_path, node.obj, node.receipt)
+    assert json.loads(node.journal.read_text())["startup_cgroup_v2"] == original
+
+
+@pytest.mark.parametrize("value", ["", "-1", "9" * 21, " " * 4097, "max -1", "max 1\nmax 2"])
+def test_startup_cgroup_marks_broken_counters_unknown(tmp_path, startup_node, value):
+    node = startup_node
+    (node.leaf / "pids.events").write_text(value)
+    worker.archive_startup_cgroup(tmp_path, node.obj, node.receipt)
+    counters = json.loads(node.journal.read_text())["startup_cgroup_v2"]["latest"]["counters"]
+    assert counters["pids.events"] is None and counters["pids.current"] == 4
+
+
+def test_cgroupfs_leaf_and_missing_memory_controller_keep_pid_observation(tmp_path, startup_node):
+    node = startup_node
+    leaf = node.cgroups / "docker" / node.obj["Id"]
+    leaf.parent.mkdir()
+    node.leaf.rename(leaf)
+    (leaf / "memory.events").unlink()
+    (node.process / "cgroup").write_text("0::/docker/" + node.obj["Id"])
+    worker.archive_startup_cgroup(tmp_path, node.obj, node.receipt)
+    latest = json.loads(node.journal.read_text())["startup_cgroup_v2"]
+    assert latest["binding"]["path"] == "/docker/" + node.obj["Id"]
+    assert latest["latest"]["counters"]["pids.current"] == 4
+    assert latest["latest"]["counters"]["memory.events"] is None
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+def test_readiness_polls_reuse_inspect_and_throttle_bound_sampling(tmp_path, startup_node, monkeypatch, replacement):
+    node = startup_node
+    polls, inspections = [], []
+    def inspect(name):
+        inspections.append(name)
+        return node.obj
+    class ReadinessConnection:
+        def __init__(self, host, port, timeout):
+            assert (host, port, timeout) == ("127.0.0.1", 1234, 3)
+        def request(self, method, path):
+            polls.append((method, path))
+        def getresponse(self):
+            if replacement and len(polls) == 1:
+                new_op = uuid.uuid4().hex
+                new = copy.deepcopy(node.receipt)
+                new["labels"]["pilot.infra.launch"] = new_op
+                node.obj["Config"]["Labels"]["pilot.infra.launch"] = new_op
+                worker.network_info(new["network"])["Labels"]["pilot.infra.launch"] = new_op
+                worker.atomic(worker.state_path(tmp_path, node.task), new)
+            (node.leaf / "pids.current").write_text(str(len(polls) + 5))
+            return SimpleNamespace(status=200 if len(polls) == 3 else 503, read=lambda: b'{"data":[{"id":"model"}]}')
+        def close(self):
+            pass
+    monkeypatch.setattr(worker, "inspect", inspect)
+    monkeypatch.setattr(worker, "time", SimpleNamespace(time=time.time, monotonic=lambda: [0, 0.5, 2.1][len(polls)], sleep=lambda _: None))
+    monkeypatch.setattr(worker.http.client, "HTTPConnection", ReadinessConnection)
+    request = {**json.loads(node.journal.read_text())["request"], "model": {"id": "model"}}
+    if replacement:
+        with pytest.raises(ValueError, match="launch contract"):
+            worker.wait_for_model(tmp_path, request, node.op, node.receipt)
+    else:
+        assert worker.wait_for_model(tmp_path, request, node.op, node.receipt)["passed"]
+    assert polls == [("GET", "/v1/models")] * (1 if replacement else 3)
+    assert inspections == [node.receipt["name"]] * (2 if replacement else 3)
+    row = json.loads(node.journal.read_text())["startup_cgroup_v2"]
+    assert row["sample_count"] == (1 if replacement else 2)
+    assert row["first"]["counters"]["pids.current"] == 4
+    assert row["latest"]["counters"]["pids.current"] == (4 if replacement else 7)
+
+
+@pytest.mark.parametrize(("scenario", "attempts"), [("delayed", 2), ("wrong", 1), ("changed", 1), ("expired", 1)])
+def test_reviewed_page_waits_for_scheduler_inside_the_same_launch_lease(tmp_path, startup_node, monkeypatch, scenario, attempts):
+    node = startup_node
+    record = {**node.receipt, "page_size": 1}
+    record["command"] = [*record["command"], "--page-size", "1"]
+    node.obj["Config"]["Cmd"] = record["command"][1:]
+    worker.atomic(worker.state_path(tmp_path, node.task), record)
+    request = {**json.loads(node.journal.read_text())["request"], "model": {"id": "model"}}
+    routes = []
+    class Connection:
+        def __init__(self, *_args, **_kwargs):
+            pass
+        def request(self, method, route):
+            assert method == "GET" and len(routes) < attempts * 2
+            routes.append(route)
+        def getresponse(self):
+            if routes[-1] == "/v1/models":
+                return SimpleNamespace(status=200, read=lambda: b'{"data":[{"id":"model"}]}')
+            assert routes[-1] == "/server_info"
+            if scenario == "changed":
+                node.obj["State"]["StartedAt"] = "new-start"
+            if scenario == "expired" or scenario == "delayed" and routes.count("/server_info") == 1:
+                return SimpleNamespace(status=503)
+            return SimpleNamespace(status=200, read=lambda _: b'{"page_size":64}' if scenario == "wrong" else b'{"page_size":1}')
+        def close(self):
+            pass
+    monkeypatch.setattr(worker.http.client, "HTTPConnection", Connection)
+    monkeypatch.setattr(worker, "inspect", lambda _: copy.deepcopy(node.obj))
+    monkeypatch.setattr(worker.time, "sleep", lambda _: None)
+    monkeypatch.setattr(worker, "cancelled", lambda *_: bool(routes) and scenario == "expired")
+    if scenario == "delayed":
+        result = worker.wait_for_model(tmp_path, request, node.op, record)
+        assert result["identity"]["checks"]["page_size"] is True and result["identity"]["effective_page_size"] == 1
+    else:
+        with pytest.raises(InterruptedError if scenario == "expired" else RuntimeError):
+            worker.wait_for_model(tmp_path, request, node.op, record)
+    assert routes == ["/v1/models", "/server_info"] * attempts
+
+
+def test_merged_docker_output_keeps_sudo_input_redacted(monkeypatch):
+    script = "import os, sys; value=sys.stdin.buffer.readline().strip(); os.write(1, value); os.write(2, value)"
+    monkeypatch.setattr(worker, "docker_access", lambda: ([sys.executable, "-c", script], "test-only"))
+    result = worker.docker([], merge_streams=True)
+    assert result.stdout == "[REDACTED][REDACTED]" and result.stderr is None
+
+
+@pytest.mark.parametrize("log,cleanup_fails", [
+    ("mixed", False), ("stderr", False), ("utf8", False), ("read_failed", False), ("inspect_failed", False),
+    ("foreign_id", False), ("wrong_candidate", False), ("unbound_intent", False), ("stderr", True), ("read_failed", True),
+])
+def test_failed_node_launch_archives_sample_and_attempts_cleanup_independently(tmp_path, startup_node, monkeypatch, log, cleanup_fails):
+    node = startup_node
+    worker.atomic(node.journal, {**json.loads(node.journal.read_text()), "status": "submitted"})
+    monkeypatch.setattr(worker, "fcntl", SimpleNamespace(flock=lambda *_: None, LOCK_EX=1))
+    calls = []
+    def perform(*_):
+        assert worker.service_identity(tmp_path, node.task, startup_receipt=node.receipt)["passed"]
+        node.obj["State"].update(Running=False, Pid=0)
+        if log == "foreign_id":
+            node.obj["Id"] = "c" * 64
+        elif log == "wrong_candidate":
+            node.obj["Config"]["Labels"]["pilot.infra.candidate"] = "d" * 64
+        elif log == "unbound_intent":
+            altered = {**node.receipt, "labels": {**node.receipt["labels"], "pilot.infra.task": "d" * 32}}
+            worker.atomic(worker.state_path(tmp_path, node.task), altered)
+        elif log == "inspect_failed":
+            monkeypatch.setattr(worker, "inspect", lambda _: (_ for _ in ()).throw(OSError("Docker read failed")))
+        raise ValueError("startup failed")
+    def stop(root, task, expected_launch):
+        calls.append((root, task, expected_launch))
+        if cleanup_fails or log in {"foreign_id", "wrong_candidate"}:
+            raise ValueError("cleanup unconfirmed")
+        return {"passed": True}
+    text = {"mixed": "import os; os.write(1, b'A' * 20100); os.write(2, b'err'); os.write(1, b'end')",
+            "stderr": "import os; os.write(2, b'compiler stderr')",
+            "utf8": "import os; os.write(2, bytes.fromhex('e99499e8afaf'))",
+            "read_failed": "import sys; print('daemon diagnostic', file=sys.stderr); sys.exit(1)"}
+    monkeypatch.setattr(worker, "perform", perform)
+    monkeypatch.setattr(worker, "stop_service", stop)
+    monkeypatch.setattr(worker, "docker_access", lambda: ([sys.executable, "-c", text[log]], None))
+    worker.run_operation(tmp_path, node.op)
+    row = worker.dispatch(tmp_path, "lookup", {"operation_id": node.op})
+    assert calls == ([] if log == "unbound_intent" else [(tmp_path, node.task, node.op)])
+    assert row["error"] == "startup failed"
+    assert row["startup_cgroup_v2"]["latest"]["counters"]["pids.current"] == 4
+    projected = launch_cgroup_receipt(row, node.op, row["request"], str(tmp_path))
+    assert projected["node_request_sha256"] == row["request_digest"] and projected["sample_count"] == 1
+    assert projected["first"] == projected["latest"] and projected["latest"]["counters"]["pids.current"] == 4
+    assert "binding" not in projected and "labels" not in projected
+    assert row["status"] == ("unknown" if cleanup_fails or log in {"foreign_id", "wrong_candidate", "unbound_intent"} else "failed")
+    if log in {"stderr", "mixed", "utf8"}:
+        assert row["engine_log"] == {"stderr": "compiler stderr", "mixed": "A" * 19994 + "errend", "utf8": "错误"}[log]
+        assert "engine_log_error" not in row
+    elif log == "unbound_intent":
+        assert row["cleanup_error"] == "ValueError" and "engine_log" not in row
+    else:
+        assert row.get("engine_log_error") in {"OSError", "ValueError"} and "engine_log" not in row

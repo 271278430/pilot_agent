@@ -38,7 +38,7 @@ def summarize(rows, elapsed_seconds, *, ttft_slo_ms=None):
         "elapsed_seconds": elapsed_seconds,
         "requests_per_second": accepted / elapsed_seconds if elapsed_valid else None,
         "output_tokens_per_second": sum(token_counts) / elapsed_seconds
-        if attempted and elapsed_valid and len(token_counts) == accepted else None,
+        if accepted and elapsed_valid and len(token_counts) == accepted else None,
         "ttft_p50_ms": statistics.median(ttft) if ttft else None,
         "ttft_p95_ms": percentile(ttft, .95),
         "ttft_p99_ms": percentile(ttft, .99),

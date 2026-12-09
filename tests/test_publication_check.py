@@ -17,6 +17,7 @@ from scripts.check_publication import check_blob
 
 def test_private_paths_and_key_patterns_are_rejected():
     assert check_blob(".local/resources/vault.key", b"fixture")
+    assert check_blob("exports/experiment.fernet", b"fixture")
     assert check_blob("workspace/output.txt", b"fixture")
     assert check_blob("weights/model.safetensors", b"fixture")
     assert check_blob("nested/.env.local", b"fixture")

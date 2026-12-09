@@ -11,13 +11,21 @@ export function apply(ctx) {
     if ('error' in found) throw found.error
     return found.agent
   }
-  async function requireIdleTree(agent, signal) {
+  async function idleTree(agent, signal) {
+    if (agent.status !== 'idle') return false
     const children = await ctx.subagents.listChildren(agent.id, signal)
-    if (agent.status !== 'idle' || children.some(child => { const live = ctx.agents.get(child.id); return live && live.status !== 'idle' }))
+    return agent.status === 'idle' && children.every(child => { const live = ctx.agents.get(child.id); return !live || live.status === 'idle' })
+  }
+  async function requireIdleTree(agent, signal) {
+    if (!await idleTree(agent, signal))
       throw new Error('Manual changes require an idle root and idle experts; pause and wait for settlement first')
   }
+  async function canTestCurrentService(agent, signal) {
+    return agent && !agent.session.header?.parentSession && ctx.agentPresets.composedPreset(agent.ctx) === 'infra-lead' && await idleTree(agent,signal)
+      && ctx.permissionPresets.current(agent.session) === 'review' && ctx.sandboxPolicy.resolve({session:agent.session}).mode !== 'read-only'
+  }
   async function open(taskId, signal) {
-    const catalog = await bridge('catalog', '', {}, signal)
+    const catalog = await bridge('catalog', '', {verify_service:false}, signal)
     const view = catalog.tasks.find(v => v.task.id === taskId)
     if (!view) throw new Error('Unknown Infra task')
     let id = view.task.state.session_id
@@ -73,6 +81,13 @@ export function apply(ctx) {
         } catch(error) { return {...value,notification_error:String(error.message).slice(0,500)} }
       }
       return value
+    }
+    if (endpoint === 'test-current-service') {
+      if (typeof id !== 'string' || !id || typeof args.candidate_id !== 'string' || !args.candidate_id || typeof args.launch_job_id !== 'string' || !args.launch_job_id || Object.keys(args).length !== 2)
+        throw new Error('验收请求仅接受当前会话、候选和启动作业。')
+      if (!await canTestCurrentService(await resolveAgent(id), signal))
+        throw new Error('验收当前服务需要空闲的主会话和专家，并启用审阅执行。')
+      return bridge(endpoint,id,args,signal)
     }
     if (endpoint.startsWith('engine-') || ['candidate','launch','test','adapter_check'].includes(endpoint)) {
       if (endpoint === 'engine-native-decision') throw new Error('Native approval decisions cannot be submitted by a Web client')
@@ -145,7 +160,7 @@ export function apply(ctx) {
       }
       return bridge(endpoint, '', args, signal)
     }
-    if (['catalog', 'probe', 'guide', 'architecture', 'evaluation-catalog'].includes(endpoint)) return bridge(endpoint, '', args, signal)
+    if (['catalog', 'probe', 'guide', 'architecture', 'evaluation-catalog', 'compare-deployments'].includes(endpoint)) return bridge(endpoint, '', args, signal)
     if (endpoint === 'new-session') {
       // A domain-bound Session can still be blank to the official chat UI.
       // A new Pilot request must never reuse that existing business identity.
@@ -171,6 +186,10 @@ export function apply(ctx) {
       })
       const view = await bridge(endpoint, id, args, signal)
       if(agent){const routing=ctx.pilotWorkspace.routing?.(agent);if(routing)view.request_routing=routing}
+      if (view.actions?.includes('test-current-service')) {
+        const root=agent??(await ctx.sessionController.resolveAgent(SessionId(id))).agent
+        if (!await canTestCurrentService(root,signal)) view.actions=view.actions.filter(action=>action!=='test-current-service')
+      }
       if (view.task && agent && ctx.sandboxPolicy.resolve({session:agent.session}).mode === 'read-only') {
         view.actions = view.actions.filter(a => !['start','resume'].includes(a))
         view.session_permission = 'observe'
@@ -189,14 +208,17 @@ export function apply(ctx) {
       if (['start', 'resume'].includes(endpoint)) {
         const agent = await resolveAgent(id)
         if (ctx.sandboxPolicy.resolve({ session: agent.session }).mode === 'read-only') throw new Error('This Session is observation-only; switch to reviewed execution before Start')
-        const current = await bridge('view', id, {}, signal)
+        const current = await bridge('view', id, {verify_service:false}, signal)
         if (!current.task) throw new Error('No reviewed Infra plan')
         await bridge('bind', id, { task_id: current.task.id }, signal)
       }
       const view = await bridge(endpoint, id, args, signal)
       if (['start', 'resume'].includes(endpoint)) {
+        const workflow = view.task?.plan?.kind === 'deploy_verify' && !view.task.plan.engine_source_profile
+          ? 'When current facts supply baseline_candidate, its model and image match the grant. Pass it unchanged to pilot_infra_candidate. For a saved candidate, inspect its last Job and evidence. Use pilot_infra_launch for an untried candidate, then pilot_infra_test for the running service when independent testing is due. Diagnose a failed Job from its evidence and reconcile an unknown result before retrying.'
+          : 'Continue from the registered candidates and evidence for the current task kind.'
         await ctx.sessionController.prompt({ sessionId: SessionId(id), requestId: 'infra-control-' + args.request_id, mode: 'queue',
-          content: [{ type: 'text', text: 'Owner started/resumed the reviewed machine InfraTask. Read pilot_infra_status and strategy. Continue from registered candidates and actual evidence; use only admitted GPUs and optional experts. Submit bounded Jobs and wait for real settlement. Only finish after independent current acceptance.' }] }, signal)
+          content: [{ type: 'text', text: 'Owner started/resumed the reviewed machine InfraTask. Use the current task facts and strategy. Consult pilot_infra_status or pilot_infra_strategy for missing details. ' + workflow + ' Use only admitted GPUs and experts. Wait for the active Job to settle. Finish only after independent acceptance of the current service.' }] }, signal)
       } else if (['pause', 'cancel', 'recover'].includes(endpoint)) {
         const agent = ctx.agents.get(SessionId(id))
         if (agent) for (const child of await ctx.subagents.listChildren(agent.id, signal))
@@ -211,7 +233,7 @@ export function apply(ctx) {
     if (peer.principal.kind !== 'owner') return { ok: false, error: { code: 'pilot/forbidden', message: 'Owner required', details: {} } }
     const key = endpoint.startsWith('workspace-') ? 'workspace-'+payload?.request_id :
       endpoint.startsWith('distributed-') && payload?.task_id ? 'distributed-'+payload.task_id : payload?.session_id ?? payload?.task_id ?? 'new-task'
-    const mutation = !['workspace-catalog','runtime-diagnostics','catalog', 'view', 'evidence', 'evidence-download', 'report', 'probe', 'guide', 'architecture', 'evaluation-catalog', 'resource-catalog', 'resource-review', 'resource-assess','asset-catalog','asset-match','asset-refresh','network-catalog','network-view','distributed-catalog','distributed-view','distributed-readiness','distributed-preflight','distributed-inspect','distributed-probe','distributed-site-check','distributed-workload-result','distributed-paired-settings'].includes(endpoint)
+    const mutation = !['workspace-catalog','runtime-diagnostics','catalog', 'view', 'evidence', 'evidence-download', 'report', 'probe', 'guide', 'architecture', 'evaluation-catalog', 'compare-deployments', 'resource-catalog', 'resource-review', 'resource-assess','asset-catalog','asset-match','asset-review-retirement','asset-refresh','network-catalog','network-view','distributed-catalog','distributed-view','distributed-readiness','distributed-preflight','distributed-inspect','distributed-probe','distributed-site-check','distributed-workload-result','distributed-paired-settings'].includes(endpoint)
     const cleanup = endpoint==='distributed-stop'||endpoint==='distributed-recover'
     let claimed = false
     try {
@@ -243,7 +265,7 @@ export function apply(ctx) {
           await bridge('asset-notified',String(agent.id),{operation_id:operation.id},abort.signal)
         }
       } catch(error) { if(abort.signal.aborted)throw error }
-      const view = await bridge('view', String(agent.id), {}, abort.signal)
+      const view = await bridge('view', String(agent.id), {verify_service:false}, abort.signal)
       if (!view.task || view.task.state.status !== 'running') return
       if (view.task.state.execution_mode==='manual') return
       const notified = view.task.state.notified_jobs ?? []
@@ -257,7 +279,7 @@ export function apply(ctx) {
         // A timer may have overlapped the idle edge. Settle the official tree
         // again so that an active child cannot be mistaken for abandonment.
         await ctx.pilotWorkspace.waitTree(agent, abort.signal)
-        const current = await bridge('view', String(agent.id), {}, abort.signal)
+        const current = await bridge('view', String(agent.id), {verify_service:false}, abort.signal)
         const state = current.task?.state
         if (!state || current.task.id !== view.task.id || state.status !== 'running'
           || state.execution_mode === 'manual' || state.active_job || agent.status !== 'idle') return

@@ -138,6 +138,8 @@ def single_node_candidates(request, server, row, observation, executor, matches,
                                    workspace_disk(observation.get("disks") or [], root))
     if not limits:
         return [], {"verify_host_limits"}
+    if policy.get("max_pid_limit") is not None and policy["max_pid_limit"] < 512:
+        limits["pid_limit"] = policy["max_pid_limit"]
     verified = [i for i in images if i["server_id"] == server["id"]
                 and _compatible_image(i, observation, config, model["manifest"]["digest"])]
     if not verified:
@@ -151,6 +153,12 @@ def single_node_candidates(request, server, row, observation, executor, matches,
             gaps.update(issues)
             continue
         stack = image["stack_recipe"]
+        output_tokens = 48
+        context_headroom = 2 if image["engine"] == "sglang" else 0
+        input_tokens = min(1024, context - output_tokens - context_headroom)
+        reason = "Measure a resource-matched baseline."
+        if context_headroom:
+            reason += " The SGLang baseline leaves at least 2 context tokens free for its fixed-length generation test."
         max_ranks = min(len(devices), 8) if "tensor_parallel" in stack["capabilities"] else 1
         for ranks in range(1, max_ranks + 1):
             group = _gpu_group(image, devices, requirements, ranks)
@@ -164,8 +172,8 @@ def single_node_candidates(request, server, row, observation, executor, matches,
                 "deadline_seconds": limits["duration_seconds"],
                 "serving": {"context_length": context, "mem_fraction_static": fraction,
                             "attention_backend": stack["attention_backends"][0]},
-                "workload": {"concurrency": [concurrency], "input_lengths": [min(1024, context - 48)],
-                             "max_new_tokens": 48},
+                "workload": {"concurrency": [concurrency], "input_lengths": [input_tokens],
+                             "max_new_tokens": output_tokens},
             }
             if request.ttft_slo_ms is not None:
                 plan["ttft_slo_ms"] = request.ttft_slo_ms
@@ -186,7 +194,7 @@ def single_node_candidates(request, server, row, observation, executor, matches,
                 "basis": "capacity_estimate", "tensor_parallel_size": ranks, "total_gpus": ranks,
                 "mem_fraction_static": fraction, "min_free_mib": min_free,
                 "memory_parameter": "--mem-fraction-static" if image["engine"] == "sglang" else "--gpu-memory-utilization",
-                "proposal_template": {"plan": plan, "limits": limits, "reason": "Measure a resource-matched baseline.",
+                "proposal_template": {"plan": plan, "limits": limits, "reason": reason,
                                       "recommendation_evidence": evidence},
             })
     return results, set() if results else (gaps or {"verify_rank_capacity"})

@@ -15,6 +15,7 @@ import httpx
 from pilot_host.cli import composition
 from repopilot.harness import dsh_executable
 from repopilot.mock_model import ScriptedModel
+from tests.test_host_settings import wait_for_host
 from tests.test_pilot_infra import setup
 
 
@@ -92,12 +93,12 @@ def test_native_roots_skill_compaction_and_cold_restore(tmp_path):
             if row.get("id") == "llm-pi-ai":
                 row["config"]["providers"]["apps"]["models"][0]["contextWindow"] = 18000
         (home / "patch.json").write_text(json.dumps(patch), encoding="utf-8")
-        client = httpx.Client(follow_redirects=True, timeout=45)
+        client = httpx.Client(follow_redirects=True)
         process = None
 
-        def wire(endpoint, args, channel="api"):
+        def wire(endpoint, args, channel="api", *, timeout=45):
             r = client.post(
-                f"http://127.0.0.1:{port}/{channel}/{endpoint}",
+                f"http://127.0.0.1:{port}/{channel}/{endpoint}", timeout=timeout,
                 json={
                     "type": "client-request",
                     "rpcId": uuid.uuid4().hex,
@@ -107,6 +108,13 @@ def test_native_roots_skill_compaction_and_cold_restore(tmp_path):
             )
             r.raise_for_status()
             return r.json()["result"]
+
+        def session_controller_ready(timeout):
+            value = wire("session/list", {"_request": {}}, timeout=timeout)
+            if not value["ok"] and value["error"]["code"] == "gateway/service-unavailable":
+                return False
+            assert value["ok"], value
+            return True
 
         def rpc(endpoint, args, channel="api"):
             value = wire(endpoint, args, channel)
@@ -152,21 +160,7 @@ def test_native_roots_skill_compaction_and_cold_restore(tmp_path):
                     stderr=log,
                     env={**os.environ, "DSH_HOME": str(home), "REPOPILOT_API_KEY": "fixture-key"},
                 )
-            for _ in range(200):
-                assert process.poll() is None, (home / "host.log").read_text(errors="replace")
-                if (home / "entry.json").is_file():
-                    try:
-                        if (
-                            client.get(
-                                json.loads((home / "entry.json").read_text())["url"]
-                            ).status_code
-                            == 200
-                        ):
-                            return
-                    except httpx.TransportError:
-                        pass
-                time.sleep(0.2)
-            raise AssertionError("Native Host startup timed out")
+            wait_for_host(home, process, client, ready=session_controller_ready)
 
         def events(sid):
             return rpc(

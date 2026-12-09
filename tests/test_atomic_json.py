@@ -9,6 +9,17 @@ from pilot_core import execution_sandbox
 from repopilot import storage
 
 
+@pytest.mark.parametrize("writer", [storage.atomic_json, execution_sandbox.atomic])
+def test_atomic_write_in_deep_directory_keeps_only_the_final_document(tmp_path, writer):
+    directory = tmp_path / ("d" * max(1, 239 - len(str(tmp_path))))
+    directory.mkdir()
+    path = directory / "result.json"
+    writer(path, {"revision": 1})
+    writer(path, {"revision": 2})
+    assert storage.read_json(path) == {"revision": 2}
+    assert list(directory.iterdir()) == [path]
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows file-sharing semantics")
 @pytest.mark.parametrize("writer", [storage.atomic_json, execution_sandbox.atomic])
 def test_atomic_json_retries_while_destination_is_open(tmp_path, monkeypatch, writer):

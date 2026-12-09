@@ -20,6 +20,8 @@
 | [container_runtime.py](container_runtime.py) | Frozen OCI runtime contract. Never install host software or fall back to a process. |
 | [contracts.py](contracts.py) | Domain requests, independent of the official Session/turn lifecycle. |
 | [deployment_advice.py](deployment_advice.py) | 按模型、目标负载、设备容量及权限比较单卡、单机 TP 与 PD 候选，生成资源申请参数。 |
+| [deployment_comparison.py](deployment_comparison.py) | 从两次普通部署的正式作业、启动与请求原件复核同节点 TP 对照。 |
+| [deployment_history.py](deployment_history.py) | 按当前访问权限为单机候选核对历史部署条件，从匹配作业的原件还原测量结果。 |
 | [deployment_knowledge.py](deployment_knowledge.py) | 按平台、物理节点、模型与镜像查询资料和已结算的导入探测，标出失效条件。 |
 | [diagram.py](diagram.py) | Orthogonal architecture drawings, shared by Web and standalone SVG files. |
 | [distributed_contracts.py](distributed_contracts.py) | Explicit, bounded two-node inference topology; saving it does not run it. |
@@ -119,6 +121,7 @@
 | [process_engine.py](process_engine.py) | Task-owned GPU process backend for a host without NVIDIA Docker runtime. |
 | [rdma_topology.py](rdma_topology.py) | Compare an explicit mapping to local driver topology, never to peer reachability. |
 | [registered_workbench.py](registered_workbench.py) | Source work uses the registered node connection, roots and frozen scope. |
+| [registration_retirement.py](registration_retirement.py) | 退役临时登记前，核对引用它的任务、原始审批、运行记录和租约。 |
 | [remote_engine.py](remote_engine.py) | Remote lifecycle with local independent protocol tests through a scoped tunnel. |
 | [resource_assessment.py](resource_assessment.py) | Evidence-based capacity analysis, never a grant or an installation claim. |
 | [resource_contracts.py](resource_contracts.py) | Server identity, owner authority and reviewable machine decisions. |

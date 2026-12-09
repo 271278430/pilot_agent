@@ -226,6 +226,33 @@ def test_job_settlement_rolls_back_state_and_locks_if_event_write_fails(tmp_path
         assert db.execute("SELECT 1 FROM events WHERE kind='job_settled'").fetchone()
 
 
+def test_refresh_preserves_live_worker_and_newer_job_after_settlement(tmp_path):
+    service = setup(tmp_path)
+    task = start(service, create(service))
+    data = {"consumer_task_id": task["id"], "candidate_id": "c1"}
+    job = service.store.claim(task["id"], "launch", data)
+    child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.buffer.read(1)"], stdin=subprocess.PIPE)
+    try:
+        service.store.operation(job, "running", pid=child.pid, submitted_epoch=time.time() - 30)
+        service.store.update(task["id"], active_job=job)
+        assert service.reconcile(task["id"])["state"]["active_job"] == job
+        assert child.poll() is None
+        child.communicate(b"1", timeout=10)
+        service.reconcile(task["id"])
+        assert service.store.operation(job)["status"] == "unknown"
+        assert service.store.get(task["id"])["state"]["status"] == "paused"
+        service.store.operation(job, "cancelled")
+        fresh = service.store.claim(task["id"], "stop", data)
+        service.store.update(task["id"], active_job=fresh)
+        service.store.reconcile_worker(job, missing=True)
+        assert service.store.get(task["id"])["state"]["active_job"] == fresh
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=10)
+        child.stdin.close()
+
+
 class FakeEngine:
     identity = {"passed": True, "container_id": "fixture", "started_at": "epoch-1"}
 
@@ -450,6 +477,194 @@ def test_finish_is_independent_and_invalidates_after_restart(tmp_path, monkeypat
     with pytest.raises(ValueError, match="restarted"):
         s.finish(task)
     assert s.store.get(t["id"])["state"]["status"] == "running"
+
+
+def paused_service(root, monkeypatch):
+    service = setup(root)
+    task = start(service, create(service))
+    monkeypatch.setattr("pilot_infra.worker.machine_probe", lambda: {"scripted": True})
+    candidate = service.candidate(task, {"request_id": "owner-test-candidate",
+                                         "serving": task["plan"]["serving"], "reason": "验证当前部署服务"})
+    launch = service.submit(task, "launch", candidate["id"])["job_id"]
+    run(root, launch, FakeEngine)
+    view = service.control(task["id"], "pause", {"request_id": "pause-current",
+                                                  "expected_revision": task["revision"]})
+    assert "test-current-service" in view["actions"] and view["service_launch_job_id"] == launch
+    return service, view["task"], {"candidate_id": candidate["id"], "launch_job_id": launch}
+
+
+def test_owner_tests_paused_service_once_without_resuming_agent(tmp_path, monkeypatch):
+    service, task, args = paused_service(tmp_path, monkeypatch)
+    session = task["state"]["session_id"]
+    def submit():
+        return service.dispatch("infra-test-current-service", session, "owner", args)["job_id"]
+    for role in ["infra-lead", "infra-expert", "supervisor", "repo-expert"]:
+        with pytest.raises(ValueError, match="Owner"):
+            service.dispatch("infra-test-current-service", session, role, args)
+    with pytest.raises(ValidationError):
+        service.dispatch("infra-test-current-service", session, "owner", {**args, "max_tokens": 15000})
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        jobs = list(pool.map(lambda _: submit(), range(4)))
+    assert len(set(jobs)) == 1
+    before = service.view(service.store.get(task["id"]))
+    assert "cancel" in before["actions"] and "resume" not in before["actions"]
+    assert "test-current-service" not in service.model_view(task)["actions"]
+    result = run(tmp_path, jobs[0], FakeEngine, lambda *args: {})
+    assert result["passed"] and result["launch_job_id"] == args["launch_job_id"]
+    assert submit() == jobs[0]
+    after = service.view(service.store.get(task["id"]))
+    assert after["budget"] == before["budget"] and after["task"]["state"]["status"] == "paused"
+    assert after["task"]["state"]["deadline_epoch"] == task["state"]["deadline_epoch"]
+    assert after["task"]["state"]["notified_jobs"] == [jobs[0]]
+    assert len(after["task"]["state"]["experiments"]) == 1
+    assert "test-current-service" not in after["actions"]
+    assert service.store.operation(jobs[0])["status"] == "completed"
+    assert service.evidence(task, {"path": f"jobs/{jobs[0]}/result.json"})["sha256"]
+
+
+def test_undispatched_stop_preserves_the_original_testable_launch(tmp_path, monkeypatch):
+    service, task, args = paused_service(tmp_path, monkeypatch)
+    stop = service.submit(task, "stop", args["candidate_id"])["job_id"]
+    service.store.fail_worker_start(stop, "spawn")
+    assert service.available_test_launch(service.store.get(task["id"])) == args["launch_job_id"]
+    retry = service.dispatch("test-current-service", task["state"]["session_id"], "owner", args)
+    assert run(tmp_path, retry["job_id"], FakeEngine, lambda *args: {})["passed"]
+
+
+def test_owner_cancellation_at_settlement_keeps_raw_result_out_of_observed_experience(tmp_path, monkeypatch):
+    service, task, args = paused_service(tmp_path, monkeypatch)
+    job = service.dispatch("test-current-service", task["state"]["session_id"], "owner", args)["job_id"]
+    from pilot_infra.store import InfraStore
+    settle = InfraStore.settle_operation
+    def cancel_then_settle(store, *values):
+        service.control(task["id"], "cancel", {"request_id": "cancel-at-commit", "expected_revision": task["revision"]})
+        return settle(store, *values)
+    monkeypatch.setattr(InfraStore, "settle_operation", cancel_then_settle)
+    monkeypatch.setattr("pilot_infra.asset_service.AssetService.record_runtime", lambda *args: pytest.fail("Unsettled measurement indexed"))
+    class RemoteFixture(FakeEngine):
+        def test(self, *args):
+            self.image = {"server_id": task["plan"]["machine_id"]}
+            return super().test(*args)
+    raw = run(tmp_path, job, RemoteFixture, lambda *args: {})
+    assert raw["passed"] and service.store.operation(job)["status"] == "cancelled"
+    assert not service.store.get(task["id"])["state"]["experiments"]
+    assert service.evidence(task, {"path": f"jobs/{job}/result.json"})["sha256"]
+
+
+@pytest.mark.parametrize("stage", ["log", "environment", "spawn"])
+def test_owner_can_retry_after_confirmed_worker_start_failure(tmp_path, monkeypatch, stage):
+    service, task, args = paused_service(tmp_path, monkeypatch)
+    session = task["state"]["session_id"]
+    service.spawn_jobs = True
+
+    def fail(*inputs, **kwargs):
+        raise OSError("injected before worker start")
+
+    with monkeypatch.context() as failure:
+        failure.setattr(service, "worker_environment", fail if stage == "environment" else lambda: {})
+        if stage == "log":
+            original = service.store.path
+            failure.setattr(service.store, "path", lambda task_id, path: fail() if path.endswith("worker.log") else original(task_id, path))
+        failure.setattr(subprocess, "Popen", fail if stage == "spawn" else lambda *a, **kw: pytest.fail("Unexpected spawn"))
+        with pytest.raises(OSError, match="before worker start"):
+            service.dispatch("test-current-service", session, "owner", args)
+
+    original_job = service.store.operations(task["id"])[-1]
+    assert original_job["status"] == "failed" and original_job["data"]["dispatch_state"] == "not_started"
+    assert original_job["data"]["dispatch_stage"] == stage
+    assert service.store.events(task["id"])[-1]["kind"] == "job_start_failed"
+    view = service.view(task)
+    assert view["task"]["state"]["active_job"] is None and view["service_candidate"] == args["candidate_id"]
+    assert {"stop_service", "test-current-service"}.issubset(view["actions"])
+    service.spawn_jobs = False
+    retry = service.dispatch("test-current-service", session, "owner", args)["job_id"]
+    assert retry != original_job["id"]
+    service.store.fail_worker_start(original_job["id"], stage)
+    assert service.store.get(task["id"])["state"]["active_job"] == retry
+
+
+def test_pid_receipt_failure_does_not_redispatch_or_discard_a_started_worker(tmp_path, monkeypatch):
+    service, task, args = paused_service(tmp_path, monkeypatch)
+    session = task["state"]["session_id"]
+    service.spawn_jobs = True
+    spawned = []
+
+    def spawn(*args, **kwargs):
+        spawned.append(args)
+        return SimpleNamespace(pid=123)
+
+    def fail_receipt(*args):
+        raise OSError("injected PID receipt failure")
+
+    monkeypatch.setattr(service, "worker_environment", lambda: {})
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    monkeypatch.setattr(service.store, "record_worker", fail_receipt)
+    with pytest.raises(OSError, match="PID receipt"):
+        service.dispatch("test-current-service", session, "owner", args)
+    job = service.store.get(task["id"])["state"]["active_job"]
+    assert job and service.store.operation(job)["status"] == "submitted"
+    assert all(event["kind"] != "job_start_failed" for event in service.store.events(task["id"]))
+    assert service.dispatch("test-current-service", session, "owner", args)["job_id"] == job
+    assert len(spawned) == 1
+
+
+@pytest.mark.parametrize("obstacle", ["expired", "authority", "pending", "lost_lock", "relaunch", "candidate"])
+def test_owner_current_service_checks_scope_before_submission(tmp_path, monkeypatch, obstacle):
+    service, task, args = paused_service(tmp_path, monkeypatch)
+    if obstacle == "expired":
+        service.store.update(task["id"], deadline_epoch=time.time() - 1)
+    if obstacle == "authority":
+        def denied(*args):
+            raise ValueError("Authority revoked")
+        monkeypatch.setattr(service.resources, "check_task", denied)
+    if obstacle == "pending":
+        service.store.claim(task["id"], "adapter_check", {"candidate_id": "c1"})
+    if obstacle == "lost_lock":
+        service.store.release(task["id"])
+    if obstacle == "relaunch":
+        current = service.control(task["id"], "resume", {"request_id": "test-relaunch", "expected_revision": task["revision"]})["task"]
+        new_launch = service.submit(current, "launch", "c1")["job_id"]
+        run(tmp_path, new_launch, FakeEngine)
+        service.control(task["id"], "pause", {"request_id": "test-repause", "expected_revision": current["revision"]})
+    if obstacle == "candidate":
+        args = {**args, "candidate_id": "c2"}
+    if obstacle in {"expired", "authority", "pending", "lost_lock"}:
+        assert "test-current-service" not in service.actions(service.store.get(task["id"]))
+    with pytest.raises(ValueError):
+        service.dispatch("test-current-service", task["state"]["session_id"], "owner", args)
+    assert not [op for op in service.store.operations(task["id"]) if op["action"] == "test"]
+
+
+@pytest.mark.parametrize("change", ["cancelled", "expired", "identity", "replaced_during_test", "revoked", "failed_protocol"])
+def test_owner_current_service_rechecks_during_test_and_archives_failures(tmp_path, monkeypatch, change):
+    service, task, args = paused_service(tmp_path, monkeypatch)
+    job = service.dispatch("test-current-service", task["state"]["session_id"], "owner", args)["job_id"]
+    if change == "cancelled":
+        service.control(task["id"], "cancel", {"request_id": "cancel-owner-test", "expected_revision": task["revision"]})
+    if change == "expired":
+        service.store.update(task["id"], deadline_epoch=time.time() - 1)
+    if change == "identity":
+        monkeypatch.setattr(FakeEngine, "identity", {**FakeEngine.identity, "started_at": "restarted"})
+    class ChangingEngine(FakeEngine):
+        def test(self, adapter, cancelled, plan):
+            if change == "revoked":
+                def revoked(*args):
+                    raise ValueError("Authority revoked")
+                monkeypatch.setattr("pilot_infra.resource_service.ResourceService.check_task", revoked)
+                assert cancelled()
+            assert change in {"revoked", "failed_protocol", "replaced_during_test"}
+            result = super().test(adapter, cancelled, plan)
+            if change == "replaced_during_test":
+                return {**result, "identity": {**result["identity"], "started_at": "restarted"}}
+            return {**result, "passed": False}
+    result = run(tmp_path, job, ChangingEngine, lambda *args: {})
+    assert not result["passed"]
+    state = service.store.get(task["id"])["state"]
+    assert state["active_job"] is None
+    assert len(state["experiments"]) == int(change == "failed_protocol")
+    expected_status = {"identity": "failed", "replaced_during_test": "failed", "failed_protocol": "completed"}.get(change, "cancelled")
+    assert service.store.operation(job)["status"] == expected_status
+    assert service.evidence(task, {"path": f"jobs/{job}/result.json"})["sha256"]
 
 
 def test_false_success_and_evidence_tampering_cannot_finish(tmp_path, monkeypatch):

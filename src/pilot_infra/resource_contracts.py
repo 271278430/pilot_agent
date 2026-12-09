@@ -3,9 +3,11 @@
 import ipaddress
 from typing import Annotated, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, model_serializer, model_validator
 
 from .contracts import Contract, InfraPlan
+
+PidLimit = Annotated[int, Field(strict=True, ge=64, le=1024)]
 
 
 class Endpoint(Contract):
@@ -62,6 +64,7 @@ class Authority(Contract):
         default_factory=list, max_length=32
     )
     max_cpu_cores: int = Field(default=8, ge=1, le=256)
+    max_pid_limit: PidLimit | None = None
     max_memory_gib: float = Field(default=20, ge=0.5, le=4096)
     max_disk_gib: float = Field(default=10, ge=0.1, le=100000)
     max_duration_seconds: int = Field(default=3600, ge=60, le=86400)
@@ -70,6 +73,13 @@ class Authority(Contract):
     network_ports: list[Annotated[int, Field(strict=True, ge=1024, le=65535)]] = Field(default_factory=list, max_length=16)
     distributed_networks: list[Annotated[str, Field(max_length=18)]] = Field(default_factory=list, max_length=8)
     gpu_sharing: Literal["exclusive", "shared"] = "exclusive"
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler):
+        fields = handler(self)
+        if self.max_pid_limit is None:
+            fields.pop("max_pid_limit", None)
+        return fields
 
     @model_validator(mode="after")
     def devices(self):
@@ -119,6 +129,45 @@ class ResourceLimits(Contract):
     duration_seconds: int = Field(default=2400, ge=120, le=14400)
 
 
+class DeploymentResourceLimits(ResourceLimits):
+    pid_limit: PidLimit | None = None
+    cpu_ids: list[Annotated[int, Field(strict=True, ge=0, le=8191)]] | None = Field(
+        default=None, min_length=1, max_length=256
+    )
+
+    @model_validator(mode="after")
+    def cpu_set(self):
+        if self.cpu_ids is not None:
+            if len(set(self.cpu_ids)) != len(self.cpu_ids) or len(self.cpu_ids) > self.cpu_cores:
+                raise ValueError("CPU 编号必须唯一，且数量不能超过申请的 CPU 核数")
+            self.cpu_ids = sorted(self.cpu_ids)
+        return self
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler):
+        fields = handler(self)
+        if self.cpu_ids is None:
+            fields.pop("cpu_ids", None)
+        if self.pid_limit is None:
+            fields.pop("pid_limit", None)
+        return fields
+
+
+def check_cpu_affinity(limits, cpu):
+    selected = limits.get("cpu_ids")
+    if selected is None:
+        return
+    if DeploymentResourceLimits.model_validate(limits).cpu_ids != selected:
+        raise ValueError("审批中的 CPU 编号顺序不一致")
+    available = cpu.get("affinity_ids") if isinstance(cpu, dict) else None
+    if (not isinstance(available, list) or not available or any(type(n) is not int or n < 0 for n in available)
+            or len(set(available)) != len(available) or type(cpu.get("affinity_cores")) is not int
+            or cpu["affinity_cores"] != len(available)):
+        raise ValueError("当前整机观测缺少完整的 CPU 亲和集，请重新观测")
+    if not set(selected).issubset(available):
+        raise ValueError("申请的 CPU 编号超出当前观测允许的亲和集")
+
+
 class RecommendationEvidence(Contract):
     model_manifest_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     image_digest: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
@@ -130,7 +179,7 @@ class RecommendationEvidence(Contract):
 class ResourceProposal(Contract):
     request_id: str = Field(pattern=r"^[A-Za-z0-9_-]{8,100}$")
     plan: InfraPlan
-    limits: ResourceLimits = Field(default_factory=ResourceLimits)
+    limits: DeploymentResourceLimits = Field(default_factory=DeploymentResourceLimits)
     reason: str = Field(min_length=5, max_length=1600)
     recommendation_evidence: RecommendationEvidence | None = None
 

@@ -314,7 +314,7 @@ def _deployment_knowledge(service, advice, servers, model_digest=None, images=()
     return knowledge
 
 
-def recommend(service, request, servers):
+def recommend(service, request, servers, *, owner=False, session_id=None):
     """Expose bounded public summaries. Selection never claims resources or creates a task."""
     target = request.model_asset
     registered = {s["id"]: s for s in servers}
@@ -442,6 +442,10 @@ def recommend(service, request, servers):
     current_model = next((model for model in matches.values() if model["basis"] == "current"), None)
     capacity = hybrid_capacity(current_model, request.context_length or 1024, request.concurrency or 1)
     advice = advice_result(request, options, blocked, exploratory, hybrid_capacity=capacity)
+    from .deployment_history import attach_observations
+
+    attach_observations(service, advice, matches, images_by_node, observations, executors, registered,
+                        owner=owner, session_id=session_id)
     advice["knowledge"] = _deployment_knowledge(service, advice, registered, model_digest, images, observations, targets if baselines else ())
     result["deployment_advice"] = advice
     return result

@@ -39,10 +39,19 @@ def replace_with_retry(source: Path, target: Path) -> None:
             time.sleep(min(0.02, remaining))
 
 
+def atomic_temp_path(target: Path) -> Path:
+    name = uuid.uuid4().hex + ".tmp"
+    if os.name != "nt":
+        return target.with_name(name)
+    parent = os.path.abspath(target.parent)
+    if not parent.startswith(("\\\\?\\", "\\\\.\\")):
+        parent = "\\\\?\\UNC\\" + parent[2:] if parent.startswith("\\\\") else "\\\\?\\" + parent
+    return Path(parent, name)
+
+
 def atomic_json(path: Path, value: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Concurrent bridge requests must not share a temporary pathname.
-    temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+    temporary = atomic_temp_path(path)
     try:
         with temporary.open("w", encoding="utf-8", newline="\n") as f:
             json.dump(value, f, ensure_ascii=False, indent=2)

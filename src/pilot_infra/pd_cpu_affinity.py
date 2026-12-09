@@ -2,33 +2,9 @@
 
 import inspect
 import os
-import re
 from pathlib import Path
 
-
-def cpu_ids(value):
-    result = set()
-    if not isinstance(value, str) or len(value) > 65536 or not value:
-        raise ValueError("Unknown Linux CPU list")
-    for part in value.strip().split(","):
-        match = re.fullmatch(r"([0-9]{1,4})(?:-([0-9]{1,4}))?", part)
-        if not match:
-            raise ValueError("Invalid Linux CPU list")
-        start, end = int(match[1]), int(match[2] or match[1])
-        if not 0 <= start <= end < 8192:
-            raise ValueError("Unsupported Linux CPU range")
-        result.update(range(start, end + 1))
-    return sorted(result)
-
-
-def cpu_ranges(values):
-    parts = []
-    for number in sorted(set(values)):
-        if parts and number == parts[-1][1] + 1:
-            parts[-1][1] = number
-        else:
-            parts.append([number, number])
-    return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in parts)
+from .fleet_worker import cpu_ids, cpu_ranges
 
 
 def node_cpu_topology():

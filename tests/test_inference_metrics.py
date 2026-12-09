@@ -11,6 +11,252 @@ from pilot_infra.inference_http import request
 from pilot_infra.metrics import compare_measurements, summarize, target_assessment
 
 
+def record_tp_test(service, gpu_ids, defect=None, *, placement=None):
+    import hashlib
+    import uuid
+
+    from pilot_infra import benchmark
+    from pilot_infra.container_runtime import runtime_digest
+    from pilot_infra.contracts import InfraPlan
+    from pilot_infra.engine import QUALITY
+    from pilot_infra.service import DEFAULT_ADAPTER
+    from pilot_infra.store import digest
+    from tests.test_pilot_infra import plan as make_plan
+
+    def ident():
+        return uuid.uuid4().hex
+
+    task, launch, job, auth, proposal, observation = (ident() for _ in range(6))
+    plan = make_plan(gpu_ids=gpu_ids, authorization_id=auth, ttft_slo_ms=100, workload={
+        "input_lengths": [32], "concurrency": [1], "requests_per_case": 2, "max_new_tokens": 8})
+    if placement:
+        plan = InfraPlan.model_validate({**placement["template"]["plan"], "authorization_id": auth}).model_dump()
+    workload = plan["workload"]
+    if defect in {"jit_different", "jit_unverified"}:
+        plan["serving"]["jit_compile_jobs"] = 1
+    if defect and defect.startswith("page_") and defect != "page_unrequested":
+        plan["serving"]["page_size"] = 1
+    files = [{"path": "model.safetensors", "bytes": 100, "sha256": "a" * 64},
+             {"path": "tokenizer.json", "bytes": 100, "sha256": "b" * 64}]
+    model = {"id": plan["model_asset"], "server_id": plan["machine_id"], "manifest_digest": digest(files),
+             "manifest": {"digest": digest(files), "files": files, "config": {"vocab_size": 1024}}}
+    packages = {k: "1.0" for k in ("sglang", "torch", "torch_musa")}
+    if defect == "packages":
+        packages["sglang"] = "1.1"
+    image_id = "sha256:" + "f" * 64
+    stack = {"id": ident(), "label": "different registration " + task, "platform": "musa", "architecture": "x86_64",
+             "engine": "sglang", "device_templates": ["/dev/test.{index}"], "shared_devices": [], "python_path": ""}
+    image = {"id": plan["image_asset"], "server_id": plan["machine_id"], "digest": image_id, "stack_recipe": stack,
+             "engine": "sglang", "platform": "musa", "backend": "docker", "environment": {
+                 "probe_model": {"manifest_digest": digest(files)}, "probe_accelerator": "musa",
+                 "packages": packages, "modules": dict.fromkeys(packages, True),
+                 "cli_checks": {"sglang_runtime_import": True, "sglang_model_class_import": True}},
+             "runtime_fingerprint": {"schema_version": 1, "image_digest": image_id, "runtime_sha256": "c" * 64}}
+    observed = {"id": observation, "server_id": plan["machine_id"], "accelerator_platform": "musa",
+                "identity": {"machine_fingerprint": "e" * 64}, "gpus": [
+                    {"index": i, "name": "MTT fixture", "platform": "musa", "uuid": "uuid-" + str(i), "driver": "1.0", "total_mib": 100}
+                    for i in gpu_ids]}
+    if defect == "duplicate_gpu":
+        observed["gpus"].append(observed["gpus"][0])
+    limits = {"cpu_cores": 4, "memory_gib": 16, "disk_gib": 5}
+    if placement:
+        model, image = placement["model"], placement["image"]
+        image_id = image["digest"]
+        files = model["manifest"]["files"]
+        observed = {**deepcopy(placement["observation"]), "id": observation}
+        observed.pop("digest", None)
+        limits = placement["template"]["limits"]
+    assets = {"model": model, "image": image}
+    if defect and defect.startswith("pid_") and defect != "pid_unrequested":
+        limits["pid_limit"] = 640
+    if defect and defect.startswith("cpuset_"):
+        limits["cpu_ids"] = [0, 1] if defect == "cpuset_different" else [0, 32]
+        observed["cpu"] = {"affinity_cores": 3, "affinity_ids": [0, 1, 32]}
+        if defect == "cpuset_unobserved":
+            observed["cpu"].pop("affinity_ids")
+    observed["digest"] = digest(observed)
+    approved = {"root_session": task, "observation_id": observation, "observation_digest": observed["digest"],
+                "server_id": plan["machine_id"], "server_revision": 1, "policy_revision": 1,
+                "plan": {**plan, "authorization_id": None}, "limits": limits, "assets": assets}
+    approved.update(digest=digest(approved), decision="allowed-once", status="activated", grant_id=auth, task_id=task,
+                    id=proposal, decided_at=1)
+    grant = {"task_id": task, "id": auth, "proposal_id": proposal, "server_id": plan["machine_id"], "root_session": task,
+             "server_revision": 1, "policy_revision": 1, "plan_digest": digest(approved["plan"]), "assets_digest": digest(assets),
+             "limits": limits, "expires_at": 100, "revoked": True, "revoked_at": 90}
+    if defect == "grant":
+        grant["assets_digest"] = "0" * 64
+    source = DEFAULT_ADAPTER.encode()
+    frozen = {"model_asset": model["id"], "image_asset": image["id"], "model_manifest_digest": digest(files),
+              "image_digest": image_id, "runtime_digest": runtime_digest(image), "source_sha256": hashlib.sha256(source).hexdigest(),
+              "serving": plan["serving"]}
+    if defect == "page_candidate_bool":
+        frozen["serving"] = {**plan["serving"], "page_size": True}
+    frozen.update(digest=digest(frozen), id="c1", created="today", request_id=ident(), reason="fixture", parent_id=None)
+    directory = service.store.path(task, "candidates/c1")
+    directory.mkdir(parents=True)
+    (directory / "candidate.json").write_text(json.dumps(frozen))
+    (directory / "adapter.py").write_bytes(source)
+    identity = {"passed": True, "runtime": "remote-docker", "engine": "sglang", "image": image_id, "model_manifest": digest(files),
+                "config_digest": frozen["digest"], "checks": dict.fromkeys(("devices", "command", "container", "node", "weights",
+                "environment", "cpu", "memory", "isolation", "running", "lease", "labels", "image"), True), "started_at": "launch",
+                "container_id": ident(), "boot_id": "other-boot" if defect == "boot" else placement["boot_id"] if placement else "same-boot",
+                "machine_identity": observed["identity"]["machine_fingerprint"], "gpu_ids": gpu_ids,
+                "launch_operation": uuid.uuid5(uuid.NAMESPACE_URL, "pilot:" + launch + ":launch").hex}
+    if defect == "jit_different":
+        identity["jit_compile_jobs"] = 1
+    if defect and defect.startswith("page_") and defect != "page_missing":
+        identity["checks"]["page_size"] = defect != "page_unchecked"
+        identity["effective_page_size"] = {"page_bool": True, "page_float": 1.0, "page_wrong": 64}.get(defect, 1)
+    if defect and defect.startswith("pid_") and defect != "pid_missing":
+        identity["checks"]["pid_limit"] = defect != "pid_unchecked"
+        identity["effective_pid_limit"] = {"pid_float": 640.0, "pid_wrong": 512, "pid_unrequested": 512}.get(defect, 640)
+    if limits.get("cpu_ids") and defect != "cpuset_unverified":
+        identity["checks"]["cpu_set"] = defect != "cpuset_unchecked"
+        identity["effective_cpu_ids"] = [False, 32] if defect == "cpuset_bool" else limits["cpu_ids"]
+    quality = [{"prompt": prompt, "client_request_id": ident(), "ok": True, "passed": True, "output": out, "started_at": 2, "finished_at": 2.1,
+                "events": [{"model": plan["model_asset"], "id": ident(), "choices": [{"delta": {"content": out}}]}]}
+               for (prompt, _), out in zip(QUALITY, ["A", "4", "猫", '{"ok":true}'], strict=True)]
+    if defect == "quality":
+        quality[0]["events"][0]["choices"][0]["delta"]["content"] = "B"
+    times = (20, 120) if len(gpu_ids) == 1 else (10, 50)
+    length, tokens, requests = workload["input_lengths"][0], workload["max_new_tokens"], workload["requests_per_case"]
+    def request(i):
+        cached = int(defect == "cache")
+        return {"client_request_id": ident(), "ok": True, "output": "text", "input_tokens": length, "output_tokens": tokens, "cached_input_tokens": cached,
+                "ttft_ms": times[i % 2], "latency_ms": 150, "started_at": 2, "finished_at": 2.2,
+                "events": [{"text": "text", "meta_info": {"id": ident(), "prompt_tokens": length, "completion_tokens": tokens, "cached_tokens": cached}}]}
+    base = {"sampling_params": {"max_new_tokens": tokens, "temperature": 0, "ignore_eos": True}}
+    case = {"input_length": length, "concurrency": 1, "expected_output_tokens": tokens, "elapsed_seconds": 2 if len(gpu_ids) == 1 else 1.5,
+            "input_payload_digests": [digest(benchmark.payload(base, length, workload, f"1:sample-{i}", benchmark.model_vocabulary(model)))
+                                      for i in range(requests)],
+            "warmup": [request(i) for i in range(2)], "rows": [request(i) for i in range(requests)], "output_tokens_per_second": 9999}
+    if defect == "tokens":
+        case["rows"][0]["events"][0]["meta_info"]["completion_tokens"] = 7
+    if defect == "payload":
+        case["input_payload_digests"].reverse()
+    if defect == "elapsed":
+        case["elapsed_seconds"] = .01
+    if defect == "duplicate_request":
+        case["rows"][1]["client_request_id"] = case["rows"][0]["client_request_id"]
+    if defect == "duplicate_stream":
+        case["rows"][1]["events"] = case["rows"][0]["events"]
+    if defect == "fabricated_id":
+        case["rows"][0]["client_request_id"] = "a" * 32
+    if defect == "missing":
+        case["rows"][0]["events"] = None
+    tested = {"job_id": job, "candidate_id": "c1", "candidate_digest": frozen["digest"], "identity": identity, "observed_at": 10,
+              "passed": len(gpu_ids) > 1, "quality": quality, "cases": [case], "gates": {
+                  "identity": True, "quality": True, "test_complete": True, "performance": len(gpu_ids)>1},
+              "metrics_protocol": "pilot-client-inference-metrics-v3", "protocol": "pilot-quality-smoke-v2+sglang-native-matrix-v2",
+              "protocol_digest": benchmark.identity(workload), "adapter_digest": digest({}),
+              "cache_policy": {"mode": workload["cache_mode"], "seed": workload["seed"], "server_prefix_cache": "not_queried"}}
+    launch_identity = identity.copy()
+    if defect == "restarted":
+        launch_identity["started_at"] = "different"
+    if defect == "page_launch_bool":
+        launch_identity["effective_page_size"] = True
+    with service.store.db() as db:
+        for op, action, raw in [(launch, "launch", {"identity": launch_identity}),
+                                (job, "test", tested)]:
+            path = service.store.path(task, f"jobs/{op}/result.json")
+            path.parent.mkdir(parents=True)
+            probe = deepcopy(observed)
+            if action == "test" and defect == "probe_drift":
+                probe["gpus"][0]["uuid"] = "replacement-card"
+            (path.parent / "probe.json").write_text(json.dumps(probe))
+            blob = json.dumps(raw).encode()
+            path.write_bytes(blob)
+            saved = {"evidence_sha256": hashlib.sha256(blob).hexdigest()}
+            db.execute("INSERT INTO operations VALUES(?,?,?,?,?)", (op, task, action, "completed", json.dumps(
+                {"consumer_task_id": task, "candidate_id": "c1", "result": saved, "started_epoch": 1 if action == "launch" else 2,
+                 "ended_epoch": 2 if action == "launch" else 11})))
+        db.execute("INSERT INTO tasks VALUES(?,?,?,?,?,?)", (task, ident(), json.dumps(plan), json.dumps(
+            {"experiments": [saved], "candidates": [frozen]}), 1, "today"))
+        db.execute("INSERT INTO resource_observations VALUES(?,?,?)",(observation,plan["machine_id"],json.dumps(observed)))
+        db.execute("INSERT INTO resource_grants VALUES(?,?,?,?)", (auth, proposal, task, json.dumps(grant)))
+        db.execute("INSERT INTO resource_proposals VALUES(?,?,?,?)", (proposal, ident(), task, json.dumps(approved)))
+    if defect == "tamper":
+        path.write_bytes(blob + b" ")
+    return job
+
+
+@pytest.mark.parametrize("defect,reason", [(None, None), ("grant", "approval_mismatch"), ("quality", "quality_failed"),
+    ("jit_different", "configuration_mismatch"), ("jit_unverified", "configuration_mismatch"),
+    ("page_same", None), ("page_different", "configuration_mismatch"), ("page_wrong", "configuration_mismatch"),
+    ("page_missing", "configuration_mismatch"), ("page_unchecked", "configuration_mismatch"),
+    ("page_bool", "configuration_mismatch"), ("page_float", "configuration_mismatch"),
+    ("page_unrequested", "configuration_mismatch"), ("page_candidate_bool", "configuration_mismatch"), ("page_launch_bool", "launch_mismatch"),
+    ("pid_same", None), ("pid_different", "configuration_mismatch"), ("pid_unrequested", "configuration_mismatch"),
+    ("pid_missing", "configuration_mismatch"), ("pid_unchecked", "configuration_mismatch"),
+    ("pid_float", "configuration_mismatch"), ("pid_wrong", "configuration_mismatch"),
+    ("cpuset_same", None), ("cpuset_different", "configuration_mismatch"), ("cpuset_unverified", "configuration_mismatch"),
+    ("cpuset_unchecked", "configuration_mismatch"), ("cpuset_bool", "configuration_mismatch"), ("cpuset_unobserved", "approval_mismatch"),
+    ("restarted", "launch_mismatch"), ("tamper", "evidence_changed"), ("tokens", "incomplete_measurements"),
+    ("packages", "runtime_mismatch"), ("boot", "node_mismatch"), ("duplicate_gpu", "device_mismatch"),
+    ("payload", "workload_mismatch"), ("elapsed", "incomplete_measurements"), ("duplicate_request", "incomplete_measurements"),
+    ("missing", "evidence_missing"), ("same_gpu_count", "same_layout"), ("different_cards", "device_mismatch"),
+    ("probe_drift", "device_mismatch"), ("duplicate_stream", "incomplete_measurements"), ("fabricated_id", "incomplete_measurements"),
+    ("cache", "workload_mismatch")])
+def test_two_ordinary_deployment_jobs_recompute_tensor_parallel_observations(tmp_path, defect, reason):
+    from pilot_infra.deployment_comparison import compare_runs
+    from pilot_infra.service import InfraService
+
+    service = InfraService(tmp_path)
+    baseline = None
+    if defect and defect.startswith("cpuset_"):
+        baseline = "cpuset_same"
+    if defect and defect.startswith("page_") and defect not in {"page_different", "page_unrequested"}:
+        baseline = "page_same"
+    if defect and defect.startswith("pid_") and defect not in {"pid_different", "pid_unrequested"}:
+        baseline = "pid_same"
+    left = record_tp_test(service, [0], baseline)
+    devices = [0] if defect == "same_gpu_count" else [1, 2] if defect == "different_cards" else [0, 1]
+    right = record_tp_test(service, devices, defect)
+    observed = compare_runs(service, {"baseline_job_id": left, "candidate_job_id": right})
+    assert observed["reason"] == reason
+    assert observed["baseline"]["job_id"] == left and observed["candidate"]["job_id"] == right
+    if reason:
+        assert observed["status"] == "not_comparable" and observed["cases"] == []
+        return
+    assert observed["status"] == "paired_observation" and not observed["rank_execution_verified"]
+    assert len(observed["baseline"]["evidence_sha256"]) == len(observed["candidate"]["launch_evidence_sha256"]) == 64
+    assert observed["baseline"]["ttft_target_met"] is False and observed["candidate"]["ttft_target_met"] is True
+    assert not observed["statistical_significance_established"] and observed["allocation_scope"] == "timed_batch"
+    case, = observed["cases"]
+    a, b = case["baseline"], case["candidate"]
+    assert [a["ttft_p95_ms"], b["ttft_p95_ms"]] == [120, 50] and a["ttft_goodput"]["met"] == 1
+    assert [a["output_tokens_per_second"], b["output_tokens_per_second"]] == pytest.approx([8,16/1.5])
+    assert [a["gpu_seconds_per_success"], b["gpu_seconds_per_success"]] == [1, 1.5]
+    assert [a["elapsed_seconds"], b["elapsed_seconds"]] == [2, 1.5]
+    assert [a["gpu_count"],b["gpu_count"]] == [1,2] and a["successful"] == b["successful"] == 2
+    assert "uuid-" not in json.dumps(observed)
+
+
+def test_deployment_comparison_rejects_invalid_ids_and_handles_missing_jobs_or_old_schema(tmp_path):
+    from pilot_infra.deployment_comparison import compare_runs
+    from pilot_infra.service import InfraService
+
+    service = InfraService(tmp_path)
+    args = {"baseline_job_id": "a" * 32, "candidate_job_id": "b" * 32}
+    assert compare_runs(service, args)["reason"] == "job_not_found"
+    for invalid in [None, {}, {**args, "candidate_job_id": "../job"}, {**args, "candidate_job_id": "B"*32}, {**args, "other": 1}]:
+        with pytest.raises(ValueError):
+            compare_runs(service, invalid)
+    assert compare_runs(service, {**args, "candidate_job_id": args["baseline_job_id"]})["reason"] == "same_job"
+    with service.store.db() as db:
+        db.execute("DROP TABLE operations")
+    assert compare_runs(service, args)["reason"] == "evidence_missing"
+
+
+def test_all_truncated_generations_keep_failed_requests_and_no_measured_token_rate():
+    cases = [{"ok": False, "input_tokens": 464, "output_tokens": 46} for _ in range(4)]
+    summary = summarize(cases, 5, ttft_slo_ms=500)
+    assert summary["attempted"] == summary["failed"] == 4
+    assert summary["successful"] == summary["requests_per_second"] == 0
+    assert summary["output_tokens_per_second"] is None
+    assert summary["ttft_goodput"]["requests_per_second"] == 0
+
+
 @pytest.mark.parametrize("defect", ["none", "select_new_target", "target_changed", "missing_raw", "tampered_rate", "missing_ttft",
                                    "dropped_summary", "failed_request", "warmup_only"])
 def test_slo_comparison_recomputes_goodput_for_the_same_approved_target_and_timed_requests(defect):

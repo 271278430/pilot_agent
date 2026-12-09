@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 PRIVATE_TOP = {".local", ".venv", "resources", "runs", "reports", "workspace", "workspaces", "upstream"}
 PRIVATE_PARTS = {"node_modules", "__pycache__", "private", ".local", ".ssh"}
-PRIVATE_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".ppk", ".sqlite", ".sqlite3", ".db", ".safetensors", ".log"}
+PRIVATE_SUFFIXES = {".pem", ".key", ".fernet", ".p12", ".pfx", ".ppk", ".sqlite", ".sqlite3", ".db", ".safetensors", ".log"}
 PRIVATE_NAMES = {"host-settings.json", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "id_ed25519_sk",
                  "id_ecdsa_sk", "known_hosts", ".netrc", "_netrc"}
 KEY = re.compile(rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----|^PuTTY-User-Key-File-[23]:", re.M)

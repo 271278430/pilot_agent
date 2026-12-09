@@ -1,6 +1,31 @@
 """Read-only Docker inventory; secrets and arbitrary daemon commands are excluded."""
 
 import inspect
+import re
+
+
+def image_storage(inventory):
+    daemon = inventory.get("daemon") if isinstance(inventory.get("daemon"), dict) else {}
+    containers = inventory.get("containers")
+    ownership = ([row.get("owned") if isinstance(row, dict) else None for row in containers]
+                 if isinstance(containers, list) else [])
+    known = isinstance(containers, list) and all(type(value) is bool for value in ownership)
+    external = sum(value is False for value in ownership)
+    identity = daemon.get("identity_sha256")
+    return {
+        "scope": "node_docker_daemon",
+        "shared_images_preserved": True,
+        "isolation": {
+            "status": "external_containers_observed" if external else "unverified",
+            "daemon_identity_sha256": identity if isinstance(identity, str) and re.fullmatch(r"[a-f0-9]{64}", identity) else None,
+            "docker_root_on_data_disk": daemon.get("data_disk") if type(daemon.get("data_disk")) is bool else None,
+            "observed_external_containers": external if known or external else None,
+            "inventory_complete": inventory.get("truncated") is False and known and isinstance(inventory.get("images"), list),
+            "dedicated_endpoint_verified": False,
+            "content_store_verified": False,
+            "snapshot_store_verified": False,
+        },
+    }
 
 
 def inventory(request):
@@ -126,8 +151,18 @@ def inventory(request):
                     "ports": container.get("NetworkSettings", {}).get("Ports", {}),
                 }
             )
-    storage = Path(info["DockerRootDir"])
     machine = hashlib.sha256(Path("/etc/machine-id").read_text().strip().encode()).hexdigest()
+    daemon_id = info.get("ID")
+    daemon_identity = None
+    if isinstance(daemon_id, str) and re.fullmatch(r"[A-Za-z0-9:-]{1,128}", daemon_id):
+        daemon_identity = hashlib.sha256((machine + ":" + daemon_id).encode()).hexdigest()
+    root_path = info.get("DockerRootDir")
+    data_disk = None
+    if isinstance(root_path, str) and Path(root_path).is_absolute():
+        try:
+            data_disk = Path(root_path).stat().st_dev != Path("/").stat().st_dev
+        except OSError:
+            pass
     models = []
     for raw in sorted(candidates)[:256]:
         path = Path(raw)
@@ -154,8 +189,9 @@ def inventory(request):
     return {
         "daemon": {
             "version": info["ServerVersion"],
-            "root": str(storage),
-            "data_disk": storage.stat().st_dev != Path("/").stat().st_dev,
+            "root": root_path,
+            "data_disk": data_disk,
+            "identity_sha256": daemon_identity,
             "driver": info.get("Driver"),
             "runtimes": sorted(info.get("Runtimes", {})),
         },

@@ -1,0 +1,327 @@
+import hashlib
+import json
+import math
+import re
+import sqlite3
+import uuid
+
+from . import benchmark
+from .asset_service import validated_runtime_fingerprint
+from .container_runtime import runtime_digest
+from .engine import QUALITY
+from .fleet_worker import pid_limit_matches
+from .metrics import allocated_gpu_count, gpu_seconds_per_success, summarize
+from .resource_contracts import check_cpu_affinity
+from .store import digest
+
+
+class Incomparable(ValueError):
+    pass
+
+
+def require(condition, reason):
+    if not condition:
+        raise Incomparable(reason)
+
+
+def sha(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+
+def read_artifact(path, max_bytes):
+    if max_bytes is None:
+        return path.read_bytes()
+    with path.open("rb") as stream:
+        data = stream.read(max_bytes + 1)
+    require(len(data) <= max_bytes, "evidence_too_large")
+    return data
+
+
+def read_result(store, task_id, job, max_bytes=None):
+    path = store.path(task_id, f"jobs/{job['id']}/result.json")
+    require(path.is_file(), "evidence_missing")
+    content = read_artifact(path, max_bytes)
+    saved = json.loads(job["data"])["result"]
+    require(hashlib.sha256(content).hexdigest() == saved.get("evidence_sha256"), "evidence_changed")
+    return json.loads(content)
+
+
+def approved_environment(db, task_id, plan, observed):
+    row = db.execute(
+        "SELECT g.data,p.data,o.data FROM resource_grants g "
+        "JOIN resource_proposals p ON p.id=g.proposal_id "
+        "JOIN resource_observations o ON o.id=json_extract(p.data,'$.observation_id') "
+        "WHERE g.id=? AND g.task_id=?", (plan["authorization_id"], task_id),
+    ).fetchone()
+    require(row, "approval_mismatch")
+    grant, proposal, observation = map(json.loads, row)
+    scope_keys = ("plan", "limits", "server_id", "server_revision", "policy_revision", "observation_id",
+                  "observation_digest", "assets", "root_session", "capacity_rule", "recommendation_evidence")
+    assets = proposal["assets"]
+    require(proposal["decision"] == "allowed-once" and proposal["status"] == "activated"
+            and proposal["digest"] == digest({k: proposal[k] for k in scope_keys if k in proposal})
+            and grant["plan_digest"] == digest(proposal["plan"]) and proposal["plan"] == {**plan, "authorization_id": None}
+            and grant["assets_digest"] == digest(assets) and digest(grant["limits"]) == digest(proposal["limits"])
+            and grant["task_id"] == proposal["task_id"] == task_id
+            and grant["id"] == proposal["grant_id"] == plan["authorization_id"] and grant["proposal_id"] == proposal["id"]
+            and grant["server_id"] == proposal["server_id"] == observation["server_id"] == plan["machine_id"]
+            and all(grant[k] == proposal[k] for k in ("root_session", "server_revision", "policy_revision"))
+            and proposal["observation_digest"] == observation["digest"] == digest({k: v for k, v in observation.items() if k != "digest"})
+            and proposal["decided_at"] <= observed < grant["expires_at"]
+            and (not grant["revoked"] or observed <= grant["revoked_at"]), "approval_mismatch")
+    try:
+        check_cpu_affinity(grant["limits"], observation.get("cpu"))
+    except ValueError as exc:
+        raise Incomparable("approval_mismatch") from exc
+    return assets, grant["limits"], observation
+
+
+def device_identity(observation, identity, gpu_ids):
+    require(gpu_ids and allocated_gpu_count(identity, gpu_ids) == len(gpu_ids)
+            and observation["accelerator_platform"] == "musa"
+            and observation["identity"]["machine_fingerprint"] == identity["machine_identity"]
+            and sha(identity["machine_identity"]) and bool(identity["boot_id"]), "device_mismatch")
+    return physical_devices(observation, gpu_ids)
+
+
+def physical_devices(observation, gpu_ids):
+    cards = {gpu["index"]: gpu for gpu in observation["gpus"]}
+    require(len(cards) == len(observation["gpus"]) and all(i in cards and cards[i]["platform"] == "musa" and cards[i].get("uuid")
+                and cards[i].get("name") and cards[i].get("driver") and cards[i].get("total_mib") for i in gpu_ids),
+            "device_mismatch")
+    types = {(cards[i]["name"], cards[i]["driver"], cards[i]["total_mib"]) for i in gpu_ids}
+    devices = {i: cards[i]["uuid"] for i in gpu_ids}
+    require(len(types) == 1 and len(set(devices.values())) == len(devices), "device_mismatch")
+    return devices, types.pop()
+
+
+def runtime_conditions(image):
+    env, stack = image["environment"], image["stack_recipe"]
+    fingerprint = validated_runtime_fingerprint(image.get("runtime_fingerprint"), image["digest"])
+    require(fingerprint, "runtime_evidence_missing")
+    return (fingerprint["runtime_sha256"], env["packages"], env["modules"], env.get("python_path"),
+            env.get("cli_diagnostics", {}).get("sglang_model_class_import", {}).get("loaded_kernel"),
+            image.get("driver_mounts", []), {k: stack[k] for k in
+            ("architecture", "platform", "engine", "device_templates", "shared_devices")}, stack.get("python_path"))
+
+
+def frozen_conditions(assets, limits, plan, candidate, result):
+    model, image = assets["model"], assets["image"]
+    identity, manifest, stack = result["identity"], model["manifest"], image["stack_recipe"]
+    environment = image["environment"]
+    require(stack["platform"] == image["platform"] == "musa" and stack["engine"] == image["engine"] == "sglang"
+            and image["backend"] == "docker" and identity["runtime"] == "remote-docker" and identity["engine"] == "sglang",
+            "unsupported_runtime")
+    filenames = {f["path"] for f in manifest["files"]}
+    require(model["id"] == plan["model_asset"] == candidate["model_asset"]
+            and image["id"] == plan["image_asset"] == candidate["image_asset"]
+            and model["server_id"] == image["server_id"] == plan["machine_id"]
+            and model["manifest_digest"] == candidate["model_manifest_digest"] == identity["model_manifest"] == manifest["digest"]
+            and any(name.endswith(".safetensors") for name in filenames)
+            and ("tokenizer.json" in filenames or any(name.endswith(".model") for name in filenames))
+            and digest(manifest["files"]) == manifest["digest"]
+            and image["digest"] == candidate["image_digest"] == identity["image"]
+            and candidate["runtime_digest"] == runtime_digest(image)
+            and candidate.get("runtime_packages_sha256") == environment.get("runtime_packages_sha256")
+            and (not environment.get("runtime_packages_sha256") or sha(environment["runtime_packages_sha256"])),
+            "asset_mismatch")
+    require(environment.get("probe_accelerator") == "musa"
+            and environment.get("probe_model", {}).get("manifest_digest") == manifest["digest"]
+            and all(environment["modules"].get(k) is True and environment["packages"].get(k)
+                    for k in ("torch", "torch_musa", "sglang"))
+            and all(environment["cli_checks"].get(k) is True for k in ("sglang_runtime_import", "sglang_model_class_import")),
+            "runtime_evidence_missing")
+    cpu_ids = limits.get("cpu_ids")
+    effective = identity.get("effective_cpu_ids")
+    require(effective == cpu_ids and (cpu_ids is None or
+            (identity["checks"].get("cpu_set") is True and isinstance(effective, list)
+             and all(type(n) is int for n in effective))), "configuration_mismatch")
+    page_size = plan["serving"].get("page_size")
+    observed_page = identity.get("effective_page_size")
+    if page_size is not None or observed_page is not None:
+        require(type(page_size) is int and type(observed_page) is int and observed_page == page_size == 1
+                and identity["checks"].get("page_size") is True, "configuration_mismatch")
+    pid_limit = limits.get("pid_limit")
+    try:
+        verified_pids = pid_limit_matches(identity, pid_limit)
+    except ValueError as exc:
+        raise Incomparable("approval_mismatch") from exc
+    require(verified_pids, "configuration_mismatch")
+    require(result["protocol"] == "pilot-quality-smoke-v2+sglang-native-matrix-v2"
+            and result["metrics_protocol"] == "pilot-client-inference-metrics-v3"
+            and result["protocol_digest"] == benchmark.identity(plan["workload"])
+            and result["cache_policy"].get("mode") == plan["workload"]["cache_mode"]
+            and result["cache_policy"].get("seed") == plan["workload"]["seed"]
+            and sha(result["adapter_digest"]) and digest(candidate["serving"]) == digest(plan["serving"])
+            and type(identity.get("jit_compile_jobs")) is type(plan["serving"].get("jit_compile_jobs"))
+            and identity.get("jit_compile_jobs") == plan["serving"].get("jit_compile_jobs"), "configuration_mismatch")
+    return {
+        "node": (plan["machine_id"], identity["machine_identity"], identity["boot_id"]),
+        "assets": (manifest["digest"], image["digest"], environment.get("runtime_packages_sha256")),
+        "runtime": runtime_conditions(image),
+        "settings": (plan["serving"], plan["workload"], plan["ttft_slo_ms"], plan["performance_required"],
+                     {k: limits[k] for k in ("cpu_cores", "memory_gib", "disk_gib")}, effective, pid_limit,
+                     candidate["source_sha256"], result["adapter_digest"]),
+    }
+
+
+def measured_cases(result, plan, model, gpu_count, started):
+    quality = result["quality"]
+    require(len(quality) == len(QUALITY) and all(
+        row["ok"] is True and row["passed"] is True and row["prompt"] == prompt and check(row["output"])
+        and row["events"] and all(e.get("model") == plan["model_asset"] for e in row["events"])
+        and row["output"] == "".join((choice.get("text") or choice.get("delta", {}).get("content") or "")
+                                     for event in row["events"] for choice in event.get("choices", []))
+        for row, (prompt, check) in zip(quality, QUALITY, strict=True)), "quality_failed")
+    require(result["gates"]["quality"] is True and result["gates"]["test_complete"] is True, "incomplete_measurements")
+    workload = plan["workload"]
+    matrix = {(length, concurrency) for length in workload["input_lengths"] for concurrency in workload["concurrency"]}
+    output = {}
+    samples = list(quality)
+    for case in result["cases"]:
+        length, concurrency = key = case["input_length"], case["concurrency"]
+        require(key in matrix and key not in output, "workload_mismatch")
+        expected = workload["max_new_tokens"]
+        rows, warm = case["rows"], case["warmup"]
+        require(len(warm) == 2 and len(rows) == workload["requests_per_case"] and case["expected_output_tokens"] == expected,
+                "incomplete_measurements")
+        base = {"sampling_params": {"max_new_tokens": expected, "temperature": 0, "ignore_eos": True}}
+        upper = benchmark.model_vocabulary(model)
+        hashes = [digest(benchmark.payload(base, length, workload, f"{concurrency}:sample-{i}", upper)) for i in range(len(rows))]
+        require(hashes == case["input_payload_digests"], "workload_mismatch")
+        for row in [*warm, *rows]:
+            samples.append(row)
+            last_event = row["events"][-1]
+            usage = last_event["meta_info"]
+            cached = row.get("cached_input_tokens")
+            require(row["ok"] is True and row["output"] and last_event["text"] == row["output"]
+                    and row["input_tokens"] == usage["prompt_tokens"] == length
+                    and row["output_tokens"] == usage["completion_tokens"] == expected
+                    and type(cached) is int and 0 <= cached <= length and cached == usage.get("cached_tokens")
+                    and all(type(row[k]) in {int, float} and math.isfinite(row[k]) for k in ("ttft_ms", "latency_ms", "started_at", "finished_at"))
+                    and 0 <= row["ttft_ms"] <= row["latency_ms"] and 0 < row["started_at"] <= row["finished_at"],
+                    "incomplete_measurements")
+        elapsed = case["elapsed_seconds"]
+        require(type(elapsed) in {int, float} and math.isfinite(elapsed) and 0 < elapsed <= result["observed_at"] - started
+                and elapsed >= max(r["latency_ms"] for r in rows) / 1000, "incomplete_measurements")
+        metrics = summarize(rows, elapsed, ttft_slo_ms=plan["ttft_slo_ms"])
+        output[key] = {k: metrics[k] for k in ("attempted", "successful", "elapsed_seconds", "ttft_p95_ms", "latency_p95_ms", "output_tokens_per_second")}
+        output[key].update(warmup_attempted=len(warm), gpu_count=gpu_count, gpu_seconds_per_success=gpu_seconds_per_success(metrics, gpu_count))
+        output[key]["cached_input_tokens"] = {"warmup": [r["cached_input_tokens"] for r in warm],
+                                            "measured": [r["cached_input_tokens"] for r in rows]}
+        if "ttft_goodput" in metrics:
+            output[key]["ttft_goodput"] = metrics["ttft_goodput"]
+    client_ids, server_ids = set(), set()
+    for sample in samples:
+        require(started <= sample["started_at"] <= sample["finished_at"] <= result["observed_at"], "incomplete_measurements")
+        client = sample["client_request_id"]
+        stream_ids = {event.get("id") or event.get("meta_info", {}).get("id") for event in sample["events"]}
+        require(isinstance(client, str) and re.fullmatch("[a-f0-9]{12}4[a-f0-9]{3}[89ab][a-f0-9]{15}", client)
+                and client not in client_ids and len(stream_ids) == 1 and None not in stream_ids
+                and all(isinstance(i, str) and 0 < len(i) <= 200 for i in stream_ids) and not server_ids & stream_ids,
+                "incomplete_measurements")
+        client_ids.add(client)
+        server_ids.update(stream_ids)
+    require(set(output) == matrix, "workload_mismatch")
+    return output, client_ids | server_ids
+
+
+def load_run(service, db, summary, *, max_bytes=None):
+    job_id = summary["job_id"]
+    job = db.execute("SELECT * FROM operations WHERE id=?", (job_id,)).fetchone()
+    require(job, "job_not_found")
+    task_id = job["task_id"]
+    data = json.loads(job["data"])
+    require(isinstance(task_id, str) and re.fullmatch("[0-9a-f]{32}", task_id)
+            and job["action"] == "test" and job["status"] == "completed" and data["consumer_task_id"] == task_id, "job_not_eligible")
+    cid = data["candidate_id"]
+    require(isinstance(cid, str) and re.fullmatch("c[1-9][0-9]*", cid), "candidate_mismatch")
+    task = db.execute("SELECT plan,state FROM tasks WHERE id=?", (task_id,)).fetchone()
+    plan, state = map(json.loads, task)
+    require(plan["kind"] == "deploy_verify" and not plan["target_task_id"] and not plan["engine_source_profile"], "job_not_eligible")
+    summary.update(task_id=task_id, candidate_id=cid)
+    result = read_result(service.store, task_id, job, max_bytes)
+    require(result["job_id"] == job_id and result["candidate_id"] == data["candidate_id"]
+            and data["result"] in state["experiments"] and 0 < data["started_epoch"] <= result["observed_at"] <= data["ended_epoch"],
+            "evidence_changed")
+    change = db.execute(
+        "SELECT * FROM operations WHERE task_id=? AND rowid<(SELECT rowid FROM operations WHERE id=?) "
+        "AND action IN ('launch','rollback','stop') AND json_extract(data,'$.dispatch_state') IS NOT 'not_started' ORDER BY rowid DESC LIMIT 1",
+        (task_id, job_id),
+    ).fetchone()
+    require(change and change["action"] == "launch" and change["status"] == "completed" and isinstance(change["id"], str)
+            and re.fullmatch("[a-f0-9]{32}", change["id"]), "launch_mismatch")
+    launch = json.loads(change["data"])
+    identity = result["identity"]
+    require(launch["candidate_id"] == data["candidate_id"] and launch["consumer_task_id"] == task_id
+            and 0 < launch["started_epoch"] <= launch["ended_epoch"] <= data["started_epoch"]
+            and data.get("owner_launch_job_id", change["id"]) == result.get("launch_job_id", change["id"]) == change["id"]
+            and digest(read_result(service.store, task_id, change, max_bytes)["identity"]) == digest(identity) and identity["passed"] is True
+            and result["gates"]["identity"] is True and identity.get("started_at") and identity.get("container_id")
+            and identity["launch_operation"] == uuid.uuid5(uuid.NAMESPACE_URL, "pilot:" + change["id"] + ":launch").hex
+            and all(identity["checks"].get(k) is True for k in
+                    ("devices", "command", "container", "node", "weights", "environment", "cpu", "memory", "isolation", "running", "lease", "labels", "image")),
+            "launch_mismatch")
+    candidate = json.loads(read_artifact(service.store.path(task_id, f"candidates/{cid}/candidate.json"), max_bytes))
+    material = {k: v for k, v in candidate.items() if k not in {"digest", "created", "id", "parent_id", "request_id", "reason"}}
+    require(candidate in state["candidates"] and candidate["id"] == cid and not candidate.get("engine_source")
+            and digest(material) == candidate["digest"] == result["candidate_digest"] == identity["config_digest"]
+            and hashlib.sha256(read_artifact(service.store.path(task_id, f"candidates/{cid}/adapter.py"), max_bytes)).hexdigest() == candidate["source_sha256"],
+            "candidate_mismatch")
+    assets, limits, observation = approved_environment(db, task_id, plan, result["observed_at"])
+    conditions = frozen_conditions(assets, limits, plan, candidate, result)
+    devices, conditions["gpu_type"] = device_identity(observation, identity, plan["gpu_ids"])
+    for operation_id in (change["id"], job_id):
+        probe = service.store.path(task_id, f"jobs/{operation_id}/probe.json")
+        require(probe.is_file(), "evidence_missing")
+        require(device_identity(json.loads(read_artifact(probe, max_bytes)), identity, plan["gpu_ids"]) == (devices, conditions["gpu_type"]),
+                "device_mismatch")
+    cases, requests = measured_cases(result, plan, assets["model"], len(devices), data["started_epoch"])
+    slo = plan["ttft_slo_ms"]
+    target = None if slo is None else all(case["ttft_p95_ms"] <= slo for case in cases.values())
+    summary.update(launch_job_id=change["id"], gpu_count=len(devices), tp_size=len(devices),
+                   ttft_slo_ms=slo, ttft_target_met=target,
+                   evidence_sha256=data["result"]["evidence_sha256"], launch_evidence_sha256=launch["result"]["evidence_sha256"],
+                   quality={"attempted": len(QUALITY), "passed": len(QUALITY)})
+    return conditions, devices, cases, requests, identity["container_id"]
+
+
+def compare_runs(service, args):
+    keys = ("baseline_job_id", "candidate_job_id")
+    if not isinstance(args, dict) or set(args) != set(keys) or not all(isinstance(args[k], str) and re.fullmatch("[a-f0-9]{32}", args[k]) for k in keys):
+        raise ValueError("Select two test Jobs using lowercase 32-character IDs")
+    result = {"status": "not_comparable", "reason": None, "cases": [],
+              "baseline": {"job_id": args[keys[0]]}, "candidate": {"job_id": args[keys[1]]}}
+    if args[keys[0]] == args[keys[1]]:
+        return {**result, "reason": "same_job"}
+    runs = []
+    side = "baseline"
+    try:
+        with service.store.db() as db:
+            db.execute("BEGIN")
+            for side in ("baseline", "candidate"):
+                runs.append(load_run(service, db, result[side]))
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, sqlite3.DatabaseError, OverflowError) as error:
+        reason = str(error) if isinstance(error, Incomparable) else "evidence_missing"
+        return {**result, "reason": reason, "side": side}
+    (a, left, first, a_requests, a_container), (b, right, second, b_requests, b_container) = runs
+    if a_container == b_container or a_requests & b_requests:
+        return {**result, "reason": "reused_evidence"}
+    for key, reason in (("node", "node_mismatch"), ("gpu_type", "device_mismatch"), ("assets", "asset_mismatch"),
+                        ("runtime", "runtime_mismatch"), ("settings", "configuration_mismatch")):
+        if a[key] != b[key]:
+            return {**result, "reason": reason}
+    if len(left) == len(right):
+        return {**result, "reason": "same_layout"}
+    smaller, larger = sorted((left, right), key=len)
+    if not smaller.items() <= larger.items():
+        return {**result, "reason": "device_mismatch"}
+    if any(first[k]["cached_input_tokens"] != second[k]["cached_input_tokens"] for k in first):
+        return {**result, "reason": "workload_mismatch"}
+    tokens = a["settings"][1]["max_new_tokens"]
+    cases = [{"input_length": key[0], "concurrency": key[1], "expected_output_tokens": tokens,
+              "baseline": first[key], "candidate": second[key]} for key in sorted(first)]
+    return {**result, "status": "paired_observation", "cases": cases,
+            "timing_scope": "client_stream", "allocation_scope": "timed_batch", "rank_execution_verified": False,
+            "quality_scope": "four_smoke_prompts", "numeric_error_measured": False,
+            "statistical_significance_established": False}

@@ -32,6 +32,27 @@ Linux CI 会用 `tests/sandbox_mcp_fixture.py` 构建测试镜像，将完整本
 
 将本轮文件暂存后，用 `python scripts/check_publication.py` 检查索引与工作区。创建提交后再运行 `python scripts/check_publication.py --history origin/main..HEAD`，同时核对本地待推送的提交、文件名和中途删除的内容。首次审计整个仓库时使用 `--history`。
 
+## 从两个部署任务复核 TP 对照
+
+部署任务详情可以选择两次已结算的独立测试，比较同一 MUSA 节点上 SGLang 的 TP 配置。也可在仓库根目录用作业编号读取同一结果。
+
+```powershell
+pilot-harness business deployment compare --root . --baseline-job <baseline-job-id> --candidate-job <candidate-job-id>
+```
+
+两次测试须使用相同权重、分词器、运行环境、服务参数与请求协议。显式审批的 CPU 集、PID 预算和 KV 页大小都要有相应实例的生效记录。对照从独立测试原件重算各负载组的时延、吞吐及每个成功请求的测量窗口 GPU·秒。原件缺失或发生其他配置变化时，命令返回对应原因。
+
+## 退役多个任务共用的实验登记
+
+在 Web 的「智能体登记提案」打开原提案，选择「退役实验登记」。核对列出的任务、终态和租约后确认。多个镜像使用同一个兼容栈时，先退役镜像。任务详情仍保留验收原件。
+
+Owner CLI 使用同一审阅流程。第一份 JSON 填原提案的 `proposal_id`、`expected_digest` 和登记的 `expected_revision`。核对返回的 `tasks` 后，将返回的 `consumer_review` 原样加入这三个字段，作为第二份 JSON 提交。任一引用变化时重新审阅。
+
+```powershell
+pilot-harness assets --root . review-retirement --file .local/review.json
+pilot-harness assets --root . retire-registration --file .local/confirmed.json
+```
+
 ## 向已配置的 Host 发布源码
 
 运行 `python scripts/deploy.py` 查看目标 Host 的差异。当新增文件需要随发布交付时，先将它加入 Git 索引；现场记录放在私有目录。公共文档入口、架构图和预览素材在 `scripts/deploy.py` 的 `PUBLIC_DOCS` 中登记。部署和 QA 共用一次性生成的源包，每个入包文件都会检查索引版本与实际工作区字节，并记录实发内容的 SHA-256。

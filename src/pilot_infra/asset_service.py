@@ -14,6 +14,7 @@ from .fleet_contracts import (
     ExecutorInspect,
     ExecutorUpdate,
     RegistrationRetirement,
+    RegistrationRetirementReview,
     StackSave,
 )
 from .fleet_transport import FleetTransport
@@ -264,7 +265,7 @@ class AssetService:
         return value
 
     def docker_inventory(self, args):
-        from .docker_inventory import program
+        from .docker_inventory import image_storage, program
 
         server = self.registry.get(args["server_id"])
         if not server["enabled"]:
@@ -285,9 +286,7 @@ class AssetService:
         if not reply["ok"]:
             raise ValueError(reply.get("error", "节点Docker访问不可用，请检查登记的Docker访问方式"))
         result = reply["value"]
-        return {**result, "server_id": server["id"], "image_storage": {
-            "scope": "node_docker_daemon", "shared_images_preserved": True,
-        }}
+        return {**result, "server_id": server["id"], "image_storage": image_storage(result)}
 
     def node_readiness(self, *, include_model_ids=False):
         from .fleet_transport import worker_current
@@ -1242,8 +1241,8 @@ class AssetService:
                 visible["error_type"] = error_type
             progress = node.get("progress")
             if isinstance(progress, dict):
-                visible["progress"] = {k: progress[k] for k in ("downloaded_bytes", "expected_bytes")
-                                       if type(progress.get(k)) is int and progress[k] >= 0}
+                visible["progress"] = {k: progress[k] for k in ("received_bytes", "downloaded_bytes", "expected_bytes")
+                                       if type(progress.get(k)) is int and 0 <= progress[k] < 2**53}
             if "result" in node:
                 visible["result"] = cls.agent_prepared(node["result"])
             result["node"] = visible
@@ -1433,7 +1432,6 @@ class AssetService:
                 raise ValueError("兼容栈仍被镜像登记引用")
             return
         cls._check_experiment_asset_history(db, identity, proposal["root_session"], proposal["id"])
-        cls._check_experiment_task_references(db, identity, proposal["root_session"])
 
     @staticmethod
     def _check_experiment_asset_history(db, identity, root, proposal_id):
@@ -1462,34 +1460,16 @@ class AssetService:
                    AND json_extract(data,'$.status') IN ('completed','failed','cancelled')""", (job, root)).fetchone()):
                 raise ValueError("资产仍有关联审批或已由其他实验使用")
 
-    @classmethod
-    def _check_experiment_task_references(cls, db, identity, root):
-        tables = {r[0] for r in db.execute("SELECT name FROM main.sqlite_master WHERE type='table'")}
-        for (task_id,) in db.execute("""SELECT id FROM tasks WHERE json_extract(plan,'$.model_asset')=?
-                                      OR json_extract(plan,'$.image_asset')=?""", (identity, identity)):
-            if not cls._closed_experiment_task(db, task_id, root):
-                raise ValueError("资产仍被未结算任务引用或已由其他实验使用")
-        if "resource_proposals" in tables:
-            decisions = db.execute("""SELECT root_session,data FROM resource_proposals WHERE
-                json_extract(data,'$.plan.model_asset')=? OR json_extract(data,'$.plan.image_asset')=?""", (identity, identity))
-            for owner, raw in decisions:
-                value = json.loads(raw)
-                if value["status"] == "denied":
-                    continue
-                if value["status"] in {"pending", "approved"} and value["review_expires_at"] < time.time():
-                    continue
-                if owner != root or value["status"] != "activated" or not cls._closed_experiment_task(db, value["task_id"], root):
-                    raise ValueError("资产仍有资源审批或已由其他实验使用")
-                grant = db.execute("SELECT data FROM resource_grants WHERE task_id=?", (value["task_id"],)).fetchone()
-                lease = json.loads(grant[0]) if grant else {}
-                if not lease or not lease.get("revoked") and lease["expires_at"] > time.time():
-                    raise ValueError("实验的任务授权仍然有效")
-        if "pd_tasks" in tables and db.execute("""SELECT 1 FROM pd_tasks, json_each(pd_tasks.data,'$.plan.nodes') node
-            WHERE json_extract(node.value,'$.model_asset')=? OR json_extract(node.value,'$.image_asset')=?""", (identity, identity)).fetchone():
-            raise ValueError("资产仍被分布式任务引用")
+    def review_retirement(self, args):
+        return self._retirement(RegistrationRetirementReview.model_validate(args), preview=True)
 
     def retire_registration(self, args):
-        request = RegistrationRetirement.model_validate(args)
+        return self._retirement(RegistrationRetirement.model_validate(args), preview=False)
+
+    def _retirement(self, request, *, preview):
+        from .registration_retirement import reviewed_consumers
+
+        confirmation = None if preview or not request.consumer_review else request.consumer_review.model_dump()
         with self.asset_transaction() as db:
             row = db.execute("SELECT root_session,data FROM fleet_proposals WHERE id=?", (request.proposal_id,)).fetchone()
             proposal = json.loads(row["data"]) if row else {}
@@ -1499,6 +1479,10 @@ class AssetService:
                     or proposal["payload"].get("expected_revision") != 0 or request.expected_revision != 1):
                 raise ValueError("无法确认本次实验的首次登记与版本")
             if proposal["status"] == "retired":
+                if preview:
+                    raise ValueError("该实验登记已退役")
+                if confirmation is not None and proposal["retirement"].get("consumer_review") != confirmation:
+                    raise ValueError("退役确认与已归档回执不一致")
                 return proposal["retirement"]
             if proposal["status"] != "registered" or proposal.get("shared") or proposal["kind"] not in {"asset", "stack"}:
                 raise ValueError("实验登记未完成或已共享")
@@ -1510,15 +1494,24 @@ class AssetService:
                 raise ValueError("实验登记内容或版本已变化")
             record = json.loads(current["data"])
             if stack:
-                if record.get("recipe") != proposal["result"]["recipe"] or not all(
-                    self._closed_experiment_task(db, r.get("task_id"), row["root_session"]) for r in record["runtime_receipts"]
-                ):
-                    raise ValueError("兼容栈配方或运行证据不属于本实验")
+                if record.get("recipe") != proposal["result"]["recipe"]:
+                    raise ValueError("兼容栈配方已变化")
             elif {**record, "revision": 1} != proposal["result"] or record.get("status") != "registered":
                 raise ValueError("资产尚未恢复初始登记状态或已变更")
             self._check_retirement_references(db, proposal, identity)
+            try:
+                review = reviewed_consumers(db, proposal, record, self._closed_experiment_task, self.root,
+                                            explicit=preview or confirmation is not None)
+            except (KeyError, TypeError, IndexError, OSError) as exc:
+                raise ValueError("任务缺少完整的登记身份、审批或运行证据") from exc
+            if preview:
+                return review
+            if confirmation is not None and review["consumer_review"] != confirmation:
+                raise ValueError("关联任务或审批已变化，请重新审阅完整任务集")
             receipt = {"proposal_id": request.proposal_id, "kind": proposal["kind"], "registration_id": identity,
                        "revision": request.expected_revision, "retired": True}
+            if confirmation is not None:
+                receipt["consumer_review"] = confirmation
             proposal.update(status="retired", retirement=receipt)
             if stack and record["runtime_receipts"]:
                 proposal["retired_runtime_receipts"] = record["runtime_receipts"]

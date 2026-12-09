@@ -4,9 +4,10 @@ import hashlib
 import json
 import sys
 import time
+from contextlib import suppress
 
 from pilot_core.docker import docker
-from repopilot.storage import atomic_json
+from repopilot.storage import atomic_json, atomic_temp_path, replace_with_retry
 
 from .engine import machine_probe
 from .fleet_worker import ADAPTER_RUNNER, validate_adapter_options
@@ -88,6 +89,29 @@ def adapter_options(service, owner, candidate):
     return validate_adapter_options(options)
 
 
+def save_engine_log(directory, engine, failure_action=None, *, final=False):
+    path = directory / "engine.log"
+    if engine is None or path.is_file():
+        return
+    try:
+        archived = getattr(engine, "failure_logs", None)
+        text = (archived(failure_action) if callable(archived) and failure_action in {"launch", "rollback", "stop"}
+                else engine.logs())
+    except Exception:
+        text = None
+    if not isinstance(text, str) or failure_action and not text:
+        if not final:
+            return
+        text = "Original engine log unavailable"
+    temporary = atomic_temp_path(path)
+    with suppress(OSError, UnicodeError):
+        try:
+            temporary.write_bytes(text.encode("utf-8"))
+            replace_with_retry(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
 def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_options):
     service = InfraService(root, spawn_jobs=False)
     store = service.store
@@ -107,6 +131,7 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
     directory.mkdir(parents=True, exist_ok=True)
 
     authority_lost = False
+    owner_launch = job["data"].get("owner_launch_job_id")
 
     def cancelled():
         nonlocal authority_lost
@@ -119,7 +144,13 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
         except ValueError:
             authority_lost = True
             return True
-        return current["status"] != "running" or time.time() >= current.get("deadline_epoch", 0)
+        if owner_launch:
+            if (current["status"] != "paused" or current.get("service_candidate") != candidate["id"]
+                    or current.get("active_job") != operation_id):
+                return True
+        elif current["status"] != "running":
+            return True
+        return time.time() >= current.get("deadline_epoch", 0)
 
     result, state, failure_layer = None, "failed", "runtime"
     try:
@@ -190,10 +221,20 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
             elif action == "test":
                 if owner["state"].get("service_candidate") != candidate["id"]:
                     raise ValueError("Requested candidate is not the active target service")
+                if owner_launch:
+                    failure_layer = "identity"
+                    expected_identity = store.operation(owner_launch)["data"]["result"]["identity"]
+                    if engine.verify_identity() != expected_identity:
+                        raise ValueError("Live container differs from the reviewed launch")
                 failure_layer = "adapter"
                 options = adapter_loader(service, owner, candidate)
                 failure_layer = "inference"
                 result = engine.test(options, cancelled, task["plan"])
+                if owner_launch:
+                    if result.get("identity") != expected_identity:
+                        failure_layer = "identity"
+                        raise ValueError("Test result belongs to a different service instance")
+                    result["launch_job_id"] = owner_launch
                 result.update(job_id=operation_id, observed_at=time.time())
             else:
                 raise ValueError("Unknown bounded worker action")
@@ -202,6 +243,7 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
         state = "completed"
     except InterruptedError as exc:
         if (job["action"] in {"launch", "rollback"} or authority_lost) and engine is not None:
+            save_engine_log(directory, engine, job["action"])
             current = store.get(owner["id"])["state"].get("service_candidate")
             cleanup = engine
             if current and current != candidate["id"]:
@@ -242,8 +284,8 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
                         error="构建容器副作用尚未结算；核对原Job后再继续。",
                     )
         if job["action"] in {"launch", "rollback"} and engine is not None:
+            save_engine_log(directory, engine, job["action"])
             try:
-                (directory / "engine.log").write_text(engine.logs(), encoding="utf-8")
                 engine.stop()
                 store.update(owner["id"], service_candidate=None)
             except Exception as cleanup:
@@ -255,11 +297,10 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
                     error="启动失败且副作用尚未结算；核对原 Job 后再继续。",
                 )
     finally:
-        try:
-            if job["action"] != "engine_build" and not (directory / "engine.log").is_file():
-                (directory / "engine.log").write_text(engine.logs(), encoding="utf-8")
-        except Exception:
-            pass
+        if job["action"] != "engine_build":
+            save_engine_log(directory, engine, job["action"] if state != "completed" else None, final=True)
+        if job["action"] in {"launch", "rollback"} and hasattr(engine, "startup_cgroup_v2"):
+            result["startup_cgroup_v2"] = engine.startup_cgroup_v2
         if engine is not None and hasattr(engine, "close"):
             engine.close()
         atomic_json(directory / "result.json", result)
@@ -267,23 +308,15 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
         summary["evidence_sha256"] = hashlib.sha256(
             (directory / "result.json").read_bytes()
         ).hexdigest()
-        if job["action"] in {"test", "rollback"} and state == "completed":
-            if getattr(engine, "image", {}).get("server_id") and result.get("passed"):
-                from .asset_service import AssetService
+        measured = store.settle_operation(operation_id, owner["id"], task["id"], state, summary,
+                                          job["action"], candidate["id"])
+        if measured and getattr(engine, "image", {}).get("server_id") and result.get("passed"):
+            from .asset_service import AssetService
 
-                try:
-                    AssetService(root).record_runtime(
-                        owner, candidate, result, summary["evidence_sha256"]
-                    )
-                except ValueError as exc:
-                    # Evidence indexing cannot change the independent test result.
-                    store.event(task["id"], "stack_evidence_index_failed", {"error": str(exc)})
-            current = store.get(task["id"])
-            store.update(
-                task["id"], experiments=[*current["state"]["experiments"], summary], phase="review"
-            )
-        store.settle_operation(operation_id, owner["id"], task["id"], state, summary,
-                               job["action"], candidate["id"])
+            try:
+                AssetService(root).record_runtime(owner, candidate, result, summary["evidence_sha256"])
+            except ValueError as exc:
+                store.event(task["id"], "stack_evidence_index_failed", {"error": str(exc)})
     return result
 
 

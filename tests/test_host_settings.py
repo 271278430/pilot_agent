@@ -23,7 +23,7 @@ from tests.intent_fixture import with_intent_fixture
 from tests.test_pilot_infra import setup
 
 
-def wait_for_host(home, process, client):
+def wait_for_host(home, process, client, *, ready=None):
     """Probe the actual Web entry within one bounded cold-start window."""
     deadline = time.monotonic() + (120 if os.name == "nt" else 60)
     entry = home / "entry.json"
@@ -33,12 +33,13 @@ def wait_for_host(home, process, client):
         try:
             url = json.loads(entry.read_text(encoding="utf-8"))["url"]
             status = client.get(url, timeout=min(remaining, 1.0)).status_code
-            if status == 200:
+            if status == 200 and (ready is None or ready(min(5.0, remaining))):
                 return
         except (FileNotFoundError, json.JSONDecodeError, httpx.TransportError):
             pass
         time.sleep(min(remaining, 0.2))
-    raise AssertionError(f"Host startup timed out (entry={entry.is_file()}, last HTTP status={status})")
+    target = ready.__name__ if ready else "Web entry"
+    raise AssertionError(f"Host startup timed out waiting for {target} (entry={entry.is_file()}, last HTTP status={status})")
 
 
 class MessagesFixture:

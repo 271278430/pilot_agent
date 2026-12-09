@@ -23,6 +23,8 @@ flowchart TD
     Plan --> PD[跨机 PD 逐角色准备检查]
     Prior[单卡镜像核验回执] --> PD
     Serve --> Request[真实请求与服务身份]
+    Request --> Measured[普通部署的启动、质量和计时原件]
+    Measured -->|按会话权限、设备、环境和负载匹配| Advice
     Build --> Samples[数值检查 · 配对计时 · 冻结候选复测]
     PD --> Staging[冻结运行材料 · 核对两端镜像与权限]
     Staging --> Trial[双机隔离容器 · 核对 rank 与实际 GPU]

@@ -227,7 +227,7 @@ def test_agent_asset_views_omit_node_connections_paths_and_foreign_operations(tm
         operation = {"id": "a" * 32, "asset_id": asset["asset_id"], "server_id": server["id"],
                      "status": "completed", "revision": 1, "root_session": "root-a",
                      "executor_snapshot": executor, "node": {"error": "private-error-path",
-                     "progress": {"file": "/private-server/secret-file", "downloaded_bytes": 12, "expected_bytes": 20},
+                     "progress": {"file": "/private-server/secret-file", "received_bytes": 18, "downloaded_bytes": 12, "expected_bytes": 20},
                      "result": {"path": "/private-server/secret-model", "manifest": {
                          "digest": "f" * 64, "bytes": 100, "files": [{"path": "secret-name"}],
                          "config": {"model_type": "qwen3", "private": "private-config"}}}}}
@@ -246,7 +246,11 @@ def test_agent_asset_views_omit_node_connections_paths_and_foreign_operations(tm
                                                      "private-error-path", "private-config", "secret-name"))
     assert catalog["assets"][0]["source"] == {"kind": "existing"}
     assert [row["id"] for row in catalog["operations"]] == [operation["id"]]
-    assert status["node"]["progress"] == {"downloaded_bytes": 12, "expected_bytes": 20}
+    assert status["node"]["progress"] == {"received_bytes": 18, "downloaded_bytes": 12, "expected_bytes": 20}
+    assert catalog["operations"][0]["node"]["progress"] == status["node"]["progress"]
+    for invalid in (True, -1, 2**53, 1.5, "12"):
+        progress = {"received_bytes": invalid, "downloaded_bytes": 0, "expected_bytes": 20}
+        assert AssetService.agent_operation({"node": {"progress": progress}})["node"]["progress"] == {"downloaded_bytes": 0, "expected_bytes": 20}
     assert status["node"]["result"]["manifest"]["model_type"] == "qwen3"
     with pytest.raises(ValueError, match="不属于当前根会话"):
         infra.call_tool("asset_status", "root-b", "infra-lead", {"operation_id": operation["id"]})
@@ -362,7 +366,13 @@ def test_discovered_directory_is_rechecked_before_owner_registration(tmp_path, m
                  "model_directories":[{"candidate_id":candidate, "label":"fixture","path":"/private/models/fixture"}]}
     monkeypatch.setattr(transport, "exchange", lambda *args, **kwargs: {"ok": True, "value": inventory}, raising=False)
     view = service.discover_assets({"server_id":server["id"]})
-    assert view["image_storage"] == {"scope": "node_docker_daemon", "shared_images_preserved": True}
+    storage = view["image_storage"]
+    assert storage["scope"] == "node_docker_daemon" and storage["shared_images_preserved"] is True
+    assert storage["isolation"] == {
+        "status": "unverified", "daemon_identity_sha256": None, "docker_root_on_data_disk": None,
+        "observed_external_containers": 0, "inventory_complete": True, "dedicated_endpoint_verified": False,
+        "content_store_verified": False, "snapshot_store_verified": False,
+    }
     assert view["model_candidates"] == [{"candidate_id":candidate,"label":"fixture"}]
     assert "/private/" not in json.dumps(view)
     request = {**model_request(server["id"]), "source":{"kind":"node_model","location":candidate}}
@@ -371,6 +381,34 @@ def test_discovered_directory_is_rechecked_before_owner_registration(tmp_path, m
     inventory["model_directories"].clear()
     with pytest.raises(ValueError, match="重新盘点"):
         service.propose("asset", {**request, "request_id":uuid.uuid4().hex}, "root")
+
+
+@pytest.mark.parametrize(("containers", "truncated", "status", "count", "complete"), [
+    ([], False, "unverified", 0, True),
+    ([{"owned": True}], False, "unverified", 0, True),
+    ([{"owned": False, "name": "private-service"}], True, "external_containers_observed", 1, False),
+    ([{"owned": True}, {"name": "unknown-owner"}], False, "unverified", None, False),
+])
+def test_docker_inventory_reports_observations_without_attesting_exclusive_storage(
+    tmp_path, monkeypatch, containers, truncated, status, count, complete,
+):
+    service, transport, server = fleet(tmp_path)
+    inventory = {
+        "images": [], "containers": containers, "truncated": truncated,
+        "model_directories": [], "model_paths_truncated": False,
+        "daemon": {"identity_sha256": "a" * 64, "root": "/private/docker", "data_disk": True},
+        "image_storage": {"isolation": {"status": "dedicated", "content_store_verified": True}},
+    }
+    monkeypatch.setattr(transport, "exchange", lambda *args, **kwargs: {"ok": True, "value": inventory}, raising=False)
+    owner = service.docker_inventory({"server_id": server["id"]})
+    agent = service.discover_assets({"server_id": server["id"]})
+    assert owner["image_storage"] == agent["image_storage"]
+    assert agent["image_storage"]["isolation"] == {
+        "status": status, "daemon_identity_sha256": "a" * 64, "docker_root_on_data_disk": True,
+        "observed_external_containers": count, "inventory_complete": complete,
+        "dedicated_endpoint_verified": False, "content_store_verified": False, "snapshot_store_verified": False,
+    }
+    assert "private" not in json.dumps(agent)
 
 
 @pytest.mark.parametrize("python_path", ["/opt/engine/python", "/opt/pilot-deps:/opt/engine/python"])

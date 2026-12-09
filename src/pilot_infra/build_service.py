@@ -76,6 +76,8 @@ class BuildService:
             ).fetchone()
             if request.expected_revision != (row[0] if row else 0):
                 raise ValueError("软件配方版本冲突")
+            if value.get("model_asset_id"):
+                self.store.require_available_assets(value["model_asset_id"])
             db.execute(
                 "INSERT OR REPLACE INTO software_recipes VALUES(?,?,?)",
                 (value["id"], request.expected_revision + 1, json.dumps(value)),

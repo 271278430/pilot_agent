@@ -125,6 +125,8 @@ def image_admitted(image):
 def base_args(
     name, image, labels, limits, mounts, command, env=None, network="none", serving=False
 ):
+    from .fleet_worker import cpu_set_args, pid_budget
+
     image_admitted(image)
     args = [
         "create",
@@ -138,13 +140,14 @@ def base_args(
         "--security-opt",
         "no-new-privileges",
         "--pids-limit",
-        "512",
+        str(pid_budget(limits.get("pid_limit")) if serving else 512),
         "--memory",
         str(limits.get("memory_gib", 20)) + "g",
         "--memory-swap",
         str(limits.get("memory_gib", 20)) + "g",
         "--cpus",
         str(limits.get("cpu_cores", 8)),
+        *cpu_set_args(limits),
         "--network",
         network,
         "--tmpfs",
@@ -170,7 +173,9 @@ def base_args(
     return args + [image["digest"], *command[1:]]
 
 
-def contract_checks(obj, image, labels, limits, mounts, command, env, network):
+def contract_checks(obj, image, labels, limits, mounts, command, env, network, serving=False):
+    from .fleet_worker import pid_budget
+
     host = obj.get("HostConfig") or {}
     config = obj.get("Config") or {}
     actual_mounts = {
@@ -197,7 +202,8 @@ def contract_checks(obj, image, labels, limits, mounts, command, env, network):
         "limits": host.get("Memory") == int(limits.get("memory_gib", 20) * 1024**3)
         and host.get("MemorySwap") == host.get("Memory")
         and host.get("NanoCpus") == int(limits.get("cpu_cores", 8) * 1e9)
-        and host.get("PidsLimit") == 512,
+        and type(host.get("PidsLimit")) is int
+        and host["PidsLimit"] == (pid_budget(limits.get("pid_limit")) if serving else 512),
         "network": host.get("NetworkMode") == network,
     }
 

@@ -296,7 +296,9 @@ export function registerTools(ctx, config) {
           ...(operation?{operation:{id:operation.id,asset_id:operation.asset_id,server_id:operation.server_id,status:operation.status}}:{})}
       }
       if (tool.name === 'infra_resource_request_approval' && !value.decision) {
-        const reason = `Pilot resource proposal ${value.id} / SHA256 ${value.digest}\n${value.reason}\nServer: ${value.server_id}; GPUs: ${value.plan.gpu_ids.join(', ')}\nLimits: ${JSON.stringify(value.limits)}\nModel/engine: ${value.plan.model_asset} / ${value.plan.image_asset}\nOne task draft only; Owner Start remains required. No host administration.`
+        const pageSize=value.plan.serving?.page_size===1?'\nSGLang KV cache page size: 1 token':''
+        const pidLimit=value.limits?.pid_limit??'512 (default)'
+        const reason = `Pilot resource proposal ${value.id} / SHA256 ${value.digest}\n${value.reason}\nServer: ${value.server_id}; GPUs: ${value.plan.gpu_ids.join(', ')}\nLimits: ${JSON.stringify(value.limits)}\nContainer PID limit: ${pidLimit}\nModel/engine: ${value.plan.model_asset} / ${value.plan.image_asset}${pageSize}\nOne task draft only; Owner Start remains required. No host administration.`
         const decision = await ctx.approval.request({ agent, toolName: 'pilot_' + tool.name,
           callId: exec.callId, reason, displayReason: reason, signal: exec.signal })
         // Commit the actual native outcome, including cancellation, even when

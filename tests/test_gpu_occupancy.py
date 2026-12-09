@@ -27,6 +27,24 @@ def observe_fixture(monkeypatch, platform, processes, *, process_exit=0):
     return probe_machine()
 
 
+def test_node_observation_reports_actual_logical_cpu_ids_and_preserves_missing_affinity(monkeypatch):
+    import os
+
+    monkeypatch.setattr(os, "cpu_count", lambda: 64)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: {32, 0, 33, 1}, raising=False)
+    cpu = observe_fixture(monkeypatch, "cuda", "")["cpu"]
+    assert cpu["affinity_ids"] == [0, 1, 32, 33] and cpu["affinity_cores"] == 4
+
+    def unavailable(_):
+        raise OSError("unavailable")
+
+    monkeypatch.setattr(os, "sched_getaffinity", unavailable)
+    assert observe_fixture(monkeypatch, "cuda", "")["cpu"]["affinity_ids"] is None
+    monkeypatch.delattr(os, "sched_getaffinity")
+    cpu = observe_fixture(monkeypatch, "cuda", "")["cpu"]
+    assert cpu["affinity_ids"] is None and cpu["affinity_cores"] == 64
+
+
 @pytest.mark.parametrize(
     ("text", "exit_code", "expected"),
     [

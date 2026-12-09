@@ -3,6 +3,7 @@
 import hashlib
 import json
 import random
+from collections import Counter
 from pathlib import Path
 
 from .store import digest
@@ -43,3 +44,12 @@ def payload(base, length, workload, sample, upper=None):
 
 def identity(workload):
     return digest({"protocol": "pilot-input-policy-v2", "workload": workload})
+
+
+def token_count_mismatches(rows):
+    mismatches = Counter(
+        tuple(row[key] if type(row.get(key)) is int else None for key in ("input_tokens", "output_tokens"))
+        for row in rows if row.get("token_count_mismatch")
+    )
+    return [{"input_tokens": actual_input, "output_tokens": actual_output, "requests": count}
+            for (actual_input, actual_output), count in mismatches.items()]
