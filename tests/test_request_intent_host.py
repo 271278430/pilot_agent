@@ -16,6 +16,7 @@ import httpx
 from pilot_collab.store import Database
 from pilot_host.bridge import HostDomain
 from pilot_host.cli import composition
+from pilot_infra.presets import ROLE_PROMPTS
 from repopilot.harness import dsh_executable
 from repopilot.mock_model import ScriptedModel
 from tests.intent_fixture import with_intent_fixture
@@ -77,16 +78,21 @@ def test_native_input_cannot_be_overridden_by_model_generated_plan(tmp_path):
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
-    calls, workflow_prompts, count, revision = [], [], 0, None
+    calls, delegation_guides, count, revision = [], [], 0, None
     draft_plan = plan()
     draft_plan['workload']['input_lengths'] = [128, 512]
 
     def respond(body):
         nonlocal count
         count += 1
-        calls.append({t['function']['name'] for t in body.get('tools', [])})
-        workflow_prompts.append(any('engine_source_profile' in str(message['content'])
-                                    for message in body['messages'] if message['role'] == 'system'))
+        tools = {tool['function']['name']: tool['function']['description'] for tool in body.get('tools', [])}
+        calls.append(set(tools))
+        delegation_guides.append(any(ROLE_PROMPTS['infra-lead'] in str(message['content'])
+                                     for message in body['messages'] if message['role'] == 'system'))
+        if 'pilot_infra_resource_propose' in tools:
+            assert 'recommendation_evidence' in tools['pilot_infra_resource_propose']
+        if 'pilot_infra_candidate' in tools:
+            assert 'baseline_candidate' in tools['pilot_infra_candidate']
         if revision is not None and count == 1:
             return 'pilot_infra_revise', revision
         return ('pilot_infra_plan', {'request_id': 'native-intent-' + uuid.uuid4().hex, 'plan': draft_plan}) if count == 1 else None
@@ -156,7 +162,7 @@ def test_native_input_cannot_be_overridden_by_model_generated_plan(tmp_path):
                     assert not any(r['event']['type'] == 'tool/call' for r in events), prompt
                 else:
                     assert ('pilot_infra_plan' in calls[start]) == expected, (prompt, calls[start], route)
-                    assert workflow_prompts[start] == any(name.startswith('pilot_infra_') for name in calls[start]), prompt
+                    assert delegation_guides[start] == bool(calls[start] & {'infra_specialist', 'repo_specialist'}), prompt
                     assert ('ask_user_question' in calls[start]), 'Native root clarification tool missing'
                 bound = service.store.binding(sid)
                 assert bool(bound) == expected, prompt

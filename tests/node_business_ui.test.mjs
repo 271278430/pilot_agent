@@ -166,6 +166,21 @@ test('operator device-event fallback is labelled separately from a kernel trace'
  const table=text(ui.render())
  assert.match(table,/GPU operator hotspots/);assert.match(table,/4 operator calls/);assert.match(table,/12.50/);assert.doesNotMatch(table,/kernel executions/)
 })
+test('the comparison waits for the resource catalog and can recover a failed initial read',async()=>{
+ let finish
+ const ui=fixture(op=>op==='resource-catalog'?new Promise(resolve=>{finish=resolve}):{ok:true,value:[]},'DistributedWorkbench',{},'en')
+ const tree=()=>nodes(ui.render())
+ const recommendation=()=>tree().find(n=>n.type?.name==='PDRecommendation')
+ assert.ok(!recommendation())
+ assert.ok(tree().some(n=>n.props.role==='status'&&text(n)===english['正在读取任务与资产…']))
+ finish({ok:false,error:{message:'catalog offline'}});await settle()
+ assert.ok(tree().some(n=>n.props.role==='alert'));assert.ok(!recommendation())
+ const retry=tree().find(n=>n.type==='button'&&text(n)===english['刷新任务状态']).props.onClick()
+ finish({ok:true,value:{servers:[server],assets:{models:[{id:'weights'}],images:[]}}});await retry
+ assert.equal(recommendation().props.servers[0].id,server.id)
+ assert.equal(recommendation().props.models[0].id,'weights')
+ assert.ok(ui.calls.every(c=>c.op==='resource-catalog'||c.op==='distributed-catalog'))
+})
 test('model recommendations compare explicit content and transport without saving or running a plan',async()=>{
  const opened=[],id='c'.repeat(32)
  const ui=fixture((op,payload)=>({ok:true,value:{model_asset:payload.model_asset,candidates:[{source_task_id:id,title:'Case A',
@@ -174,7 +189,7 @@ test('model recommendations compare explicit content and transport without savin
  const tree=()=>nodes(ui.render())
  assert.equal(ui.calls.length,0)
  tree().find(n=>n.type==='input').props.onChange({target:{value:'pinned-model'}})
- tree().find(n=>n.type==='select').props.onChange({target:{value:'rdma'}})
+ tree().find(n=>n.props['aria-label']===english['PD 传输方式']).props.onChange({target:{value:'rdma'}})
  tree().find(n=>n.type==='input'&&n.props.min===512).props.onChange({target:{value:'1024'}})
  const parallel=()=>tree().find(n=>n.type==='input'&&n.props.max===8)
  parallel().props.onChange({target:{value:'9'}})
@@ -193,15 +208,21 @@ test('deployment advice uses the selected nodes and returns a reviewable baselin
  for(const [locale,copy] of [['en',['First configuration to test','Single-node tensor parallelism','Compare goodput at the same latency target','Download resource request draft']],
                             ['zh',['建议先测的方案','单机张量并行','在相同延迟目标下比较有效吞吐','下载资源申请草案']]]){
   const servers=['lab-one','lab-two','lab-three'].map((id,i)=>({id,label:'Machine '+i}))
+  const tr=key=>locale==='en'?english[key]:key
   let finish
   const ui=fixture(()=>new Promise(resolve=>{finish=resolve}),'PDRecommendation',{tasks:[],models:[{id:'weights'}],servers,openDraft(){}},locale)
   const tree=()=>nodes(ui.render()), button=(en,zh)=>tree().find(n=>n.type==='button'&&text(n)===(locale==='en'?en:zh))
   const model=()=>tree().find(n=>n.type==='input'&&n.props.list)
   const toggle=(id,checked)=>tree().find(n=>n.props.type==='checkbox'&&n.props.value===id).props.onChange({target:{checked}})
   const compare=()=>button('Compare current conditions','比较当前条件').props.onClick()
+  const options=()=>tree().find(n=>n.type==='details'&&n.props['aria-label']===tr('节点、负载与传输'))
+  assert.ok(!options().props.open)
+  assert.equal(nodes(options()).filter(n=>n.type==='input'&&n.props.type==='checkbox').length,3)
+  assert.ok(!nodes(options()).some(n=>n.props.list)&&!text(options()).includes(tr('比较当前条件')))
   model().props.onChange({target:{value:'weights'}})
   tree().find(n=>n.type==='select'&&n.props.value==='resource_efficiency').props.onChange({target:{value:'throughput'}})
   toggle('lab-two',true)
+  assert.ok(text(options().children[0]).includes(tr('候选节点')+' 1'))
   assert.equal(ui.calls.length,0)
   let next=compare();await compare()
   assert.deepEqual(JSON.parse(JSON.stringify(ui.calls[0].payload)),{model_asset:'weights',server_ids:['lab-two'],objective:'throughput'})
@@ -221,7 +242,10 @@ test('deployment advice uses the selected nodes and returns a reviewable baselin
   const pd=tree().find(n=>n.type==='details'&&n.children[0].type==='summary'&&text(n.children[0])===(locale==='en'?english['双机 PD 的准备条件与历史记录']:'双机 PD 的准备条件与历史记录'))
   assert.ok(pd&&!pd.props.open)
   assert.ok(text(pd).includes(locale==='en'?english['核对节点权限和配额']:'核对节点权限和配额'))
-  const advice=tree().find(n=>n.type==='section'&&n.props.className==='infra-evidence')
+  const advice=tree().find(n=>n.type==='section'&&n.props['aria-label']===tr('部署建议'))
+  const candidateCard=nodes(advice).find(n=>n.type==='section'&&n.children.some(c=>c?.type==='h5'))
+  assert.ok(candidateCard.children.some(n=>n?.type==='button'&&text(n)===copy[3]))
+  assert.ok(candidateCard.children.some(n=>n?.type==='details'&&!n.props.open&&text(n).includes('--mem-fraction-static')))
   assert.ok(!text(advice).includes(locale==='en'?english['在另一个节点核验内容相同的模型']:'在另一个节点核验内容相同的模型'))
   assert.ok(text(advice).includes(locale==='en'?english['请设置首 token 延迟目标，以测量每秒达标请求。']:'请设置首 token 延迟目标，以测量每秒达标请求。'))
   button('Download resource request draft','下载资源申请草案').props.onClick()
@@ -253,6 +277,11 @@ test('deployment advice uses the selected nodes and returns a reviewable baselin
    assert.ok(tree().some(n=>n.props.role==='alert'));assert.ok(!tree().some(n=>n.type==='button'&&text(n)===copy[3]))
    if(response===result)toggle('lab-two',true)
   }
+  button('Use all nodes','比较全部节点').props.onClick()
+  const foreign={...alternative,nodes:[{...node,server_id:'unregistered'}]}
+  next=compare();finish({ok:true,value:{...result,deployment_advice:{...result.deployment_advice,alternatives:[foreign]}}});await next
+  assert.ok(tree().some(n=>n.props.role==='alert'))
+  assert.ok(!tree().some(n=>n.type==='button'&&text(n)===copy[3]))
  }
 })
 test('deployment recommendations show original matching measurements and keep incomplete jobs separate',async()=>{
@@ -315,6 +344,7 @@ test('hybrid capacity explains the weight files and conventional KV estimate for
   const compare=()=>tree().find(n=>n.type==='button'&&text(n)===tr('比较当前条件')).props.onClick()
   await compare()
   const visible=text(panel())
+  assert.equal(panel().type,'details');assert.ok(!panel().props.open)
   for(const value of [tr('权重分片文件总大小'),'68.00 GiB',tr('完整注意力层')+' 10',tr('线性注意力层')+' 30',
     '30720 B/token × 2048 tokens × 2 = 125829120 B (120.00 MiB)',
     tr('以上 KV 按所有并发请求占满上下文估算。线性状态池和运行时显存峰值须在目标设备上测量。')])assert.ok(visible.includes(value),value)
@@ -325,6 +355,45 @@ test('hybrid capacity explains the weight files and conventional KV estimate for
    advice.hybrid_capacity=other
    await compare()
    assert.equal(panel(),undefined)
+  }
+  assert.ok(ui.calls.every(call=>call.op==='distributed-readiness'))
+ }
+})
+test('capacity calibration shows scoped planning requirements and identifies the historical log without enabling execution',async()=>{
+ for(const language of ['zh','en']){
+  const tr=key=>language==='zh'?key:english[key]
+  const digest='a'.repeat(64),run='2'.repeat(32)
+  const log={schema:1,source:'sglang_mamba_allocation_log',log_sha256:'f'.repeat(64),
+    rows:[{tp_label:0,slots:32,conv_gb_x100:3,ssm_gb_x100:8}]}
+  const target={server_id:server.id,model_asset:'weights',model_manifest_sha256:digest,image_asset:'image',image_digest:'sha256:'+'b'.repeat(64),
+    engine:'sglang',gpu_ids:[2],observation_digest:'c'.repeat(64),context_length:2048,concurrency:2,
+    state_pool_observation:{source_task_id:'1'.repeat(32),run_id:run,recipe_sha256:'d'.repeat(64),state_pool_log:log}}
+  const calibration={target_count:1,ready_for_execution:false,targets:[target],required_measurements:['linear_state_pool','rank_device_mapping','runtime_peak_memory'],
+    phases:['load','warmup','request'],execution_blockers:['managed_calibration_sandbox','phase_peak_collector']}
+  const advice={objective:'resource_efficiency',context_length:2048,concurrency:2,status:'needs_evidence',preferred:null,alternatives:[],
+    blocking_checks:['verify_state_pool_collector'],next_experiment:'measure_state_pool',calibration}
+  const ui=fixture(()=>({ok:true,value:{model_asset:'weights',model_manifest_digest:digest,deployment_advice:advice}}),
+    'PDRecommendation',{tasks:[],models:[{id:'weights'}],servers:[server,{...server,id:'unused'}],openDraft(){}},language)
+  const tree=()=>nodes(ui.render()),panel=()=>tree().find(n=>n.props['aria-label']===tr('容量校准计划'))
+  tree().find(n=>n.props.list).props.onChange({target:{value:'weights'}})
+  tree().find(n=>n.props.type==='checkbox'&&n.props.value===server.id).props.onChange({target:{checked:true}})
+  const compare=()=>tree().find(n=>n.type==='button'&&text(n)===tr('比较当前条件')).props.onClick()
+  await compare()
+  assert.equal(panel().type,'details');assert.ok(!panel().props.open)
+  for(const expected of [server.id,'GPU 2','2048 tokens',tr('目标并发')+' 2',tr('线性状态池槽数与数据类型'),tr('Rank 与物理设备的对应关系'),
+    tr('分阶段显存峰值'),tr('模型加载'),tr('预热'),tr('请求处理'),tr('受管校准沙箱'),tr('分阶段显存采集器'),
+    tr('容量按引擎日志精度显示。进程与物理卡的对应关系及分阶段显存峰值需要独立测量。'),tr('槽数')+' 32',run,log.log_sha256])assert.ok(text(panel()).includes(expected),expected)
+  assert.ok(text(ui.render()).includes(tr('核验引擎的状态池采集能力')))
+  assert.ok(!nodes(panel()).some(n=>n.type==='button'))
+  for(const change of [{ready_for_execution:true},{target_count:0},{required_measurements:['unknown']},
+    ...[{server_id:'unused'},{context_length:1024},{concurrency:1},{model_manifest_sha256:'b'.repeat(64)},{gpu_ids:[2,2]}].map(patch=>({targets:[{...target,...patch}]}))]){
+   advice.calibration={...calibration,...change};await compare()
+   assert.equal(panel(),undefined)
+  }
+  for(const invalid of [{run_id:'bad'},{state_pool_log:{...log,log_sha256:'bad'}}]){
+   advice.calibration={...calibration,targets:[{...target,state_pool_observation:{...target.state_pool_observation,...invalid}}]}
+   await compare()
+   assert.ok(text(panel()).includes(tr('分阶段显存峰值'))&&!text(panel()).includes(tr('槽数')+' 32'))
   }
   assert.ok(ui.calls.every(call=>call.op==='distributed-readiness'))
  }
@@ -359,6 +428,8 @@ test('deployment knowledge scopes import receipts and workload-matched measureme
   const compare=()=>tree().find(n=>n.type==='button'&&text(n)===tr('比较当前条件')).props.onClick()
   await compare()
   const visible=text(section())
+  assert.equal(section().type,'details');assert.ok(!section().props.open)
+  assert.ok(text(section().children[0]).includes(tr('已观测到模型类导入失败')))
   for(const label of ['已观测到模型类导入失败','历史导入结果待复验','镜像已变更','按回执核对缺失依赖或不兼容的接口，再用同一模型复测导入。',
     '不兼容的导入接口','缺少的动态库','缺少的 Python 发行包','已加载的 sgl_kernel','未找到导出符号','本次冻结的依赖',
     '厂商参考资料','历史同负载 A/B','每组仅启动一次引擎，建议在目标负载下复测。','未显式设置','配方省略的参数仍需核对引擎的实际默认值。',

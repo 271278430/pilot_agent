@@ -6,10 +6,8 @@ import re
 import sqlite3
 from itertools import combinations
 
-from pydantic import ValidationError
-
 from .pd_baseline_report import paired_baselines
-from .pd_workload import BaselineLookup, SamplerBatch, measured
+from .pd_workload import BaselineLookup, SamplerBatch, measured, verified_batches
 from .store import digest
 
 
@@ -93,7 +91,7 @@ def _observed_baseline(run_id, task_id, receipt, plan, stages):
     return observation
 
 
-def matching_baselines(db, targets, *, context_length=None, concurrency=None):
+def matching_baselines(db, targets, *, context_length=None, concurrency=None, state_pool=False):
     """Project only bounded successful Owner observations that still match the selected assets."""
     targets = [target for target in targets if target]
     if not targets:
@@ -101,7 +99,8 @@ def matching_baselines(db, targets, *, context_length=None, concurrency=None):
     rows = db.execute("""
         SELECT r.id,r.task_id,r.receipt,json_extract(t.data,'$.plan'),json_extract(t.data,'$.plan_digest'),
                b.raw,b.measured_digest,b.warm_ok
-        FROM pd_rehearsal_runs r JOIN pd_tasks t ON t.id=r.task_id
+        FROM (SELECT id,task_id,rowid AS sequence,CASE WHEN json_valid(receipt) THEN receipt END AS receipt
+              FROM pd_rehearsal_runs) r JOIN pd_tasks t ON t.id=r.task_id
         JOIN json_each(:targets) a ON json_extract(a.value,'$.server_id')=json_extract(r.receipt,'$.server_id')
           AND json_extract(a.value,'$.model_asset')=json_extract(r.receipt,'$.model_asset')
           AND json_extract(a.value,'$.image_asset')=json_extract(r.receipt,'$.image_asset')
@@ -116,33 +115,39 @@ def matching_baselines(db, targets, *, context_length=None, concurrency=None):
           AND (:concurrency IS NULL OR (b.warm_ok=1 AND CASE WHEN json_valid(b.raw)
                THEN json_extract(b.raw,'$.measured.concurrency') END=:concurrency))
           AND json_extract(r.receipt,'$.execution_mode')='single_node_baseline'
+          AND (:state_pool=0 OR (json_type(r.receipt,'$.container_cleanup_confirmed')='true'
+               AND EXISTS (SELECT 1 FROM json_each(r.receipt,'$.stages') s
+                   WHERE s.type='object' AND json_extract(s.value,'$.stage')='verify_devices' AND json_type(s.value,'$.state_pool_log')='object')))
           AND json_extract(r.receipt,'$.baseline_assets.model_manifest_basis') IN ('current','historical')
           AND json_type(r.receipt,'$.baseline_assets.runtime_packages_sha256') IS NOT NULL
-          AND EXISTS (SELECT 1 FROM json_each(r.receipt,'$.stages') s WHERE json_extract(s.value,'$.stage')='generation_observed')
-        ORDER BY r.rowid DESC""", {"targets": json.dumps(targets), "context_length": context_length, "concurrency": concurrency})
+          AND EXISTS (SELECT 1 FROM json_each(r.receipt,'$.stages') s WHERE s.type='object' AND json_extract(s.value,'$.stage')='generation_observed')
+        ORDER BY r.sequence DESC""", {"targets": json.dumps(targets), "context_length": context_length,
+                                   "concurrency": concurrency, "state_pool": int(state_pool)})
     history = []
     for run_id, task_id, raw, saved, checksum, raw_batch, batch_sha, warm_ok in rows:
         receipt, plan = json.loads(raw), json.loads(saved)
         if receipt.get("plan_digest") != checksum or digest(plan) != checksum:
             continue
         stages = {s["stage"]: s for s in receipt["stages"] if isinstance(s, dict) and isinstance(s.get("stage"), str)}
-        record = _observed_baseline(run_id, task_id, receipt, plan, stages)
+        try:
+            record = _observed_baseline(run_id, task_id, receipt, plan, stages)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
         if not record:
             continue
         workload = stages.get("workload_measured") or {}
         if raw_batch and workload:
-            batches = json.loads(raw_batch)
-            if digest(batches.get("measured")) == batch_sha:
-                try:
-                    batch = SamplerBatch.model_validate(batches["measured"], strict=True)
-                except ValidationError:
-                    pass
-                else:
-                    metrics = measured(batch, plan["served_model_name"])
-                    record["sample_outcome"] = {"attempted": metrics["attempted"], "successful": metrics["successful"],
-                                                "concurrency": batch.concurrency, "warmup_verified": bool(warm_ok)}
-                    if warm_ok and metrics["attempted"] == metrics["successful"] == receipt.get("workload_requests") and metrics["successful"]:
-                        record["metrics"] = metrics
+            try:
+                batches = verified_batches(raw_batch, batch_sha, receipt)
+                batch = SamplerBatch.model_validate(batches["measured"], strict=True)
+            except (KeyError, TypeError, ValueError):
+                pass
+            else:
+                metrics = measured(batch, plan["served_model_name"])
+                record["sample_outcome"] = {"attempted": metrics["attempted"], "successful": metrics["successful"],
+                                            "concurrency": batch.concurrency, "warmup_verified": bool(warm_ok)}
+                if warm_ok and metrics["attempted"] == metrics["successful"] == receipt.get("workload_requests") and metrics["successful"]:
+                    record["metrics"] = metrics
         if concurrency is not None and "metrics" not in record:
             continue
         history.append(record)

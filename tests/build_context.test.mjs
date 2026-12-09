@@ -4,6 +4,27 @@ import test from 'node:test'
 import vm from 'node:vm'
 import {apply} from '../harness/runtime/plugins/context/index.mjs'
 
+test('the lead receives delegation guidance only when the current step exposes a specialist', async () => {
+  const hooks = new Map()
+  let section
+  const agent = { id: 'root', session: { header: {} }, ctx: {
+    effect: fn => fn(), systemPrompt: { section: spec => { section = spec }, context: () => {} },
+  } }
+  apply({
+    on: (event, fn) => hooks.set(event, fn), agentPresets: { composedPreset: () => 'infra-lead' },
+    pilotWorkspace: { rootId: () => agent.id, ensure: async () => ({}) },
+  }, { infraLeadGuide: 'delegation guidance' })
+  await hooks.get('agent/created')({ agent })
+  const view = names => section.text({ scope: 'current', toolSet: { view: scope => {
+    assert.equal(scope, 'current')
+    return new Map(names.map(name => [name, {}]))
+  } } })
+  assert.equal(view(['pilot_infra_distributed_readiness', 'pilot_infra_status']), '')
+  assert.equal(view(['repo_specialist']), 'delegation guidance')
+  assert.equal(view(['infra_specialist']), 'delegation guidance')
+  assert.equal(view([]), '')
+})
+
 test('a frozen resource proposal remains visible on a business follow-up and absent from a local scope reply',async()=>{
  const hooks={},view={resource_proposals:[{id:'frozen-id'}]},requests=[]
  let contribution,route={managed:true,scope:'plan',source:'semantic',relevance:'related'}

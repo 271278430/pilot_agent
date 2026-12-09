@@ -7,6 +7,7 @@ from .distributed_preparation import runtime_preparation
 from .node_authority import allowed_operations
 from .resource_assessment import (
     check_capacity,
+    hybrid_capacity,
     model_requirements,
     sglang_static_mib,
     suggested_host_limits,
@@ -15,7 +16,7 @@ from .resource_assessment import (
 from .stack_catalog import select_stacks
 
 
-def advice_result(request, candidates=(), checks=(), exploratory=(), *, hybrid_capacity=None):
+def advice_result(request, candidates=(), checks=(), exploratory=(), *, hybrid_capacity=None, calibration=None):
     # Reserve a visible slot for each topology before filling the remaining slots.
     ordered = sorted(candidates, key=lambda c: (
         c["total_gpus"], len(c["nodes"]), -c.get("min_free_mib", 0), c["engine"],
@@ -33,7 +34,7 @@ def advice_result(request, candidates=(), checks=(), exploratory=(), *, hybrid_c
     experiment = {"latency": "compare_ttft", "throughput": "compare_goodput"}.get(
         request.objective, "measure_baseline")
     if not preferred:
-        experiment = "measure_state_pool" if hybrid_capacity and "measure_state_pool" in checks else "verify_capacity"
+        experiment = "measure_state_pool" if calibration and calibration["targets"] else "verify_capacity"
     metric = {"resource_efficiency": "gpu_seconds_per_success",
               "latency": "ttft_p95_ms", "throughput": "ttft_goodput.requests_per_second"}[request.objective]
     return {
@@ -43,6 +44,7 @@ def advice_result(request, candidates=(), checks=(), exploratory=(), *, hybrid_c
         "blocking_checks": [] if preferred else sorted(set(checks)),
         "next_experiment": experiment,
         **({"hybrid_capacity": hybrid_capacity} if hybrid_capacity else {}),
+        **({"calibration": calibration} if calibration else {}),
         "experiment_protocol": {
             "metric": metric, "ttft_slo_ms": request.ttft_slo_ms,
             "needs_ttft_slo": request.objective == "throughput" and request.ttft_slo_ms is None,
@@ -112,6 +114,40 @@ def _compatible_image(image, observation, config, manifest_digest):
         return False
 
 
+def _calibration_target(image, model, asset, observation, devices, capacity):
+    config = model["manifest"]["config"]
+    text = config.get("text_config", config)
+    known = {"weights_bytes": capacity["weights_bytes"], "kv_bytes": capacity["full_attention_kv_bytes_at_load_fp16"],
+             "query_heads": text["num_attention_heads"], "kv_heads": text["num_key_value_heads"]}
+    groups = {}
+    for gpu in devices:
+        free, total = gpu.get("free_mib"), gpu.get("total_mib")
+        if (all(type(n) in (int, float) and math.isfinite(n) for n in (free, total))
+                and 2048 < free <= total):
+            groups.setdefault((gpu.get("name"), gpu.get("driver"), total), []).append(gpu)
+    choices = []
+    for (name, driver, _), group in groups.items():
+        group.sort(key=lambda g: (-g["free_mib"], g["index"]))
+        limit = min(8, len(group)) if name and driver and "tensor_parallel" in image["stack_recipe"]["capabilities"] else 1
+        for ranks in range(1, limit + 1):
+            if any(type(text.get(key)) is int and text[key] % ranks for key in ("linear_num_key_heads", "linear_num_value_heads")):
+                continue
+            try:
+                static = sglang_static_mib(known, ranks)
+            except ValueError:
+                continue
+            free = group[ranks - 1]["free_mib"]
+            if static <= free - 2048:
+                choices.append((ranks, -free, sorted(g["index"] for g in group[:ranks])))
+                break
+    if not choices:
+        return None
+    return {"server_id": model["server_id"], "model_asset": asset, "model_manifest_sha256": model["manifest"]["digest"],
+            "image_asset": image["id"], "image_digest": image["digest"], "engine": image["engine"],
+            "gpu_ids": min(choices)[2], "observation_digest": observation["digest"],
+            "context_length": capacity["context_length"], "concurrency": capacity["concurrency"]}
+
+
 def single_node_candidates(request, server, row, observation, executor, matches, images, local_root):
     policy = server["policy"]
     gaps = set(row["next_checks"]) & {"prepare_executor", "verify_node", "refresh_observation", "no_available_devices"}
@@ -123,34 +159,41 @@ def single_node_candidates(request, server, row, observation, executor, matches,
     if not current:
         gaps.add("verify_local_asset")
     if gaps:
-        return [], gaps
+        return [], gaps, []
     asset = request.model_asset if request.model_asset in current else min(current)
     model = matches[asset]
     config = model["manifest"]["config"]
     context, concurrency = request.context_length or 1024, request.concurrency or 1
     if context > 32768:
-        return [], {"check_context_limit"}
+        return [], {"check_context_limit"}, []
     requirements = model_requirements(model, context, concurrency)
-    if not requirements["known"]:
-        return [], {requirements.get("check") or ("measure_state_pool" if requirements.get("attention_geometry") else "inspect_cache_layout")}
+    capacity = hybrid_capacity(model, context, concurrency) if requirements.get("attention_geometry") else None
+    if not requirements["known"] and not capacity:
+        return [], {requirements.get("check") or ("measure_state_pool" if requirements.get("attention_geometry") else "inspect_cache_layout")}, []
     root = local_root if server["connection"]["transport"] == "local" else executor["root"]
     limits = suggested_host_limits(policy, observation.get("cpu") or {}, observation.get("memory") or {},
                                    workspace_disk(observation.get("disks") or [], root))
     if not limits:
-        return [], {"verify_host_limits"}
+        return [], {"verify_host_limits"}, []
     if policy.get("max_pid_limit") is not None and policy["max_pid_limit"] < 512:
         limits["pid_limit"] = policy["max_pid_limit"]
     verified = [i for i in images if i["server_id"] == server["id"]
                 and _compatible_image(i, observation, config, model["manifest"]["digest"])]
     if not verified:
-        return [], {"verify_serving_image"}
+        return [], {"verify_serving_image"}, []
     devices = [g for g in observation["gpus"] if g["index"] in row["idle_authorized_gpu_ids"]
                and g.get("platform") == observation["accelerator_platform"]]
-    results = []
+    results, calibrations = [], []
     for image in verified:
-        issues = image_import_checks(image, model)
+        issues = image_import_checks(image, model, require_collector=bool(capacity))
         if issues:
             gaps.update(issues)
+            continue
+        if capacity:
+            target = _calibration_target(image, model, asset, observation, devices, capacity)
+            if target:
+                calibrations.append(target)
+            gaps.add("measure_state_pool" if target else "verify_rank_capacity")
             continue
         stack = image["stack_recipe"]
         output_tokens = 48
@@ -197,12 +240,14 @@ def single_node_candidates(request, server, row, observation, executor, matches,
                 "proposal_template": {"plan": plan, "limits": limits, "reason": reason,
                                       "recommendation_evidence": evidence},
             })
-    return results, set() if results else (gaps or {"verify_rank_capacity"})
+    return results, set() if results else (gaps or {"verify_rank_capacity"}), calibrations
 
 
-def image_import_checks(image, model):
+def image_import_checks(image, model, *, require_collector=False):
     environment = image.get("environment") or {}
-    if image.get("engine") != "sglang" or environment.get("probe_profile") != "sglang_pd":
+    if image.get("engine") != "sglang":
+        return {"verify_state_pool_collector"} if require_collector else set()
+    if not require_collector and environment.get("probe_profile") != "sglang_pd":
         return set()
     model = {**model, "manifest_digest": model["manifest"]["digest"]}
     return {r["action"] for r in runtime_preparation(environment, model) if r["status"] != "passed"}

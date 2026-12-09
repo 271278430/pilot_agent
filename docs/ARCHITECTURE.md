@@ -1,62 +1,24 @@
 # 架构说明
 
-Pilot 在 DeepSeek Harness 的 Session、Loop、工具、审批和子会话机制之上组织推理交付。项目自身负责业务状态、资源边界、任务执行和独立验收，不替代上游执行循环。
+一次推理任务从三个问题开始：要运行哪个模型，当前能用哪些资源，怎样判断服务达到了目标。Pilot 主控通过 Harness 会话理解需求；领域服务保存可审阅的方案，核对授权，跟踪执行和验收。
 
 ```mermaid
 flowchart TD
-    Chat[会话与模型选择] --> Scope{本轮需求}
-    Scope -->|问候或明确无关| Local[本地简短回复]
-    Scope -->|业务咨询或操作| Lead[主控 · 本轮上下文与工具]
-    Scope -->|目标不清| Clarify[询问业务目标]
-    Config[本地供应商与默认模型] --> Chat
-    Lead <--> Experts[Infra / Repo 专家]
-    Lead --> Domain[领域服务 · 方案与操作记录]
-    Web[Web 任务与审批] <--> Domain
-    Domain --> Registry[节点权限 · 设备观测 · 模型与镜像]
-    Goal[上下文 · 并发 · 资源或性能目标] --> Advice
-    Registry --> Advice[比较单卡、单机 TP 与 PD 候选]
-    Advice -->|证据不足| Refresh[核验模型、镜像、容量或运行依赖]
-    Refresh --> Registry
-    Advice -->|绑定资产与观测 · 复核权限| Plan[已审阅的节点与候选]
-    Plan --> Serve[单机推理容器]
-    Plan --> Build[源码与算子容器]
-    Plan --> PD[跨机 PD 逐角色准备检查]
-    Prior[单卡镜像核验回执] --> PD
-    Serve --> Request[真实请求与服务身份]
-    Request --> Measured[普通部署的启动、质量和计时原件]
-    Measured -->|按会话权限、设备、环境和负载匹配| Advice
-    Build --> Samples[数值检查 · 配对计时 · 冻结候选复测]
-    PD --> Staging[冻结运行材料 · 核对两端镜像与权限]
-    Staging --> Trial[双机隔离容器 · 核对 rank 与实际 GPU]
-    Staging -->|预置中断| Reclaim[按运行身份清理 · 核对原服务快照]
-    Trial --> Link[逐连接审阅 · 首请求前后分别采集双端字节]
-    Link --> KV[同一请求的 KV · 额外状态与辅助数据 · Decode 提交]
-    Trial --> Reclaim
-    Reclaim --> Record
-    KV --> Record
-    KV --> Warm[同一组输入预热和实测 · 首 token 与完整耗时]
-    Warm --> Trace[逐 rank 混合状态计时 · 核对批宽与引擎源码]
-    Trace --> Retest
-    Record --> History[受管双机响应 · 逐 rank 传输与提交 · 恢复状态]
-    History -->|匹配节点、权重、基础镜像和传输| Plan
-    PD --> Review[Web 或 CLI 审阅并批准当前方案]
-    Review --> Host[Host 记录基线、启动意图和运行编号]
-    Host -->|已登记的 SSH 与控制套接字| Control[站点控制服务 · 容器与租约]
-    Host -->|独立身份| Observer[站点观察服务 · 基线、原请求与封存结果]
-    Control --> Carrier[任务专用网络命名空间 · CPU 通道已实测]
-    Carrier -.模型数据端口待接通.-> KV
-    Control --> Reclaim
-    Observer --> Record
-    Request --> AB[匹配实际输入 · TTFT 与输出吞吐差值]
-    Serve --> Launch[启动时的权重目录快照]
-    Launch --> Weights[复核原节点全文件内容 · 同组共用一次读取]
-    Weights --> AB
-    AB --> Retest[按优化目标选择复测设置]
-    Retest --> Plan
-    AB --> Record
-    Request --> Record[证据与清理记录]
-    Samples --> Record
-    Record --> Web
+    Chat[会话 · 选择对话模型] --> Scope{本轮需求}
+    Scope -->|问候或离题| Local[本地简短回复]
+    Scope -->|业务咨询或任务| Lead[主控 · 按需使用工具和专家]
+    Lead --> Advice[按目标、负载与登记资源比较方案]
+    UI[Web 工作台 / CLI] --> Advice
+    Facts[节点观测 · 授权范围 · 已核验资产] --> Advice
+    Advice -->|条件不足| Check[列出缺少的核验或测量]
+    Check -.取得新证据后重新比较.-> Advice
+    Advice -->|请求执行| Review[冻结方案 · 审批资源与期限]
+    Review --> Run[受管容器 · 部署、测试或算子实验]
+    Run --> Verify[核验候选、实际请求或算子结果]
+    Run --> Cleanup[按运行身份恢复资源]
+    Verify --> Record[任务记录 · 验收结果与恢复状态]
+    Cleanup --> Record
+    Record -->|同环境、同负载的证据| Advice
 ```
 
 ## 主要边界

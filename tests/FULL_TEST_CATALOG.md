@@ -32,7 +32,7 @@ Python 测试脚本：133；Node 测试脚本：24；辅助脚本：10。
 - [test_delivery_analysis.py](test_delivery_analysis.py)：2 个测试定义；Ensure the evidence report cannot hide failures or overstate certainty.
 - [test_delivery_engine_assets.py](test_delivery_engine_assets.py)：2 个测试定义；Model version evidence covers the tokenizer assets actually used by inference.
 - [test_delivery_terminal.py](test_delivery_terminal.py)：2 个测试定义
-- [test_deployment_advice.py](test_deployment_advice.py)：22 个测试定义；Exercise the normal fleet selection entry point and its hand-off to resource review.
+- [test_deployment_advice.py](test_deployment_advice.py)：24 个测试定义；Exercise the normal fleet selection entry point and its hand-off to resource review.
 - [test_deployment_knowledge.py](test_deployment_knowledge.py)：13 个测试定义
 - [test_deployment_scope.py](test_deployment_scope.py)：10 个测试定义；Release manifests must reject user/model/private paths before SSH access.
 - [test_directory_readmes.py](test_directory_readmes.py)：4 个测试定义；Directory inventories and Git exclusions must follow the published tree.

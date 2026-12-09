@@ -1064,7 +1064,10 @@ window.__ModuleLoader__.load({
         measure_state_pool:'核对线性状态池的实际槽数和数据类型',
         compare_ttft:'在相同负载下比较首 token 延迟',compare_goodput:'在相同延迟目标下比较有效吞吐'})
       const additionalDeploymentChecks=localizedMap({verify_serving_image:'核验兼容的推理镜像',verify_capacity:'核验设备容量与模型占用',
-        verify_host_limits:'核对主机配额与可用资源',check_context_limit:'核对模型支持的上下文上限'})
+        verify_host_limits:'核对主机配额与可用资源',check_context_limit:'核对模型支持的上下文上限',verify_state_pool_collector:'核验引擎的状态池采集能力'})
+      const calibrationMeasurements=localizedMap({linear_state_pool:'线性状态池槽数与数据类型',rank_device_mapping:'Rank 与物理设备的对应关系',runtime_peak_memory:'分阶段显存峰值'})
+      const calibrationPhases=localizedMap({load:'模型加载',warmup:'预热',request:'请求处理'})
+      const calibrationBlockers=localizedMap({managed_calibration_sandbox:'受管校准沙箱',phase_peak_collector:'分阶段显存采集器'})
       const knowledgeSteps=localizedMap({
         verify_environment:'核对当前节点的设备、驱动、模型和镜像，运行最小导入验证。',
         check_model_dependency:'按回执核对缺失依赖或不兼容的接口，再用同一模型复测导入。',
@@ -1129,8 +1132,9 @@ window.__ModuleLoader__.load({
         const references=rows('references').filter(row=>row&&platforms.includes(row.platform)&&
           Object.hasOwn(platformGuidance,row.guidance)&&typeof row.title==='string'&&typeof row.url==='string'&&isHttpsReference(row.url))
         const next=Object.hasOwn(knowledgeSteps,knowledge.next_step)?knowledgeSteps[knowledge.next_step]:knowledgeSteps.verify_environment
-        return h('section',{className:'infra-capacity','aria-label':T('部署知识与实测经验')},
-          h('h5',null,T('部署知识与实测经验')),
+        const failure=observations.find(row=>row.status==='observed_failure'||row.status==='observed_success'&&row.runtime_import?.status==='observed_failure')
+        return h('details',{'aria-label':T('部署知识与实测经验')},
+          h('summary',null,T('部署知识与实测经验'),failure&&' · '+(failure.status==='observed_failure'?importOutcomes.observed_failure:runtimeImports.observed_failure)),
           !observations.length&&!comparisons.length&&h('p',null,T('当前条件下暂无可复用的实测记录。')),
           ...observations.map(row=>h('div',{key:row.operation_id},
             h('strong',null,importOutcomes[row.status]),
@@ -1181,7 +1185,7 @@ window.__ModuleLoader__.load({
           if(bytes>=1024**2)return (bytes/1024**2).toFixed(2)+' MiB'
           return bytes+' B'
         }
-        return h('section',{className:'infra-capacity','aria-label':T('混合注意力模型容量')},h('h5',null,T('混合注意力模型容量')),
+        return h('details',{'aria-label':T('混合注意力模型容量')},h('summary',null,T('混合注意力模型容量')),
           h('p',null,T('权重分片文件总大小')+' · '+size(weights_bytes)),
           h('p',null,T('完整注意力层')+' '+full_attention_layers+' · '+T('线性注意力层')+' '+linear_attention_layers),
           h('p',null,T('完整注意力 KV（FP16/BF16，分片前）')+' · '+perToken+' B/token × '+context_length+' tokens × '+concurrency+
@@ -1228,34 +1232,63 @@ window.__ModuleLoader__.load({
             T('目标内完成')+' '+goodput.met+'/'+sample.attempted+' · '+T('每秒达标请求')+' '+measurementNumber(goodput.requests_per_second)),
           h('p',null,T('输出 token/s')+' '+measurementNumber(sample.output_tokens_per_second)+' · '+T('每个成功请求的 GPU·秒')+' '+measurementNumber(sample.gpu_seconds_per_success)),receipt)
       }
+      function calibrationDetails(advice,scope,modelDigest){
+        const plan=advice.calibration
+        if(!plan||plan.ready_for_execution!==false||!Number.isSafeInteger(plan.target_count)||plan.target_count<1||
+          !Array.isArray(plan.targets)||plan.targets.length!==Math.min(plan.target_count,8)||!/^[a-f0-9]{64}$/.test(modelDigest))return null
+        const labels=(keys,map)=>Array.isArray(keys)&&keys.length>0&&keys.every(k=>Object.hasOwn(map,k))?keys.map(k=>map[k]).join(' / '):null
+        const required=labels(plan.required_measurements,calibrationMeasurements),phases=labels(plan.phases,calibrationPhases),blockers=labels(plan.execution_blockers,calibrationBlockers)
+        if(!required||!phases||!blockers||!plan.targets.every(target=>target&&scope.has(target.server_id)&&target.engine==='sglang'&&
+          typeof target.model_asset==='string'&&target.model_asset&&target.model_manifest_sha256===modelDigest&&typeof target.image_asset==='string'&&target.image_asset&&
+          /^sha256:[a-f0-9]{64}$/.test(target.image_digest)&&/^[a-f0-9]{64}$/.test(target.observation_digest)&&
+          target.context_length===advice.context_length&&target.concurrency===advice.concurrency&&Array.isArray(target.gpu_ids)&&target.gpu_ids.length>0&&
+          target.gpu_ids.every(gpu=>Number.isSafeInteger(gpu)&&gpu>=0)&&new Set(target.gpu_ids).size===target.gpu_ids.length))return null
+        return h('details',{'aria-label':T('容量校准计划')},h('summary',null,T('容量校准计划')),
+          h('p',null,T('执行校准还需准备')+' · '+blockers),
+          h('dl',{className:'infra-readiness'},
+            h('div',null,h('dt',null,T('待核验的测量项')),h('dd',null,required)),
+            h('div',null,h('dt',null,T('测量阶段')),h('dd',null,phases))),
+          plan.targets.length<plan.target_count&&h('p',null,T('已展示的校准目标')+' '+plan.targets.length+' / '+plan.target_count),
+          ...plan.targets.map(target=>{
+            const receipt=target.state_pool_observation
+            const log=receipt&&/^[a-f0-9]{32}$/.test(receipt.source_task_id)&&/^[a-f0-9]{32}$/.test(receipt.run_id)&&
+              /^[a-f0-9]{64}$/.test(receipt.recipe_sha256)&&statePoolLog(receipt.state_pool_log)
+            return h('section',{key:JSON.stringify([target.server_id,target.image_asset])},h('h5',null,target.server_id+' · GPU '+target.gpu_ids.join(', ')),
+              h('p',null,target.engine+' · '+T('模型资产')+' '+target.model_asset+' · '+T('镜像资产')+' '+target.image_asset),
+              h('p',null,target.context_length+' tokens · '+T('目标并发')+' '+target.concurrency),
+              log&&h('div',null,h('p',null,T('历史运行编号')+' ',h('code',null,receipt.run_id)),log))
+          }))
+      }
       function deploymentAdviceView(advice, label, openDraft, scope, modelDigest){
-        const card=(row,index)=>h('section',{key:index,className:'infra-capacity'},h('h5',null,deploymentTopologies[row.topology]),
-          h('p',null,T(row.basis==='reviewed_draft'?'已审阅草稿':'根据容量估算')),
-          h('p',null,row.engine,' · GPU '+row.total_gpus,Number.isInteger(row.tensor_parallel_size)&&' · TP '+row.tensor_parallel_size,
-            Number.isFinite(row.mem_fraction_static)&&' · '+T(row.engine==='vllm'?'设备总显存使用比例':'静态显存比例')+' '+row.mem_fraction_static,
-            row.memory_parameter&&h('code',null,' '+row.memory_parameter)),
+        const card=(row,index)=>h('section',{key:index},h('h5',null,deploymentTopologies[row.topology]+' · '+row.engine),
+          h('p',null,T(row.basis==='reviewed_draft'?'已审阅草稿':'根据容量估算'),' · GPU '+row.total_gpus,
+            Number.isInteger(row.tensor_parallel_size)&&' · TP '+row.tensor_parallel_size),
           ...row.nodes.map(n=>h('p',{key:n.server_id},n.server_id+' · GPU '+n.gpu_ids.join(', '),
-            n.role==='prefill'?' · Prefill':n.role==='decode'?' · Decode':'',' · '+T('模型资产')+' '+n.model_asset,
-            ' · '+T('镜像资产')+' '+n.image_asset,
-            !Number.isFinite(row.mem_fraction_static)&&Number.isFinite(n.mem_fraction_static)&&' · '+T('静态显存比例')+' '+n.mem_fraction_static)),
+            n.role==='prefill'?' · Prefill':n.role==='decode'?' · Decode':'')),
           row.required_checks?.length>0&&h('p',null,T('仍需核验')+' · '+row.required_checks.map(label).join(' / ')),
-          observedDeployment(row),
-          row.proposal_template&&h('details',null,h('summary',null,T('资源申请草案')),
-            h('pre',null,JSON.stringify(row.proposal_template,null,2)),
-            btn(T('下载资源申请草案'),()=>saveComparisonJSON(row.proposal_template,'pilot-deployment-proposal.json'),false)),
+          row.proposal_template&&btn(T('下载资源申请草案'),()=>saveComparisonJSON(row.proposal_template,'pilot-deployment-proposal.json'),false),
           typeof row.source_task_id==='string'&&/^[0-9a-f]{32}$/.test(row.source_task_id)&&
-            btn(T('查看方案准备状态'),()=>openDraft(row.source_task_id),false))
-        return h('section',{className:'infra-evidence'},h('h4',null,T('部署建议')),
+            btn(T('查看方案准备状态'),()=>openDraft(row.source_task_id),false),
+          observedDeployment(row),
+          h('details',null,h('summary',null,T('部署参数与资产')),
+            (Number.isFinite(row.mem_fraction_static)||row.memory_parameter)&&h('p',null,
+              Number.isFinite(row.mem_fraction_static)&&T(row.engine==='vllm'?'设备总显存使用比例':'静态显存比例')+' '+row.mem_fraction_static,
+              row.memory_parameter&&h('code',null,' '+row.memory_parameter)),
+            ...row.nodes.map(n=>h('p',{key:n.server_id},n.server_id+' · '+T('模型资产')+' '+n.model_asset+' · '+T('镜像资产')+' '+n.image_asset,
+              !Number.isFinite(row.mem_fraction_static)&&Number.isFinite(n.mem_fraction_static)&&' · '+T('静态显存比例')+' '+n.mem_fraction_static)),
+            row.proposal_template&&h('details',null,h('summary',null,T('资源申请草案')),h('pre',null,JSON.stringify(row.proposal_template,null,2)))))
+        return h('section',{className:'infra-advice','aria-label':T('部署建议')},h('h4',null,T('部署建议')),
           h('p',null,deploymentObjectives[advice.objective],' · '+advice.context_length+' tokens · '+T('目标并发')+' '+advice.concurrency,
             Number.isFinite(advice.experiment_protocol?.ttft_slo_ms)&&' · '+T('首 token 延迟目标（毫秒）')+' '+advice.experiment_protocol.ttft_slo_ms),
           advice.preferred?h('div',null,h('strong',null,T('建议先测的方案')),card(advice.preferred,'preferred')):
             h('p',null,T('现有证据不足以选择部署方案。')),
-          advice.alternatives.length>0&&h('details',null,h('summary',null,T('其他可比较方案')), ...advice.alternatives.map(card)),
           advice.blocking_checks.length>0&&h('div',null,h('strong',null,T('仍需核验')),h('ul',null,
             ...advice.blocking_checks.map(key=>h('li',{key},label(key))))),
-          hybridCapacity(advice,modelDigest),deploymentKnowledge(advice,scope),
           h('p',null,T('下一项优化实验')+' · '+deploymentExperiments[advice.next_experiment]),
-          advice.experiment_protocol?.needs_ttft_slo&&h('p',null,T('请设置首 token 延迟目标，以测量每秒达标请求。')))
+          calibrationDetails(advice,scope,modelDigest),
+          advice.experiment_protocol?.needs_ttft_slo&&h('p',null,T('请设置首 token 延迟目标，以测量每秒达标请求。')),
+          advice.alternatives.length>0&&h('details',null,h('summary',null,T('其他可比较方案')), ...advice.alternatives.map(card)),
+          hybridCapacity(advice,modelDigest),deploymentKnowledge(advice,scope))
       }
       function PDRecommendation({tasks,models,servers=[],openDraft}){
         const [model,setModel]=useState(''),[transport,setTransport]=useState(''),[result,setResult]=useState(null),[busy,setBusy]=useState(false),[error,setError]=useState('')
@@ -1264,8 +1297,16 @@ window.__ModuleLoader__.load({
         const ticket=useRef(0),pending=useRef(false)
         const validLimit=(value,min,max)=>value===''||(/^\d+$/.test(value)&&Number(value)>=min&&Number(value)<=max)
         const registered=new Set(servers.map(n=>n.id))
-        const valid=/^[a-zA-Z0-9_-]{1,80}$/.test(model)&&validLimit(contextLength,512,262144)&&validLimit(concurrency,1,8)&&
-          (ttftSlo===''||(Number.isFinite(Number(ttftSlo))&&Number(ttftSlo)>0&&Number(ttftSlo)<=600000))&&selected.length<=50&&selected.every(id=>registered.has(id))
+        const validModel=/^[a-zA-Z0-9_-]{1,80}$/.test(model),validContext=validLimit(contextLength,512,262144),validConcurrency=validLimit(concurrency,1,8)
+        const validTtft=ttftSlo===''||(Number.isFinite(Number(ttftSlo))&&Number(ttftSlo)>0&&Number(ttftSlo)<=600000)
+        const issue=model&&!validModel?T('模型资产 ID 仅支持 1–80 个字母、数字、下划线或连字符。'):
+          !validContext?T('上下文须为 512 到 262144 之间的整数。'):!validConcurrency?T('并发须为 1 到 8 之间的整数。'):
+          !validTtft?T('首 token 延迟目标须大于 0 且不超过 600000 毫秒。'):
+          selected.length>50||selected.some(id=>!registered.has(id))?T('请重新选择已登记的候选节点。'):''
+        const valid=validModel&&!issue
+        const scope=selected.length?new Set(selected):registered
+        const filters=[selected.length>0&&T('候选节点')+' '+selected.length,contextLength&&contextLength+' tokens',
+          concurrency&&T('目标并发')+' '+concurrency,ttftSlo&&'TTFT ≤ '+ttftSlo+' ms',transport&&({rdma:'RDMA',ssh_tcp:'SSH/TCP'})[transport]].filter(Boolean)
         const registeredModels=servers.flatMap(n=>n.node_readiness?.registered_model_ids??[])
         const ids=[...new Set(servers.some(n=>Array.isArray(n.node_readiness?.registered_model_ids))?registeredModels:
           [...models.map(m=>m.id),...tasks.filter(t=>t.plan?.mode==='sglang_pd').flatMap(t=>t.plan.nodes.map(n=>n.model_asset))])].sort()
@@ -1295,7 +1336,7 @@ window.__ModuleLoader__.load({
             }
             const acceptable=row=>row&&Object.hasOwn(deploymentTopologies,row.topology)&&['reviewed_draft','capacity_estimate'].includes(row.basis)&&typeof row.engine==='string'&&
               Number.isInteger(row.total_gpus)&&row.total_gpus>0&&Array.isArray(row.nodes)&&row.nodes.length>0&&
-              row.nodes.every(n=>n&&typeof n.server_id==='string'&&(!selected.length||selected.includes(n.server_id))&&
+              row.nodes.every(n=>n&&scope.has(n.server_id)&&
                 typeof n.model_asset==='string'&&typeof n.image_asset==='string'&&Array.isArray(n.gpu_ids)&&n.gpu_ids.length>0&&
                 n.gpu_ids.every(gpu=>Number.isInteger(gpu)&&gpu>=0)&&new Set(n.gpu_ids).size===n.gpu_ids.length)&&
               row.nodes.reduce((sum,n)=>sum+n.gpu_ids.length,0)===row.total_gpus&&matchesProposal(row)
@@ -1316,26 +1357,30 @@ window.__ModuleLoader__.load({
           result.prior_pd_transfers?.length>0||result.prior_transport_benchmarks?.length>0||result.prior_native_failures?.length>0||
           (!result.deployment_advice&&result.next_checks?.length>0))
         return h('details',null,h('summary',null,T('按模型与资源比较部署方案')),
-          h('label',null,T('已登记模型资产 ID'),h('input',{value:model,list:'infra-pd-model-assets',onChange:e=>change(setModel,e.target.value)})),
+          h('div',{className:'infra-form-grid'},
+            h('label',null,T('已登记模型资产 ID'),h('input',{value:model,list:'infra-pd-model-assets','aria-invalid':Boolean(model&&!validModel),onChange:e=>change(setModel,e.target.value)})),
+            h('label',null,T('部署目标'),h('select',{'aria-label':T('部署目标'),value:objective,onChange:e=>change(setObjective,e.target.value)},
+              ...Object.keys(deploymentObjectives).map(key=>h('option',{key,value:key},deploymentObjectives[key]))))),
           h('datalist',{id:'infra-pd-model-assets'},...ids.map(id=>h('option',{key:id,value:id}))),
-          h('label',null,T('PD 传输方式'),h('select',{'aria-label':T('PD 传输方式'),value:transport,onChange:e=>change(setTransport,e.target.value)},h('option',{value:''},T('全部传输方式')),h('option',{value:'rdma'},'RDMA'),h('option',{value:'ssh_tcp'},'SSH/TCP'))),
-          h('label',null,T('部署目标'),h('select',{'aria-label':T('部署目标'),value:objective,onChange:e=>change(setObjective,e.target.value)},
-            ...Object.keys(deploymentObjectives).map(key=>h('option',{key,value:key},deploymentObjectives[key])))),
-          servers.length>0&&h('fieldset',null,h('legend',null,T('候选节点')),h('p',{className:'infra-meta'},
-            T(selected.length?'仅比较勾选的节点':'当前比较全部已登记节点')),
-            ...servers.map(n=>h('label',{key:n.id,className:'infra-check'},h('input',{type:'checkbox',value:n.id,
-              checked:selected.includes(n.id),disabled:!selected.includes(n.id)&&selected.length>=50,
-              onChange:e=>change(setSelected,e.target.checked?[...new Set([...selected,n.id])]:selected.filter(id=>id!==n.id))}),n.label||n.id))),
-          selected.length>0&&btn(T('比较全部节点'),()=>change(setSelected,[]),false),
-          h('label',null,T('目标上下文（可选）'),h('input',{type:'number',min:512,max:262144,step:1,placeholder:'512–262144',value:contextLength,
-            onChange:e=>change(setContextLength,e.target.value)})),
-          h('label',null,T('目标并发（可选）'),h('input',{type:'number',min:1,max:8,step:1,placeholder:'1–8',value:concurrency,
-            onChange:e=>change(setConcurrency,e.target.value)})),
-          h('label',null,T('首 token 延迟目标（毫秒，可选）'),h('input',{type:'number',min:0,max:600000,step:'any',value:ttftSlo,
-            onChange:e=>change(setTtftSlo,e.target.value)})),
-          btn(T('比较当前条件'),recommend,busy||!valid),error&&h('p',{role:'alert'},domainDiagnostic(error)),
+          h('details',{'aria-label':T('节点、负载与传输')},h('summary',null,T('节点、负载与传输'),filters.length>0&&h('span',{className:'infra-meta'},' · '+filters.join(' · '))),
+            servers.length>0&&h('fieldset',null,h('legend',null,T('候选节点')),h('p',{className:'infra-meta'},
+              T(selected.length?'仅比较勾选的节点':'当前比较全部已登记节点')),
+              ...servers.map(n=>h('label',{key:n.id,className:'infra-check'},h('input',{type:'checkbox',value:n.id,
+                checked:selected.includes(n.id),disabled:!selected.includes(n.id)&&selected.length>=50,
+                onChange:e=>change(setSelected,e.target.checked?[...selected,n.id]:selected.filter(id=>id!==n.id))}),n.label||n.id))),
+            selected.length>0&&btn(T('比较全部节点'),()=>change(setSelected,[]),false),
+            h('div',{className:'infra-form-grid'},
+              h('label',null,T('目标上下文（可选）'),h('input',{type:'number',min:512,max:262144,step:1,placeholder:'512–262144',value:contextLength,
+                'aria-invalid':!validContext,onChange:e=>change(setContextLength,e.target.value)})),
+              h('label',null,T('目标并发（可选）'),h('input',{type:'number',min:1,max:8,step:1,placeholder:'1–8',value:concurrency,
+                'aria-invalid':!validConcurrency,onChange:e=>change(setConcurrency,e.target.value)})),
+              h('label',null,T('首 token 延迟目标（毫秒，可选）'),h('input',{type:'number',min:0,max:600000,step:'any',value:ttftSlo,
+                'aria-invalid':!validTtft,onChange:e=>change(setTtftSlo,e.target.value)})),
+              h('label',null,T('PD 传输方式'),h('select',{'aria-label':T('PD 传输方式'),value:transport,onChange:e=>change(setTransport,e.target.value)},h('option',{value:''},T('全部传输方式')),h('option',{value:'rdma'},'RDMA'),h('option',{value:'ssh_tcp'},'SSH/TCP'))))),
+          issue&&h('p',{role:'alert'},issue),
+          btn(T('比较当前条件'),recommend,busy||!valid,true,{'aria-busy':busy}),error&&h('p',{role:'alert'},domainDiagnostic(error)),
           result&&h('div',null,
-            result.deployment_advice&&deploymentAdviceView(result.deployment_advice,label,openDraft,selected.length?new Set(selected):registered,result.model_manifest_digest),
+            result.deployment_advice&&deploymentAdviceView(result.deployment_advice,label,openDraft,scope,result.model_manifest_digest),
             ...(result.prior_single_node_baselines??[]).map(item=>singleBaselineCard(item,openDraft)),
             hasPDChecks&&h('details',null,h('summary',null,T('双机 PD 的准备条件与历史记录')),
             result.scan_truncated&&h('p',{className:'infra-meta'},T('已比较最近的匹配草稿。可限定传输方式缩小范围。')),
@@ -1485,8 +1530,11 @@ window.__ModuleLoader__.load({
           btn(T('刷新任务状态'),refreshStatus,refreshing),
           starting&&['draft','starting'].includes(tasks.find(t=>t.id===starting)?.status)&&h('p',{role:'status'},T('正在执行已审阅的部署，可刷新任务状态查看进度。')),
           inspected&&h(DistributedPreparation,{key:'inspection-'+inspected,taskId:inspected}),
-          h(PDRecommendation,{tasks,models:data?.assets?.models??[],servers:data?.servers??[],openDraft:inspectPlan}),
-          error&&h('p',{role:'alert',className:'infra-error'},domainDiagnostic(error)),h('form',{onSubmit:e=>{e.preventDefault();try{act('create',payload())}catch(x){setError(x.message)}}},
+          data?h(PDRecommendation,{tasks,models:data.assets?.models??[],servers:data.servers,openDraft:inspectPlan}):
+            !error&&h('p',{role:'status'},T('正在读取任务与资产…')),
+          error&&h('p',{role:'alert',className:'infra-error'},domainDiagnostic(error)),
+          h('details',{'aria-label':T('新建拓扑草稿')},h('summary',null,T('新建拓扑草稿')),
+          h('form',{onSubmit:e=>{e.preventDefault();try{act('create',payload())}catch(x){setError(x.message)}}},
             h('label',null,T('部署类型'),h('select',{value:mode,disabled:busy,onChange:e=>selectMode(e.target.value)},h('option',{value:'sglang_pd'},T('SGLang 在线 PD（1P1D）')),h('option',{value:'sglang_ray'},'SGLang + Ray'),h('option',{value:'vllm_ray'},'vLLM + Ray'))),
             mode==='sglang_pd'&&h('label',null,T('PD 传输方式'),h('select',{value:pdTransport,disabled:busy,onChange:e=>{setPdTransport(e.target.value);setResult(null)}},h('option',{value:'rdma'},'Mooncake RDMA'),h('option',{value:'ssh_tcp'},T('SSH 中继 / Mooncake TCP（开发中）')))),
             h('label',null,T('方案名称'),h('input',{value:title,disabled:busy,onChange:e=>{setResult(null);setTitle(e.target.value)}})),h('label',null,T('统一服务模型名'),h('input',{value:modelName,disabled:busy,onChange:e=>{setResult(null);setModelName(e.target.value)}})),
@@ -1499,7 +1547,7 @@ window.__ModuleLoader__.load({
                 ...Object.entries({dp_size:T('DP 数量'),ep_size:T('EP 数量'),prefill_memory_fraction:T('Prefill 显存比例'),decode_memory_fraction:T('Decode 显存比例'),prefill_max_running_requests:T('Prefill 请求上限'),decode_max_running_requests:T('Decode 请求上限')}).map(([key,label])=>h('label',{key},label,h('input',{type:'number',step:key.endsWith('fraction')?'0.01':'1',value:parallel[key],disabled:busy,onChange:e=>{setResult(null);setParallel(v=>({...v,[key]:Number(e.target.value)}))}}))),
                 ...Object.entries({dp_attention:T('启用 DP attention'),dp_lm_head:T('启用 DP LM head'),decode_nextn:T('Decode 使用 NEXTN')}).map(([key,label])=>h('label',{key,className:'infra-check'},h('input',{type:'checkbox',checked:parallel[key],disabled:busy,onChange:e=>{setResult(null);setParallel(v=>({...v,[key]:e.target.checked}))}}),label)),
                 h('label',null,T('MoE 通信后端'),h('select',{value:parallel.moe_a2a_backend,disabled:busy,onChange:e=>{setResult(null);setParallel(v=>({...v,moe_a2a_backend:e.target.value}))}},h('option',{value:'none'},T('未指定')),h('option',{value:'deepep'},'DeepEP'))))),
-            btn(T('静态预检'),()=>{try{act('preflight',payload())}catch(e){setError(e.message)}},busy),h('button',{type:'submit',disabled:busy,className:'infra-primary'},T('保存拓扑草稿'))),
+            btn(T('静态预检'),()=>{try{act('preflight',payload())}catch(e){setError(e.message)}},busy),h('button',{type:'submit',disabled:busy,className:'infra-primary'},T('保存拓扑草稿')))),
           result&&h('section',null,h('h3',null,result.ready_for_review?T('静态条件已满足'):T('静态条件待处理')),h('p',null,T('方案：')+(result.plan?.title??'')),...(result.issues??[]).map((x,i)=>h('p',{key:i},domainDiagnostic(x))),...(result.execution_blockers??[]).map((x,i)=>h('p',{key:'block-'+i,className:'infra-meta'},T('执行待完成：')+T(x))),...(result.limitations??[]).map((x,i)=>h('p',{key:'limit-'+i,className:'infra-meta'},T(x))),
             result.enrollment&&h('section',{className:'infra-evidence'},h('h4',null,T('待登记的站点配方')),
               h('p',null,T('首个未确认节点')+' · '+result.enrollment.unconfirmed_server_id),
@@ -2233,6 +2281,7 @@ window.__ModuleLoader__.load({
         .infra-stack{display:flex;flex-direction:column;gap:14px}.infra-card{border:1px solid var(--dsw-alias-border-l2,#ddd);border-radius:12px;padding:20px}.infra-meta,.infra-pane header p{color:var(--dsw-alias-label-secondary,#777);font-size:12px}.infra-tag{color:#176b59}.infra-gates{display:flex;gap:8px;flex-wrap:wrap}.infra-gates span{padding:6px 10px;border-radius:6px}.infra-pass{color:#176b59;background:#17865b15}.infra-fail,.infra-error{color:#bc4545;background:#c43b3812;padding:10px;border-radius:8px}
         .infra-pane label{display:flex;flex-direction:column;gap:5px;margin:8px 0}.infra-pane input,.infra-pane select,.infra-pane textarea{font:inherit;color:inherit;background:transparent;border:1px solid var(--dsw-alias-border-l2,#ddd);border-radius:7px;padding:8px;width:100%}.infra-pane .infra-check{display:inline-flex;flex-direction:row;align-items:center;margin-right:14px}.infra-check input{width:auto}.infra-pane fieldset{border:1px solid var(--dsw-alias-border-l2,#ddd);border-radius:8px;margin:12px 0}.infra-form-grid{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}.infra-pane details{margin:8px 0}.infra-pane summary{cursor:pointer}.infra-pane pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;max-height:480px;overflow:auto}.infra-table{overflow:auto}.infra-pane table{width:100%;border-collapse:collapse}.infra-pane td,.infra-pane th{text-align:left;padding:8px;border-bottom:1px solid var(--dsw-alias-border-l2,#ddd);white-space:nowrap}.infra-evidence{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}.infra-pane button:focus-visible,.infra-pane input:focus-visible{outline:2px solid #176b59;outline-offset:2px}
         .infra-readiness{margin:6px 0 14px}.infra-readiness>div{display:grid;grid-template-columns:minmax(6em,26%) 1fr;gap:8px;padding:5px 0;border-bottom:1px solid var(--dsw-alias-border-l2,#ddd)}.infra-readiness dd{margin:0;overflow-wrap:anywhere}.infra-readiness code{display:block}.infra-preparation{margin:15px 0}.infra-table caption{text-align:left;font-weight:600}.infra-table th[scope=row]{white-space:normal;overflow-wrap:anywhere}
+        .infra-advice{margin-top:16px;padding-top:12px;border-top:1px solid var(--dsw-alias-border-l2,#ddd);overflow-wrap:anywhere}.infra-advice h4,.infra-advice h5{font-size:1em;margin:4px 0}.infra-pane summary:focus-visible{outline:2px solid #176b59;outline-offset:2px}
         @media(max-width:800px){.infra-workspace{grid-template-columns:1fr}.infra-workspace aside{max-height:180px;overflow:auto;padding-right:4px}.infra-pane header{padding:18px}.infra-scroll{padding:14px}.infra-form-grid,.infra-plan{grid-template-columns:1fr}}
         @media(max-width:600px){.infra-pane:has(>header){display:block;overflow-y:auto}.infra-pane:has(>header)>.infra-scroll{overflow:visible}.infra-pane>header nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));margin-top:10px}.infra-pane>header nav button{white-space:normal;line-height:1.3}}`;document.head.append(style);return()=>style.remove()})
       ctx.effect(()=>ctx.slots.inject('main',()=>ctx.slots.register({name:'main',key:'pilot-infra-workbench'},()=>h(Body,{}))))

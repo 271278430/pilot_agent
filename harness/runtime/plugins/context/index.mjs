@@ -75,7 +75,7 @@ export function apply(ctx, config={}) {
         name: 'pilot:infra-workflow', order: 345, interpolate: false,
         text: ({toolSet, scope}) => {
           const tools = toolSet?.view(scope)
-          return tools && [...tools.keys()].some(name => name.startsWith('pilot_infra_')) ? config.infraLeadGuide : ''
+          return tools?.has('infra_specialist') || tools?.has('repo_specialist') ? config.infraLeadGuide : ''
         },
       }))
     }

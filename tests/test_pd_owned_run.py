@@ -32,6 +32,62 @@ def boot(i):
     return "01234567-1234-1234-1234-" + str(i).zfill(12)
 
 
+def check_calibration_archive(tmp_path, monkeypatch, binding, task_id, run_id, node_identity):
+    from tests.test_deployment_advice import configure_hybrid
+    from tests.test_pd_runtime_recipe import make_plan_catalog
+
+    service, servers, observations, models, images = make_plan_catalog(tmp_path, monkeypatch)
+    server, image = servers["node-0"], images[0]
+    server["connection"]["transport"] = "ssh"
+    server["last_node_check"]["node_identity"] = node_identity
+    executor = service.assets.executor("node-0")
+    executor["node_identity"] = node_identity
+    executor["probe"]["boot_id"] = binding["boot_id"]
+    monkeypatch.setattr("pilot_infra.asset_service.AssetService.executor", lambda self, key: service.assets.executor(key))
+    observations["node-0"]["digest"] = "b" * 64
+    image["digest"] = binding["image_id"]
+    configure_hybrid(models[0], image)
+    assets = service.assets.rows("fleet_assets") + [{"asset_id": "image-0", "server_id": "node-0", "kind": "image",
+        "status": "ready", "source": {"kind": "existing", "location": image["digest"]}}]
+    service.assets.rows = lambda _: assets
+    args = {"model_asset": "model-0", "server_ids": ["node-0"], "context_length": 512, "concurrency": 2}
+
+    def history(**changes):
+        advice = service.readiness({**args, **changes})["deployment_advice"]
+        assert advice["preferred"] is None and advice["calibration"]["ready_for_execution"] is False
+        return advice["calibration"]["targets"][0].get("state_pool_observation")
+
+    observed = history()
+    assert observed["source_task_id"] == task_id and observed["run_id"] == run_id
+    assert observed["recipe_sha256"] == binding["recipe_sha256"] and observed["state_pool_log"]["rows"][0]["slots"] == 6
+    assert observed["mem_fraction_static"] == 0.72 and observed["max_running_requests"] >= 2
+    assert history(context_length=1024) is None and history(concurrency=1) is None
+    executor["probe"]["boot_id"] = boot(8)
+    assert history() is None
+    executor["probe"]["boot_id"] = binding["boot_id"]
+    image["digest"] = "sha256:" + "8" * 64
+    assert history() is None
+    image["digest"] = binding["image_id"]
+    with service.store.db() as db:
+        db.execute("UPDATE pd_tasks SET data=json_set(data,'$.session_id','other-session') WHERE id=?", (task_id,))
+    assert history() is None
+    with service.store.db() as db:
+        db.execute("UPDATE pd_tasks SET data=json_remove(data,'$.session_id') WHERE id=?", (task_id,))
+        data = json.loads(db.execute("SELECT receipt FROM pd_rehearsal_runs WHERE id=?", (run_id,)).fetchone()[0])
+        batches = db.execute("SELECT raw FROM pd_runner_batches WHERE id=?", (run_id,)).fetchone()[0]
+        db.execute("UPDATE pd_runner_batches SET raw='invalid' WHERE id=?", (run_id,))
+    assert history() is None
+    with service.store.db() as db:
+        db.execute("UPDATE pd_runner_batches SET raw=? WHERE id=?", (batches, run_id))
+        db.execute("UPDATE pd_rehearsal_runs SET receipt='invalid' WHERE id=?", (run_id,))
+    assert history() is None
+    with service.store.db() as db:
+        stage = next(s for s in data["stages"] if s["stage"] == "verify_devices")
+        stage["state_pool_log"]["rows"][0]["slots"] += 1
+        db.execute("UPDATE pd_rehearsal_runs SET receipt=? WHERE id=?", (json.dumps(data), run_id))
+    assert history() is None
+
+
 def test_direct_model_cannot_claim_without_its_independent_host_reader():
     with pytest.raises(ValueError, match="independent rank listener inspection"):
         drive_prepared(None, "1"*32, settings={"data_path":"peer_ssh_stdio"}, bindings={}, relay=None,
@@ -496,6 +552,10 @@ def test_owner_runs_only_a_verified_pair_and_retains_claims_until_both_are_remov
                     "location": "sha256:" + "9" * 64 if k == "image" else "/data/model",
                 },
             }
+        if baseline == "prefill":
+            from tests.test_deployment_advice import hybrid_manifest
+
+            assets[n["model_asset"]].update(status="ready", prepared={"manifest": hybrid_manifest()})
     removed = False
     cleanup_calls = []
     workspace_present = True
@@ -830,6 +890,9 @@ def test_owner_runs_only_a_verified_pair_and_retains_claims_until_both_are_remov
                 f"{chosen['server_id']}:port:{chosen['ports']['api']}"}
         removed = True
         assert settle_prepared(service, task["id"], settings["run_id"])["container_cleanup_confirmed"]
+        if baseline == "prefill":
+            check_calibration_archive(tmp_path, monkeypatch, bindings[baseline], task["id"], receipt["run_id"],
+                                      servers[chosen["server_id"]]["last_node_check"]["node_identity"])
         return
     if defect == "none":
         preview = sandbox_layout(service, task["id"], settings["run_id"])

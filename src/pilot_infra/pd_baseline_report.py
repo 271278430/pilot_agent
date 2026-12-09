@@ -244,47 +244,63 @@ def _original_recipe(run, conditions):
     return frozen
 
 
-def _conditions_match(a, b):
-    sources = [run["scope"].get("single_node_conditions") for run in (a, b)]
-    for run, source in zip((a, b), sources, strict=True):
-        scope = run["scope"]
-        if not _hash(scope.get("environment_sha256")):
-            return False
-        if source is not None:
-            role = run["history"]["baseline_role"]
-            recipe = source.get("recipe", {})
-            if (
-                source.get("node") != run["binding"]["node_identity"]
-                or source.get("boot") != run["binding"]["binding"]["boot_id"]
-                or source.get("image") != run["assets"].get("image_id")
-                or source.get("sandbox_limits") != run["sandbox"]
-                or recipe.get("plan_digest") != scope["plan_digest"]
-                or recipe.get("baseline_role") != role
-                or recipe.get("workload_requests") != run["history"].get("workload_requests")
-                or recipe.get("workload_concurrency") != run["batch"].concurrency
-                or not _hash(recipe.get("sampler_sha256"))
-                or digest({role: source}) != scope["environment_sha256"]
-            ):
-                return False
-    if not any(sources):
+def _matches_recorded_conditions(run, source):
+    scope = run["scope"]
+    role = run["history"]["baseline_role"]
+    if not isinstance(source, dict) or not isinstance(source.get("recipe"), dict):
         return False
-    source = next(s for s in sources if s)
-    for run in (a, b):
-        # Retain every runtime field, including sampler hash, limits, ports, topology and engine options.
-        projected = {
-            **source,
-            "recipe": {**source["recipe"], "plan_digest": run["scope"]["plan_digest"]},
-        }
-        if (
-            digest({run["history"]["baseline_role"]: projected})
-            != run["scope"]["environment_sha256"]
-        ):
+    own = scope.get("single_node_conditions")
+    if own is not None:
+        recipe = own.get("recipe") if isinstance(own, dict) else None
+        if (not isinstance(recipe, dict) or own.get("node") != run["binding"]["node_identity"]
+                or own.get("boot") != run["binding"]["binding"]["boot_id"] or own.get("image") != run["assets"].get("image_id")
+                or own.get("sandbox_limits") != run["sandbox"] or recipe.get("plan_digest") != scope["plan_digest"]
+                or recipe.get("baseline_role") != role or recipe.get("workload_requests") != run["history"].get("workload_requests")
+                or recipe.get("workload_concurrency") != run["batch"].concurrency or not _hash(recipe.get("sampler_sha256"))
+                or digest({role: own}) != scope.get("environment_sha256")):
             return False
-        try:
-            _original_recipe(run, projected)
-        except (TypeError, ValueError, KeyError):
-            return False
+    projected = {**source, "recipe": {**source["recipe"], "plan_digest": scope["plan_digest"]}}
+    if digest({role: projected}) != scope.get("environment_sha256"):
+        return False
+    try:
+        _original_recipe(run, projected)
+    except (TypeError, ValueError, KeyError):
+        return False
     return True
+
+
+def _conditions_match(a, b):
+    source = a["scope"].get("single_node_conditions") or b["scope"].get("single_node_conditions")
+    return all(_matches_recorded_conditions(run, source) for run in (a, b))
+
+
+def calibration_observation(db, baseline, target, boot_id, owner):
+    from .distributed_contracts import DistributedPlan
+    from .pd_rehearsal import archived_state_pool_log
+
+    run = _single_observation(db, baseline["source_task_id"], baseline["run_id"])
+    task, history, proof = run["task"], run["history"], run["binding"]
+    binding, assets = proof["binding"], run["assets"]
+    if (task.get("session_id") is not None or history.get("container_cleanup_confirmed") is not True
+            or proof["workspace"]["owner_namespace"] != owner or binding["boot_id"] != boot_id
+            or proof["node_identity"] != assets["node_identity"] or binding["image_id"] != target["image_digest"]
+            or assets["model_manifest_sha256"] != target["model_manifest_sha256"] or assets["model_manifest_basis"] != "current"
+            or assets["runtime_binding"] not in {"image_only", "registered_cache"}
+            or (assets["runtime_binding"] == "registered_cache") != bool(assets.get("runtime_packages_sha256"))
+            or any(history[key] != target[key] for key in ("server_id", "model_asset", "image_asset", "gpu_ids"))
+            or run["batch"].concurrency != target["concurrency"] or not run["warm_ok"]
+            or not _matches_recorded_conditions(run, run["scope"].get("single_node_conditions"))):
+        return None
+    plan = DistributedPlan.model_validate(task["plan"])
+    frozen = run["scope"]["single_node_conditions"]["recipe"]
+    if (frozen["context_length"] != plan.context_length or plan.context_length != target["context_length"]
+            or frozen["tp_size"] != len(target["gpu_ids"])):
+        return None
+    log = archived_state_pool_log(db, task, plan, history, owner)
+    if log:
+        return {"source_task_id": task["id"], "run_id": history["run_id"], "recipe_sha256": binding["recipe_sha256"],
+                "mem_fraction_static": run["scope"]["settings"][history["baseline_role"] + "_memory_fraction"],
+                "max_running_requests": run["scope"]["settings"]["max_running_requests"], "state_pool_log": log}
 
 
 def baseline_settings(service, task_id, run_id, duration_seconds, *, retest_sampler_sha256=None):
@@ -302,7 +318,7 @@ def _reissue_settings(service, run, duration_seconds, selected_sampler=None):
     if run["binding"].get("workspace", {}).get("owner_namespace") != digest(str(service.root)):
         raise ValueError("Baseline does not belong to this Owner workspace")
     n = history.get("workload_requests")
-    if (not conditions or not _conditions_match(run, run) or generation.get("http_status") != 200
+    if (not _matches_recorded_conditions(run, conditions) or generation.get("http_status") != 200
             or generation.get("model") != run["alias"] or str(generation.get("output", "")).strip().rstrip(".!").upper() != "OK"
             or _stage(history, "send_probe").get("probe_id") != generation.get("probe_id")
             or run["devices"].get("owned_gpu_ids") != sorted(history.get("gpu_ids", []))

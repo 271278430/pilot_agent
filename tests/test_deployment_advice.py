@@ -205,13 +205,20 @@ def hybrid_manifest():
     sizes = {"config.json": 400, "tokenizer.json": 1, "model.safetensors.index.json": 50,
              "model-00001-of-00002.safetensors": 2**32, "model-00002-of-00002.safetensors": 2**31}
     files = [{"path": path, "bytes": size, "sha256": digest(path)} for path, size in sizes.items()]
-    return {"config": {"text_config": config}, "files": files, "bytes": sum(sizes.values()), "digest": digest(files)}
+    return {"config": {"model_type": "fixture", "architectures": ["FixtureForGeneration"], "text_config": config},
+            "files": files, "bytes": sum(sizes.values()), "digest": digest(files)}
+
+
+def configure_hybrid(model, image):
+    manifest = hybrid_manifest()
+    model.update(manifest=manifest, manifest_digest=manifest["digest"])
+    image["environment"]["probe_model"]["manifest_digest"] = manifest["digest"]
+    return manifest
 
 
 def test_hybrid_memory_report_surfaces_only_the_measurable_portion_of_the_requested_load(fleet):
-    service, servers, _, models, _ = fleet
-    manifest = hybrid_manifest()
-    models[0].update(manifest=manifest, manifest_digest=manifest["digest"])
+    service, servers, _, models, images = fleet
+    manifest = configure_hybrid(models[0], images[0])
     args = {"model_asset": "model-0", "server_ids": ["node-0"], "context_length": 2048, "concurrency": 3}
     result = service.readiness(args)
     advice = result["deployment_advice"]
@@ -224,10 +231,65 @@ def test_hybrid_memory_report_surfaces_only_the_measurable_portion_of_the_reques
     assert "measure_state_pool" in advice["blocking_checks"] and advice["next_experiment"] == "measure_state_pool"
     assert result["ready_for_execution"] is False and advice["preferred"] is None and not service.list()
     assert advice["alternatives"] == [] and result.get("asset_proposal") is None
+    calibration = advice["calibration"]
+    assert calibration["target_count"] == 1 and calibration["ready_for_execution"] is False
+    assert calibration["required_measurements"] == ["linear_state_pool", "rank_device_mapping", "runtime_peak_memory"]
+    assert calibration["phases"] == ["load", "warmup", "request"]
+    assert calibration["targets"] == [{"server_id": "node-0", "model_asset": "model-0", "model_manifest_sha256": manifest["digest"],
+        "image_asset": "image-0", "image_digest": images[0]["digest"], "engine": "sglang", "gpu_ids": [0],
+        "observation_digest": "b" * 64, "context_length": 2048, "concurrency": 3}]
+    assert service.readiness(args)["deployment_advice"]["calibration"] == calibration
+    with service.store.db() as db:
+        assert not db.execute("SELECT resource FROM locks").fetchall()
     servers["node-0"]["policy"]["mode"] = "observe"
     observing = service.readiness(args)["deployment_advice"]
     assert observing["hybrid_capacity"] == advice["hybrid_capacity"] and observing["preferred"] is None
     assert "review_policy" in observing["blocking_checks"] and observing["next_experiment"] == "verify_capacity"
+    assert observing["calibration"]["targets"] == []
+
+
+@pytest.mark.parametrize(("change", "check"), [
+    ("busy", "no_available_devices"), ("lock", "no_available_devices"), ("low_memory", "verify_rank_capacity"),
+    ("foreign_model", "verify_serving_image"), ("foreign_runtime", "verify_state_pool_collector"),
+    ("incomplete_import", "verify_model_import"), ("stale", "refresh_observation"),
+])
+def test_calibration_requires_a_matching_collector_and_available_reviewable_devices(fleet, change, check):
+    service, _, observations, models, images = fleet
+    image, observation = images[0], observations["node-0"]
+    configure_hybrid(models[0], image)
+    if change == "busy":
+        observation["gpu_processes"] = [{"gpu_uuid": "gpu-0"}]
+    elif change == "lock":
+        with service.store.db() as db:
+            db.execute("INSERT INTO locks VALUES(?,?)", ("node-0:gpu:0", "another-run"))
+    elif change == "low_memory":
+        observation["gpus"][0]["free_mib"] = 6 * 1024
+    elif change == "foreign_model":
+        image["environment"]["probe_model"]["manifest_digest"] = "c" * 64
+    elif change == "foreign_runtime":
+        image["engine"] = image["stack_recipe"]["engine"] = "vllm"
+        image["environment"]["modules"] = {"vllm": True}
+    elif change == "incomplete_import":
+        image["environment"]["cli_checks"]["sglang_model_class_import"] = False
+    else:
+        observation["received_at"] -= 1000
+    advice = service.readiness({"model_asset": "model-0", "server_ids": ["node-0"]})["deployment_advice"]
+    assert check in advice["blocking_checks"] and advice["calibration"]["targets"] == [] and advice["next_experiment"] == "verify_capacity"
+    assert advice["preferred"] is None and not service.list()
+
+
+def test_calibration_selects_the_smallest_supported_group_for_the_known_memory_floor(fleet):
+    service, servers, observations, models, images = fleet
+    configure_hybrid(models[0], images[0])
+    gpu = observations["node-0"]["gpus"][0]
+    gpu.update(name="fixture", free_mib=6500)
+    observations["node-0"]["gpus"].append({**gpu, "index": 1, "uuid": "gpu-1"})
+    servers["node-0"]["policy"]["approvable_gpu_ids"] = [0, 1]
+    args = {"model_asset": "model-0", "server_ids": ["node-0"]}
+    advice = service.readiness(args)["deployment_advice"]
+    assert advice["calibration"]["targets"][0]["gpu_ids"] == [0, 1] and advice["preferred"] is None
+    gpu["free_mib"] = 12000
+    assert service.readiness(args)["deployment_advice"]["calibration"]["targets"][0]["gpu_ids"] == [0]
 
 
 @pytest.mark.parametrize("case", [

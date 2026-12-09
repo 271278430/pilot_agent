@@ -411,7 +411,7 @@ def composition(root, config, *, settings_root=None):
                 "config": {"id": role, "plugins": plugins},
             }
         )
-    from pilot_infra.presets import PROMPT, ROLE_PROMPTS, tools
+    from pilot_infra.presets import EXPERT_GUIDE, ROLE_PROMPTS, tools
     from pilot_infra.service import READ_ONLY, ROLES
 
     for role in ROLES:
@@ -425,7 +425,7 @@ def composition(root, config, *, settings_root=None):
                 "id": "persona",
                 "name": "@deepseek-ai/dsh-persona",
                 "config": {"prefix": files("pilot_host").joinpath("pilot_lead.txt").read_text(encoding="utf-8")
-                           if role == "infra-lead" else PROMPT + ROLE_PROMPTS[role]},
+                           if role == "infra-lead" else EXPERT_GUIDE + ROLE_PROMPTS[role]},
             },
             {"id": "history", "name": "@pilot/history", "config": {"maxSearchResults": 10}},
             {"id": "controls", "name": (Path(__file__).resolve().parents[2] / "harness/runtime/plugins/intent-router/native-controls.mjs").as_uri()},
@@ -523,7 +523,7 @@ def composition(root, config, *, settings_root=None):
             },
         },
         {"id": "pilot-context", "name": "@pilot/context",
-         "config": {"infraLeadGuide": PROMPT + ROLE_PROMPTS["infra-lead"]}},
+         "config": {"infraLeadGuide": ROLE_PROMPTS["infra-lead"]}},
         {
             "id": "pilot-policy",
             "name": "@pilot/policy",

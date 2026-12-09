@@ -314,6 +314,35 @@ def _deployment_knowledge(service, advice, servers, model_digest=None, images=()
     return knowledge
 
 
+def _calibration(service, choices, targets, executors, images, namespace):
+    from .pd_baseline_report import calibration_observation
+
+    selected = sorted(choices, key=lambda c: (len(c["gpu_ids"]), c["server_id"], c["image_asset"]))[:8]
+    registered = {(t["server_id"], t["model_asset"], t["image_asset"]): t for t in targets if t}
+    with service.store.db() as db:
+        db.execute("BEGIN")
+        for choice in selected:
+            node, model, image = (choice[key] for key in ("server_id", "model_asset", "image_asset"))
+            current = registered.get((node, model, image))
+            boot = (executors[node].get("probe") or {}).get("boot_id")
+            packages = images[node, image]["environment"].get("runtime_packages_sha256")
+            if not current or not boot or current["image_id"] != choice["image_digest"] or current["runtime_packages_sha256"] != packages:
+                continue
+            matches = matching_baselines(db, [{**current, "gpu_ids": choice["gpu_ids"]}],
+                                         context_length=choice["context_length"], concurrency=choice["concurrency"], state_pool=True)
+            for match in matches:
+                try:
+                    observed = calibration_observation(db, match, choice, boot, namespace)
+                except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+                    continue
+                if observed:
+                    choice["state_pool_observation"] = observed
+                    break
+    return {"targets": selected, "target_count": len(choices), "ready_for_execution": False,
+            "required_measurements": ["linear_state_pool", "rank_device_mapping", "runtime_peak_memory"],
+            "phases": ["load", "warmup", "request"], "execution_blockers": ["managed_calibration_sandbox", "phase_peak_collector"]}
+
+
 def recommend(service, request, servers, *, owner=False, session_id=None):
     """Expose bounded public summaries. Selection never claims resources or creates a task."""
     target = request.model_asset
@@ -418,11 +447,14 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
         result["asset_proposal"] = proposal
         result["next_checks"] = ["inspect_saved_plan"] if candidates else []
         result["next_checks"].extend(["compose_pair_draft"] if proposal else steps)
-    options, exploratory, blocked = [], [], set()
+    current_model = next((model for model in matches.values() if model["basis"] == "current"), None)
+    capacity = hybrid_capacity(current_model, request.context_length or 1024, request.concurrency or 1)
+    options, exploratory, blocked, calibration = [], [], set(), []
     for node_id, row in inventory.items():
-        single, checks = single_node_candidates(request, registered[node_id], row, observations[node_id],
-                                               executors[node_id], matches, images, service.root)
+        single, checks, measurements = single_node_candidates(request, registered[node_id], row, observations[node_id],
+                                                             executors[node_id], matches, images, service.root)
         options.extend(single)
+        calibration.extend(measurements)
         blocked.update(checks)
     for draft in candidates:
         if (draft["static_review_passed"] and draft["context_length"] >= (request.context_length or 1024)
@@ -439,9 +471,8 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
         blocked.update(proposal["next_checks"])
     if not registered:
         blocked.add("register_server")
-    current_model = next((model for model in matches.values() if model["basis"] == "current"), None)
-    capacity = hybrid_capacity(current_model, request.context_length or 1024, request.concurrency or 1)
-    advice = advice_result(request, options, blocked, exploratory, hybrid_capacity=capacity)
+    measurement_plan = _calibration(service, calibration, targets, executors, images_by_node, namespace) if capacity else None
+    advice = advice_result(request, options, blocked, exploratory, hybrid_capacity=capacity, calibration=measurement_plan)
     from .deployment_history import attach_observations
 
     attach_observations(service, advice, matches, images_by_node, observations, executors, registered,

@@ -12,6 +12,7 @@ from pathlib import Path
 import httpx
 
 from pilot_host.cli import composition, prepare_profile
+from pilot_infra.presets import ROLE_PROMPTS
 from repopilot.harness import dsh_executable
 from repopilot.mock_model import ScriptedModel
 from tests.test_multimodal_host import png
@@ -183,6 +184,7 @@ def test_native_scope_replies_locally_and_keeps_business_followups(tmp_path):
                 assert len(main_calls) == 1 and len(classification_calls) == 0
                 assert (meter_directory / 'meter.json').is_file(), 'Business model usage was not metered'
                 assert 'one short sentence per requested role' in json.dumps(main_calls[0]['messages'])
+                assert ROLE_PROMPTS["infra-lead"] not in json.dumps(main_calls[0]["messages"])
                 for text, expected in [("GPU推理部署看不懂", "意图识别暂时未完成"),
                                        ("Prepare the deployment", "Please specify the target node, the model.")]:
                     before = len(classification_calls)
@@ -205,6 +207,7 @@ def test_native_scope_replies_locally_and_keeps_business_followups(tmp_path):
                     response = "Report query received by the selected model."
                     assert answer(turn(question)) == response
                     assert (len(classification_calls), len(main_calls)) == (before[0], before[1] + 1)
+                    assert ROLE_PROMPTS["infra-lead"] not in json.dumps(main_calls[-1]["messages"])
 
                 # Queue separate turns while a real native Agent is busy. The
                 # original audit trail keeps each input and its local reply.
