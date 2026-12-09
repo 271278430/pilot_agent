@@ -2,13 +2,16 @@
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
+import sys
 import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+from repopilot.environment import process_running, process_start_id
 from repopilot.storage import atomic_json, now
 
 from .contracts import InfraPlan
@@ -41,6 +44,7 @@ class InfraStore:
             ) WHERE json_valid(plan);
             CREATE INDEX IF NOT EXISTS deployment_task_operations ON operations(task_id)
                 WHERE action IN ('launch','rollback','test');
+            CREATE UNIQUE INDEX IF NOT EXISTS calibration_task_operation ON operations(task_id) WHERE action='calibrate';
             CREATE TABLE IF NOT EXISTS locks(resource TEXT PRIMARY KEY, task_id TEXT);
             """)
 
@@ -378,9 +382,12 @@ class InfraStore:
         return operation, True
 
     def record_worker(self, operation_id, pid):
+        start_id = process_start_id(pid)
         with self.db() as db:
-            db.execute("UPDATE operations SET data=json_set(data,'$.pid',?,'$.submitted_epoch',?,'$.dispatch_state','started') "
-                       "WHERE id=? AND status IN ('submitted','running')", (pid, time.time(), operation_id))
+            db.execute("UPDATE operations SET data=json_set(data,'$.pid',?,'$.worker_start_id',"
+                       "coalesce(json_extract(data,'$.worker_start_id'),?),'$.submitted_epoch',?,'$.dispatch_state','started') "
+                       "WHERE id=? AND status IN ('submitted','running') AND (json_extract(data,'$.pid') IS NULL "
+                       "OR json_extract(data,'$.pid')=?)", (pid, start_id, time.time(), operation_id, pid))
 
     def fail_worker_start(self, operation_id, stage):
         with self.db() as db:
@@ -397,6 +404,11 @@ class InfraStore:
             db.execute("UPDATE operations SET status='failed',data=? WHERE id=?", (json.dumps(data), operation_id))
             db.execute("UPDATE tasks SET state=json_set(state,'$.active_job',null) "
                        "WHERE id IN (?,?) AND json_extract(state,'$.active_job')=?", (owner_id, task_id, operation_id))
+            if row["action"] == "calibrate":
+                outcome = {"task_id": task_id, "kind": "capacity_calibration", "job_id": operation_id,
+                           "passed": False, "capacity_verified": False, **failure}
+                db.execute("UPDATE tasks SET state=json_set(state,'$.status','failed','$.phase','failed','$.error',?,"
+                           "'$.outcome',json(?)) WHERE id=?", (failure["error"], json.dumps(outcome), task_id))
             db.execute("DELETE FROM locks WHERE task_id=? AND EXISTS (SELECT 1 FROM tasks WHERE id=? "
                        "AND json_extract(state,'$.service_candidate') IS NULL AND json_extract(state,'$.active_job') IS NULL)",
                        (owner_id, owner_id))
@@ -404,11 +416,13 @@ class InfraStore:
             db.execute("INSERT INTO events(task_id,kind,data,created) VALUES(?,?,?,?)",
                        (task_id, "job_start_failed", json.dumps(receipt), now()))
 
-    def reconcile_worker(self, operation_id, missing=False):
+    def reconcile_worker(self, operation_id, missing=False, *, expected_worker=None):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             job = db.execute("SELECT task_id,status,data FROM operations WHERE id=?", (operation_id,)).fetchone()
             data = json.loads(job["data"])
+            if expected_worker is not None and expected_worker != (job["status"], data.get("pid"), data.get("worker_start_id")):
+                return
             scope = (job["task_id"], data.get("consumer_task_id", job["task_id"]), operation_id)
             if job["status"] in {"completed", "failed", "cancelled"}:
                 db.execute("UPDATE tasks SET state=json_set(state,'$.active_job',null) "
@@ -429,7 +443,7 @@ class InfraStore:
             ).fetchone()
         return self.operation(row[0]) if row else None
 
-    def start_operation(self, operation_id):
+    def start_operation(self, operation_id, *, worker_pid=None):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
@@ -438,13 +452,51 @@ class InfraStore:
             if not row or row["status"] != "submitted":
                 raise ValueError("Worker cannot replay an already claimed operation")
             data = {**json.loads(row["data"]), "started_epoch": time.time()}
+            if worker_pid is not None:
+                start_id = process_start_id(worker_pid)
+                if not start_id and (os.name == "nt" or sys.platform.startswith("linux")):
+                    raise ValueError("Cannot bind the calibration Worker process identity")
+                if data.get("pid") not in (None, worker_pid) or data.get("worker_start_id") not in (None, start_id):
+                    raise ValueError("Calibration Worker differs from the dispatched process")
+                data.update(pid=worker_pid, worker_start_id=start_id, dispatch_state="started")
             db.execute(
                 "UPDATE operations SET status=?,data=? WHERE id=?",
                 ("running", json.dumps(data), operation_id),
             )
         return self.operation(operation_id)
 
-    def settle_operation(self, operation_id, owner_id, task_id, status, result, action, candidate_id):
+    @contextmanager
+    def calibration_recovery(self, task_id, operation_id):
+        job = self.operation(operation_id)
+        if job["task_id"] != task_id or job["action"] != "calibrate":
+            raise ValueError("Recovery requires the original calibration Job")
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT status,data FROM operations WHERE id=?", (operation_id,)).fetchone()
+            data = json.loads(row["data"])
+            pending = row["status"] == "unknown"
+            if pending:
+                if (data.get("pid") and process_running(data["pid"], data.get("worker_start_id"))
+                        or data.get("recovery_pid") and process_running(data["recovery_pid"], data.get("recovery_start_id"))):
+                    raise ValueError("Original calibration Worker or recovery is still running")
+                pid = os.getpid()
+                start_id = process_start_id(pid)
+                if not start_id and (os.name == "nt" or sys.platform.startswith("linux")):
+                    raise ValueError("Cannot bind the calibration recovery process identity")
+                db.execute("UPDATE operations SET data=json_set(data,'$.recovery_pid',?,'$.recovery_start_id',?) WHERE id=?",
+                           (pid, start_id, operation_id))
+            elif row["status"] not in {"completed", "failed", "cancelled"}:
+                raise ValueError("Calibration Job is still active")
+        try:
+            yield self.operation(operation_id) if pending else None
+        finally:
+            if pending:
+                with self.db() as db:
+                    db.execute("UPDATE operations SET data=json_remove(data,'$.recovery_pid','$.recovery_start_id') WHERE id=? "
+                               "AND json_extract(data,'$.recovery_pid')=? AND json_extract(data,'$.recovery_start_id') IS ?",
+                               (operation_id, pid, start_id))
+
+    def settle_operation(self, operation_id, owner_id, task_id, status, result, action, candidate_id, *, recovering=False):
         """Publish the terminal Job state, ownership changes and event together."""
         if status not in {"completed", "failed", "cancelled", "unknown"}:
             raise ValueError("Invalid Job settlement state")
@@ -452,7 +504,8 @@ class InfraStore:
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             operation = db.execute("SELECT * FROM operations WHERE id=?", (operation_id,)).fetchone()
-            if not operation or operation["task_id"] != owner_id or operation["status"] != "running":
+            expected = "unknown" if recovering and action == "calibrate" else "running"
+            if not operation or operation["task_id"] != owner_id or operation["status"] != expected:
                 raise ValueError("Original Job is not running under the expected owner")
             data = json.loads(operation["data"])
             if (data.get("consumer_task_id") != task_id or operation["action"] != action
@@ -467,6 +520,30 @@ class InfraStore:
                 state = json.loads(row["state"])
                 if data.get("owner_launch_job_id"):
                     state["notified_jobs"] = sorted({*(state.get("notified_jobs") or []), operation_id})
+                if action == "calibrate":
+                    if owner_id != task_id or state.get("active_job") != operation_id:
+                        raise ValueError("Calibration ownership changed before settlement")
+                    if result.get("cleanup_confirmed") is not True:
+                        status = "unknown"
+                    elif status == "completed" and (result.get("passed") is not True or result.get("capacity_verified") is not False):
+                        status = "failed"
+                    elif state.get("cancel_requested"):
+                        status = "cancelled"
+                    elif status == "completed":
+                        lease = db.execute("SELECT data FROM resource_grants WHERE task_id=?", (task_id,)).fetchone()
+                        grant = json.loads(lease["data"]) if lease else {}
+                        if (grant.get("revoked", True) or data["ended_epoch"] >= min(grant["expires_at"], state["deadline_epoch"])
+                                or state.get("authority_stop_reason") or state["status"] == "cancelled"
+                                or not recovering and state["status"] != "running"):
+                            status = "cancelled"
+                    state.update(status="paused" if status == "unknown" else status,
+                                 phase="recover" if status == "unknown" else status, error=result.get("error"))
+                    if status != "unknown":
+                        state["outcome"] = {"task_id": task_id, "kind": "capacity_calibration", "job_id": operation_id,
+                                            "passed": status == "completed", "capacity_verified": False, "cleanup_confirmed": True,
+                                            "evidence": f"jobs/{operation_id}/result.json",
+                                            "evidence_sha256": result.get("evidence_sha256"),
+                                            "missing_measurements": result.get("missing_measurements", [])}
                 if identity == task_id and status == "completed" and action in {"test", "rollback"}:
                     expected_state = "paused" if data.get("owner_launch_job_id") else "running"
                     if (state["status"] == expected_state and state.get("active_job") == operation_id
@@ -609,6 +686,8 @@ class AssetRegistry:
 
     def validate(self, plan, cleanup=False):
         plan = InfraPlan.model_validate(plan)
+        if not cleanup and plan.kind == "capacity_calibration" and not plan.authorization_id:
+            raise ValueError("Capacity calibration requires an approved resource proposal")
         machine, model, image = deployment_assets(
             self.read(), plan.machine_id, plan.model_asset, plan.image_asset
         )

@@ -98,6 +98,8 @@ WORDS = {
     "single": "单角色", "ml": "机器学习", "issue": "问题",
 }
 FILES = {
+    "calibration_evidence.py": "核对校准作业的节点、容器、固定负载输出、阶段末显存和状态池记录。",
+    "test_capacity_calibration.py": "验证从资源审批、唯一作业到回收及按原件回填推荐的完整校准流程。",
     "owner_rpc.py": "CLI 通过当前本机 Host 的 Owner 会话提交业务或设置操作。",
     "pd_site_adapter.py": "核对站点身份与冻结配方，协调双机 PD 的启动、独立请求验收和回收。",
     "pd_site_protocol.py": "定义双端站点操作、期限以及 Linux 套接字和对端 UID 的核验规则。",
@@ -149,6 +151,7 @@ FILES = {
     "distributed_preparation.py": "整理跨机方案中每个角色的资源、资产与命令检查。",
     "distributed_readiness_browser.mjs": "在真实浏览器核对两种屏宽下的当前准备项、历史镜像证据与授权缺口。",
     "current_service_browser.mjs": "从真实浏览器为暂停任务提交当前服务的验收，核对原任务详情。",
+    "calibration_browser.mjs": "在手机宽度的真实浏览器中提交容量校准申请、批准配额并核对原会话的任务草稿。",
     "pd_participants.py": "根据已审阅布局核对当前请求实际参与的 DP 设备。",
     "pd_baseline_history.py": "按物理节点、模型内容与镜像匹配已成功的单机生成，给新方案返回带来源的历史实测。",
     "pd_baseline_report.py": "重建两次单机冻结配方，核对权重、运行材料和测量条件，给出单项调优的实测差异。",

@@ -37,7 +37,7 @@ class Workload(Contract):
         default_factory=lambda: [128, 1024], min_length=1, max_length=4
     )
     concurrency: list[int] = Field(default_factory=lambda: [1, 2], min_length=1, max_length=4)
-    requests_per_case: int = Field(default=4, ge=2, le=32)
+    requests_per_case: int = Field(default=4, ge=1, le=32)
     max_new_tokens: int = Field(default=48, ge=8, le=512)
     timeout_seconds: int = Field(default=90, ge=5, le=300)
 
@@ -55,11 +55,16 @@ class Workload(Contract):
             raise ValueError("Test matrix exceeds 256 requests")
         return self
 
+    @classmethod
+    def calibration(cls, context, concurrency):
+        return cls(input_lengths=[min(1024, context - 50)], concurrency=[concurrency],
+                   requests_per_case=concurrency, max_new_tokens=48)
+
 
 class InfraPlan(Contract):
     title: str = Field(min_length=2, max_length=80)
     goal: str = Field(min_length=5, max_length=2400)
-    kind: Literal["deploy_verify", "diagnose_repair", "compare", "test"] = "deploy_verify"
+    kind: Literal["deploy_verify", "diagnose_repair", "compare", "test", "capacity_calibration"] = "deploy_verify"
     machine_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
     gpu_ids: list[int] = Field(min_length=1, max_length=8)
     model_asset: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,80}$")
@@ -78,6 +83,17 @@ class InfraPlan(Contract):
 
     @model_validator(mode="after")
     def identity(self):
+        if self.kind == "capacity_calibration":
+            concurrency = self.workload.concurrency[0]
+            if (self.target_task_id or self.candidate_ids or self.engine_source_profile or self.strategy != "single"
+                    or self.performance_required or self.ttft_slo_ms is not None
+                    or concurrency > 8 or self.workload != Workload.calibration(self.serving.context_length, concurrency)
+                    or self.serving != ServingConfig(context_length=self.serving.context_length,
+                        mem_fraction_static=self.serving.mem_fraction_static, attention_backend=self.serving.attention_backend,
+                        max_new_tokens=self.workload.max_new_tokens)):
+                raise ValueError("Capacity calibration requires its fixed single-batch recipe")
+        elif self.workload.requests_per_case < 2:
+            raise ValueError("Inference verification requires at least two requests per case")
         if self.kind == "deploy_verify" and self.target_task_id:
             raise ValueError("A deployment creates its own service; do not bind a target task")
         if len(set(self.gpu_ids)) != len(self.gpu_ids) or any(n < 0 for n in self.gpu_ids):

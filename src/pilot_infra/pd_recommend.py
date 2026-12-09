@@ -317,7 +317,7 @@ def _deployment_knowledge(service, advice, servers, model_digest=None, images=()
 def _calibration(service, choices, targets, executors, images, namespace):
     from .pd_baseline_report import calibration_observation
 
-    selected = sorted(choices, key=lambda c: (len(c["gpu_ids"]), c["server_id"], c["image_asset"]))[:8]
+    selected = sorted(choices, key=lambda c: (not c.get("proposal_template"), len(c["gpu_ids"]), c["server_id"], c["image_asset"]))[:8]
     registered = {(t["server_id"], t["model_asset"], t["image_asset"]): t for t in targets if t}
     with service.store.db() as db:
         db.execute("BEGIN")
@@ -340,7 +340,9 @@ def _calibration(service, choices, targets, executors, images, namespace):
                     break
     return {"targets": selected, "target_count": len(choices), "ready_for_execution": False,
             "required_measurements": ["linear_state_pool", "rank_device_mapping", "runtime_peak_memory"],
-            "phases": ["load", "warmup", "request"], "execution_blockers": ["managed_calibration_sandbox", "phase_peak_collector"]}
+            "phases": ["load", "warmup", "request"],
+            "execution_blockers": [] if any(c.get("proposal_template") for c in selected)
+            else sorted({c["review_blocker"] for c in selected})}
 
 
 def recommend(service, request, servers, *, owner=False, session_id=None):
@@ -477,6 +479,10 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
 
     attach_observations(service, advice, matches, images_by_node, observations, executors, registered,
                         owner=owner, session_id=session_id)
+    if advice.get("calibration"):
+        from .deployment_history import attach_calibration_observations
+
+        attach_calibration_observations(service, advice, observations, executors, owner=owner, session_id=session_id)
     advice["knowledge"] = _deployment_knowledge(service, advice, registered, model_digest, images, observations, targets if baselines else ())
     result["deployment_advice"] = advice
     return result

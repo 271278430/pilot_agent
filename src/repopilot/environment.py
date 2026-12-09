@@ -22,30 +22,74 @@ def git_environment(environment=None):
             and not key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))}
 
 
-def process_running(pid: int) -> bool:
+def _windows_process(pid, read_start):
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    rights = 0x00100000 | (0x1000 if read_start else 0)
+    handle = kernel.OpenProcess(rights, False, pid)
+    if not handle:
+        return "" if ctypes.get_last_error() == 87 else None
+    try:
+        status = kernel.WaitForSingleObject(handle, 0)
+        if status == 0:
+            return ""
+        if status != 258:
+            return None
+        if not read_start:
+            return "running"
+        times = ctypes.POINTER(wintypes.FILETIME)
+        kernel.GetProcessTimes.argtypes = [wintypes.HANDLE, times, times, times, times]
+        kernel.GetProcessTimes.restype = wintypes.BOOL
+        created, exited, system, user = (wintypes.FILETIME() for _ in range(4))
+        if not kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in (created, exited, system, user))):
+            return None
+        return f"windows:{created.dwHighDateTime:08x}{created.dwLowDateTime:08x}"
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def process_start_id(pid: int) -> str | None:
+    if pid <= 0:
+        return ""
+    if os.name == "nt":
+        return _windows_process(pid, True)
+    if sys.platform.startswith("linux"):
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
+        except FileNotFoundError:
+            return ""
+        except (OSError, IndexError):
+            return None
+        if len(fields) <= 19 or not fields[19].isdigit():
+            return None
+        if fields[0] in {b"Z", b"X"}:
+            return ""
+        try:
+            boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        except OSError:
+            return None
+        return f"linux:{boot_id}:{int(fields[19])}" if boot_id else None
+    return None
+
+
+def process_running(pid: int, start_id: str | None = None) -> bool:
     """Probe a lock owner without sending a signal on Windows."""
     if pid <= 0:
         return False
+    if start_id is not None:
+        observed = process_start_id(pid)
+        if observed is not None:
+            return bool(observed) and observed == start_id
     if os.name == "nt":
-        import ctypes
-        from ctypes import wintypes
-
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        kernel.OpenProcess.restype = wintypes.HANDLE
-        kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-        kernel.WaitForSingleObject.restype = wintypes.DWORD
-        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-        kernel.CloseHandle.restype = wintypes.BOOL
-        handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
-        if not handle:
-            # ERROR_INVALID_PARAMETER means the PID does not exist. Access
-            # denied/other errors must conservatively retain the lock.
-            return ctypes.get_last_error() != 87
-        try:
-            return kernel.WaitForSingleObject(handle, 0) != 0  # WAIT_OBJECT_0
-        finally:
-            kernel.CloseHandle(handle)
+        return _windows_process(pid, False) != ""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

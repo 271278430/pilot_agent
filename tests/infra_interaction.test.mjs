@@ -202,6 +202,26 @@ test('native settlement notification contains only a Job reference and preserves
   assert.equal(prompts.length,1)
 })
 
+test('Owner calibration start and job settlement leave the native model idle',async()=>{
+  const calls=[],hooks=new Map(),prompts=[]
+  const agent={id:'calibration-root',status:'idle',ctx:{},session:{header:{}}}
+  const view={task:{id:'calibration-task',plan:{kind:'capacity_calibration'},state:{status:'running',active_job:'job'}},events:[]}
+  const handler=async op=>{calls.push(op);return op==='infra-asset-monitor'?[]:view}
+  const rpc=rpcFixture(handler,{
+    on:(name,fn)=>hooks.set(name,fn),sessionController:{resolveAgent:async()=>({agent}),prompt:async value=>prompts.push(value)},
+    sandboxPolicy:{resolve:()=>({mode:'workspace-write'})},agentPresets:{composedPreset:()=> 'infra-lead'},
+    pilotWorkspace:{request:handler,waitTree:async()=>{}},
+  })
+  assert.equal((await rpc('start',agent.id,{request_id:'owner-calibration',expected_revision:1})).ok,true)
+  assert.deepEqual(calls.splice(0),['infra-view','infra-bind','infra-start'])
+  view.task.state.active_job=null
+  view.events.push({kind:'job_settled',seq:1,data:{id:'job',action:'calibrate',status:'completed',evidence:'jobs/job/result.json'}})
+  hooks.get('agent/created')({agent});hooks.get('agent/status')({agent,status:'idle'})
+  await new Promise(setImmediate)
+  assert.deepEqual(calls,['infra-asset-monitor','infra-view'])
+  assert.deepEqual(prompts,[])
+})
+
 test('view remains available while an expert is still settling', async () => {
   let release, entered, timer
   const waiting = new Promise(resolve => { release = resolve })
@@ -719,6 +739,8 @@ test('matrix fields accept Chinese commas and submit current values without rely
   const element=nodes(body.render()).find(n=>n.type?.name==='Editor')
   let saved,validity=''
   const editor=ui.mount({...element,props:{...element.props,onSave:plan=>{saved=plan}}})
+  const kind=nodes(editor.tree()).find(n=>n.type==='label'&&n.children[0]==='业务类型')
+  assert.ok(kind&&!nodes(kind).some(n=>n.props.value==='capacity_calibration'))
   const field=()=>nodes(nodes(editor.tree()).find(n=>n.type==='label'&&text(n).startsWith('输入 token 长度'))).find(n=>n.type==='input')
   field().props.onChange({target:{value:'128，256',setCustomValidity:v=>{validity=v}}})
   editor.render()

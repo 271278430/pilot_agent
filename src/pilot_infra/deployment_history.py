@@ -16,6 +16,7 @@ from .deployment_comparison import (
 )
 from .fleet_worker import pid_budget, pid_limit_matches
 from .node_authority import allowed_operations
+from .resource_assessment import calibration_conditions, calibration_devices
 from .service import DEFAULT_ADAPTER
 from .store import digest
 
@@ -158,4 +159,102 @@ def attach_observations(service, advice, models, images, observations, executors
                 if observed:
                     option["observed_baseline"] = observed
             except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError, sqlite3.DatabaseError):
+                continue
+
+
+def _calibration_result(service, db, target, observation, executor, owner, session_id):
+    from .calibration_evidence import calibration_measurements, calibration_scope
+    from .container_runtime import runtime_digest
+    from .deployment_advice import calibration_binding
+    from .remote_engine import node_operation_id
+    from .resource_contracts import ResourceProposal
+
+    template = ResourceProposal.model_validate({"request_id": "history-check", **target["proposal_template"]})
+    plan = template.plan.model_dump()
+    evidence = template.recommendation_evidence.model_dump(exclude_none=True)
+    node, ids = plan["machine_id"], plan["gpu_ids"]
+    devices = calibration_devices(observation, ids)
+    binding = calibration_binding(executor)
+    if not binding or evidence["executor_binding_sha256"] != binding:
+        return
+    rows = db.execute("""
+        SELECT o.*, t.plan, json_extract(t.state,'$.candidates[0]') AS candidate, p.data AS proposal
+        FROM tasks t INDEXED BY deployment_task_placement
+        JOIN resource_grants g ON g.id=json_extract(t.plan,'$.authorization_id') AND g.task_id=t.id
+        JOIN resource_proposals p ON p.id=g.proposal_id
+        JOIN operations o ON o.task_id=t.id AND o.action='calibrate'
+        WHERE json_valid(t.plan) AND json_extract(t.plan,'$.kind')='capacity_calibration'
+          AND json_extract(t.plan,'$.machine_id')=? AND json_extract(t.plan,'$.model_asset')=?
+          AND json_extract(t.plan,'$.image_asset')=? AND json_extract(t.plan,'$.gpu_ids')=json(?)
+          AND json_extract(o.data,'$.calibration_conditions')=?
+          AND (? OR (p.root_session=? AND json_extract(p.data,'$.root_session')=p.root_session
+              AND json_extract(t.state,'$.session_id')=p.root_session AND EXISTS
+              (SELECT 1 FROM bindings WHERE task_id=t.id AND session_id=p.root_session)))
+        ORDER BY o.rowid DESC LIMIT 8
+        """, (node, plan["model_asset"], plan["image_asset"], json.dumps(ids),
+              calibration_conditions(plan, template.limits.model_dump(), evidence, observation), owner is True, session_id))
+    for row in rows:
+        old, proposal, data = (json.loads(row[k]) for k in ("plan", "proposal", "data"))
+        if (old["serving"] != plan["serving"] or old["workload"] != plan["workload"]
+                or proposal["limits"] != template.limits.model_dump()
+                or any(proposal["recommendation_evidence"].get(k) != v for k, v in evidence.items() if k != "observation_digest")):
+            continue
+        task_id, job_id = row["task_id"], row["id"]
+        if any(not re.fullmatch("[0-9a-f]{32}", s) for s in (task_id, job_id)) or row["status"] != "completed":
+            return
+        assets, _, previous = approved_environment(db, task_id, old, data["ended_epoch"])
+        machine = executor["machine_identity"]
+        if (previous["identity"]["machine_fingerprint"] != machine or observation["identity"]["machine_fingerprint"] != machine
+                or calibration_devices(previous, ids) != devices):
+            continue
+        candidate = json.loads(row["candidate"])
+        material = {k: v for k, v in candidate.items() if k not in {"digest", "id"}}
+        result = read_result(service.store, task_id, row, MAX_ARTIFACT_BYTES)
+        workload = {"input_tokens": plan["workload"]["input_lengths"][0], "concurrency": plan["workload"]["concurrency"][0],
+                    "output_tokens": plan["workload"]["max_new_tokens"]}
+        claim = data["calibration_binding"]
+        operation = node_operation_id(job_id, "calibrate")
+        expected = {"passed": True, "capacity_verified": False, "cleanup_confirmed": True, "task_id": task_id,
+                    "node_operation_id": operation, "node_request_sha256": claim["request_sha256"], "candidate_digest": candidate["digest"],
+                    "model_manifest_sha256": target["model_manifest_sha256"], "image_digest": target["image_digest"],
+                    "machine_identity": machine, "boot_id": executor["probe"]["boot_id"], "gpu_ids": ids, "workload": workload}
+        if (digest({k: result[k] for k in expected}) != digest(expected) or data["consumer_task_id"] != task_id
+                or not sha(result["container_id"]) or not sha(claim["request_sha256"])
+                or claim["operation_id"] != operation or claim["task_id"] != task_id or claim["candidate_digest"] != candidate["digest"]
+                or calibration_scope(executor, claim["scope"]) != claim["scope"]
+                or candidate["id"] != "c1" or data["candidate_id"] != "c1" or candidate["kind"] != plan["kind"]
+                or candidate["serving"] != plan["serving"] or candidate["digest"] != digest(material) or candidate["plan_sha256"] != digest(old)
+                or candidate["scope_sha256"] != proposal["digest"] or candidate["runtime_digest"] != runtime_digest(assets["image"])
+                or not candidate["model_manifest_digest"] == expected["model_manifest_sha256"] == assets["model"]["manifest_digest"]
+                or not candidate["image_digest"] == expected["image_digest"] == assets["image"]["digest"]):
+            return
+        observations = result["observations"]
+        missing = calibration_measurements(observations, ids, workload)
+        samples = observations["device_free_mib"]
+        if (missing != result["missing_measurements"] or any(
+                any(v > d[-1] for v, d in zip(values, devices, strict=True)) for values in samples.values() if values is not None)):
+            return
+        return {"task_id": task_id, "job_id": job_id, "evidence_sha256": data["result"]["evidence_sha256"],
+                "server_id": node, "gpu_ids": ids, "model_manifest_sha256": result["model_manifest_sha256"],
+                "image_digest": result["image_digest"], "cleanup_confirmed": True, "capacity_verified": False, "workload": workload,
+                "observations": {"device_free_mib": samples, "completed_sequences": workload["concurrency"],
+                                 "state_pool_log": observations["state_pool_log"]},
+                "missing_measurements": sorted(missing)}
+
+
+def attach_calibration_observations(service, advice, observations, executors, *, owner=False, session_id=None):
+    targets = (advice.get("calibration") or {}).get("targets", [])
+    if not targets or owner is not True and not session_id:
+        return
+    with service.store.db() as db:
+        db.execute("BEGIN")
+        for target in targets:
+            if not target.get("proposal_template"):
+                continue
+            node = target["server_id"]
+            try:
+                result = _calibration_result(service, db, target, observations[node], executors[node], owner, session_id)
+                if result:
+                    target["calibration_observation"] = result
+            except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, sqlite3.DatabaseError):
                 continue

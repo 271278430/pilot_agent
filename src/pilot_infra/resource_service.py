@@ -1,6 +1,7 @@
 """Resource decisions and bounded task authority shared by native tools and Web."""
 
 import json
+import math
 import re
 import time
 import uuid
@@ -9,7 +10,14 @@ from repopilot.storage import now
 
 from .contracts import CreateTask, InfraPlan
 from .fleet_worker import checked_page_size, jit_compile_jobs, pid_budget, sglang_page_size
-from .resource_assessment import assess, check_capacity, check_gpu_occupancy
+from .resource_assessment import (
+    assess,
+    calibration_devices,
+    check_capacity,
+    check_gpu_occupancy,
+    check_host_capacity,
+    hybrid_capacity,
+)
 from .resource_contracts import (
     AssessRequest,
     ObserveRequest,
@@ -26,6 +34,7 @@ from .store import deployment_assets, digest
 RESOURCE_READ = {"resource_catalog", "resource_observe", "resource_assess", "resource_review"}
 RESOURCE_WRITE = {"resource_propose", "resource_request_approval", "resource_execute"}
 SGLANG_CAPACITY_RULE = "sglang-static-budget-v1"
+CALIBRATION_CAPACITY_RULE = "sglang-hybrid-calibration-v1"
 
 
 class ResourceService:
@@ -266,6 +275,89 @@ class ResourceService:
             value["engine_source_profile"] = profile(self.root, plan["engine_source_profile"])
         return value
 
+    def check_calibration_capacity(self, server, plan, limits, assets, observation, executor, *, task_id=None):
+        from .deployment_advice import (
+            _compatible_image,
+            calibration_static_mib,
+            image_import_checks,
+        )
+
+        image, model = assets["image"], {**assets["model"], "basis": "current"}
+        if (plan["kind"] != "capacity_calibration" or server["connection"]["transport"] not in {"ssh", "ssh_chain", "existing_tunnel"}
+                or not executor or observation.get("schema_version") != 1 or observation.get("scope") != "whole-machine"
+                or observation.get("accelerator_platform") != executor.get("platform")
+                or executor.get("platform") not in {"cuda", "musa"}
+                or (observation.get("identity") or {}).get("machine_fingerprint") != executor.get("machine_identity")
+                or any(a.get("server_id") != server["id"] for a in (image, model))):
+            raise ValueError("校准需要同一已登记节点、设备与容器资产的整机观测")
+        check_gpu_occupancy(observation, plan["gpu_ids"])
+        identities = calibration_devices(observation, plan["gpu_ids"])
+        if identities[0][0] != executor["platform"] or len({(d[0], *d[2:]) for d in identities}) != 1:
+            raise ValueError("校准需要同一平台、型号、驱动和容量的设备")
+        if plan.get("authorization_id"):
+            from .deployment_comparison import approved_environment
+
+            with self.store.db() as db:
+                _, _, original = approved_environment(db, task_id, plan, self.clock())
+            if identities != calibration_devices(original, plan["gpu_ids"]):
+                raise ValueError("当前物理 GPU 与批准时的设备身份不同")
+        devices = [g for g in observation["gpus"] if g["index"] in plan["gpu_ids"]]
+        capacity = hybrid_capacity(model, plan["serving"]["context_length"], plan["workload"]["concurrency"][0])
+        if (not capacity or model["manifest_digest"] != capacity["model_manifest_sha256"]
+                or not _compatible_image(image, {**observation, "gpus": devices}, model["manifest"]["config"], model["manifest_digest"])
+                or image_import_checks(image, model, require_collector=True)
+                or plan["serving"]["attention_backend"] != image["stack_recipe"]["attention_backends"][0]
+                or len(devices) > 1 and "tensor_parallel" not in image["stack_recipe"]["capabilities"]):
+            raise ValueError("校准与当前混合注意力模型、镜像或采集能力不匹配")
+        static = calibration_static_mib(model, capacity, len(devices))
+        fraction = plan["serving"]["mem_fraction_static"]
+        minimum_free_mib = math.ceil(max(static / fraction, 2048 / (1 - fraction)))
+        for gpu in devices:
+            free = gpu.get("free_mib")
+            if (type(free) not in (int, float) or not math.isfinite(free)
+                    or not minimum_free_mib <= free <= gpu["total_mib"]):
+                raise ValueError("校准设备不匹配或各 rank 的已知显存下界与动态余量不足")
+        check_cpu_affinity(limits, observation.get("cpu"))
+        check_host_capacity(observation, limits, executor["root"])
+        return minimum_free_mib
+
+    def calibration_review(self, server, plan, limits, assets, observation, evidence):
+        from .asset_service import AssetService
+        from .deployment_advice import single_node_candidates
+        from .distributed_contracts import DistributedReadiness
+        from .fleet_transport import worker_current
+        from .node_authority import current_node_check
+
+        self.fresh(server, observation)
+        if (observation["digest"] != evidence["observation_digest"]
+                or digest({k: v for k, v in observation.items() if k != "digest"}) != observation["digest"]):
+            raise ValueError("推荐依据已变化，请重新观测并生成校准建议")
+        fleet = AssetService(self.root)
+        executor = fleet.executor(server["id"])
+        if not worker_current(executor) or not current_node_check(server, executor, self.clock()):
+            raise ValueError("校准执行器或节点核验已过期")
+        self.check_calibration_capacity(server, plan, limits, assets, observation, executor)
+        for kind, item in (("model", assets["model"]), ("image", assets["image"])):
+            registered = fleet.asset(item["id"])
+            if (registered["kind"] != kind or registered["server_id"] != server["id"] or registered["status"] != "ready"
+                    or registered.get("operation_id") or registered["revision"] != item.get("fleet_asset_revision")):
+                raise ValueError("校准需要已核验且未被其他操作占用的已登记模型和镜像")
+        with self.store.db() as db:
+            locks = {key for (key,) in db.execute("SELECT resource FROM locks")}
+        busy = {p["gpu_uuid"] for p in observation["gpu_processes"]}
+        available = [g["index"] for g in observation["gpus"] if g["index"] in server["policy"]["approvable_gpu_ids"]
+                     and g["uuid"] not in busy and f"{server['id']}:gpu:{g['index']}" not in locks]
+        model = {**assets["model"], "basis": "current", "revision": assets["model"]["fleet_asset_revision"]}
+        request = DistributedReadiness(model_asset=model["id"], context_length=plan["serving"]["context_length"],
+                                      concurrency=plan["workload"]["concurrency"][0])
+        row = {"next_checks": [], "model_assets": [model], "idle_authorized_gpu_ids": available}
+        _, _, targets = single_node_candidates(request, server, row, observation, executor,
+                                               {model["id"]: model}, [assets["image"]], executor["root"])
+        template = (targets[0].get("proposal_template") if targets else None)
+        if (not template or evidence != template["recommendation_evidence"] or limits != template["limits"]
+                or {**plan, "authorization_id": None} != InfraPlan.model_validate(template["plan"]).model_dump()):
+            raise ValueError("校准方案、资源限额或执行器与当前推荐依据不匹配，请重新生成建议")
+
     def propose(self, args, session_id):
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,120}", session_id):
             raise ValueError("资源方案必须绑定官方根会话")
@@ -277,8 +369,12 @@ class ResourceService:
         saved = json.loads(previous["data"]) if previous else None
         if previous and previous["root_session"] != session_id:
             raise ValueError("资源请求ID冲突或跨会话使用")
-        request = ResourceProposal.model_validate({**args, "plan": self.assets.place_plan(
-            args.get("plan"), saved["plan"] if saved else None)})
+        supplied_plan = args.get("plan")
+        if isinstance(supplied_plan, dict) and supplied_plan.get("kind") == "capacity_calibration":
+            request = ResourceProposal.model_validate(args)
+        else:
+            request = ResourceProposal.model_validate({**args, "plan": self.assets.place_plan(
+                supplied_plan, saved["plan"] if saved else None)})
         payload = request.model_dump()
         if request.recommendation_evidence is None:
             # Existing request digests were calculated before this optional field existed.
@@ -310,26 +406,23 @@ class ResourceService:
                        "image_digest": frozen["image"].get("digest"), "observation_digest": observation["digest"],
                        "model_revision": frozen["model"].get("fleet_asset_revision"),
                        "image_revision": frozen["image"].get("fleet_asset_revision")}
-            changed = [key for key, value in evidence.items() if type(current[key]) is not type(value) or current[key] != value]
+            changed = [key for key, value in evidence.items() if key in current and (type(current[key]) is not type(value) or current[key] != value)]
             if changed:
                 raise ValueError("推荐依据已变化，请重新生成部署建议：" + "、".join(changed))
-        from .asset_service import AssetService
-
-        if server["connection"]["transport"] != "local":
-            from .fleet_transport import worker_current
-
-            executor = AssetService(self.root).executor(server["id"])
-            if not worker_current(executor):
-                raise ValueError("节点执行器版本需更新；先在空闲状态重新核验并准备")
-            execution_root = executor["root"]
+        if plan["kind"] == "capacity_calibration":
+            self.calibration_review(server, plan, limits, frozen, observation, evidence)
         else:
             execution_root = self.root
-        check_gpu_occupancy(
-            observation, plan["gpu_ids"],
-            allow_shared=server["policy"].get("gpu_sharing") == "shared",
-        )
-        check_capacity(observation, plan, limits, frozen["model"], execution_root,
-                       frozen["image"].get("engine", "sglang"))
+            if server["connection"]["transport"] != "local":
+                from .asset_service import AssetService
+                from .fleet_transport import worker_current
+
+                executor = AssetService(self.root).executor(server["id"])
+                if not worker_current(executor):
+                    raise ValueError("节点执行器版本需更新；先在空闲状态重新核验并准备")
+                execution_root = executor["root"]
+            check_gpu_occupancy(observation, plan["gpu_ids"], allow_shared=server["policy"].get("gpu_sharing") == "shared")
+            check_capacity(observation, plan, limits, frozen["model"], execution_root, frozen["image"].get("engine", "sglang"))
         scope = {
             "plan": plan,
             "limits": limits,
@@ -344,7 +437,7 @@ class ResourceService:
         if evidence:
             scope["recommendation_evidence"] = evidence
         if frozen["image"].get("engine", "sglang") == "sglang":
-            scope["capacity_rule"] = SGLANG_CAPACITY_RULE
+            scope["capacity_rule"] = CALIBRATION_CAPACITY_RULE if plan["kind"] == "capacity_calibration" else SGLANG_CAPACITY_RULE
         value = {
             "id": uuid.uuid4().hex,
             **scope,
@@ -360,6 +453,13 @@ class ResourceService:
         }
         with self.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
+            concurrent = db.execute("SELECT root_session,data FROM resource_proposals WHERE request_id=?",
+                                    (request.request_id,)).fetchone()
+            if concurrent:
+                stored = json.loads(concurrent["data"])
+                if concurrent["root_session"] == session_id and stored["request_digest"] == value["request_digest"]:
+                    return stored
+                raise ValueError("资源请求ID冲突或跨会话使用")
             if any(frozen[k].get("server_id") for k in ("model", "image")):
                 with self.registry.db() as registry:
                     from .asset_service import AssetService
@@ -400,8 +500,9 @@ class ResourceService:
 
     def recheck(self, value):
         server = self.registry.get(value["server_id"])
+        calibration = value["plan"]["kind"] == "capacity_calibration"
         if (value.get("assets", {}).get("image", {}).get("engine", "sglang") == "sglang"
-                and value.get("capacity_rule") != SGLANG_CAPACITY_RULE):
+                and value.get("capacity_rule") != (CALIBRATION_CAPACITY_RULE if calibration else SGLANG_CAPACITY_RULE)):
             raise ValueError("SGLang容量预检规则已变化，请重新观测和制定方案")
         fields = ("plan", "limits", "server_id", "server_revision", "policy_revision", "observation_id",
                   "observation_digest", "assets", "root_session", "recommendation_evidence", "capacity_rule")
@@ -417,6 +518,9 @@ class ResourceService:
         self.within_policy(server, value["plan"], value["limits"])
         if self.snapshot_assets(value["plan"]) != value["assets"]:
             raise ValueError("模型或引擎登记已变化，需重新制定方案")
+        if calibration:
+            self.calibration_review(server, value["plan"], value["limits"], value["assets"], self.latest(server["id"]),
+                                    value["recommendation_evidence"])
         return server
 
     def decide(self, args, session_id="", owner=False, source="owner-web"):
@@ -493,7 +597,7 @@ class ResourceService:
                     "assets_digest": digest(value["assets"]),
                     "limits": value["limits"],
                     "expires_at": self.clock() + value["limits"]["duration_seconds"],
-                    "source_edit": server["policy"]["allow_source_edit"],
+                    "source_edit": plan["kind"] != "capacity_calibration" and server["policy"]["allow_source_edit"],
                     "revoked": False,
                 }
                 db.execute(
@@ -530,6 +634,16 @@ class ResourceService:
         if action == "stop":
             return None
         plan = task["plan"]
+        calibration = plan["kind"] == "capacity_calibration"
+        if calibration:
+            if action not in {"execute", "validate", "start", "calibrate"} or not plan.get("authorization_id"):
+                raise ValueError("容量校准只允许一次获批的独立校准作业")
+            if ((action == "calibrate" and candidate is None)
+                    or candidate is not None and (candidate.get("id") != "c1" or candidate.get("serving") != plan["serving"]
+                                                 or task["state"]["candidates"] != [candidate])):
+                raise ValueError("校准候选与获批的固定参数不匹配")
+        elif action == "calibrate":
+            raise ValueError("校准作业需要专用的一次性批准")
         server = self.registry.get(plan["machine_id"])
         if not server["enabled"] or server["policy"]["mode"] != "review":
             raise ValueError("当前服务器权限不允许执行")
@@ -558,7 +672,8 @@ class ResourceService:
             return None
         with self.store.db() as db:
             row = db.execute(
-                "SELECT g.data, json_extract(p.data,'$.limits') FROM resource_grants g "
+                "SELECT g.data, json_extract(p.data,'$.limits'), json_extract(p.data,'$.recommendation_evidence.executor_binding_sha256') "
+                "FROM resource_grants g "
                 "LEFT JOIN resource_proposals p ON p.id=g.proposal_id WHERE g.id=?", (grant_id,)
             ).fetchone()
         if not row:
@@ -582,6 +697,17 @@ class ResourceService:
             raise ValueError("服务器权限版本变化，旧任务授权已失效")
         if digest(self.snapshot_assets(plan)) != grant["assets_digest"]:
             raise ValueError("授权绑定的模型或引擎已变化")
+        if calibration:
+            from .asset_service import AssetService
+            from .deployment_advice import calibration_binding
+
+            approved_binding = row[2]
+            if not approved_binding or calibration_binding(AssetService(self.root).executor(server["id"])) != approved_binding:
+                raise ValueError("授权绑定的校准执行器已变化")
+            if action == "start":
+                with self.store.db() as db:
+                    proposal = db.execute("SELECT data FROM resource_proposals WHERE id=?", (grant["proposal_id"],)).fetchone()
+                self.recheck(json.loads(proposal[0]))
         self.within_policy(server, plan, grant["limits"])
         if action == "source_write" and not grant["source_edit"]:
             raise ValueError("此授权不允许源码修改")

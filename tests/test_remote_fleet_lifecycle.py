@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from pilot_infra import fleet_worker as worker
+from pilot_infra.calibration_evidence import calibration_scope, checked_calibration
 from pilot_infra.remote_engine import RemoteEngine, launch_cgroup_receipt
 
 
@@ -155,7 +156,8 @@ def test_remote_identity_requires_exact_types_for_approved_cpu_settings(cpus, jo
 
 
 @pytest.mark.parametrize(("cores", "expected", "jobs"), [(2, "1", None), (8, "4", None), (4, "2", 1)])
-def test_launch_bounds_each_rank_blas_threads_to_the_cpu_allocation(tmp_path, monkeypatch, cores, expected, jobs):
+@pytest.mark.parametrize("calibration", [False, True])
+def test_launch_bounds_each_rank_blas_threads_to_the_cpu_allocation(tmp_path, monkeypatch, cores, expected, jobs, calibration):
     """The saved launch contract must constrain pools before any container is created."""
     task, op = uuid.uuid4().hex, uuid.uuid4().hex
     image_id = "sha256:" + "a" * 64
@@ -177,12 +179,17 @@ def test_launch_bounds_each_rank_blas_threads_to_the_cpu_allocation(tmp_path, mo
         request["limits"]["pid_limit"] = 640
         request["pid_limit_grant_id"] = uuid.uuid4().hex
         monkeypatch.setattr(worker.os, "sched_getaffinity", lambda _: set(range(64)), raising=False)
+    if calibration:
+        request.update(action="calibrate", workload={"input_tokens": 128, "concurrency": 1, "output_tokens": 8})
+        request["candidate"].update(id="c1", digest="b" * 64, kind="capacity_calibration")
+        request["limits"]["disk_gib"] = 0.2
+        request["image"]["backend"] = "docker"
     effects = []
 
     def docker(args, **kwargs):
         effects.append(args)
         if args[:2] == ["image", "inspect"]:
-            return SimpleNamespace(stdout=json.dumps([{"Id": image_id}]))
+            return SimpleNamespace(stdout=json.dumps([{"Id": image_id, "Config": {}}]))
         if args[:2] == ["network", "create"]:
             return SimpleNamespace(stdout="network")
         assert args[0] == "create"
@@ -230,8 +237,20 @@ def test_launch_bounds_each_rank_blas_threads_to_the_cpu_allocation(tmp_path, mo
     assert records[0]["environment"]["XDG_CACHE_HOME"] == "/jit/cache"
     assert records[0]["environment"]["MAX_JOBS"] == str(jobs or min(cores, 4))
     assert records[0].get("jit_compile_jobs") == jobs
-    assert ("--page-size" in records[0]["command"]) is (jobs is not None)
-    if jobs is not None:
+    if calibration:
+        args = effects[-1]
+        assert args[args.index("--network") + 1] == "none" and "-p" not in args
+        assert all("network" != line[0] for line in effects)
+        assert "--no-healthcheck" in args and args[args.index("--log-driver") + 1] == "local"
+        command = records[0]["command"]
+        assert "sglang.launch_server" not in command and "0.0.0.0" not in command
+        assert worker.CALIBRATION_RUNNER in command and worker.LEASE_SUPERVISOR in command
+        settings, load, run = json.loads(command[-1])
+        assert load == request["workload"] and run == op and settings["tp_size"] == 2
+        assert settings.get("page_size") == (1 if jobs is not None else None)
+    else:
+        assert ("--page-size" in records[0]["command"]) is (jobs is not None)
+    if jobs is not None and not calibration:
         args = records[0]["command"]
         assert records[0]["page_size"] == 1 and args[args.index("--page-size") + 1] == "1"
     assert records[0].get("cpu_ids") == request["limits"].get("cpu_ids")
@@ -386,6 +405,225 @@ def contract(root, monkeypatch):
     monkeypatch.setattr(worker, "inspect", lambda _: obj)
     monkeypatch.setattr(worker, "network_info", lambda _: network)
     return task, obj, record, network
+
+
+@pytest.mark.parametrize("invalid", [False, True])
+def test_calibration_program_checks_exact_token_batch_and_shuts_down(monkeypatch, capsys, invalid):
+    checkpoints, batches, closed = [], [], []
+    class FakeSGLang:
+        def __init__(self, **settings):
+            assert settings == {"model_path": "/model", "dtype": "bfloat16", "skip_tokenizer_init": True, "tp_size": 2, "log_level": "info"}
+
+        def generate(self, *, input_ids, sampling_params):
+            batches.append(input_ids)
+            length = sampling_params["max_new_tokens"]
+            return [{"meta_info": {"prompt_tokens": len(ids), "completion_tokens": length},
+                     "output_ids": [2] * (length - int(invalid and len(batches) == 2))} for ids in input_ids]
+
+        def shutdown(self):
+            closed.append(True)
+
+    program = {"__name__": "calibration"}
+    exec(worker.CALIBRATION_RUNNER, program)
+    program["checkpoint"] = checkpoints.append
+    monkeypatch.setitem(sys.modules, "sglang", SimpleNamespace(Engine=FakeSGLang))
+    workload = {"concurrency": 2, "input_tokens": 32, "output_tokens": 8}
+    op = uuid.uuid4().hex
+    monkeypatch.setattr(sys, "argv", ["calibrate", json.dumps([{"tp_size": 2}, workload, op])])
+    if invalid:
+        with pytest.raises(ValueError, match="token counts"):
+            program["run"]()
+        assert checkpoints == ["loaded", "warmed"] and not capsys.readouterr().out
+    else:
+        program["run"]()
+        assert checkpoints == list(worker.CALIBRATION_PHASES)
+        marker = capsys.readouterr().out.strip().removeprefix("PILOT_CALIBRATION_" + op + " ")
+        assert len(json.loads(marker)) == 2
+    assert [len(ids) for ids in batches[1]] == [32, 32] and batches[1][0] != batches[1][1]
+    assert closed == [True]
+
+
+@pytest.mark.parametrize("mode", ["success", "port", "volume", "expired", "replacement"])
+def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp_path, monkeypatch, mode):
+    task, obj, record, _ = contract(tmp_path, monkeypatch)
+    op, container = record["labels"]["pilot.infra.launch"], "a" * 64
+    shape = {"concurrency": 1, "input_tokens": 16, "output_tokens": 8}
+    serving = {"context_length": 512}
+    req = {"action": "calibrate", "task_id": task, "candidate": {"kind": "capacity_calibration", "digest": record["candidate_digest"],
+           "model_manifest_digest": record["model_manifest"], "image_digest": record["image"], "serving": serving},
+           "deadline": time.time() + 60, "workload": shape, "gpu_ids": record["gpu_ids"], "gpu_uuids": ["GPU-7"], "min_free_mib": 4096,
+           "boot_id": "boot", "machine_identity": "machine"}
+    space = worker.calibration_space({"disk_gib": 0.2, "memory_gib": 1})
+    assert space["shm"] * 2 + 2 * 1024**2 <= 0.2 * 1024**3
+    record.update(container_id=container, network=None, kind="capacity_calibration", space=space)
+    worker.atomic(worker.state_path(tmp_path, task), record)
+    obj.update(Id=container, State={"Running": False, "Status": "created"}, NetworkSettings={"Ports": None})
+    obj["HostConfig"].update(NetworkMode="none", Runtime="runc", IpcMode="private", Tmpfs=space["tmpfs"], ShmSize=space["shm"],
+                             LogConfig={"Type": "local", "Config": {"max-size": "512k", "max-file": "1"}})
+    if mode == "port":
+        obj["HostConfig"]["PortBindings"] = {"30000/tcp": [{"HostIp": "127.0.0.1"}]}
+    if mode == "volume":
+        obj["Mounts"].append({"Type": "volume", "Destination": "/data", "RW": True})
+    phases, effects = [], []
+    pool_line = "[2026-01-01 12:00:00] Mamba Cache is allocated. max_mamba_cache_size: 80, conv_state size: 0.30GB, ssm_state size: 2.50GB"
+
+    def docker(args, **kwargs):
+        effects.append(args)
+        if args == ["start", container]:
+            obj["State"].update(Running=True, Status="running")
+            if mode == "replacement":
+                obj["Id"] = "b" * 64
+        elif args[0] == "exec" and args[-1] in worker.CALIBRATION_PHASES:
+            phases.append(args[-1])
+            if args[-1] == "generated":
+                obj["State"].update(Running=False, Status="exited", ExitCode=0)
+        elif args[0] == "exec":
+            return SimpleNamespace(stdout=worker.CALIBRATION_PHASES[len(phases)], returncode=0)
+        elif args == ["logs", container]:
+            return SimpleNamespace(stdout=pool_line + "\nPILOT_CALIBRATION_" + op + " " + json.dumps(["d" * 64]) + "\n")
+        elif args == ["rm", container]:
+            obj.clear()
+        else:
+            pytest.fail("Unexpected Docker action " + str(args))
+
+    monkeypatch.setattr(worker, "docker", docker)
+    monkeypatch.setattr(worker, "command", lambda cmd, **_: SimpleNamespace(stdout="" if "compute-apps" in cmd[1] else "7, GPU-7, 20000"))
+    monkeypatch.setattr(worker, "cancelled", lambda *args: mode == "expired")
+    monkeypatch.setattr(worker, "calibration_memory", lambda *_: [1234] if len(phases) == 0 else None)
+    monkeypatch.setattr(worker.time, "sleep", lambda _: None)
+    if mode != "success":
+        with pytest.raises((ValueError, InterruptedError)):
+            worker.run_calibration(tmp_path, req, op, record)
+        assert effects == ([["start", container]] if mode == "replacement" else [])
+        return
+    result = worker.run_calibration(tmp_path, req, op, record)
+    assert phases == list(worker.CALIBRATION_PHASES) and effects[-1] == ["rm", container] and not obj
+    row = {"request": req, "operation_id": op, "request_digest": worker.digest(req), "boot_id": "boot", "status": "completed", "result": result}
+    binding = {"task_id": task, "operation_id": op, "request_sha256": row["request_digest"], "candidate_digest": record["candidate_digest"],
+               "scope": {"boot_id": "boot", "machine_identity": "machine"}}
+    verified = checked_calibration(row, binding)
+    assert verified["cleanup_confirmed"] and not verified["capacity_verified"]
+    assert verified["observations"]["state_pool_log"]["rows"][0]["slots"] == 80
+    assert set(verified["missing_measurements"]) == {"rank_device_mapping", "phase_memory_peaks", "device_memory_samples"}
+    for field, value in [("workload", {}), ("container_id", "wrong"), ("cleanup_confirmed", False), ("gpu_ids", [True])]:
+        with pytest.raises(ValueError):
+            checked_calibration({**row, "result": {**result, field: value}}, binding)
+    missing = checked_calibration({**row, "result": {**result, "pool_log_lines": pool_line.replace("Cache", "cache")}}, binding)
+    assert "state_pool_allocation" in missing["missing_measurements"] and missing["observations"]["state_pool_log"] is None
+
+
+@pytest.mark.parametrize("platform", ["cuda", "musa"])
+@pytest.mark.parametrize("change", ["ok", "floor", "uuid", "busy", "unknown"])
+def test_calibration_rechecks_current_device_identity_floor_and_processes(monkeypatch, platform, change):
+    device = "GPU-9" if platform == "cuda" else "musa-06:00.0"
+    floor = 9000 if change != "floor" else 20001
+    req = {"gpu_uuids": ["replacement" if change == "uuid" else device], "min_free_mib": floor}
+
+    def command(cmd, **_):
+        if platform == "musa":
+            processes = "9 123 sglang 128MiB" if change == "busy" else "No running processes found"
+            out = "9 S5000 | 06:00.0 | 0% 0MiB(20000MiB)\nProcesses:\n" + ("" if change == "unknown" else processes)
+        elif "compute-apps" in cmd[1]:
+            out = "GPU-9, 123" if change == "busy" else "unrecognized" if change == "unknown" else ""
+        else:
+            out = "9, GPU-9, 20000"
+        return SimpleNamespace(stdout=out)
+    monkeypatch.setattr(worker, "command", command)
+    if change == "ok":
+        assert worker.calibration_idle({"platform": platform, "gpu_ids": [9]}, req) == [20000]
+    else:
+        with pytest.raises(ValueError):
+            worker.calibration_idle({"platform": platform, "gpu_ids": [9]}, req)
+
+
+def test_calibration_recovery_fences_late_submission_and_checks_request_identity(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "fcntl", SimpleNamespace(flock=lambda *_: None, LOCK_EX=1))
+    op = uuid.uuid4().hex
+    request = {"action": "calibrate"}
+    payload = {"operation_id": op, "request_sha256": worker.digest(request)}
+    assert worker.dispatch(tmp_path, "recover_calibration", payload)["status"] == "absent"
+    with pytest.raises(ValueError, match="fenced"):
+        worker.dispatch(tmp_path, "submit", {"operation_id": op, "request": request})
+    row = {"operation_id": op, "request": request, "request_digest": worker.digest(request), "status": "cancelled", "cleanup_confirmed": True}
+    worker.atomic(worker.journal(tmp_path, op), row)
+    assert worker.dispatch(tmp_path, "recover_calibration", payload) == row
+    with pytest.raises(ValueError, match="different operation"):
+        worker.dispatch(tmp_path, "recover_calibration", {**payload, "request_sha256": "1" * 64})
+    probe = {"root": "/node", "machine_identity": "machine", "node_identity": "node", "worker_sha256": "code", "executor_epoch": "epoch", "boot_id": "boot"}
+    executor = {**probe, "probe": probe}
+    with pytest.raises(ValueError, match="registration"):
+        calibration_scope(executor, {**probe, "boot_id": "restarted"})
+    assert calibration_scope(executor, {**probe, "boot_id": "restarted"}, recovering=True)["boot_id"] == "restarted"
+
+
+def test_calibration_cleanup_preserves_uncertain_create_then_reclaims_matching_container(tmp_path, monkeypatch):
+    task, obj, record, _ = contract(tmp_path, monkeypatch)
+    op = record["labels"]["pilot.infra.launch"]
+    record.pop("container_id")
+    record.update(kind="capacity_calibration", create_attempted=True, network=None, resources=["cuda-7"])
+    worker.atomic(worker.state_path(tmp_path, task), record)
+    claim = worker.path_in(tmp_path, "locks/cuda-7.json")
+    worker.atomic(claim, {"task_id": task, "operation_id": op})
+    monkeypatch.setattr(worker, "inspect", lambda _: None)
+    with pytest.raises(ValueError, match="no acknowledgement"):
+        worker.stop_service(tmp_path, task, expected_launch=op)
+    assert claim.exists() and not json.loads(worker.state_path(tmp_path, task).read_text()).get("stopped")
+    obj.update(Id="b" * 64, State={"Running": False})
+    obj["Image"] = "foreign"
+    monkeypatch.setattr(worker, "inspect", lambda _: obj)
+    with pytest.raises(ValueError, match="original command"):
+        worker.stop_service(tmp_path, task, expected_launch=op)
+    obj["Image"] = record["image"]
+    def remove(args):
+        saved = json.loads(worker.state_path(tmp_path, task).read_text())
+        assert args == ["rm", "b" * 64] and saved["container_id"] == "b" * 64
+        obj.clear()
+    monkeypatch.setattr(worker, "docker", remove)
+    assert worker.stop_service(tmp_path, task, expected_launch=op)["passed"] and not claim.exists()
+
+
+@pytest.mark.parametrize("changed_boot", [False, True])
+def test_remote_calibration_records_intent_before_dispatch_and_cancels_original_job(monkeypatch, changed_boot):
+    digest = hashlib.sha256(Path(worker.__file__).read_bytes()).hexdigest()
+    probe = {"root": "/scope", "worker_sha256": digest, "boot_id": "boot", "machine_identity": "machine",
+             "node_identity": "hardware", "executor_epoch": "epoch"}
+    engine = object.__new__(RemoteEngine)
+    engine.executor = {**probe, "probe": probe}
+    effects = []
+    engine.task = {"id": uuid.uuid4().hex, "_operation_id": uuid.uuid4().hex, "state": {"deadline_epoch": time.time() + 60},
+                   "plan": {"kind": "capacity_calibration", "gpu_ids": [7], "workload": {"input_lengths": [128], "concurrency": [1],
+                            "max_new_tokens": 8, "requests_per_case": 1, "timeout_seconds": 90}},
+                   "_bind_calibration": lambda value: effects.append(("bind", value))}
+    engine.model = {"manifest_digest": "m"}
+    engine.candidate = {"digest": "f" * 64}
+    engine.image = {"backend": "docker", "engine": "sglang", "stack_recipe": {}}
+    engine.registered_identity = lambda: True
+    engine.limits = lambda: {}
+    cancelled = []
+
+    def call(action, value):
+        effects.append((action, value))
+        if action == "probe":
+            return {**probe, "boot_id": "changed" if changed_boot else "boot"}
+        if action == "lookup":
+            return None
+        if action == "status":
+            return {"status": "cancelled", "error": "original cancelled"} if cancelled else {"status": "running"}
+        if action == "cancel":
+            cancelled.append(value["operation_id"])
+        return {}
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    engine.call = call
+    with pytest.raises(ValueError, match="registration|original cancelled"):
+        engine.calibrate(lambda: True, gpu_uuids=["GPU-7"], min_free_mib=4000)
+    if changed_boot:
+        assert [action for action, _ in effects] == ["probe", "lookup"]
+        return
+    assert [action for action, _ in effects] == ["probe", "lookup", "bind", "submit", "status", "cancel", "status"]
+    binding, submission = effects[2][1], effects[3][1]
+    assert cancelled == [submission["operation_id"]] == [binding["operation_id"]]
+    assert binding["request_sha256"] == worker.digest(submission["request"])
+    assert submission["request"]["action"] == "calibrate" and submission["request"]["min_free_mib"] == 4000
 
 
 @pytest.mark.parametrize(

@@ -213,6 +213,7 @@ export function apply(ctx) {
         await bridge('bind', id, { task_id: current.task.id }, signal)
       }
       const view = await bridge(endpoint, id, args, signal)
+      if (view.task?.plan?.kind === 'capacity_calibration') return { ...view, sessionId: id }
       if (['start', 'resume'].includes(endpoint)) {
         const workflow = view.task?.plan?.kind === 'deploy_verify' && !view.task.plan.engine_source_profile
           ? 'When current facts supply baseline_candidate, its model and image match the grant. Pass it unchanged to pilot_infra_candidate. For a saved candidate, inspect its last Job and evidence. Use pilot_infra_launch for an untried candidate, then pilot_infra_test for the running service when independent testing is due. Diagnose a failed Job from its evidence and reconcile an unknown result before retrying.'
@@ -267,7 +268,7 @@ export function apply(ctx) {
       } catch(error) { if(abort.signal.aborted)throw error }
       const view = await bridge('view', String(agent.id), {verify_service:false}, abort.signal)
       if (!view.task || view.task.state.status !== 'running') return
-      if (view.task.state.execution_mode==='manual') return
+      if (view.task.state.execution_mode==='manual' || view.task.plan?.kind==='capacity_calibration') return
       const notified = view.task.state.notified_jobs ?? []
       const settled = view.events.filter(e => e.kind === 'job_settled' && !notified.includes(e.data.id))
       if (settled.length) {

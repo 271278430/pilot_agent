@@ -15,6 +15,7 @@ from pilot_host.cli import composition
 from repopilot.harness import dsh_executable
 from repopilot.mock_model import ScriptedModel
 from tests.intent_fixture import with_intent_fixture
+from tests.test_deployment_advice import reviewable_calibration as reviewable_calibration
 from tests.test_pilot_infra import plan, setup
 
 
@@ -79,13 +80,13 @@ def seed_browser_image_history(root, draft):
 @pytest.mark.parametrize(
     "repo_repair,chat_plan",
     [(False, False), (True, False), ("both", False), (False, True), (False, "workbench"),
-     (False, "distributed"), (False, "current-service")],
+     (False, "distributed"), (False, "current-service"), (False, "calibration")],
 )
-def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_repair, chat_plan, monkeypatch):
-    if chat_plan == "current-service" and not os.environ.get("PILOT_TEST_PLAYWRIGHT"):
+def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_repair, chat_plan, monkeypatch, request):
+    if chat_plan in ("current-service", "calibration") and not os.environ.get("PILOT_TEST_PLAYWRIGHT"):
         pytest.skip("Chromium and Playwright are required for the Owner acceptance workflow")
     project = Path(__file__).resolve().parents[1]
-    service = setup(tmp_path)
+    service = request.getfixturevalue("reviewable_calibration")[0].infra if chat_plan == "calibration" else setup(tmp_path)
     if chat_plan == "workbench":
         from tests.test_build_workbench import service as build_fixture
 
@@ -225,6 +226,18 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
                         pass
                 time.sleep(0.2)
             assert "@pilot/infra-domain" in html.text
+            if chat_plan == "calibration":
+                subprocess.run(["node", str(project / "tests/calibration_browser.mjs")],
+                               input=json.dumps({"url": json.loads((home / "entry.json").read_text())["url"]}), text=True, check=True, timeout=90)
+                with service.store.db() as db:
+                    proposals = [json.loads(row[0]) for row in db.execute("SELECT data FROM resource_proposals")]
+                    assert len(proposals) == 1 and proposals[0]["status"] == "activated"
+                    task = service.store.get(proposals[0]["task_id"])
+                    assert task["plan"]["kind"] == "capacity_calibration" and task["state"]["status"] == "draft"
+                    assert task["state"]["session_id"] == proposals[0]["root_session"]
+                    assert db.execute("SELECT COUNT(*) FROM operations").fetchone()[0] == 0
+                assert not seen
+                return
             if chat_plan == "current-service":
                 from pilot_infra.worker import run
                 from tests.test_pilot_infra import FakeEngine, start

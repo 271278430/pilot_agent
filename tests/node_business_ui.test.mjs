@@ -11,7 +11,7 @@ const english=JSON.parse(readFileSync(new URL('../harness/runtime/plugins/brand/
 function fixture(handler,component,props={},language){
  const values=[],effects=[],calls=[],downloads=[];let cursor=0,plugin,components,subscriptions=0,previousSubscriptions
  const React={createElement:(type,props,...children)=>({type,props:props??{},children}),useState:initial=>{const i=cursor++;if(!(i in values))values[i]=initial;return [values[i],v=>{values[i]=typeof v==='function'?v(values[i]):v}]},useRef:initial=>{const i=cursor++;return values[i]??={current:initial}},useEffect:(fn,deps)=>{const i=cursor++;if(!values[i]||deps.some((v,j)=>v!==values[i][j])){values[i]=deps;effects.push(fn)}},useSyncExternalStore:(_subscribe,read)=>{subscriptions++;return read()}}
- const code=readFileSync(new URL('../harness/runtime/plugins/infra-domain/client.js',import.meta.url),'utf8').replace('function BuildWorkbench(', 'window.capture({WorkloadEfficiency,comparisonDetails,SoftwareRecipeForm,DockerControl,AssetWorkbench,NetworkWorkbench,DistributedWorkbench,DistributedPreparation,DistributedLiveProbe,PDSiteCheck,PDRecommendation,PairRetestPreview,ProfileResults,BuildWorkbench,Resources});function BuildWorkbench(')
+ const code=readFileSync(new URL('../harness/runtime/plugins/infra-domain/client.js',import.meta.url),'utf8').replace('function BuildWorkbench(', 'window.capture({WorkloadEfficiency,comparisonDetails,SoftwareRecipeForm,DockerControl,AssetWorkbench,NetworkWorkbench,DistributedWorkbench,DistributedPreparation,DistributedLiveProbe,PDSiteCheck,PDRecommendation,PairRetestPreview,ProfileResults,BuildWorkbench,Resources,CalibrationTask});function BuildWorkbench(')
  vm.runInNewContext(code,{window:{__pilotEnglish:english,__ModuleLoader__:{load:p=>{plugin=p}},capture:v=>{components=v}},document:{addEventListener(){},removeEventListener(){},createElement:()=>({remove(){},click(){downloads.push({filename:this.download,href:this.href,blob:resolveObjectURL(this.href)})}}),head:{append(){}}},crypto:globalThis.crypto,setInterval:()=>1,clearInterval(){},setTimeout:fn=>fn(),atob:globalThis.atob,structuredClone,Uint8Array,Date,Blob,URL})
  plugin.factory(()=>React).apply({locale:language?{getSnapshot:()=>({active:language}),subscribe:()=>()=>{}}:undefined,effect:fn=>fn(),slots:{inject:(_s,fn)=>fn(),register(){}},sidebarRightTabs:{register(){}},uiConversation:{events:{register(){}}},connection:{rpc:{call:async(_p,op,payload)=>{calls.push({op,payload});return handler(op,payload)}}}})
  return {calls,downloads,render:()=>{
@@ -396,6 +396,133 @@ test('capacity calibration shows scoped planning requirements and identifies the
    assert.ok(text(panel()).includes(tr('分阶段显存峰值'))&&!text(panel()).includes(tr('槽数')+' 32'))
   }
   assert.ok(ui.calls.every(call=>call.op==='distributed-readiness'))
+ }
+})
+function calibrationExample(){
+ const evidence={model_manifest_sha256:'a'.repeat(64),image_digest:'sha256:'+'b'.repeat(64),observation_digest:'c'.repeat(64),
+  executor_binding_sha256:'d'.repeat(64),model_revision:1,image_revision:1}
+ const target={server_id:server.id,engine:'sglang',model_asset:'weights',image_asset:'image',gpu_ids:[2,4],context_length:2048,concurrency:2,...evidence}
+ const proposal={plan:{kind:'capacity_calibration',title:'Measured workload',strategy:'single',performance_required:false,machine_id:server.id,
+  model_asset:'weights',image_asset:'image',gpu_ids:[2,4],deadline_seconds:120,serving:{context_length:2048,max_new_tokens:48},workload:{input_lengths:[1024],max_new_tokens:48,concurrency:[2],requests_per_case:2}},
+  limits:{cpu_cores:2,memory_gib:4,disk_gib:1,duration_seconds:120},reason:'Measure the fixed workload.',recommendation_evidence:evidence}
+ target.proposal_template=proposal
+ const advice={objective:'resource_efficiency',context_length:2048,concurrency:2,status:'needs_evidence',preferred:null,alternatives:[],blocking_checks:[],next_experiment:'measure_state_pool',
+  calibration:{target_count:1,ready_for_execution:false,targets:[target],required_measurements:['rank_device_mapping'],phases:['load','warmup','request'],execution_blockers:[]}}
+ return {proposal,target,advice}
+}
+test('calibration proposals stay in the reviewed scope and retry against the same root and request',async()=>{
+ for(const language of ['zh','en']){
+  const tr=key=>language==='zh'?key:english[key],{target,proposal,advice}=calibrationExample()
+  const saved={...proposal,id:'2'.repeat(32),root_session:'calibration-root',digest:'9'.repeat(64),server_id:server.id,status:'pending',
+   review_expires_at:Date.now()/1000+120}
+  let first=true,damaged=false,opened
+  const ui=fixture((op,args)=>{
+   if(op==='distributed-readiness')return {ok:true,value:{model_asset:'weights',model_manifest_digest:target.model_manifest_sha256,deployment_advice:advice}}
+   if(op==='new-session')return {ok:true,value:{sessionId:saved.root_session}}
+   if(op==='resource-propose'){
+    if(first){first=false;throw new Error('Connection lost')}
+    return {ok:true,value:damaged?{...saved,limits:{...saved.limits,disk_gib:10}}:saved}
+   }
+   assert.fail(op)
+  },'PDRecommendation',{tasks:[],models:[{id:'weights'}],servers:[server],openProposal:r=>opened=r},language)
+  const tree=()=>nodes(ui.render()),button=key=>tree().find(n=>n.type==='button'&&text(n)===tr(key))
+  const input=value=>tree().find(n=>n.props.list).props.onChange({target:{value}})
+  const compare=()=>button('比较当前条件').props.onClick()
+  input('weights');await compare()
+  assert.deepEqual(ui.calls.map(c=>c.op),['distributed-readiness'])
+  assert.ok(text(ui.render()).includes(tr('授权时限 秒')+' 120'))
+  const stale=button('提交校准申请').props.onClick
+  input('other');await stale();assert.equal(ui.calls.length,1)
+  input('weights')
+  for(const patch of [{limits:{...proposal.limits,memory_gib:0}},{limits:{...proposal.limits,pid_limit:0}},
+    {plan:{...proposal.plan,kind:'deploy_verify'}},{plan:{...proposal.plan,machine_id:'node-b'}},{plan:{...proposal.plan,gpu_ids:[4,2]}},
+    {plan:{...proposal.plan,workload:{...proposal.plan.workload,concurrency:[1]}}},{plan:{...proposal.plan,deadline_seconds:240}},
+    {recommendation_evidence:{...proposal.recommendation_evidence,image_digest:'sha256:'+'1'.repeat(64)}},
+    {recommendation_evidence:{...proposal.recommendation_evidence,executor_binding_sha256:null}}]){
+   target.proposal_template={...proposal,...patch};await compare();assert.equal(button('提交校准申请'),undefined)
+  }
+  target.proposal_template=proposal;await compare()
+  for(const check of ['verify_local_asset','verify_serving_image','verify_rank_capacity','verify_calibration_executor']){
+   target.review_blocker=check
+   advice.calibration.execution_blockers=[check];await compare()
+   assert.ok(tree().some(n=>n.props['aria-label']===tr('容量校准计划')));assert.equal(button('提交校准申请'),undefined)
+   advice.calibration.execution_blockers=[];await compare()
+   assert.ok(text(ui.render()).includes(tr('执行校准还需准备')));assert.equal(button('提交校准申请'),undefined)
+  }
+  delete target.review_blocker
+  const prior={...target,task_id:'3'.repeat(32),job_id:'4'.repeat(32),evidence_sha256:'e'.repeat(64),cleanup_confirmed:true,capacity_verified:false,
+   workload:{input_tokens:1024,output_tokens:48,concurrency:2},observations:{device_free_mib:{loaded:[700,800]}},missing_measurements:['phase_memory_peaks']}
+  target.calibration_observation=prior;await compare()
+  assert.ok(text(ui.render()).includes(tr('匹配本次负载的校准回执')));assert.match(text(ui.render()),/GPU 4 800 MiB/)
+  target.calibration_observation={...prior,workload:{...prior.workload,concurrency:1}};await compare()
+  assert.ok(!text(ui.render()).includes(tr('匹配本次负载的校准回执')))
+  const click=button('提交校准申请').props.onClick
+  await Promise.all([click(),click()]);assert.match(text(ui.render()),/Connection lost/)
+  damaged=true;await button('提交校准申请').props.onClick()
+  assert.ok(text(ui.render()).includes(tr('请重新核对校准申请的会话与回执。')));assert.equal(button('查看这份校准申请'),undefined)
+  damaged=false;await button('提交校准申请').props.onClick()
+  button('查看这份校准申请').props.onClick()
+  assert.equal(opened.id,saved.id);assert.equal(opened.root_session,saved.root_session)
+  const submissions=ui.calls.filter(c=>c.op==='resource-propose')
+  assert.equal(submissions.length,3);assert.equal(new Set(submissions.map(c=>c.payload.request_id)).size,1)
+  assert.ok(submissions.every(c=>c.payload.session_id===saved.root_session));assert.equal(ui.calls.filter(c=>c.op==='new-session').length,1)
+  const catalog={assets:{models:[],images:[],machines:[]},servers:[],proposals:[{...saved,id:'3'.repeat(32),root_session:'other-root'},saved],audit:[]}
+  const review=fixture((op,args)=>({ok:true,value:op==='resource-catalog'?catalog:{}}),'Resources',{sessionId:opened.root_session,proposalId:opened.id},language)
+  review.render();await settle()
+  const selected=nodes(review.render()).find(n=>n.props['aria-label']===tr('当前校准申请')+' '+saved.id)
+  assert.ok(selected&&text(selected).includes('GPU 2,4')&&text(selected).includes(tr('工作区磁盘 GiB')+' 1'))
+  await nodes(selected).find(n=>n.type==='button'&&text(n)===tr('批准此方案一次')).props.onClick()
+  const decision=review.calls.find(c=>c.op==='resource-decision')
+  assert.equal(decision.payload.proposal_id,saved.id);assert.equal(decision.payload.expected_digest,saved.digest)
+  assert.ok(!review.calls.some(c=>['resource-execute','start'].includes(c.op)))
+ }
+})
+test('calibration tasks distinguish observations from capacity and keep recovery on the owning session',()=>{
+ for(const language of ['zh','en']){
+  const tr=key=>language==='zh'?key:english[key],{target,proposal}=calibrationExample()
+  const job='1'.repeat(32),id='2'.repeat(32),path='jobs/'+job+'/result.json',candidate={kind:'capacity_calibration',id:'c1',digest:'3'.repeat(64),image_digest:target.image_digest,model_manifest_digest:target.model_manifest_sha256}
+  const outcome={kind:'capacity_calibration',task_id:id,job_id:job,evidence:path,capacity_verified:false,cleanup_confirmed:true,passed:true,missing_measurements:['phase_memory_peaks']}
+  const observation={gpu_ids:target.gpu_ids,server_id:server.id,task_id:id,job_id:job,passed:true,capacity_verified:false,cleanup_confirmed:true,candidate_digest:candidate.digest,
+   model_manifest_sha256:target.model_manifest_sha256,image_digest:target.image_digest,workload:{input_tokens:1024,output_tokens:48,concurrency:2},
+   evidence_sha256:'4'.repeat(64),missing_measurements:outcome.missing_measurements,observations:{device_free_mib:{before_start:[4096,4097],warmed:null,generated:[1024,1023]}}}
+  const state={session_id:'root',status:'completed',outcome},actions=['open','report']
+  const event={kind:'job_settled',data:{action:'calibrate',id:job,candidate_id:'c1',status:'completed',evidence:path,result:observation}}
+  const inspected=[],view={task:{id,plan:proposal.plan,revision:4,state},candidates:[candidate],actions,events:[event],authority:{valid:true,grant:{limits:proposal.limits}}}
+  const props={view,sessionId:'root',evidence:p=>inspected.push(p),run:(a,v)=>inspected.push([a,v]),assets:{ready:true}}
+  const ui=fixture(()=>{},'CalibrationTask',props,language)
+  const button=key=>nodes(ui.render()).find(n=>n.type==='button'&&text(n)===tr(key))
+  const content=text(ui.render())
+  for(const key of ['已核实本次容器回收。','分阶段显存峰值','阶段结束时的剩余显存','固定负载测量已完成，部署容量仍待核验。'])assert.ok(content.includes(tr(key)),key)
+  assert.match(content,/GPU 2 4096 MiB \/ GPU 4 4097 MiB/);assert.ok(!content.includes(tr('模型容器')))
+  button('查看原始结果').props.onClick();assert.deepEqual(inspected,[path])
+  observation.gpu_ids=[4,2];assert.ok(!text(ui.render()).includes(tr('阶段结束时的剩余显存')))
+  Object.assign(state,{status:'paused',phase:'recover',active_job:job,outcome:null});view.actions=['open','recover']
+  assert.ok(text(ui.render()).includes(tr('容器回收尚待核对。请从原任务恢复。')));assert.equal(button('下载校准报告'),undefined)
+  props.sessionId='another';assert.equal(button('核对并回收本次校准容器').props.disabled,true)
+  assert.equal(button('查看原始结果'),undefined);props.sessionId='root'
+  button('核对并回收本次校准容器').props.onClick();assert.equal(inspected[1][0],'recover');assert.equal(inspected[1][1].expected_revision,4)
+ }
+})
+test('a calibration dispatch failure offers the original report without container recovery or missing artifacts',()=>{
+ for(const language of ['zh','en']){
+  const tr=key=>language==='zh'?key:english[key],{proposal}=calibrationExample(),calls=[]
+  const taskId='3'.repeat(32),job='4'.repeat(32)
+  const outcome={task_id:taskId,job_id:job,kind:'capacity_calibration',dispatch_state:'not_started',dispatch_stage:'spawn',
+   passed:false,capacity_verified:false,error:'Worker failed to start'}
+  const view={task:{id:taskId,revision:1,plan:proposal.plan,state:{session_id:'root',status:'failed',phase:'failed',error:outcome.error,outcome}},
+   actions:['open','report'],candidates:[],events:[{kind:'job_start_failed',data:{id:job,action:'calibrate',...outcome}}]}
+  const props={view,sessionId:'root',assets:{ready:true},run:action=>calls.push(action)}
+  const ui=fixture(()=>{},'CalibrationTask',props,language)
+  const button=key=>nodes(ui.render()).find(n=>n.type==='button'&&text(n)===tr(key))
+  for(const [stage,label] of [['log','准备作业日志'],['environment','准备运行环境'],['spawn','启动执行器进程']]){
+   outcome.dispatch_stage=stage
+   const body=text(ui.render())
+   for(const key of ['校准未派发，尚未创建容器。','执行器进程未能启动。',label])assert.ok(body.includes(tr(key)))
+   assert.ok(body.includes(job)&&!body.includes(tr('已核实本次容器回收。'))&&!body.includes(tr('容器回收尚待核对。请从原任务恢复。')))
+   assert.equal(button('查看原始结果'),undefined);assert.equal(button('核对并回收本次校准容器'),undefined)
+  }
+  button('下载校准报告').props.onClick();assert.deepEqual(calls,['report'])
+  props.sessionId='other';assert.equal(button('下载校准报告'),undefined);assert.ok(!text(ui.render()).includes(job))
  }
 })
 test('deployment knowledge scopes import receipts and workload-matched measurements to the requested nodes',async()=>{

@@ -116,7 +116,7 @@ class RemoteEngine(SGLangEngine):
             self.startup_cgroup_v2 = None
             self._launch_request = None
         probe = self.call("probe", {})
-        if (action == "launch" and self.candidate.get("runtime_packages_sha256")
+        if (action in {"launch", "calibrate"} and self.candidate.get("runtime_packages_sha256")
                 and probe.get("fixed_runtime_packages") != 1):
             raise ValueError("节点执行器不能挂载此候选绑定的运行依赖")
         if action == "stop":
@@ -148,14 +148,14 @@ class RemoteEngine(SGLangEngine):
             else self.task["state"].get("deadline_epoch", time.time() + 120),
         }
         request.update(extra or {})
-        if action == "launch":
+        if action in {"launch", "calibrate"}:
             planned = self.task["plan"].get("serving", {}).get("page_size")
             size = checked_page_size(self.candidate.get("serving", {}), planned, self.image.get("engine", "sglang"))
             if size is not None:
                 request["reviewed_page_size"] = size
             if request["limits"].get("pid_limit") is not None:
                 request["pid_limit_grant_id"] = self.task["plan"]["authorization_id"]
-        if action == "launch" and self.executor.get("cuda_runtime"):
+        if action in {"launch", "calibrate"} and self.executor.get("cuda_runtime"):
             request["cuda_runtime"] = self.executor["cuda_runtime"]
         previous = self.call("lookup", {"operation_id": operation})
         if previous:
@@ -168,25 +168,37 @@ class RemoteEngine(SGLangEngine):
             request = previous["request"]
         if action == "launch":
             self._launch_request = request
-        if not previous:
-            if action == "launch":
-                from .fleet_transport import worker_current
+        if not previous and action in {"launch", "calibrate"}:
+            from .fleet_transport import worker_current
 
-                if not worker_current(self.executor):
-                    raise ValueError("节点执行器版本需更新；先在空闲状态重新核验并准备")
+            if not worker_current(self.executor):
+                raise ValueError("节点执行器版本需更新；先在空闲状态重新核验并准备")
+        if action == "calibrate":
+            from .calibration_evidence import calibration_scope
+
+            binding = {"scope": calibration_scope(self.executor, probe), "operation_id": operation,
+                       "request_sha256": digest(request), "task_id": self.task["id"], "candidate_digest": self.candidate["digest"]}
+            self.task["_bind_calibration"](binding)
+        if not previous:
             self.call("submit", {"operation_id": operation, "request": request})
+        cancel_sent = False
         while True:
             row = self.call("status", {"operation_id": operation})
             if action == "launch" and row["status"] not in {"submitted", "running"}:
                 self.startup_cgroup_v2 = launch_cgroup_receipt(row, operation, self._launch_request, self.executor.get("root"))
             if row["status"] == "completed":
+                if action == "calibrate":
+                    from .calibration_evidence import checked_calibration
+
+                    return checked_calibration(row, binding)
                 return row["result"]
             if row["status"] not in {"submitted", "running"}:
                 raise ValueError(
                     row.get("error", "Original node operation requires reconciliation")
                 )
-            if action != "stop" and cancelled():
+            if action != "stop" and not cancel_sent and cancelled():
                 self.call("cancel", {"operation_id": operation})
+                cancel_sent = True
             time.sleep(0.3)
 
     def check_adapter(self, source):
@@ -206,6 +218,18 @@ class RemoteEngine(SGLangEngine):
         if not self.pid_limit_matches(result.get("identity", {})):
             raise ValueError("Remote launch returned a different effective pid_limit")
         return result
+
+    def calibrate(self, cancelled, *, gpu_uuids, min_free_mib):
+        if (self.task["plan"]["kind"] != "capacity_calibration" or not self.registered_identity()
+                or self.image.get("backend") != "docker" or self.image.get("engine") != "sglang"):
+            raise ValueError("Calibration requires the reviewed SGLang Docker assets")
+        load = self.task["plan"]["workload"]
+        inputs, concurrency = load["input_lengths"], load["concurrency"]
+        if len(inputs) != 1 or len(concurrency) != 1 or load["requests_per_case"] != concurrency[0] or load["timeout_seconds"] != 90:
+            raise ValueError("Calibration requires one reviewed request batch")
+        return self.operation("calibrate", cancelled, {"gpu_uuids": gpu_uuids, "min_free_mib": min_free_mib,
+                                                       "workload": {"input_tokens": inputs[0], "concurrency": concurrency[0],
+                                                                     "output_tokens": load["max_new_tokens"]}})
 
     def verify_identity(self, ready=True):
         try:

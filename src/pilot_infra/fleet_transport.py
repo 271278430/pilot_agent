@@ -303,6 +303,7 @@ print(json.dumps({'ok':True,'value':{'installed':True,'worker_sha256':v['source_
             "submit",
             "lookup",
             "reconcile",
+            "recover_calibration",
             "status",
             "cancel",
             "identity",

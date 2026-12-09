@@ -29,15 +29,17 @@ def main(argv=None):
     parser.add_argument("--source-root", type=Path, help="Installed SGLang package directory for candidate export")
     args = parser.parse_args(argv)
     if args.category == "deployment":
-        allowed = {"root", "category", "action", "baseline_job", "candidate_job"}
-        if (args.action != "compare" or not args.baseline_job or not args.candidate_job
-                or any(value is not None for key, value in vars(args).items() if key not in allowed)):
-            parser.error("deployment compare requires --baseline-job ID and --candidate-job ID")
         from pilot_infra.service import InfraService
 
-        result = InfraService(args.root).dispatch("compare-deployments", "", "owner", {
-            "baseline_job_id": args.baseline_job, "candidate_job_id": args.candidate_job,
-        })
+        options = {key for key, value in vars(args).items() if value is not None} - {"root", "category", "action"}
+        if args.action == "calibration-status" and options == {"task_id"}:
+            result = InfraService(args.root).calibration_status(args.task_id)
+        elif args.action == "compare" and options == {"baseline_job", "candidate_job"}:
+            result = InfraService(args.root).dispatch("compare-deployments", "", "owner", {
+                "baseline_job_id": args.baseline_job, "candidate_job_id": args.candidate_job,
+            })
+        else:
+            parser.error("Use deployment compare --baseline-job ID --candidate-job ID or calibration-status --task-id ID")
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return
     if args.baseline_job or args.candidate_job:

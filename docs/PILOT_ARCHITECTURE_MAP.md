@@ -534,6 +534,7 @@ Pilot 通过会话理解需求，在领域服务中保存方案、候选和执�
 - 引擎源码经冻结、wheel构建、确切审批后加载；推理服务是被测模型。
 - 主控可请 Repo 专家修改源码。工作区在已登记的节点执行，按配方绑定 CPU 或获准 GPU。
 - 固定镜像SHA、模型只读、非root、资源限制、授权GPU与私有网络；清理核对任务标签及容器ID。
+- 容量校准由 Owner 启动一次固定作业。容器禁用网络，只读挂载模型，按批准的输入与并发完成预热和生成，保存阶段末显存后回收。
 - 节点启动程序按实际参数长度预检。经审阅的大附件由标准输入传送并校验内容。若容器创建前中断，按运行身份、文件清单和节点锁回收已暂存的文件。
 - 依赖 wheel 按完整内容摘要存放。Owner 可将指定 ELF 的动态库需求与目标镜像的实际库清单比对，再决定复用、重新构建或更换镜像。
 - 原生传输依赖在登记镜像内离线编译。Owner 冻结源码、节点和配额，导出校验过的制品。由最后一个引用任务回收 Pilot 准备的共享源码。双机试跑核对实际载入的库，分别验证缓冲读回和模型请求。
@@ -541,13 +542,14 @@ Pilot 通过会话理解需求，在领域服务中保存方案、候选和执�
 - 交付复核使用实际任务限额和源码加载验收字段；手动与Agent变更按控制模式互斥。
 - 请求取消、总时限、固定输入协议与候选比较由独立业务程序复核，原生Loop保持。
 
-代码：[src/pilot_infra/worker.py](../src/pilot_infra/worker.py)；[src/pilot_infra/engine_source.py](../src/pilot_infra/engine_source.py)；[src/pilot_infra/process_engine.py](../src/pilot_infra/process_engine.py)；[src/pilot_infra/build_worker.py](../src/pilot_infra/build_worker.py)；[src/pilot_infra/container_runtime.py](../src/pilot_infra/container_runtime.py)；[src/pilot_infra/native_build.py](../src/pilot_infra/native_build.py)；[src/pilot_infra/pd_transfer_probe.py](../src/pilot_infra/pd_transfer_probe.py)；[src/pilot_infra/pd_transport_benchmark.py](../src/pilot_infra/pd_transport_benchmark.py)；[src/pilot_infra/pd_state_batch_material.py](../src/pilot_infra/pd_state_batch_material.py)；[src/pilot_infra/pd_peer_data.py](../src/pilot_infra/pd_peer_data.py)；[src/pilot_infra/pd_model_peer_admission.py](../src/pilot_infra/pd_model_peer_admission.py)；[src/pilot_infra/pd_model_rank_residency.py](../src/pilot_infra/pd_model_rank_residency.py)；[src/pilot_infra/pd_node_submission.py](../src/pilot_infra/pd_node_submission.py)；[src/pilot_infra/node_argv.py](../src/pilot_infra/node_argv.py)；[src/pilot_infra/pd_staging_recovery.py](../src/pilot_infra/pd_staging_recovery.py)；[src/pilot_infra/pd_transfer_material.py](../src/pilot_infra/pd_transfer_material.py)；[src/pilot_infra/vllm_compat.py](../src/pilot_infra/vllm_compat.py)；[src/pilot_infra/inference_http.py](../src/pilot_infra/inference_http.py)；[src/pilot_infra/benchmark.py](../src/pilot_infra/benchmark.py)
+代码：[src/pilot_infra/worker.py](../src/pilot_infra/worker.py)；[src/pilot_infra/calibration_evidence.py](../src/pilot_infra/calibration_evidence.py)；[src/pilot_infra/engine_source.py](../src/pilot_infra/engine_source.py)；[src/pilot_infra/process_engine.py](../src/pilot_infra/process_engine.py)；[src/pilot_infra/build_worker.py](../src/pilot_infra/build_worker.py)；[src/pilot_infra/container_runtime.py](../src/pilot_infra/container_runtime.py)；[src/pilot_infra/native_build.py](../src/pilot_infra/native_build.py)；[src/pilot_infra/pd_transfer_probe.py](../src/pilot_infra/pd_transfer_probe.py)；[src/pilot_infra/pd_transport_benchmark.py](../src/pilot_infra/pd_transport_benchmark.py)；[src/pilot_infra/pd_state_batch_material.py](../src/pilot_infra/pd_state_batch_material.py)；[src/pilot_infra/pd_peer_data.py](../src/pilot_infra/pd_peer_data.py)；[src/pilot_infra/pd_model_peer_admission.py](../src/pilot_infra/pd_model_peer_admission.py)；[src/pilot_infra/pd_model_rank_residency.py](../src/pilot_infra/pd_model_rank_residency.py)；[src/pilot_infra/pd_node_submission.py](../src/pilot_infra/pd_node_submission.py)；[src/pilot_infra/node_argv.py](../src/pilot_infra/node_argv.py)；[src/pilot_infra/pd_staging_recovery.py](../src/pilot_infra/pd_staging_recovery.py)；[src/pilot_infra/pd_transfer_material.py](../src/pilot_infra/pd_transfer_material.py)；[src/pilot_infra/vllm_compat.py](../src/pilot_infra/vllm_compat.py)；[src/pilot_infra/inference_http.py](../src/pilot_infra/inference_http.py)；[src/pilot_infra/benchmark.py](../src/pilot_infra/benchmark.py)
 
 ### 持久结果与结算
 
 日志、指标、身份、证据SHA
 
 - Worker保存原始结果、日志、服务身份和证据摘要。
+- 选型读取同一模型、镜像、设备和负载的校准原件。节点身份、授权或结果摘要无法核对时，保留待测项。
 - 双机试跑按运行和轮次保留两端配方、端点审阅、字节计数与连接关闭结果。任务页分别呈现传输基准、模型请求和资源回收。
 - 结算器只把Job引用通知原根会话；最新事实在下一步重新组装。
 - 模型不通过反复生成turn轮询Job。失败和未知操作保留。

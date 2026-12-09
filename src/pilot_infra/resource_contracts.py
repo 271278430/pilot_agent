@@ -174,6 +174,7 @@ class RecommendationEvidence(Contract):
     observation_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
     model_revision: int | None = Field(default=None, strict=True, ge=1)
     image_revision: int | None = Field(default=None, strict=True, ge=1)
+    executor_binding_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 class ResourceProposal(Contract):
@@ -185,8 +186,13 @@ class ResourceProposal(Contract):
 
     @model_validator(mode="after")
     def reviewed_scope(self):
-        if self.plan.kind != "deploy_verify" or self.plan.authorization_id:
+        if self.plan.kind not in {"deploy_verify", "capacity_calibration"} or self.plan.authorization_id:
             raise ValueError("Resource review creates a new deployment, never imports a grant")
+        if self.plan.kind == "capacity_calibration":
+            if not self.recommendation_evidence or not self.recommendation_evidence.executor_binding_sha256:
+                raise ValueError("Capacity calibration requires the current registered recommendation evidence")
+        elif self.recommendation_evidence and self.recommendation_evidence.executor_binding_sha256:
+            raise ValueError("The calibration executor binding requires a calibration proposal")
         if self.plan.deadline_seconds > self.limits.duration_seconds:
             raise ValueError("Task duration exceeds requested resource lease")
         return self

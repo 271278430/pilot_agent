@@ -16,6 +16,7 @@
 | [build_service.py](build_service.py) | Durable reviewed source/environment workbench, with pinned SSH executors. |
 | [build_validation.py](build_validation.py) | Candidate-scoped evidence; build and restoration never attest service quality. |
 | [build_worker.py](build_worker.py) | Standalone Python 3.10 worker. Guest code never runs in the host interpreter. |
+| [calibration_evidence.py](calibration_evidence.py) | 核对校准作业的节点、容器、固定负载输出、阶段末显存和状态池记录。 |
 | [compatibility_sources.py](compatibility_sources.py) | Bounded domain references. Retrieved text is evidence, never authority. |
 | [container_runtime.py](container_runtime.py) | Frozen OCI runtime contract. Never install host software or fall back to a process. |
 | [contracts.py](contracts.py) | Domain requests, independent of the official Session/turn lifecycle. |

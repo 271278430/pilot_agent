@@ -75,7 +75,7 @@ DESCRIPTIONS = {
         "context_length, concurrency and objective. Set ttft_slo_ms for timely requests per second or "
         "pd_transport to filter PD. Read deployment_advice for the baseline, alternatives, blockers and "
         "one experiment at the same workload. For hybrid models, calibration identifies measurement "
-        "targets and missing evidence. Startup slots alone cannot establish capacity. Cite applicable "
+        "targets, an optional reviewed Job template, phase-end measurements and missing evidence. Startup slots alone cannot establish capacity. Cite applicable "
         "receipts and label estimates. Omit model_asset for inventory."
     ),
     "distributed_inspect": "Read a saved cross-node draft or its run_id. Online PD acceptance requires the same real request's Prefill, KV receive and Decode evidence. Report missing receipts, workload counts, timing and cleanup. For measured single-node comparisons pass comparison with candidate run_id, baseline_run_id and optional objective.",
@@ -101,7 +101,7 @@ DESCRIPTIONS = {
     "resource_catalog": "Registered servers, access readiness, owner authority, latest whole-machine observations and proposals in this root Session. No secrets or shell access.",
     "resource_observe": "Read all server GPUs and their processes, CPU load, host memory, all disks and process owners. Fixed read-only local/SSH probe; discovery grants no permission.",
     "resource_assess": "Analyze a recorded whole-machine snapshot, model weight/KV capacity, device occupancy and compatible registered engines. Unknown measurements remain unknown; does not install software or grant resources.",
-    "resource_propose": "Freeze a reviewable deployment proposal only on explicit request. For a recommended single-node draft pass the whole proposal_template, including recommendation_evidence, with a fresh request_id. For CPU pinning, limits.cpu_ids lists observed logical CPU IDs within cpu_cores. The owner reviews and starts the task.",
+    "resource_propose": "On explicit request, submit the complete single-node deployment or capacity calibration proposal_template with its recommendation_evidence and request_id. Reuse that ID on retries. For CPU pinning, limits.cpu_ids lists observed logical CPU IDs within cpu_cores. The owner reviews and starts the task. Calibration runs one fixed Job and returns a scoped receipt.",
     "resource_review": "Read the exact frozen resource proposal and digest belonging to this root Session.",
     "resource_request_approval": "Ask the official native approval service about this exact frozen proposal and digest. Only allowed-once admits materialization; the model never supplies a decision. No available approver fails closed.",
     "resource_execute": "Materialize an already approved exact resource proposal as a task-bound draft. No GPU job starts. End turn for the owner Start action; expired/revoked/stale authority cannot execute.",

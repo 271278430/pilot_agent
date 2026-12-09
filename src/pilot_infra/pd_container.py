@@ -385,7 +385,11 @@ def _state_pool_at_ready(reader, tp_size):
             return None
     except (OSError, ValueError):
         return None
-    if b"Mamba Cache is allocated" not in data:
+    return parse_state_pool_log(data, tp_size)
+
+
+def parse_state_pool_log(data, tp_size):
+    if not 0 < len(data) <= _POOL_LOG_LIMIT or not data.endswith(b"\n") or b"Mamba Cache is allocated" not in data:
         return None
     rows = []
     prefixes = set()

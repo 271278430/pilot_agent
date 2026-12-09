@@ -216,6 +216,193 @@ def configure_hybrid(model, image):
     return manifest
 
 
+@pytest.fixture
+def reviewable_calibration(tmp_path, monkeypatch):
+    import hashlib
+    from pathlib import Path
+
+    from pilot_infra import fleet_worker
+    from pilot_infra.distributed_service import DistributedService
+    from pilot_infra.resource_transport import ResourceTransport
+    from pilot_infra.service import InfraService
+
+    catalog, servers, observations, models, images = make_plan_catalog(tmp_path, monkeypatch)
+    domain = DistributedService(InfraService(tmp_path, spawn_jobs=False))
+    node = "node-0"
+    server = servers[node]
+    server.update(label="Fixture node", baseline_gpu_ids=[0], docker={"mode": "direct"})
+    server["connection"] = {"transport": "ssh", "target": {"host": "fixture.invalid", "port": 22,
+                            "username": "fixture", "auth": "agent"}, "jumps": []}
+    executor = catalog.assets.executor(node)
+    executor.update(enabled=True, server_revision=1, server_id=node, server_snapshot=server)
+    executor["probe"].update(boot_id="00000000-0000-4000-8000-000000000001",
+                             worker_sha256=hashlib.sha256(Path(fleet_worker.__file__).read_bytes()).hexdigest())
+    model, image = models[0], images[0]
+    manifest = configure_hybrid(model, image)
+    stack = image["stack_recipe"]
+    stack.update(image_probe_profile="sglang_pd", python_path="/usr/bin/python3")
+    image["environment"]["python_path"] = stack["python_path"]
+    prepared_model = {"path": model["path"], "manifest": manifest}
+    prepared_image = {"digest": image["digest"], "environment": image["environment"],
+                      "runtime_fingerprint": {"schema_version": 1, "image_digest": image["digest"], "runtime_sha256": "d" * 64}}
+    with domain.registry.db() as db:
+        db.execute("INSERT INTO servers VALUES(?,?,?)", (node, 1, json.dumps(server)))
+        db.execute("INSERT INTO fleet_executors VALUES(?,?)", (node, json.dumps(executor)))
+        db.execute("INSERT INTO fleet_stacks VALUES(?,?,?)", (stack["id"], 1, json.dumps({"recipe": stack})))
+        for kind, item, prepared in (("model", model, prepared_model), ("image", image, prepared_image)):
+            asset = {"asset_id": item["id"], "label": item["id"], "server_id": node, "kind": kind, "status": "ready",
+                     "prepared": prepared, "stack_id": stack["id"]}
+            db.execute("INSERT INTO fleet_assets VALUES(?,?,?)", (item["id"], 1, json.dumps(asset)))
+    observation = {k: v for k, v in observations[node].items()
+                   if k not in {"id", "digest", "received_at", "server_revision", "policy_revision", "server_id"}}
+    observation["gpus"][0]["name"] = "Fixture GPU"
+    monkeypatch.setattr(ResourceTransport, "observe", lambda self, server, **options: copy.deepcopy(observation))
+    resources = domain.infra.resources
+    resources.observe({"server_id": node})
+    return domain, server, observation, model, image, resources
+
+
+def calibration_template(domain, **changes):
+    request = {"model_asset": "model-0", "server_ids": ["node-0"], **changes}
+    result = domain.readiness(request, owner=True)
+    advice = result["deployment_advice"]
+    calibration = advice["calibration"]
+    assert advice["preferred"] is None and result["ready_for_execution"] is False
+    assert calibration["ready_for_execution"] is False and calibration["execution_blockers"] == []
+    return calibration["targets"][0]["proposal_template"]
+
+
+def test_calibration_review_is_read_only_until_approval_and_never_authorizes_deployment(reviewable_calibration):
+    domain, _, _, _, _, resources = reviewable_calibration
+    template = calibration_template(domain, context_length=512, concurrency=1)
+    review = ResourceProposal.model_validate({"request_id": "one-time-calibration", **template})
+    assert review.plan.kind == "capacity_calibration" and review.plan.workload.requests_per_case == 1
+    assert review.plan.workload.input_lengths == [462] and review.plan.serving.max_new_tokens == 48
+    assert review.recommendation_evidence.model_revision == review.recommendation_evidence.image_revision == 1
+    assert not resources.context("calibration-review")
+    value = resources.propose(review.model_dump(), "calibration-review")
+    assert resources.propose(review.model_dump(), "calibration-review") == value
+    target = {"proposal_id": value["id"], "expected_digest": value["digest"]}
+    with pytest.raises(ValueError, match="未获"):
+        resources.activate(target, owner=True)
+    resources.decide({**target, "decision": "allowed-once"}, owner=True)
+    task = resources.activate(target, owner=True)["task"]
+    assert resources.activate(target, owner=True)["task"]["id"] == task["id"]
+    with pytest.raises(ValueError, match="专用"):
+        resources.check_task({**task, "plan": {**task["plan"], "kind": "deploy_verify"}}, "calibrate")
+    with pytest.raises(ValueError, match="固定参数"):
+        resources.check_task(task, "calibrate", {"id": "c1", "serving": {}})
+    with pytest.raises(ValueError, match="一次"):
+        resources.check_task({**task, "plan": {**task["plan"], "authorization_id": None}}, "start")
+    for action in ("candidate", "source_write", "launch", "test", "resume", "rollback"):
+        with pytest.raises(ValueError, match="一次"):
+            resources.check_task(task, action)
+    resources.revoke({"grant_id": task["plan"]["authorization_id"]})
+    with pytest.raises(ValueError, match="撤销"):
+        resources.check_task(task, "start")
+    assert resources.check_task(task, "stop") is None
+    with domain.store.db() as db:
+        assert not db.execute("SELECT resource FROM locks").fetchall()
+        assert not db.execute("SELECT id FROM operations").fetchall()
+
+
+def test_concurrent_calibration_proposals_return_one_pending_review(reviewable_calibration):
+    from concurrent.futures import ThreadPoolExecutor
+
+    domain, _, _, _, _, resources = reviewable_calibration
+    request = {"request_id": "concurrent-review", **calibration_template(domain)}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: resources.propose(request, "same-root"), range(2)))
+    assert results[0] == results[1] and results[0]["status"] == "pending"
+    with domain.store.db() as db:
+        assert db.execute("SELECT COUNT(*) FROM resource_proposals").fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM resource_audit WHERE kind='proposed'").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("change", ["revision", "missing_target", "workload", "candidate", "budget", "binding", "observation", "deploy"])
+def test_calibration_rejects_incomplete_or_repurposed_recommendations(reviewable_calibration, change):
+    domain, _, _, _, _, resources = reviewable_calibration
+    template = calibration_template(domain)
+    plan, evidence = template["plan"], template["recommendation_evidence"]
+    if change == "revision":
+        evidence.pop("model_revision")
+    elif change == "missing_target":
+        plan.pop("machine_id")
+    elif change == "workload":
+        plan["workload"]["input_lengths"] = [128]
+    elif change == "candidate":
+        plan["candidate_ids"] = ["c2"]
+    elif change == "budget":
+        template["limits"]["cpu_cores"] = 1
+    elif change == "binding":
+        evidence["executor_binding_sha256"] = "a" * 64
+    elif change == "observation":
+        resources.observe({"server_id": "node-0"})
+    else:
+        plan.update(kind="deploy_verify", performance_required=True)
+        plan["workload"]["requests_per_case"] = 2
+        evidence.pop("executor_binding_sha256")
+    with pytest.raises(ValueError):
+        resources.propose({"request_id": "calibration-review", **template}, "review-root")
+    assert resources.context("review-root") == []
+
+
+@pytest.mark.parametrize("change", ["boot", "lock", "refresh", "expiry", "image_revision"])
+def test_calibration_approval_rechecks_the_original_node_and_assets(reviewable_calibration, change):
+    domain, _, _, _, _, resources = reviewable_calibration
+    proposal = resources.propose({"request_id": "original-proposal", **calibration_template(domain)}, "owner-review")
+    if change == "lock":
+        with domain.store.db() as db:
+            db.execute("INSERT INTO locks VALUES(?,?)", ("node-0:gpu:0", "another-task"))
+    elif change == "refresh":
+        resources.observe({"server_id": "node-0"})
+    elif change == "expiry":
+        resources.clock = lambda: proposal["review_expires_at"] + 1
+    elif change == "image_revision":
+        with domain.registry.db() as db:
+            db.execute("UPDATE fleet_assets SET revision=revision+1 WHERE id='image-0'")
+    else:
+        executor = domain.assets.executor("node-0")
+        executor["probe"]["boot_id"] = "00000000-0000-4000-8000-000000000002"
+        with domain.registry.db() as db:
+            db.execute("UPDATE fleet_executors SET data=? WHERE server_id='node-0'", (json.dumps(executor),))
+    target = {"proposal_id": proposal["id"], "expected_digest": proposal["digest"]}
+    with pytest.raises(ValueError):
+        resources.decide({**target, "decision": "allowed-once"}, owner=True)
+    assert resources.proposal(target, owner=True)["status"] == "pending"
+    assert not domain.store.list()
+
+
+@pytest.mark.parametrize("change", ["new_uuid", "occupied", "less_free", "wrong_host", "wrong_task", "unchanged"])
+def test_calibration_prelaunch_checks_the_granted_hardware_and_current_headroom(reviewable_calibration, change):
+    domain, server, obs, _, _, resources = reviewable_calibration
+    template = calibration_template(domain)
+    value = resources.propose({"request_id": "bind-calibration-gpu", **template}, "hardware-review")
+    target = {"proposal_id": value["id"], "expected_digest": value["digest"]}
+    resources.decide({**target, "decision": "allowed-once"}, owner=True)
+    task = resources.activate(target, owner=True)["task"]
+    plan, task_id = task["plan"], task["id"]
+    if change == "new_uuid":
+        obs["gpus"][0]["uuid"] = "new-card-with-the-same-index"
+    elif change == "occupied":
+        server["policy"]["gpu_sharing"] = "shared"
+        obs["gpu_processes"] = [{"gpu_uuid": obs["gpus"][0]["uuid"]}]
+    elif change == "less_free":
+        obs["gpus"][0]["free_mib"] = 6500
+    elif change == "wrong_host":
+        obs["identity"]["machine_fingerprint"] = "e" * 64
+    elif change == "wrong_task":
+        task_id = "f" * 32
+    def verify():
+        resources.check_calibration_capacity(server, plan, value["limits"], value["assets"], obs,
+                                             domain.assets.executor(server["id"]), task_id=task_id)
+    if change == "unchanged":
+        verify()
+    else:
+        with pytest.raises(ValueError):
+            verify()
+
+
 def test_hybrid_memory_report_surfaces_only_the_measurable_portion_of_the_requested_load(fleet):
     service, servers, _, models, images = fleet
     manifest = configure_hybrid(models[0], images[0])
@@ -237,7 +424,7 @@ def test_hybrid_memory_report_surfaces_only_the_measurable_portion_of_the_reques
     assert calibration["phases"] == ["load", "warmup", "request"]
     assert calibration["targets"] == [{"server_id": "node-0", "model_asset": "model-0", "model_manifest_sha256": manifest["digest"],
         "image_asset": "image-0", "image_digest": images[0]["digest"], "engine": "sglang", "gpu_ids": [0],
-        "observation_digest": "b" * 64, "context_length": 2048, "concurrency": 3}]
+        "observation_digest": "b" * 64, "context_length": 2048, "concurrency": 3, "review_blocker": "verify_calibration_executor"}]
     assert service.readiness(args)["deployment_advice"]["calibration"] == calibration
     with service.store.db() as db:
         assert not db.execute("SELECT resource FROM locks").fetchall()

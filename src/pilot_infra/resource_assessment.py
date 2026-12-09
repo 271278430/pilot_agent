@@ -42,6 +42,24 @@ def check_gpu_occupancy(observation, gpu_ids, *, allow_shared=False):
         raise ValueError("设备已有业务占用；未批准共享负载")
 
 
+def calibration_devices(observation, gpu_ids):
+    cards = {g["index"]: g for g in observation["gpus"]}
+    if len(cards) != len(observation["gpus"]) or any(i not in cards for i in gpu_ids):
+        raise ValueError("校准设备编号与整机观测不匹配")
+    devices = [tuple(cards[i].get(k) for k in ("platform", "uuid", "name", "driver", "total_mib")) for i in gpu_ids]
+    if (not devices or len({d[1] for d in devices}) != len(devices)
+            or any(d[0] not in {"cuda", "musa"} or not all(isinstance(v, str) and v for v in d[1:4])
+                   or type(d[4]) not in (int, float) or not math.isfinite(d[4]) or d[4] <= 0 for d in devices)):
+        raise ValueError("所选设备缺少可验证的物理身份")
+    return devices
+
+
+def calibration_conditions(plan, limits, evidence, observation):
+    return digest({"serving": plan["serving"], "workload": plan["workload"], "limits": limits,
+                   "assets_and_executor": {k: v for k, v in evidence.items() if k != "observation_digest"},
+                   "devices": calibration_devices(observation, plan["gpu_ids"])})
+
+
 def workspace_disk(disks, root):
     directory = str(root).replace("\\", "/").rstrip("/")
     matching = [
@@ -437,6 +455,11 @@ def check_capacity(observation, plan, limits, model, root, engine=None, *, atten
             )
             if free < required:
                 raise ValueError(f"GPU {device} 可用显存不足；需要约 {required:.0f} MiB，当前 {free:.0f} MiB")
+    check_host_capacity(observation, limits, root)
+    return requirements
+
+
+def check_host_capacity(observation, limits, root):
     cpu = observation.get("cpu", {}).get("affinity_cores")
     available = observation.get("memory", {}).get("available_bytes")
     disk = workspace_disk(observation.get("disks", []), root)
@@ -453,4 +476,3 @@ def check_capacity(observation, plan, limits, model, root, engine=None, *, atten
         or limits["disk_gib"] * GIB > disk["available_bytes"]
     ):
         raise ValueError("Pilot工作区磁盘可用空间不足或未知")
-    return requirements

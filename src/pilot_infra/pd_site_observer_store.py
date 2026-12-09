@@ -117,14 +117,21 @@ class PDObserverStore:
     def _sampling_table(db):
         # These are Host request identifiers. Measurements enter through capture_baseline.
         db.execute("""CREATE TABLE IF NOT EXISTS baseline_requests (
-            run_id TEXT PRIMARY KEY, binding TEXT NOT NULL, boot TEXT NOT NULL, expires REAL NOT NULL)""")
+            run_id TEXT PRIMARY KEY, binding TEXT NOT NULL, boot TEXT NOT NULL, expires REAL NOT NULL,
+            monotonic_deadline REAL NOT NULL DEFAULT 0)""")
+        if not any(row["name"] == "monotonic_deadline" for row in db.execute("PRAGMA table_info(baseline_requests)")):
+            if not db.in_transaction:
+                db.execute("BEGIN IMMEDIATE")
+            if not any(row["name"] == "monotonic_deadline" for row in db.execute("PRAGMA table_info(baseline_requests)")):
+                db.execute("ALTER TABLE baseline_requests ADD COLUMN monotonic_deadline REAL NOT NULL DEFAULT 0")
+        db.execute("CREATE INDEX IF NOT EXISTS baseline_deadlines ON baseline_requests(boot,expires,monotonic_deadline)")
 
     def pending_baselines(self):
         """Expose active requests only to the local independent sampler."""
         with self._db() as db:
-            rows = db.execute("""SELECT binding FROM baseline_requests WHERE boot=? AND expires>?
+            rows = db.execute("""SELECT binding FROM baseline_requests WHERE boot=? AND expires>? AND monotonic_deadline>?
                 AND NOT EXISTS (SELECT 1 FROM runs WHERE runs.run_id=baseline_requests.run_id)
-                ORDER BY expires,run_id LIMIT 32""", (self.boot_id(), self.clock()))
+                ORDER BY expires,run_id LIMIT 32""", (self.boot_id(), self.clock(), time.monotonic()))
             return [json.loads(row["binding"]) for row in rows]
 
     @contextmanager
@@ -180,6 +187,7 @@ class PDObserverStore:
             if pending:
                 binding = json.loads(pending["binding"])
                 if (pending["boot"] != frozen["boot_id"] or pending["expires"] <= self.clock()
+                        or pending["monotonic_deadline"] <= time.monotonic()
                         or any(frozen.get(key) != value for key, value in binding.items())):
                     raise ValueError("Prelaunch sample differs from the pending Host request")
             existing = db.execute("SELECT lifecycle,frozen FROM runs WHERE run_id=?", (run_id,)).fetchone()
@@ -216,25 +224,32 @@ class PDObserverStore:
         run_id, boot = scope["run_id"], self.boot_id()
         expires = min(lease, until, now + SITE_TIMEOUTS["baseline"])
         # Cap even a backwards wall-clock adjustment. A duplicate cannot extend the original call.
-        end = time.monotonic() + expires - now
+        end = time.monotonic() + (expires - now)
         with self._db(write=True) as db:
             if db.execute("SELECT 1 FROM runs WHERE run_id=?", (run_id,)).fetchone():
                 return  # The caller now validates the frozen original and lifecycle.
-            db.execute("DELETE FROM baseline_requests WHERE boot<>? OR expires<=?", (boot, now))
             existing = db.execute("SELECT * FROM baseline_requests WHERE run_id=?", (run_id,)).fetchone()
             if existing:
-                if existing["binding"] != _json(binding):
+                if existing["binding"] != _json(binding) or existing["boot"] != boot:
                     raise ValueError("Original sampling request already bound to another scope or marker")
                 expires = min(expires, existing["expires"])
+                end = min(end, existing["monotonic_deadline"])
             else:
-                if db.execute("SELECT COUNT(*) FROM baseline_requests").fetchone()[0] >= 32:
+                if db.execute("""SELECT COUNT(*) FROM baseline_requests
+                    WHERE boot=? AND expires>? AND monotonic_deadline>?""", (boot, self.clock(), time.monotonic())).fetchone()[0] >= 32:
                     raise ValueError("Independent baseline sampler is at capacity")
-                db.execute("INSERT INTO baseline_requests VALUES(?,?,?,?)", (run_id, _json(binding), boot, expires))
-        while self.clock() < expires and time.monotonic() < end:
+                db.execute("INSERT INTO baseline_requests VALUES(?,?,?,?,?)", (run_id, _json(binding), boot, expires, end))
+        while True:
+            wall, elapsed = self.clock(), time.monotonic()
+            if wall >= expires or elapsed >= end:
+                break
             with self._db() as db:
                 if db.execute("SELECT 1 FROM runs WHERE run_id=?", (run_id,)).fetchone():
                     return
             time.sleep(0.05)
+        with self._db(write=True) as db:
+            db.execute("""UPDATE baseline_requests SET monotonic_deadline=0 WHERE run_id=? AND boot=?
+                AND (expires<=? OR monotonic_deadline<=?)""", (run_id, boot, wall, elapsed))
         raise TimeoutError("Independent sampler did not capture this baseline in time")
 
     def baseline(self, request, *, await_sample=False):

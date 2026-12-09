@@ -6,8 +6,10 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 
@@ -310,28 +312,99 @@ def test_sampler_discovers_live_run_and_original_rpc_waits_for_independent_bytes
     assert not open_store(root).pending_baselines() and not calls
 
 
-def test_sampling_timeout_or_wrong_measurement_cannot_create_a_receipt(site):
+def test_sampling_timeout_or_wrong_measurement_cannot_create_a_receipt(site, monkeypatch):
     root, _, frozen, _, _ = site
     _, request = prelaunch(root, frozen, "prefill")
     scope = request["scope"]
-    store = open_store(root)
+    now, ticks = time.time(), [100.0]
+    waiting, resume = threading.Event(), threading.Event()
+    def wait_at_poll(_):
+        waiting.set()
+        resume.wait(5)
+    monkeypatch.setattr("pilot_infra.pd_site_observer_store.time", SimpleNamespace(monotonic=lambda: ticks[0], sleep=wait_at_poll))
+    store = PDObserverStore(root, clock=lambda: now, boot_id=lambda: BOOT)
     wrong = copy.deepcopy(request)
     wrong["body"]["served_model_name"] = "different-model"
     with ThreadPoolExecutor(1) as pool:
-        future = pool.submit(store.baseline, {**wrong, "expires_at": time.time() + 0.6}, await_sample=True)
-        end = time.monotonic() + 0.4
-        while not store.pending_baselines() and time.monotonic() < end:
-            time.sleep(0.01)
-        with pytest.raises(ValueError, match="differs"):
-            store.capture_baseline(scope["task_id"], scope["run_id"])
+        future = pool.submit(store.baseline, {**wrong, "expires_at": now + 10}, await_sample=True)
+        try:
+            assert waiting.wait(5) and store.pending_baselines()
+            with pytest.raises(ValueError, match="differs"):
+                store.capture_baseline(scope["task_id"], scope["run_id"])
+            ticks[0] += 11
+            prelaunch(root, {**frozen, "served_model_name": "different-model"}, "prefill")
+            restarted = PDObserverStore(root, clock=lambda: now, boot_id=lambda: BOOT)
+            assert restarted.pending_baselines() == [] and not future.done()
+            with pytest.raises(ValueError, match="differs"):
+                restarted.capture_baseline(scope["task_id"], scope["run_id"])
+        finally:
+            ticks[0] += 11
+            resume.set()
         with pytest.raises(TimeoutError, match="in time"):
             future.result(timeout=2)
     assert store.pending_baselines() == []
+    with pytest.raises(TimeoutError, match="in time"):
+        restarted.baseline({**wrong, "expires_at": now + 20}, await_sample=True)
     with pytest.raises(ValueError, match="not available"):
         store.baseline(request)
     store.fence(scope)
     with pytest.raises(ValueError, match="not available"):
         store.baseline(request, await_sample=True)
+
+
+def test_short_duplicate_baseline_wait_does_not_expire_the_original_request(site, monkeypatch):
+    root, _, frozen, _, _ = site
+    _, request = prelaunch(root, frozen, "prefill")
+    scope = request["scope"]
+    now, ticks = time.time(), [100.0]
+    caller = threading.current_thread()
+    def poll(interval):
+        if threading.current_thread() is caller:
+            ticks[0] += 3
+        else:
+            time.sleep(interval)
+    monkeypatch.setattr("pilot_infra.pd_site_observer_store.time", SimpleNamespace(monotonic=lambda: ticks[0], sleep=poll))
+    store = PDObserverStore(root, clock=lambda: now, boot_id=lambda: BOOT)
+    with ThreadPoolExecutor(1) as pool:
+        original = pool.submit(store.baseline, {**request, "expires_at": now + 10}, await_sample=True)
+        try:
+            end = time.monotonic() + 3
+            while not store.pending_baselines() and time.monotonic() < end:
+                time.sleep(0.01)
+            assert len(store.pending_baselines()) == 1
+            with pytest.raises(TimeoutError, match="in time"):
+                store.baseline({**request, "expires_at": now + 2}, await_sample=True)
+            assert len(store.pending_baselines()) == 1 and not original.done()
+            captured = store.capture_baseline(scope["task_id"], scope["run_id"])
+            assert original.result(timeout=3) == captured
+        finally:
+            ticks[0] += 20
+
+
+def test_legacy_sampling_request_cannot_be_revived_by_another_run(site):
+    root, _, frozen, _, _ = site
+    _, request = prelaunch(root, frozen, "prefill")
+    scope = request["scope"]
+    store = open_store(root)
+    binding = {"scope": scope, **{k: request["body"][k] for k in ("acceptance_probe_id", "served_model_name", "lease_deadline")},
+               "router_port": frozen["router_port"]}
+    with store._db(write=True) as db:
+        db.execute("DROP TABLE baseline_requests")
+        db.execute("CREATE TABLE baseline_requests(run_id TEXT PRIMARY KEY, binding TEXT NOT NULL, boot TEXT NOT NULL, expires REAL NOT NULL)")
+        db.execute("INSERT INTO baseline_requests VALUES(?,?,?,?)", (scope["run_id"], json.dumps(binding), BOOT, time.time() + 30))
+    store = open_store(root)
+    assert not store.pending_baselines()
+    other = {**frozen, "scope": {**scope, "run_id": "9" * 32}, "acceptance_probe_id": "8" * 32}
+    _, new_request = prelaunch(root, other, "prefill")
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(store.baseline, new_request, await_sample=True)
+        end = time.monotonic() + 3
+        while not store.pending_baselines() and time.monotonic() < end:
+            time.sleep(0.01)
+        assert [row["scope"] for row in store.pending_baselines()] == [other["scope"]]
+        with pytest.raises(ValueError, match="differs"):
+            store.capture_baseline(scope["task_id"], scope["run_id"])
+        assert store.capture_baseline(other["scope"]["task_id"], other["scope"]["run_id"]) == future.result(timeout=3)
 
 
 @pytest.mark.parametrize("role", ["prefill", "decode"])

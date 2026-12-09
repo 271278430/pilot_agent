@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import sys
 import time
 from contextlib import suppress
@@ -112,7 +113,54 @@ def save_engine_log(directory, engine, failure_action=None, *, final=False):
             temporary.unlink(missing_ok=True)
 
 
-def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_options):
+def calibration_outcome(service, task, job):
+    from .asset_service import AssetService
+    from .calibration_evidence import calibration_scope, checked_calibration
+    from .remote_engine import node_operation_id
+    from .store import digest
+
+    binding = job["data"].get("calibration_binding")
+    failed = {"passed": False, "capacity_verified": False, "cleanup_confirmed": True, "failure_layer": "calibration"}
+    if not binding:
+        return "failed", {**failed, "error": "Calibration ended before node dispatch"}
+    op = node_operation_id(job["id"], "calibrate")
+    candidate = next(c for c in task["state"]["candidates"] if c["id"] == job["data"]["candidate_id"])
+    if (binding["operation_id"] != op or binding["task_id"] != task["id"]
+            or binding["candidate_digest"] != candidate["digest"] or job["task_id"] != task["id"]):
+        raise ValueError("Original calibration binding changed")
+    assets = AssetService(service.store.root)
+    executor = assets.executor(task["plan"]["machine_id"], cleanup=True)
+    server = executor["server_snapshot"]
+    probe = assets.transport.call(server, executor, "probe", {})
+    current = calibration_scope(executor, probe, recovering=True)
+    if binding["scope"] != {**current, "boot_id": binding["scope"]["boot_id"]}:
+        raise ValueError("Original calibration executor unavailable")
+    row = assets.transport.call(server, executor, "recover_calibration", {"operation_id": op, "request_sha256": binding["request_sha256"]})
+    if row.get("operation_id") != op or row.get("request_digest") != binding["request_sha256"]:
+        raise ValueError("Calibration recovery receipt changed")
+    if row["status"] == "completed":
+        return "completed", checked_calibration(row, binding)
+    if (row.get("cleanup_confirmed") is not True or row["status"] not in {"absent", "cancelled", "failed"}
+            or row["status"] != "absent" and digest(row.get("request")) != binding["request_sha256"]):
+        raise ValueError("Original calibration cleanup unconfirmed")
+    return ("cancelled" if row["status"] == "cancelled" else "failed",
+            {**failed, "node_operation_id": op, "node_request_sha256": binding["request_sha256"],
+             "error": str(row.get("error") or "Calibration ended before node dispatch")[:800]})
+
+
+def recover_calibration(service, task, job):
+    if task["plan"]["kind"] != "capacity_calibration" or job["action"] != "calibrate" or job["task_id"] != task["id"]:
+        raise ValueError("Recovery requires the original calibration job")
+    state, result = calibration_outcome(service, task, job)
+    path = service.store.path(task["id"], f"jobs/{job['id']}/result.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_json(path, result)
+    summary = {**result, "evidence_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    service.store.settle_operation(job["id"], task["id"], task["id"], state, summary, "calibrate", job["data"]["candidate_id"], recovering=True)
+    return result
+
+
+def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_options, *, worker_pid=None):
     service = InfraService(root, spawn_jobs=False)
     store = service.store
     job = store.operation(operation_id)
@@ -126,7 +174,10 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
         c for c in owner["state"]["candidates"] if c["id"] == job["data"]["candidate_id"]
     )
     engine = None
-    store.start_operation(operation_id)
+    if worker_pid and job["action"] == "calibrate":
+        store.start_operation(operation_id, worker_pid=worker_pid)
+    else:
+        store.start_operation(operation_id)
     directory = store.path(task["id"], f"jobs/{operation_id}")
     directory.mkdir(parents=True, exist_ok=True)
 
@@ -152,6 +203,11 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
             return True
         return time.time() >= current.get("deadline_epoch", 0)
 
+    def bind_calibration(value):
+        if cancelled():
+            raise InterruptedError("Calibration permission expired before dispatch")
+        store.operation(operation_id, "running", calibration_binding=value)
+
     result, state, failure_layer = None, "failed", "runtime"
     try:
         grant = service.resources.check_task(owner, job["action"], candidate)
@@ -161,6 +217,7 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
                 **owner,
                 "_cleanup": job["action"] == "stop",
                 "_resource_limits": service.resources.execution_limits(owner, grant),
+                **({"_bind_calibration": bind_calibration} if job["action"] == "calibrate" else {}),
                 "_operation_id": operation_id,
                 "_execution_deadline_epoch": task["state"].get("deadline_epoch"),
             },
@@ -194,6 +251,13 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
                     operation_id,
                     cancelled,
                 )
+            elif action == "calibrate":
+                failure_layer = "calibration"
+                minimum = service.resources.check_calibration_capacity(
+                    engine.server, owner["plan"], grant["limits"], service.resources.snapshot_assets(owner["plan"]), probe, engine.executor,
+                    task_id=owner["id"])
+                devices = {gpu["index"]: gpu["uuid"] for gpu in probe["gpus"]}
+                result = engine.calibrate(cancelled, gpu_uuids=[devices[i] for i in owner["plan"]["gpu_ids"]], min_free_mib=minimum)
             elif action in {"launch", "rollback"}:
                 failure_layer = "engine" if candidate.get("engine_source") else "runtime"
                 previous = owner["state"].get("service_candidate")
@@ -242,7 +306,7 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
             raise InterruptedError("Task stopped before result commit")
         state = "completed"
     except InterruptedError as exc:
-        if (job["action"] in {"launch", "rollback"} or authority_lost) and engine is not None:
+        if (job["action"] in {"launch", "rollback"} or authority_lost and job["action"] != "calibrate") and engine is not None:
             save_engine_log(directory, engine, job["action"])
             current = store.get(owner["id"])["state"].get("service_candidate")
             cleanup = engine
@@ -297,7 +361,25 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
                     error="启动失败且副作用尚未结算；核对原 Job 后再继续。",
                 )
     finally:
-        if job["action"] != "engine_build":
+        if job["action"] == "calibrate" and state != "completed":
+            try:
+                terminal, receipt = calibration_outcome(service, owner, store.operation(operation_id))
+                if terminal == "completed":
+                    if state != "cancelled" and not cancelled():
+                        state, result = terminal, receipt
+                    else:
+                        state = "cancelled"
+                        result = {"passed": False, "capacity_verified": False, "cleanup_confirmed": True,
+                                  "node_operation_id": receipt["node_operation_id"], "error": "Calibration cancelled before result commit"}
+                else:
+                    result = {**receipt, "error": result.get("error") or receipt["error"]}
+                    if state != "cancelled":
+                        state = terminal
+            except Exception as cleanup:
+                state = "unknown"
+                result.update(capacity_verified=False, cleanup_confirmed=False, cleanup_error=str(cleanup)[:1000])
+                store.update(task["id"], status="paused", error="校准容器回收待核对，请恢复原作业。")
+        if job["action"] not in {"engine_build", "calibrate"}:
             save_engine_log(directory, engine, job["action"] if state != "completed" else None, final=True)
         if job["action"] in {"launch", "rollback"} and hasattr(engine, "startup_cgroup_v2"):
             result["startup_cgroup_v2"] = engine.startup_cgroup_v2
@@ -321,4 +403,4 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
 
 
 if __name__ == "__main__":
-    run(sys.argv[1], sys.argv[2])
+    run(sys.argv[1], sys.argv[2], worker_pid=os.getpid())

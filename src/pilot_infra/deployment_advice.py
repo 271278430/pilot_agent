@@ -3,6 +3,7 @@
 import math
 import re
 
+from .contracts import Workload
 from .distributed_preparation import runtime_preparation
 from .node_authority import allowed_operations
 from .resource_assessment import (
@@ -14,6 +15,7 @@ from .resource_assessment import (
     workspace_disk,
 )
 from .stack_catalog import select_stacks
+from .store import digest
 
 
 def advice_result(request, candidates=(), checks=(), exploratory=(), *, hybrid_capacity=None, calibration=None):
@@ -114,38 +116,89 @@ def _compatible_image(image, observation, config, manifest_digest):
         return False
 
 
-def _calibration_target(image, model, asset, observation, devices, capacity):
+def calibration_binding(executor):
+    probe = (executor or {}).get("probe") or {}
+    if (not executor or executor.get("platform") not in {"cuda", "musa"}
+            or not all(re.fullmatch(r"[a-f0-9]{64}", str(executor.get(key))) for key in ("node_identity", "machine_identity"))
+            or not re.fullmatch(r"[a-f0-9]{32}", str(probe.get("executor_epoch")))
+            or not re.fullmatch(r"[a-f0-9]{64}", str(probe.get("worker_sha256")))
+            or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", str(probe.get("boot_id")))):
+        return None
+    return digest({key: executor.get(key) for key in ("node_identity", "machine_identity", "platform", "root", "asset_root",
+                  "storage_devices", "owner_namespace", "resource_owner_namespace", "cuda_runtime")} |
+                  {key: probe[key] for key in ("boot_id", "executor_epoch", "worker_sha256")})
+
+
+def calibration_static_mib(model, capacity, ranks):
     config = model["manifest"]["config"]
     text = config.get("text_config", config)
+    if any(type(text.get(key)) is int and text[key] % ranks for key in ("linear_num_key_heads", "linear_num_value_heads")):
+        raise ValueError("Hybrid attention heads cannot be evenly sharded across the selected ranks")
     known = {"weights_bytes": capacity["weights_bytes"], "kv_bytes": capacity["full_attention_kv_bytes_at_load_fp16"],
              "query_heads": text["num_attention_heads"], "kv_heads": text["num_key_value_heads"]}
+    return sglang_static_mib(known, ranks)
+
+
+def _calibration_target(image, model, asset, observation, devices, capacity, executor, limits):
     groups = {}
     for gpu in devices:
         free, total = gpu.get("free_mib"), gpu.get("total_mib")
         if (all(type(n) in (int, float) and math.isfinite(n) for n in (free, total))
                 and 2048 < free <= total):
             groups.setdefault((gpu.get("name"), gpu.get("driver"), total), []).append(gpu)
-    choices = []
+    choices, bounded = [], []
     for (name, driver, _), group in groups.items():
         group.sort(key=lambda g: (-g["free_mib"], g["index"]))
         limit = min(8, len(group)) if name and driver and "tensor_parallel" in image["stack_recipe"]["capabilities"] else 1
         for ranks in range(1, limit + 1):
-            if any(type(text.get(key)) is int and text[key] % ranks for key in ("linear_num_key_heads", "linear_num_value_heads")):
-                continue
             try:
-                static = sglang_static_mib(known, ranks)
+                static = calibration_static_mib(model, capacity, ranks)
             except ValueError:
                 continue
             free = group[ranks - 1]["free_mib"]
             if static <= free - 2048:
-                choices.append((ranks, -free, sorted(g["index"] for g in group[:ranks])))
-                break
+                choice = (ranks, -free, sorted(g["index"] for g in group[:ranks]))
+                choices.append(choice)
+                fraction = min(0.6, math.floor((1 - 2048 / free) * 1000) / 1000)
+                if (name and driver and fraction >= 0.18 and static <= free * fraction and free * (1 - fraction) >= 2048
+                        and _compatible_image(image, {**observation, "gpus": group[:ranks]}, model["manifest"]["config"], model["manifest"]["digest"])):
+                    bounded.append((*choice, fraction))
+                    break
     if not choices:
         return None
-    return {"server_id": model["server_id"], "model_asset": asset, "model_manifest_sha256": model["manifest"]["digest"],
+    target = {"server_id": model["server_id"], "model_asset": asset, "model_manifest_sha256": model["manifest"]["digest"],
             "image_asset": image["id"], "image_digest": image["digest"], "engine": image["engine"],
             "gpu_ids": min(choices)[2], "observation_digest": observation["digest"],
             "context_length": capacity["context_length"], "concurrency": capacity["concurrency"]}
+    binding = calibration_binding(executor)
+    if not binding:
+        return {**target, "review_blocker": "verify_calibration_executor"}
+    if type(model.get("revision")) is not int or model["revision"] < 1:
+        return {**target, "review_blocker": "verify_local_asset"}
+    if type(image.get("fleet_asset_revision")) is not int or image["fleet_asset_revision"] < 1:
+        return {**target, "review_blocker": "verify_serving_image"}
+    if not bounded:
+        return {**target, "review_blocker": "verify_rank_capacity"}
+    _, _, ids, fraction = min(bounded)
+    context = capacity["context_length"]
+    target["gpu_ids"] = ids
+    target["proposal_template"] = {
+        "plan": {
+            "title": "Hybrid attention capacity calibration",
+            "goal": "Record device memory at phase boundaries and collect available state-pool logs for one fixed batch.",
+            "kind": "capacity_calibration", "strategy": "single", "performance_required": False,
+            "machine_id": model["server_id"], "gpu_ids": ids, "model_asset": asset, "image_asset": image["id"],
+            "deadline_seconds": limits["duration_seconds"],
+            "serving": {"context_length": context, "mem_fraction_static": fraction, "max_new_tokens": 48,
+                        "attention_backend": image["stack_recipe"]["attention_backends"][0]},
+            "workload": Workload.calibration(context, capacity["concurrency"]).model_dump(),
+        },
+        "limits": limits, "reason": "Collect runtime evidence for the unknown memory footprint in one isolated batch.",
+        "recommendation_evidence": {"model_manifest_sha256": target["model_manifest_sha256"], "image_digest": image["digest"],
+            "observation_digest": observation["digest"], "executor_binding_sha256": binding,
+            "model_revision": model["revision"], "image_revision": image["fleet_asset_revision"]},
+    }
+    return target
 
 
 def single_node_candidates(request, server, row, observation, executor, matches, images, local_root):
@@ -190,7 +243,8 @@ def single_node_candidates(request, server, row, observation, executor, matches,
             gaps.update(issues)
             continue
         if capacity:
-            target = _calibration_target(image, model, asset, observation, devices, capacity)
+            remote = executor if server["connection"]["transport"] in {"ssh", "ssh_chain", "existing_tunnel"} else None
+            target = _calibration_target(image, model, asset, observation, devices, capacity, remote, limits)
             if target:
                 calibrations.append(target)
             gaps.add("measure_state_pool" if target else "verify_rank_capacity")

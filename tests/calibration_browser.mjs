@@ -1,0 +1,40 @@
+import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
+import {createRequire} from 'node:module'
+
+const {url}=JSON.parse(readFileSync(0,'utf8'))
+const {chromium}=createRequire(import.meta.url)(process.env.PILOT_TEST_PLAYWRIGHT)
+const browser=await chromium.launch({headless:true,executablePath:process.env.PILOT_TEST_CHROME})
+try{
+ const page=await browser.newPage({viewport:{width:1280,height:850}})
+ const errors=[]
+ page.on('pageerror',e=>errors.push(e.message))
+ page.setDefaultTimeout(15000)
+ await page.goto(url)
+ await page.getByRole('button',{name:/^(Inference tasks|推理任务)$/}).click()
+ const label=async key=>page.evaluate(key=>document.documentElement.lang.startsWith('en')?window.__pilotEnglish[key]:key,key)
+ const button=async key=>page.getByRole('button',{name:await label(key),exact:true})
+ await (await button('多节点链路')).click()
+ await page.setViewportSize({width:390,height:844})
+ await page.getByText(await label('按模型与资源比较部署方案'),{exact:true}).click()
+ await page.getByLabel(await label('已登记模型资产 ID'),{exact:true}).fill('model-0')
+ await (await button('比较当前条件')).click()
+ const panel=page.getByRole('group',{name:await label('容量校准计划'),exact:true})
+ await panel.locator('summary').first().click()
+ assert.equal(await panel.getByRole('button').count(),1)
+ await (await button('提交校准申请')).click()
+ await (await button('查看这份校准申请')).click()
+ const focused=page.locator('section[tabindex="-1"]').filter({has:await button('批准此方案一次')})
+ await focused.waitFor()
+ assert.equal(await focused.evaluate(el=>el===document.activeElement),true)
+ assert.match(await focused.innerText(),/node-0 · GPU 0/)
+ assert.match(await focused.innerText(),/model-0.*image-0/)
+ await focused.getByRole('button',{name:await label('批准此方案一次')}).click()
+ await (await button('生成待启动任务')).click()
+ const main=page.locator('.infra-workspace main')
+ await main.getByText(await label('容量校准'),{exact:true}).waitFor()
+ await main.getByRole('button',{name:await label('开始单次校准')}).waitFor()
+ assert.equal(await main.getByRole('button',{name:await label('验收当前服务')}).count(),0)
+ assert.equal(await main.evaluate(el=>el.scrollWidth<=el.clientWidth+1),true)
+ assert.deepEqual(errors,[])
+}finally{await browser.close()}

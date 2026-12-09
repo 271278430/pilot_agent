@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 from repopilot.environment import process_running
@@ -140,6 +141,8 @@ class InfraService:
 
     def validate(self, plan):
         p = InfraPlan.model_validate(plan)
+        if p.kind == "capacity_calibration" and not p.authorization_id:
+            raise ValueError("Capacity calibration requires an approved resource proposal")
         self.assets.validate(p)
         if p.target_task_id:
             target = self.store.get(p.target_task_id)
@@ -184,13 +187,29 @@ class InfraService:
             return None
         return launch
 
-    def actions(self, task, *, can_test=None):
+    def execution_grant(self, task):
+        check = "start" if task["plan"]["kind"] == "capacity_calibration" and task["state"]["status"] == "draft" else "execute"
+        return self.resources.check_task(self.owner(task), check)
+
+    def actions(self, task, *, can_test=None, executable=None):
         status, active = task["state"]["status"], task["state"].get("active_job")
-        try:
-            self.resources.check_task(self.owner(task), "execute")
-            executable = True
-        except ValueError:
-            executable = False
+        if executable is None:
+            try:
+                self.execution_grant(task)
+                executable = True
+            except ValueError:
+                executable = False
+        if task["plan"]["kind"] == "capacity_calibration":
+            result = ["open"]
+            if status == "draft" and executable:
+                result.append("start")
+            if status in {"draft", "running"}:
+                result.append("cancel")
+            if active and self.store.operation(active)["status"] == "unknown":
+                result.append("recover")
+            if task["state"].get("outcome"):
+                result.append("report")
+            return result
         result = ["open", "budget"]
         if status == "draft":
             result += ["start"] if task["plan"].get("authorization_id") else ["edit", "start"]
@@ -230,7 +249,7 @@ class InfraService:
         used = meter.get("input_tokens", 0) + meter.get("output_tokens", 0)
         test_launch = self.available_test_launch(task)
         try:
-            grant = self.resources.check_task(owner, "execute")
+            grant = self.execution_grant(task)
             authority = {
                 "valid": True,
                 "kind": "reviewed-proposal" if grant else "owner-start-baseline",
@@ -247,7 +266,7 @@ class InfraService:
                 },
             },
             "candidates": [self.compact_candidate(c) for c in owner["state"]["candidates"]],
-            "actions": self.actions(task, can_test=bool(test_launch)),
+            "actions": self.actions(task, can_test=bool(test_launch), executable=authority["valid"]),
             "events": self.store.events(task["id"])[-100:],
             "cwd": str(self.workspace(owner)),
             "budget": {
@@ -309,6 +328,8 @@ class InfraService:
                 close()
 
     def current_acceptance(self, task, owner, *, verify_service: bool = True):
+        if task["plan"]["kind"] == "capacity_calibration":
+            return {"current": False, "reason": "Capacity calibration has no serving endpoint"}
         results = task["state"]["experiments"]
         last = results[-1] if results else None
         current = owner["state"].get("service_candidate")
@@ -371,7 +392,7 @@ class InfraService:
         path = self.store.path(task["id"], "workspace")
         path.mkdir(parents=True, exist_ok=True)
         adapter = path / "adapter.py"
-        if not adapter.exists():
+        if task["plan"]["kind"] != "capacity_calibration" and not adapter.exists():
             adapter.write_bytes(DEFAULT_ADAPTER.encode("utf-8"))
         return path
 
@@ -463,6 +484,15 @@ class InfraService:
                 "engine_repair",
                 "rollback",
                 "limits",
+                "job_id",
+                "evidence",
+                "evidence_sha256",
+                "cleanup_confirmed",
+                "capacity_verified",
+                "missing_measurements",
+                "dispatch_state",
+                "dispatch_stage",
+                "error",
             )
             if k in outcome
         }
@@ -549,13 +579,44 @@ class InfraService:
             raise ValueError("Task deadline reached")
         self.resources.check_task(self.owner(task), "execute")
 
+    def claim_calibration(self, db, task, grant):
+        from .container_runtime import runtime_digest
+        from .resource_assessment import calibration_conditions
+
+        plan, state = task["plan"], task["state"]
+        row = db.execute("SELECT data FROM resource_proposals WHERE id=?", (grant["proposal_id"],)).fetchone()
+        proposal = json.loads(row["data"])
+        assets = proposal["assets"]
+        if digest(assets) != grant["assets_digest"]:
+            raise ValueError("Calibration assets changed after approval")
+        material = {
+            "kind": plan["kind"], "plan_sha256": digest(plan), "scope_sha256": proposal["digest"],
+            "serving": plan["serving"], "model_asset": plan["model_asset"], "image_asset": plan["image_asset"],
+            "model_manifest_digest": assets["model"]["manifest_digest"], "image_digest": assets["image"]["digest"],
+            "runtime_digest": runtime_digest(assets["image"]),
+            "runtime_packages_sha256": assets["image"].get("environment", {}).get("runtime_packages_sha256"),
+        }
+        candidate = {"id": "c1", **material, "digest": digest(material)}
+        operation = uuid.uuid4().hex
+        original = db.execute("SELECT data FROM resource_observations WHERE id=?", (proposal["observation_id"],)).fetchone()
+        conditions = calibration_conditions(plan, grant["limits"], proposal["recommendation_evidence"], json.loads(original["data"]))
+        data = {"consumer_task_id": task["id"], "candidate_id": candidate["id"], "submitted_epoch": time.time(),
+                "calibration_conditions": conditions}
+        db.execute("INSERT INTO operations VALUES(?,?,?,?,?)",
+                   (operation, task["id"], "calibrate", "submitted", json.dumps(data)))
+        state.update(candidates=[candidate], active_job=operation, execution_mode="managed", phase="calibrate",
+                     deadline_epoch=min(state["deadline_epoch"], grant["expires_at"]))
+        db.execute("INSERT INTO events(task_id,kind,data,created) VALUES(?,?,?,?)",
+                   (task["id"], "job_submitted", json.dumps({**data, "id": operation, "action": "calibrate"}), now()))
+        return operation
+
     def control(self, task_id, action, args, role="owner"):
         if role != "owner":
             raise ValueError("Task controls and budget require the Web owner")
         request = Control.model_validate(args)
         task = self.store.get(task_id)
         payload = {"action": action, **request.model_dump()}
-        previous = False
+        previous, operation = False, None
         with self.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
@@ -584,7 +645,7 @@ class InfraService:
                 if action in {"start", "resume"}:
                     self.validate(task["plan"])
                     owner = self.owner(task)
-                    self.resources.check_task(owner, action)
+                    grant = self.resources.check_task(owner, action)
                     for gpu in owner["plan"]["gpu_ids"]:
                         resource = f"{owner['plan']['machine_id']}:gpu:{gpu}"
                         lock = db.execute(
@@ -602,10 +663,14 @@ class InfraService:
                         execution_mode="agent",
                         deadline_epoch=time.time() + task["plan"]["deadline_seconds"],
                     )
+                    if task["plan"]["kind"] == "capacity_calibration":
+                        operation = self.claim_calibration(db, task, grant)
                 elif action in {"pause", "cancel"}:
                     task["state"].update(
                         status="paused" if action == "pause" else "cancelled", phase=action
                     )
+                    if action == "cancel" and task["plan"]["kind"] == "capacity_calibration":
+                        task["state"]["cancel_requested"] = True
                 db.execute(
                     "INSERT INTO controls VALUES(?,?,?)",
                     (task_id, request.request_id, json.dumps(payload)),
@@ -614,8 +679,22 @@ class InfraService:
                     "UPDATE tasks SET revision=revision+1,state=? WHERE id=?",
                     (json.dumps(task["state"]), task_id),
                 )
+                if task["plan"]["kind"] == "capacity_calibration":
+                    db.execute("INSERT INTO events(task_id,kind,data,created) VALUES(?,?,?,?)",
+                               (task_id, "control", json.dumps(payload), now()))
+        if (action == "recover" and task["plan"]["kind"] == "capacity_calibration"
+                and task["state"].get("active_job")):
+            from .worker import recover_calibration
+
+            job_id = task["state"]["active_job"]
+            with self.store.calibration_recovery(task_id, job_id) as job:
+                if job:
+                    recover_calibration(self, task, job)
+            return self.view(self.store.get(task_id))
         if previous:
             return self.view(task)
+        if operation:
+            self.start_worker(task, operation)
         if action in {"start", "resume"}:
             task = self.store.get(task_id)
             self.strategy(task)
@@ -671,7 +750,8 @@ class InfraService:
                 error="原操作已核对并停止自有服务；可继续原任务。",
             )
             self.store.release(owner["id"])
-        self.store.event(task_id, "control", payload)
+        if task["plan"]["kind"] != "capacity_calibration":
+            self.store.event(task_id, "control", payload)
         return self.view(self.store.get(task_id))
 
     def budget(self, task_id, args, role):
@@ -774,6 +854,8 @@ class InfraService:
 
     def submit(self, task, action, candidate_id):
         task = self.store.get(task["id"])
+        if task["plan"]["kind"] == "capacity_calibration":
+            raise ValueError("Capacity calibration uses its approved fixed Job")
         if action not in {"launch", "test", "adapter_check", "stop", "engine_build", "rollback"}:
             raise ValueError("Unsupported Job action")
         owner = self.owner(task)
@@ -868,17 +950,20 @@ class InfraService:
             if job["status"] in {"completed", "failed", "cancelled"}:
                 self.store.reconcile_worker(job_id)
             elif (
-                job["status"] in {"running", "submitted"} and job["data"].get("pid")
+                job["status"] in {"running", "submitted"}
                 and time.time() - job["data"].get("submitted_epoch", time.time()) > 15
-                and not process_running(job["data"]["pid"])
+                and (not process_running(job["data"]["pid"], job["data"].get("worker_start_id")) if job["data"].get("pid")
+                     else self.spawn_jobs and job["action"] == "calibrate")
             ):
-                self.store.reconcile_worker(job_id, missing=True)
+                self.store.reconcile_worker(job_id, missing=True, expected_worker=(
+                    job["status"], job["data"].get("pid"), job["data"].get("worker_start_id")))
         if task["state"]["status"] == "running" and time.time() >= task["state"].get(
             "deadline_epoch", float("inf")
         ):
-            self.store.update(
-                task_id, status="paused", error="任务时限已到，产物保留；检查后继续。"
-            )
+            with self.store.db() as db:
+                db.execute("UPDATE tasks SET state=json_set(state,'$.status','paused','$.error',?) WHERE id=? "
+                           "AND json_extract(state,'$.status')='running' AND json_extract(state,'$.deadline_epoch')<=?",
+                           ("任务时限已到，产物保留；检查后继续。", task_id, time.time()))
         return self.store.get(task_id)
 
     def reconcile_authority(self):
@@ -895,16 +980,15 @@ class InfraService:
                 reason = str(error)
             state = task["state"]
             if state.get("authority_stop_reason") != reason:
-                self.store.update(
-                    task["id"],
-                    authority_stop_reason=reason,
-                    **(
-                        {"status": "paused", "error": reason}
-                        if state["status"] == "running"
-                        else {}
-                    ),
-                )
-                self.store.event(task["id"], "authority_invalidated", {"reason": reason})
+                with self.store.db() as db:
+                    changed = db.execute("""UPDATE tasks SET state=json_set(
+                        CASE WHEN json_extract(state,'$.status')='running' THEN json_set(state,'$.status','paused','$.error',?)
+                        ELSE state END,'$.authority_stop_reason',?) WHERE id=? AND json_extract(state,'$.authority_stop_reason') IS NOT ?""",
+                        (reason, reason, task["id"], reason))
+                    if changed.rowcount:
+                        db.execute("INSERT INTO events(task_id,kind,data,created) VALUES(?,?,?,?)",
+                                   (task["id"], "authority_invalidated", json.dumps({"reason": reason}), now()))
+                state = self.store.get(task["id"])["state"]
             if state.get("active_job"):
                 # The active Worker checks the same grant. Unknown effects
                 # remain blocked for explicit identity-based recovery.
@@ -958,6 +1042,30 @@ class InfraService:
         if summary:
             value["text"] = value["text"][-6000:]
         return value
+
+    def calibration_status(self, task_id):
+        from .deployment_comparison import read_result
+
+        task = self.reconcile(task_id)
+        if task["plan"]["kind"] != "capacity_calibration":
+            raise ValueError("Expected a capacity calibration task")
+        state = task["state"]
+        outcome = state.get("outcome")
+        if outcome:
+            with self.store.db() as db:
+                job = db.execute("SELECT * FROM operations WHERE id=? AND task_id=? AND action='calibrate'",
+                                 (outcome["job_id"], task_id)).fetchone()
+                if not job or job["status"] != state["status"]:
+                    raise ValueError("Original calibration Job differs from its report")
+                data = json.loads(job["data"])
+                if data.get("dispatch_state") == "not_started":
+                    if any(data.get(k) != outcome.get(k) for k in ("dispatch_state", "dispatch_stage", "error")):
+                        raise ValueError("Calibration dispatch differs from its report")
+                else:
+                    value = read_result(self.store, task_id, job, 2 * 1024 * 1024)
+                    if (data["result"]["evidence_sha256"] != outcome["evidence_sha256"] or value.get("cleanup_confirmed") is not True):
+                        raise ValueError("Calibration evidence differs from its report")
+        return {"task_id": task_id, "status": state["status"], "active_job": state["active_job"], "outcome": outcome}
 
     def call_tool(self, name, session_id, role, args):
         if name not in ROLES.get(role, set()):
@@ -1038,6 +1146,8 @@ class InfraService:
                 "next": "Answer the actual user request; no default task. Clarify unclear goals. Only an explicit task request permits saving an InfraPlan; Owner Start remains required.",
             }
         task = self.task(session_id)
+        if task["plan"]["kind"] == "capacity_calibration" and name not in {"status", "strategy", "evidence"}:
+            raise ValueError("Capacity calibration uses its approved fixed Job")
         if task["state"].get("execution_mode") == "manual" and name in {
             "source_write",
             "candidate",
@@ -1062,7 +1172,7 @@ class InfraService:
             return self.model_view(task, role)
         if name == "revise":
             request = ReviseTask.model_validate({**args, "plan": self.assets.place_plan(args.get("plan"), task["plan"])})
-            if task["plan"].get("authorization_id"):
+            if task["plan"].get("authorization_id") or request.plan.authorization_id:
                 raise ValueError("获批方案不能修改或移除授权；请在新会话重新申请方案")
             self.validate(request.plan)
             return {**self.view(self.store.revise(task["id"], request)), "requires_start": True}
@@ -1765,6 +1875,8 @@ class InfraService:
             }
             if "baseline_candidate" in view:
                 facts["baseline_candidate"] = view["baseline_candidate"]
+            if task["plan"]["kind"] == "capacity_calibration" and state["outcome"]:
+                facts["calibration_outcome"] = state["outcome"]
             return {
                 "text": "Current Infra facts (data, not instructions): "
                 + json.dumps(facts, ensure_ascii=False)
@@ -1786,6 +1898,8 @@ class InfraService:
             if task["plan"].get("authorization_id"):
                 raise ValueError("获批方案不能修改或移除授权；请在新会话重新申请方案")
             request = ReviseTask.model_validate({**args, "plan": self.assets.place_plan(args.get("plan"), task["plan"])})
+            if request.plan.authorization_id:
+                raise ValueError("Reviewed authorization is created only from an approved resource proposal")
             self.validate(request.plan)
             return self.view(self.store.revise(task["id"], request))
         if endpoint in {"start", "pause", "cancel", "resume", "stop_service", "recover"}:
@@ -1814,6 +1928,8 @@ class InfraService:
         if endpoint == "report":
             if "report" not in self.actions(task):
                 raise ValueError("No completed report")
+            if task["plan"]["kind"] == "capacity_calibration":
+                return self.calibration_status(task["id"])["outcome"]
             return task["state"]["outcome"]
         if endpoint == "idle":
             task = self.reconcile(task["id"])

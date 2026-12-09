@@ -332,6 +332,116 @@ sys.exit(p.wait())
 
 _ACTIVE_DISTRIBUTED = {}
 
+CALIBRATION_RUNNER = """import hashlib,json,sys,time
+from pathlib import Path
+
+def checkpoint(phase):
+    marker = Path('/tmp/pilot-phase')
+    temporary = marker.with_suffix('.tmp')
+    temporary.write_text(phase)
+    temporary.replace(marker)
+    while not Path('/tmp/pilot-ack-' + phase).exists():
+        time.sleep(0.1)
+
+def run():
+    import sglang
+    settings, workload, operation = json.loads(sys.argv[1])
+    engine = sglang.Engine(model_path='/model', dtype='bfloat16', skip_tokenizer_init=True, log_level='info', **settings)
+    try:
+        checkpoint('loaded')
+        def generate(inputs, count):
+            rows = engine.generate(input_ids=inputs, sampling_params={'temperature': 0, 'max_new_tokens': count, 'ignore_eos': True})
+            rows = [rows] if isinstance(rows, dict) else rows
+            if len(rows) != len(inputs):
+                raise ValueError('Incomplete result batch')
+            result = []
+            for ids, row in zip(inputs, rows):
+                meta, output = row['meta_info'], row['output_ids']
+                if (meta['prompt_tokens'] != len(ids) or meta['completion_tokens'] != count or not isinstance(output, list)
+                    or len(output) != count or not all(type(token) is int and token >= 0 for token in output)):
+                    raise ValueError('Unverified token counts')
+                result.append(hashlib.sha256(json.dumps(output).encode()).hexdigest())
+            return result
+        generate([[33] * 16], 1)
+        checkpoint('warmed')
+        prompts = [[i+1] * workload['input_tokens'] for i in range(workload['concurrency'])]
+        started = time.monotonic()
+        hashes = generate(prompts, workload['output_tokens'])
+        if time.monotonic() - started > 90:
+            raise ValueError('Fixed calibration request exceeded its reviewed timeout')
+        checkpoint('generated')
+    finally:
+        engine.shutdown()
+    print('PILOT_CALIBRATION_' + operation + ' ' + json.dumps(hashes), flush=True)
+
+if __name__ == '__main__':
+    run()
+"""
+
+CALIBRATION_BOOT = ("import os,sys;from pathlib import Path;p=Path('/tmp/pilot-calibration.py');"
+                    "p.write_text(sys.argv[1]);os.execv(sys.executable,[sys.executable,str(p),sys.argv[2]])")
+CALIBRATION_PHASES = ("loaded", "warmed", "generated")
+
+
+def calibration_workload(value, serving):
+    shape = ("input_tokens", "output_tokens", "concurrency")
+    if (not isinstance(value, dict) or set(value) != set(shape)
+            or any(type(value[key]) is not int for key in shape)
+            or not 16 <= value["input_tokens"] <= 16384 or not 8 <= value["output_tokens"] <= 512
+            or not 1 <= value["concurrency"] <= 16
+            or value["input_tokens"] + value["output_tokens"] + 2 > serving["context_length"]):
+        raise ValueError("Invalid fixed calibration workload")
+    return value
+
+
+def calibration_space(limits):
+    space = int(min(limits["disk_gib"], limits["memory_gib"]) * 1024**3)
+    if space < 32 * 1024**2:
+        raise ValueError("Calibration scratch allowance is too small")
+    chunk = min((space - 2 * 1024**2) // 4, 1024**3)
+    return {"shm": 2 * chunk, "tmpfs": {
+        "/tmp": f"rw,nosuid,nodev,size={chunk}",
+        "/jit": f"rw,exec,nosuid,nodev,size={chunk},mode=1777",
+    }}
+
+
+def calibration_memory(platform, gpu_ids):
+    try:
+        if platform == "musa":
+            free, _ = musa_capacity()
+        else:
+            raw = command(["nvidia-smi", "--query-gpu=index,memory.free", "--format=csv,noheader,nounits"], timeout=5).stdout
+            free = {int(index): int(amount) for index, amount in csv.reader(raw.splitlines())}
+        values = [free[gpu] for gpu in gpu_ids]
+        if all(type(amount) is int and amount >= 0 for amount in values):
+            return values
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def calibration_idle(record, request):
+    ids, expected, minimum = record["gpu_ids"], request.get("gpu_uuids"), request.get("min_free_mib")
+    if (type(minimum) is not int or not 2048 < minimum <= 2**32 or not isinstance(expected, list)
+            or len(expected) != len(ids) or not all(isinstance(u, str) and u for u in expected) or len(set(expected)) != len(ids)):
+        raise ValueError("Calibration device and memory grant missing")
+    if record["platform"] == "musa":
+        raw = command(["mthreads-gmi"], timeout=8).stdout
+        rows = [(int(i), "musa-" + pci.strip(), int(total) - int(used)) for i, pci, used, total in re.findall(
+            r"^\s*(\d+)\s+[^|]+\|([^|]+)\|\s*\d+%\s+(\d+)MiB\((\d+)MiB\)", raw, re.M)]
+        busy = musa_busy_devices(raw, {i for i, _, _ in rows})
+    else:
+        raw = command(["nvidia-smi", "--query-gpu=index,uuid,memory.free", "--format=csv,noheader,nounits"], timeout=8).stdout
+        rows = [(int(i), u.strip(), int(f)) for i, u, f in csv.reader(raw.splitlines())]
+        apps = command(["nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader,nounits"], timeout=8)
+        busy = cuda_busy_devices(apps.stdout, {u: i for i, u, _ in rows})
+    inventory = {i: (u, free) for i, u, free in rows}
+    if (len(inventory) != len(rows) or len({u for _, u, _ in rows}) != len(rows) or busy.intersection(ids)
+            or any(i not in inventory or inventory[i][0] != expected[pos] or inventory[i][1] < minimum for pos, i in enumerate(ids))):
+        raise ValueError("Calibration GPU occupied, changed or below its reviewed memory floor")
+    return [inventory[i][1] for i in ids]
+
+
 ADAPTER_RUNNER = """import importlib.util,json
 spec=importlib.util.spec_from_file_location('adapter','/source/adapter.py')
 module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
@@ -2214,16 +2324,7 @@ def waiting_for_page_size(identity):
             and all(value is True for name, value in checks.items() if name != "page_size"))
 
 
-def service_identity(root, task_id, *, startup_receipt=None, initializing=False):
-    p = state_path(root, task_id)
-    if not p.is_file():
-        return {"passed": False, "error": "No node launch intent"}
-    receipt = json.loads(p.read_text())
-    obj = inspect(receipt["name"])
-    if not obj:
-        return {"passed": False, "error": "Node container absent", "receipt": receipt}
-    if startup_receipt is not None:
-        archive_startup_cgroup(root, obj, startup_receipt)
+def container_contract(obj, receipt):
     expected = receipt["labels"]
     cfg = obj["Config"]
     host = obj["HostConfig"]
@@ -2231,7 +2332,6 @@ def service_identity(root, task_id, *, startup_receipt=None, initializing=False)
         "labels": all(cfg.get("Labels", {}).get(k) == v for k, v in expected.items()),
         "image": obj["Image"] == receipt["image"],
         "node": receipt["machine_identity"] == identity() and receipt["boot_id"] == boot(),
-        "running": obj["State"]["Running"],
         "container": not receipt.get("container_id") or obj["Id"] == receipt["container_id"],
         "isolation": host["ReadonlyRootfs"]
         and not host["Privileged"]
@@ -2265,14 +2365,11 @@ def service_identity(root, task_id, *, startup_receipt=None, initializing=False)
             for k, v in receipt["environment"].items()
         ),
     }
-    effective_cpus = None
-    if receipt.get("cpu_ids") is not None:
-        effective_cpus = container_cpu_ids(obj)
-        checks["cpu_set"] = effective_cpus == receipt["cpu_ids"]
     if receipt["platform"] == "cuda" and receipt.get("cuda_mode", "nvidia") == "nvidia":
         requests = host.get("DeviceRequests") or []
         checks["devices"] = (
             len(requests) == 1
+            and not host.get("Devices")
             and requests[0].get("Count") != -1
             and sorted(requests[0].get("DeviceIDs") or []) == sorted(receipt["devices"])
         )
@@ -2285,6 +2382,28 @@ def service_identity(root, task_id, *, startup_receipt=None, initializing=False)
             )
             and not host.get("DeviceRequests")
         )
+    return checks
+
+
+def service_identity(root, task_id, *, startup_receipt=None, initializing=False):
+    p = state_path(root, task_id)
+    if not p.is_file():
+        return {"passed": False, "error": "No node launch intent"}
+    receipt = json.loads(p.read_text())
+    if receipt.get("kind") == "capacity_calibration":
+        return {"passed": False, "error": "Calibration has no service endpoint"}
+    obj = inspect(receipt["name"])
+    if not obj:
+        return {"passed": False, "error": "Node container absent", "receipt": receipt}
+    if startup_receipt is not None:
+        archive_startup_cgroup(root, obj, startup_receipt)
+    expected, host = receipt["labels"], obj["HostConfig"]
+    checks = container_contract(obj, receipt)
+    checks["running"] = obj["State"]["Running"]
+    effective_cpus = None
+    if receipt.get("cpu_ids") is not None:
+        effective_cpus = container_cpu_ids(obj)
+        checks["cpu_set"] = effective_cpus == receipt["cpu_ids"]
     network = network_info(receipt["network"])
     checks["network"] = bool(
         network
@@ -2357,10 +2476,20 @@ def stop_service(root, task_id, expected_launch=None):
     if expected_launch is not None and record.get("labels", {}).get("pilot.infra.launch") != expected_launch:
         raise ValueError("Service launch changed; stop denied")
     obj = inspect(record["name"])
+    calibration = record.get("kind") == "capacity_calibration"
+    if calibration and record.get("create_attempted") and not record.get("container_id") and not obj and record["boot_id"] == boot():
+        raise ValueError("Container creation has no acknowledgement or observable identity")
     if obj:
         if not owned_container(obj, record):
             raise ValueError("Foreign/replaced container; stop denied")
-        docker(["stop", "--time", "10", obj["Id"]], timeout=25)
+        if calibration and not record.get("container_id"):
+            if (not re.fullmatch(r"[0-9a-f]{64}", str(obj["Id"])) or obj["Image"] != record["image"]
+                    or obj["Config"].get("Cmd") != record["command"][1:]):
+                raise ValueError("Unacknowledged calibration container does not match the original command")
+            record["container_id"] = obj["Id"]
+            atomic(p, record)
+        if not calibration or obj["State"]["Running"]:
+            docker(["stop", "--time", "10", obj["Id"]], timeout=25)
         docker(["rm", obj["Id"]])
     if inspect(record["name"]):
         raise ValueError("Owned container still present")
@@ -2376,8 +2505,12 @@ def stop_service(root, task_id, expected_launch=None):
             docker(["network", "rm", network["Id"]])
     for resource in record["resources"]:
         lock = path_in(root, "locks/" + resource + ".json")
-        if lock.is_file() and json.loads(lock.read_text()).get("task_id") == task_id:
-            lock.unlink()
+        if lock.is_file():
+            claim = json.loads(lock.read_text())
+            if calibration and claim.get("task_id") == task_id and claim.get("operation_id") != expected_launch:
+                raise ValueError("Calibration device ownership changed")
+            if claim.get("task_id") == task_id:
+                lock.unlink()
     record.update(stopped=True)
     atomic(p, record)
     return {"passed": True, "stopped": True, "task_id": task_id}
@@ -2390,8 +2523,66 @@ def jit_compile_jobs(serving, cpu_cores):
     return jobs
 
 
+def node_engine_command(request, operation_id, page_size):
+    recipe, s, gpu_ids = request["recipe"], request["candidate"]["serving"], request["gpu_ids"]
+    if request.get("action") == "calibrate":
+        settings = {k: s[k] for k in ("context_length", "mem_fraction_static", "attention_backend", "disable_cuda_graph")}
+        settings["tp_size"] = len(gpu_ids)
+        if page_size is not None:
+            settings["page_size"] = page_size
+        return ["python3", "-c", CALIBRATION_BOOT, CALIBRATION_RUNNER, json.dumps([settings, request["workload"], operation_id])]
+    module = (
+        "sglang.launch_server"
+        if recipe["engine"] == "sglang"
+        else "vllm.entrypoints.openai.api_server"
+    )
+    cmd = [
+        "python3",
+        "-m",
+        module,
+        "--model-path" if recipe["engine"] == "sglang" else "--model",
+        "/model",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "30000",
+        "--dtype",
+        "bfloat16",
+        "--served-model-name",
+        request["model"]["id"],
+    ]
+    if recipe["engine"] == "sglang":
+        cmd += [
+            "--tp-size",
+            str(len(gpu_ids)),
+            "--context-length",
+            str(s["context_length"]),
+            "--mem-fraction-static",
+            str(s["mem_fraction_static"]),
+            "--attention-backend",
+            s["attention_backend"],
+        ]
+        if page_size is not None:
+            cmd.extend(["--page-size", str(page_size)])
+        if s["disable_cuda_graph"]:
+            cmd += ["--disable-cuda-graph"]
+    else:
+        cmd += [
+            "--tensor-parallel-size",
+            str(len(gpu_ids)),
+            "--max-model-len",
+            str(s["context_length"]),
+            "--gpu-memory-utilization",
+            str(s["mem_fraction_static"]),
+        ]
+    if recipe["engine"] == "vllm" and s["disable_cuda_graph"]:
+        cmd.append("--enforce-eager")
+    return cmd
+
+
 def launch(root, request, operation_id):
     task_id = request["task_id"]
+    calibration = request.get("action") == "calibrate"
     cpu_args = cpu_set_args(request.get("limits", {}))
     selected_pid_limit = request.get("limits", {}).get("pid_limit")
     pids = pid_budget(selected_pid_limit)
@@ -2406,10 +2597,21 @@ def launch(root, request, operation_id):
     if request["image"].get("environment", {}).get("python_path") != python_path:
         raise ValueError("Image Python path differs from its non-root probe")
     s = candidate["serving"]
+    if calibration != (candidate.get("kind") == "capacity_calibration"):
+        raise ValueError("Action differs from the frozen calibration scope")
+    if calibration:
+        if (recipe["engine"] != "sglang" or recipe["platform"] not in {"cuda", "musa"}
+                or request["image"].get("backend") != "docker" or request.get("distributed_run") is not None
+                or candidate.get("id") != "c1" or not re.fullmatch(r"[0-9a-f]{64}", str(candidate.get("digest")))):
+            raise ValueError("Calibration needs the reviewed node Docker/SGLang candidate")
+        calibration_workload(request.get("workload"), s)
+        space = calibration_space(request["limits"])
     page_size = checked_page_size(s, request.get("reviewed_page_size"), recipe.get("engine"))
     if candidate.get("engine_source"):
         raise ValueError("Remote engine-source loading needs a separately admitted recipe")
     image = json.loads(docker(["image", "inspect", request["image"]["digest"]]).stdout)[0]
+    if calibration and image["Config"].get("Volumes"):
+        raise ValueError("Calibration forbids image-declared writable volumes")
     if image["Id"] != candidate["image_digest"]:
         raise ValueError("Frozen node image changed")
     signature = request["image"].get("environment", {}).get("runtime_packages_sha256")
@@ -2452,10 +2654,10 @@ def launch(root, request, operation_id):
         )
     labels = launch_labels(root, task_id, candidate["digest"], operation_id)
     name = "pilot-node-" + task_id[:16] + "-" + candidate["id"]
-    network_name = name + "-net"
+    network_name = None if calibration else name + "-net"
     if inspect(name):
         raise ValueError("Existing launch must be reconciled, never adopted/replayed")
-    if network_info(network_name):
+    if network_name and network_info(network_name):
         raise ValueError("Existing network must be reconciled, never adopted/replayed")
     devices = []
     args = []
@@ -2547,53 +2749,8 @@ def launch(root, request, operation_id):
         lock.parent.mkdir(exist_ok=True)
         if lock.exists():
             raise ValueError("Node device reserved; reconcile original task")
-    module = (
-        "sglang.launch_server"
-        if recipe["engine"] == "sglang"
-        else "vllm.entrypoints.openai.api_server"
-    )
-    cmd = [
-        "python3",
-        "-m",
-        module,
-        "--model-path" if recipe["engine"] == "sglang" else "--model",
-        "/model",
-        "--host",
-        "0.0.0.0",
-        "--port",
-        "30000",
-        "--dtype",
-        "bfloat16",
-        "--served-model-name",
-        request["model"]["id"],
-    ]
-    if recipe["engine"] == "sglang":
-        cmd += [
-            "--tp-size",
-            str(len(gpu_ids)),
-            "--context-length",
-            str(s["context_length"]),
-            "--mem-fraction-static",
-            str(s["mem_fraction_static"]),
-            "--attention-backend",
-            s["attention_backend"],
-        ]
-        if page_size is not None:
-            cmd.extend(["--page-size", str(page_size)])
-        if s["disable_cuda_graph"]:
-            cmd += ["--disable-cuda-graph"]
-    else:
-        cmd += [
-            "--tensor-parallel-size",
-            str(len(gpu_ids)),
-            "--max-model-len",
-            str(s["context_length"]),
-            "--gpu-memory-utilization",
-            str(s["mem_fraction_static"]),
-        ]
+    cmd = node_engine_command(request, operation_id, page_size)
     limits = request["limits"]
-    if recipe["engine"] == "vllm" and s["disable_cuda_graph"]:
-        cmd.append("--enforce-eager")
     memory = int(limits["memory_gib"] * 1024**3)
     cpu = int(limits["cpu_cores"] * 1e9)
     # Each tensor-parallel rank may initialize its own BLAS/OpenMP pool.  Keep
@@ -2657,17 +2814,20 @@ def launch(root, request, operation_id):
         **({"page_size": page_size} if page_size is not None else {}),
         "network": network_name,
     }
+    if calibration:
+        record.update(kind="capacity_calibration", space=space)
     atomic(state_path(root, task_id), record)
     for resource in resources:
         atomic(
             path_in(root, "locks/" + resource + ".json"),
             {"task_id": task_id, "operation_id": operation_id},
         )
-    network_args = ["network", "create", "--internal"]
-    for k, v in labels.items():
-        network_args += ["--label", k + "=" + v]
-    record["network_id"] = docker([*network_args, network_name]).stdout.strip()
-    atomic(state_path(root, task_id), record)
+    if network_name:
+        network_args = ["network", "create", "--internal"]
+        for k, v in labels.items():
+            network_args += ["--label", k + "=" + v]
+        record["network_id"] = docker([*network_args, network_name]).stdout.strip()
+        atomic(state_path(root, task_id), record)
     watcher = subprocess.Popen(
         [sys.executable, __file__, "watch", str(root), task_id, operation_id],
         stdout=subprocess.DEVNULL,
@@ -2704,17 +2864,17 @@ def launch(root, request, operation_id):
         str(limits["cpu_cores"]),
         *cpu_args,
         "--shm-size",
-        "2g",
+        str(space["shm"]) if calibration else "2g",
         "--network",
-        network_name,
+        network_name or "none",
         "--runtime",
         "runc",
-        "-p",
-        "127.0.0.1::30000",
+        *(["--log-driver", "local", "--log-opt", "max-size=512k", "--log-opt", "max-file=1",
+           "--ipc", "private", "--no-healthcheck"] if calibration else ["-p", "127.0.0.1::30000"]),
         "--tmpfs",
-        "/tmp:rw,nosuid,nodev,size=1g",
+        "/tmp:" + space["tmpfs"]["/tmp"] if calibration else "/tmp:rw,nosuid,nodev,size=1g",
         "--tmpfs",
-        "/jit:rw,exec,nosuid,nodev,size=1g,mode=1777",
+        "/jit:" + space["tmpfs"]["/jit"] if calibration else "/jit:rw,exec,nosuid,nodev,size=1g,mode=1777",
         "--mount",
         "type=bind,src=" + record["model_path"] + ",dst=/model,readonly",
         *(["--mount", "type=bind,src=" + str(packages) + ",dst=/pilot-packages,readonly"] if packages else []),
@@ -2726,10 +2886,105 @@ def launch(root, request, operation_id):
         docker_args += ["--label", k + "=" + v]
     for k, v in environment.items():
         docker_args += ["-e", k + "=" + v]
-    record["container_id"] = docker([*docker_args, image["Id"], *cmd[1:]]).stdout.strip()
+    if calibration:
+        record["create_attempted"] = True
+        atomic(state_path(root, task_id), record)
+    container_id = docker([*docker_args, image["Id"], *cmd[1:]]).stdout.strip()
+    if calibration and not re.fullmatch(r"[0-9a-f]{64}", container_id):
+        raise ValueError("Calibration container creation was not acknowledged")
+    record["container_id"] = container_id
     atomic(state_path(root, task_id), record)
+    if calibration:
+        return run_calibration(root, request, operation_id, record)
     docker(["start", record["container_id"]])
     return wait_for_model(root, request, operation_id, record)
+
+
+def calibration_container(obj, record):
+    if not obj or not re.fullmatch(r"[a-f0-9]{64}", str(record.get("container_id"))):
+        return False
+    host = obj["HostConfig"]
+    return (all(container_contract(obj, record).values()) and host.get("NetworkMode") == "none"
+            and not host.get("PortBindings") and not host.get("PublishAllPorts") and not host.get("DeviceCgroupRules")
+            and not any((obj.get("NetworkSettings", {}).get("Ports") or {}).values())
+            and set(obj.get("NetworkSettings", {}).get("Networks") or {}).issubset({"none"})
+            and host.get("IpcMode") == "private" and host.get("PidMode", "") == ""
+            and not host.get("VolumesFrom") and not obj["Config"].get("Volumes")
+            and (obj["Config"].get("Healthcheck") or {}).get("Test") in (None, ["NONE"])
+            and (host.get("RestartPolicy") or {}).get("Name") in (None, "", "no")
+            and all(m["Type"] == "bind" or m["Type"] == "tmpfs" and m["Destination"] in record["space"]["tmpfs"]
+                    for m in obj.get("Mounts", []))
+            and host.get("Tmpfs") == record["space"]["tmpfs"] and host.get("ShmSize") == record["space"]["shm"]
+            and host.get("LogConfig") == {"Type": "local", "Config": {"max-size": "512k", "max-file": "1"}}
+            and host.get("Runtime") == "runc"
+            and (not record.get("cpu_ids") or cpu_ids(host.get("CpusetCpus", "")) == record["cpu_ids"]))
+
+
+def run_calibration(root, request, operation_id, record):
+    container = record["container_id"]
+    obj = inspect(record["name"])
+    if not calibration_container(obj, record) or obj["State"].get("Status") != "created":
+        raise ValueError("Calibration container differs from the reviewed sandbox")
+    gpu_ids, workload = record["gpu_ids"], request["workload"]
+    samples = {"before_start": calibration_idle(record, request)}
+    if cancelled(root, operation_id, request["deadline"]):
+        raise InterruptedError("Calibration cancelled before start")
+    docker(["start", container])
+    phases = []
+    request_deadline = None
+    while not cancelled(root, operation_id, request["deadline"]):
+        obj = inspect(record["name"])
+        if not obj or not owned_container(obj, record):
+            raise ValueError("Calibration container identity changed")
+        state = obj["State"]
+        if not state["Running"]:
+            if state["Status"] == "exited" and state["ExitCode"] == 0 and phases == list(CALIBRATION_PHASES):
+                break
+            raise ValueError("Calibration container exited without the completed request")
+        if request_deadline and time.monotonic() >= request_deadline:
+            raise ValueError("Fixed calibration request exceeded its reviewed timeout")
+        if len(phases) == len(CALIBRATION_PHASES):
+            time.sleep(1)
+            continue
+        probe = docker(["exec", container, "python3", "-I", "-c",
+                        "from pathlib import Path;p=Path('/tmp/pilot-phase');print(p.read_text() if p.is_file() else '')"],
+                       timeout=8, check=False)
+        phase = probe.stdout.strip() if probe.returncode == 0 else ""
+        if phase and phase not in phases:
+            if len(phases) >= len(CALIBRATION_PHASES) or phase != CALIBRATION_PHASES[len(phases)]:
+                raise ValueError("Unexpected calibration phase")
+            if phase == "loaded":
+                if (record.get("cpu_ids") and container_cpu_ids(obj) != record["cpu_ids"]
+                        or record.get("pid_limit") and container_pid_limit(obj, lambda: inspect(record["name"])) != record["pid_limit"]):
+                    raise ValueError("Calibration runtime quota changed")
+            samples[phase] = calibration_memory(record["platform"], gpu_ids)
+            if phase in {"warmed", "generated"}:
+                request_deadline = time.monotonic() + 100 if phase == "warmed" else None
+            docker(["exec", container, "python3", "-I", "-c",
+                    "import sys;from pathlib import Path;Path('/tmp/pilot-ack-'+sys.argv[1]).touch()", phase], timeout=8)
+            phases.append(phase)
+        time.sleep(1)
+    else:
+        raise InterruptedError("Calibration lease expired or was cancelled")
+    log = docker(["logs", container], merge_streams=True, encoding="utf-8", errors="replace").stdout
+    marker = "PILOT_CALIBRATION_" + operation_id + " "
+    receipts = [line.removeprefix(marker) for line in log.splitlines() if line.startswith(marker)]
+    if len(receipts) != 1 or len(receipts[0]) > 1200:
+        raise ValueError("Calibration result marker absent or ambiguous")
+    outputs = json.loads(receipts[0])
+    if (not isinstance(outputs, list) or len(outputs) != workload["concurrency"]
+            or not all(isinstance(h, str) and re.fullmatch(r"[a-f0-9]{64}", h) for h in outputs)):
+        raise ValueError("Calibration result does not cover the reviewed batch")
+    lines = [line for line in log.splitlines() if "Mamba Cache is allocated" in line]
+    selected = "\n".join(lines) + "\n" if 0 < len(lines) <= len(gpu_ids) and all(len(line) <= 512 for line in lines) else None
+    stop_service(root, request["task_id"], expected_launch=operation_id)
+    return {"passed": True, "cleanup_confirmed": True, "capacity_verified": False,
+            "node_operation_id": operation_id, "node_request_sha256": digest(request),
+            "task_id": request["task_id"], "candidate_digest": record["candidate_digest"],
+            "image_digest": record["image"], "model_manifest_sha256": record["model_manifest"],
+            "gpu_ids": gpu_ids, "container_id": container, "machine_identity": record["machine_identity"], "boot_id": record["boot_id"],
+            "workload": workload, "observations": {"output_token_sha256": outputs, "device_free_mib": samples},
+            "pool_log_lines": selected}
 
 
 def wait_for_model(root, request, operation_id, record):
@@ -2783,7 +3038,7 @@ def perform(root, request, operation_id):
             if request["kind"] == "model"
             else image_asset(root, request, operation_id)
         )
-    if action == "launch":
+    if action in {"launch", "calibrate"}:
         return launch(root, request, operation_id)
     if action == "stop":
         expected = request.get("expected_launch")
@@ -2793,6 +3048,25 @@ def perform(root, request, operation_id):
     if action == "adapter_check":
         return check_adapter(root, request, operation_id)
     raise ValueError("Unsupported persistent node action")
+
+
+def cleanup_calibration(root, request, operation_id):
+    task_id = request["task_id"]
+    with path_in(root, "node-mutation.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = state_path(root, task_id)
+        if state.is_file():
+            record = json.loads(state.read_text())
+            if (record.get("kind") != "capacity_calibration"
+                    or record.get("labels") != launch_labels(root, task_id, request["candidate"]["digest"], operation_id)):
+                raise ValueError("Original calibration ownership changed")
+            stop_service(root, task_id, expected_launch=operation_id)
+        elif inspect("pilot-node-" + task_id[:16] + "-" + request["candidate"]["id"]):
+            raise ValueError("Calibration intent missing for existing container")
+        for gpu in request["gpu_ids"]:
+            claim = path_in(root, "locks/" + request["recipe"]["platform"] + "-" + str(gpu) + ".json")
+            if claim.is_file() and json.loads(claim.read_text()).get("operation_id") == operation_id:
+                raise ValueError("Original calibration still owns a device")
 
 
 def run_operation(root, operation_id):
@@ -2867,6 +3141,12 @@ def run_operation(root, operation_id):
                             stop_service(root, request["task_id"], expected_launch=operation_id)
             except Exception as cleanup:
                 row.update(status="unknown", cleanup_error=type(cleanup).__name__)
+        elif request["action"] == "calibrate":
+            try:
+                cleanup_calibration(root, request, operation_id)
+                row["cleanup_confirmed"] = True
+            except Exception as cleanup:
+                row.update(status="unknown", cleanup_error=type(cleanup).__name__)
         elif request["action"] == "adapter_check":
             try:
                 cleanup_adapter(root, operation_id)
@@ -2896,6 +3176,30 @@ def run_operation(root, operation_id):
 
 
 def dispatch(root, action, request):
+    if action == "recover_calibration":
+        op, expected = request["operation_id"], request["request_sha256"]
+        if not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{64}", expected):
+            raise ValueError("Invalid calibration recovery receipt")
+        p = journal(root, op)
+        with path_in(root, "submission.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            row = json.loads(p.read_text()) if p.is_file() else None
+            if row and (row.get("operation_id") != op or row.get("request_digest") != expected
+                        or row["request"].get("action") != "calibrate" or digest(row["request"]) != expected):
+                raise ValueError("Calibration recovery cannot act on a different operation")
+            marker = path_in(root, "operations/" + op + ".cancel")
+            marker.parent.mkdir(exist_ok=True)
+            marker.touch()
+            if not row:
+                return {"operation_id": op, "request_digest": expected, "status": "absent", "cleanup_confirmed": True}
+            if row["status"] == "completed" or row["status"] in {"failed", "cancelled"} and row.get("cleanup_confirmed") is True:
+                return row
+            if alive(row):
+                raise ValueError("Original calibration is stopping; verify its receipt again")
+            cleanup_calibration(root, row["request"], op)
+            row.update(status="cancelled", cleanup_confirmed=True, reconciled_at=time.time(), error="Original calibration reclaimed")
+            atomic(p, row)
+            return row
     if action in {"fence_distributed", "fenced_empty", "fenced_settle"}:
         with path_in(root, "submission.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -2939,6 +3243,8 @@ def dispatch(root, action, request):
         payload = request["request"]
         with path_in(root, "submission.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            if not p.exists() and payload.get("action") == "calibrate" and path_in(root, "operations/" + op + ".cancel").exists():
+                raise ValueError("Original calibration was fenced before submission")
             scope = payload.get("distributed_run")
             if scope is not None:
                 scope = distributed_scope(root, scope)

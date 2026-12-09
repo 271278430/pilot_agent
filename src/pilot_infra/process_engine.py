@@ -368,6 +368,8 @@ class SGLangProcessEngine(SGLangEngine):
 
 def engine_for(registry, task, candidate):
     _, _, asset = registry.validate(task["plan"], cleanup=task.get("_cleanup", False))
+    if task["plan"].get("kind") == "capacity_calibration" and not asset.get("server_id"):
+        raise ValueError("Calibration requires a registered node Docker executor")
     if asset.get('server_id'):
         from .remote_engine import RemoteEngine
         return RemoteEngine(registry,task,candidate)
