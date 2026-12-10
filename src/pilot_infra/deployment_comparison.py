@@ -10,6 +10,7 @@ from .asset_service import validated_runtime_fingerprint
 from .container_runtime import runtime_digest
 from .engine import QUALITY
 from .fleet_worker import pid_limit_matches
+from .inference_http import cached_input_tokens, stream_frame
 from .metrics import allocated_gpu_count, gpu_seconds_per_success, summarize
 from .resource_contracts import check_cpu_affinity
 from .store import digest
@@ -78,16 +79,23 @@ def approved_environment(db, task_id, plan, observed):
 
 def device_identity(observation, identity, gpu_ids):
     require(gpu_ids and allocated_gpu_count(identity, gpu_ids) == len(gpu_ids)
-            and observation["accelerator_platform"] == "musa"
             and observation["identity"]["machine_fingerprint"] == identity["machine_identity"]
             and sha(identity["machine_identity"]) and bool(identity["boot_id"]), "device_mismatch")
-    return physical_devices(observation, gpu_ids)
+    devices, kind = physical_devices(observation, gpu_ids)
+    if observation["accelerator_platform"] == "cuda":
+        require(identity.get("cuda_visible_devices_sha256") == digest([devices[i] for i in gpu_ids])
+                and sha(identity.get("cuda_driver_binding_sha256")), "device_mismatch")
+    return devices, kind
 
 
 def physical_devices(observation, gpu_ids):
+    platform = observation["accelerator_platform"]
     cards = {gpu["index"]: gpu for gpu in observation["gpus"]}
-    require(len(cards) == len(observation["gpus"]) and all(i in cards and cards[i]["platform"] == "musa" and cards[i].get("uuid")
-                and cards[i].get("name") and cards[i].get("driver") and cards[i].get("total_mib") for i in gpu_ids),
+    require(platform in ("musa", "cuda") and len(cards) == len(observation["gpus"])
+            and all(i in cards and cards[i]["platform"] == platform and cards[i].get("uuid")
+                    and (platform != "cuda" or cards[i]["uuid"].startswith("GPU-"))
+                    and cards[i].get("name") and cards[i].get("driver") and type(cards[i].get("total_mib")) in (int, float)
+                    and 0 < cards[i]["total_mib"] < math.inf for i in gpu_ids),
             "device_mismatch")
     types = {(cards[i]["name"], cards[i]["driver"], cards[i]["total_mib"]) for i in gpu_ids}
     devices = {i: cards[i]["uuid"] for i in gpu_ids}
@@ -109,7 +117,8 @@ def frozen_conditions(assets, limits, plan, candidate, result):
     model, image = assets["model"], assets["image"]
     identity, manifest, stack = result["identity"], model["manifest"], image["stack_recipe"]
     environment = image["environment"]
-    require(stack["platform"] == image["platform"] == "musa" and stack["engine"] == image["engine"] == "sglang"
+    platform = image["platform"]
+    require(stack["platform"] == platform and platform in ("musa", "cuda") and stack["engine"] == image["engine"] == "sglang"
             and image["backend"] == "docker" and identity["runtime"] == "remote-docker" and identity["engine"] == "sglang",
             "unsupported_runtime")
     filenames = {f["path"] for f in manifest["files"]}
@@ -125,11 +134,13 @@ def frozen_conditions(assets, limits, plan, candidate, result):
             and candidate.get("runtime_packages_sha256") == environment.get("runtime_packages_sha256")
             and (not environment.get("runtime_packages_sha256") or sha(environment["runtime_packages_sha256"])),
             "asset_mismatch")
-    require(environment.get("probe_accelerator") == "musa"
-            and environment.get("probe_model", {}).get("manifest_digest") == manifest["digest"]
-            and all(environment["modules"].get(k) is True and environment["packages"].get(k)
-                    for k in ("torch", "torch_musa", "sglang"))
-            and all(environment["cli_checks"].get(k) is True for k in ("sglang_runtime_import", "sglang_model_class_import")),
+    packages = ("torch", "torch_musa", "sglang") if platform == "musa" else ("torch", "sglang")
+    target = environment.get("probe_model")
+    require(all(environment["modules"].get(k) is True and environment["packages"].get(k) for k in packages)
+            and (not target or target["manifest_digest"] == manifest["digest"])
+            and (platform == "cuda" and sha(identity.get("cuda_driver_binding_sha256")) or
+                 platform == "musa" and environment.get("probe_accelerator") == "musa" and target
+                 and all(environment["cli_checks"].get(k) is True for k in ("sglang_runtime_import", "sglang_model_class_import"))),
             "runtime_evidence_missing")
     cpu_ids = limits.get("cpu_ids")
     effective = identity.get("effective_cpu_ids")
@@ -158,11 +169,24 @@ def frozen_conditions(assets, limits, plan, candidate, result):
     return {
         "node": (plan["machine_id"], identity["machine_identity"], identity["boot_id"]),
         "assets": (manifest["digest"], image["digest"], environment.get("runtime_packages_sha256")),
-        "runtime": runtime_conditions(image),
+        "runtime": (runtime_conditions(image), identity.get("cuda_driver_binding_sha256")),
         "settings": (plan["serving"], plan["workload"], plan["ttft_slo_ms"], plan["performance_required"],
                      {k: limits[k] for k in ("cpu_cores", "memory_gib", "disk_gib")}, effective, pid_limit,
                      candidate["source_sha256"], result["adapter_digest"]),
     }
+
+
+def peak_client_concurrency(rows):
+    events = []
+    for row in rows:
+        start, end = row["started_at"], row["finished_at"]
+        if start < end:
+            events.extend(((start, 1), (end, -1)))
+    active = peak = 0
+    for _, change in sorted(events):
+        active += change
+        peak = max(peak, active)
+    return peak
 
 
 def measured_cases(result, plan, model, gpu_count, started):
@@ -185,28 +209,36 @@ def measured_cases(result, plan, model, gpu_count, started):
         rows, warm = case["rows"], case["warmup"]
         require(len(warm) == 2 and len(rows) == workload["requests_per_case"] and case["expected_output_tokens"] == expected,
                 "incomplete_measurements")
+        require(len(rows) >= concurrency, "concurrency_unverified")
         base = {"sampling_params": {"max_new_tokens": expected, "temperature": 0, "ignore_eos": True}}
         upper = benchmark.model_vocabulary(model)
         hashes = [digest(benchmark.payload(base, length, workload, f"{concurrency}:sample-{i}", upper)) for i in range(len(rows))]
         require(hashes == case["input_payload_digests"], "workload_mismatch")
         for row in [*warm, *rows]:
             samples.append(row)
-            last_event = row["events"][-1]
-            usage = last_event["meta_info"]
+            text, usage = "", {}
+            try:
+                for event in row["events"]:
+                    text, usage, _ = stream_frame(event, True, text, usage)
+            except ValueError as exc:
+                raise Incomparable("incomplete_measurements") from exc
             cached = row.get("cached_input_tokens")
-            require(row["ok"] is True and row["output"] and last_event["text"] == row["output"]
-                    and row["input_tokens"] == usage["prompt_tokens"] == length
-                    and row["output_tokens"] == usage["completion_tokens"] == expected
-                    and type(cached) is int and 0 <= cached <= length and cached == usage.get("cached_tokens")
+            require(row["ok"] is True and text and text == row["output"]
+                    and row["input_tokens"] == usage.get("prompt_tokens") == length
+                    and type(usage.get("completion_tokens")) is int and row["output_tokens"] == usage["completion_tokens"] == expected
+                    and type(cached) is int and 0 <= cached <= length and cached == cached_input_tokens(usage)
                     and all(type(row[k]) in {int, float} and math.isfinite(row[k]) for k in ("ttft_ms", "latency_ms", "started_at", "finished_at"))
                     and 0 <= row["ttft_ms"] <= row["latency_ms"] and 0 < row["started_at"] <= row["finished_at"],
                     "incomplete_measurements")
+        peak = peak_client_concurrency(rows)
+        require(peak == concurrency, "concurrency_unverified")
         elapsed = case["elapsed_seconds"]
         require(type(elapsed) in {int, float} and math.isfinite(elapsed) and 0 < elapsed <= result["observed_at"] - started
                 and elapsed >= max(r["latency_ms"] for r in rows) / 1000, "incomplete_measurements")
         metrics = summarize(rows, elapsed, ttft_slo_ms=plan["ttft_slo_ms"])
         output[key] = {k: metrics[k] for k in ("attempted", "successful", "elapsed_seconds", "ttft_p95_ms", "latency_p95_ms", "output_tokens_per_second")}
-        output[key].update(warmup_attempted=len(warm), gpu_count=gpu_count, gpu_seconds_per_success=gpu_seconds_per_success(metrics, gpu_count))
+        output[key].update(warmup_attempted=len(warm), peak_client_concurrency=peak, gpu_count=gpu_count,
+                           gpu_seconds_per_success=gpu_seconds_per_success(metrics, gpu_count))
         output[key]["cached_input_tokens"] = {"warmup": [r["cached_input_tokens"] for r in warm],
                                             "measured": [r["cached_input_tokens"] for r in rows]}
         if "ttft_goodput" in metrics:
@@ -269,6 +301,7 @@ def load_run(service, db, summary, *, max_bytes=None):
             and hashlib.sha256(read_artifact(service.store.path(task_id, f"candidates/{cid}/adapter.py"), max_bytes)).hexdigest() == candidate["source_sha256"],
             "candidate_mismatch")
     assets, limits, observation = approved_environment(db, task_id, plan, result["observed_at"])
+    require(assets["image"]["platform"] == observation["accelerator_platform"], "device_mismatch")
     conditions = frozen_conditions(assets, limits, plan, candidate, result)
     devices, conditions["gpu_type"] = device_identity(observation, identity, plan["gpu_ids"])
     for operation_id in (change["id"], job_id):
@@ -284,6 +317,29 @@ def load_run(service, db, summary, *, max_bytes=None):
                    evidence_sha256=data["result"]["evidence_sha256"], launch_evidence_sha256=launch["result"]["evidence_sha256"],
                    quality={"attempted": len(QUALITY), "passed": len(QUALITY)})
     return conditions, devices, cases, requests, identity["container_id"]
+
+
+def layout_difference(first_run, second_run, *, compare_recipes=False):
+    (a, left, first, a_requests, a_container), (b, right, second, b_requests, b_container) = first_run, second_run
+    if a_container == b_container or a_requests & b_requests:
+        return "reused_evidence"
+    for key, reason in (("node", "node_mismatch"), ("gpu_type", "device_mismatch"), ("assets", "asset_mismatch"), ("runtime", "runtime_mismatch")):
+        if a[key] != b[key]:
+            return reason
+    a_settings, b_settings = a["settings"], b["settings"]
+    if compare_recipes:
+        a_settings = ({**a_settings[0], "mem_fraction_static": None}, *a_settings[1:])
+        b_settings = ({**b_settings[0], "mem_fraction_static": None}, *b_settings[1:])
+    if a_settings != b_settings:
+        return "configuration_mismatch"
+    if len(left) == len(right):
+        return "same_layout"
+    smaller, larger = sorted((left, right), key=len)
+    if not smaller.items() <= larger.items():
+        return "device_mismatch"
+    if first.keys() != second.keys() or any(first[k]["cached_input_tokens"] != second[k]["cached_input_tokens"] for k in first):
+        return "workload_mismatch"
+    return None
 
 
 def compare_runs(service, args):
@@ -304,20 +360,10 @@ def compare_runs(service, args):
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, sqlite3.DatabaseError, OverflowError) as error:
         reason = str(error) if isinstance(error, Incomparable) else "evidence_missing"
         return {**result, "reason": reason, "side": side}
-    (a, left, first, a_requests, a_container), (b, right, second, b_requests, b_container) = runs
-    if a_container == b_container or a_requests & b_requests:
-        return {**result, "reason": "reused_evidence"}
-    for key, reason in (("node", "node_mismatch"), ("gpu_type", "device_mismatch"), ("assets", "asset_mismatch"),
-                        ("runtime", "runtime_mismatch"), ("settings", "configuration_mismatch")):
-        if a[key] != b[key]:
-            return {**result, "reason": reason}
-    if len(left) == len(right):
-        return {**result, "reason": "same_layout"}
-    smaller, larger = sorted((left, right), key=len)
-    if not smaller.items() <= larger.items():
-        return {**result, "reason": "device_mismatch"}
-    if any(first[k]["cached_input_tokens"] != second[k]["cached_input_tokens"] for k in first):
-        return {**result, "reason": "workload_mismatch"}
+    if reason := layout_difference(*runs):
+        return {**result, "reason": reason}
+    a, _, first, _, _ = runs[0]
+    second = runs[1][2]
     tokens = a["settings"][1]["max_new_tokens"]
     cases = [{"input_length": key[0], "concurrency": key[1], "expected_output_tokens": tokens,
               "baseline": first[key], "candidate": second[key]} for key in sorted(first)]

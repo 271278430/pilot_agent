@@ -15,8 +15,6 @@ from pilot_host.cli import composition
 from repopilot.harness import dsh_executable
 from repopilot.mock_model import ScriptedModel
 from tests.intent_fixture import with_intent_fixture
-from tests.test_capacity_calibration import measured_calibration_node as measured_calibration_node
-from tests.test_deployment_advice import reviewable_calibration as reviewable_calibration
 from tests.test_pilot_infra import plan, setup
 
 
@@ -83,11 +81,17 @@ def seed_browser_image_history(root, draft):
     [(False, False), (True, False), ("both", False), (False, True), (False, "workbench"),
      (False, "distributed"), (False, "current-service"), (False, "calibration")],
 )
-def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_repair, chat_plan, monkeypatch, request):
+def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_repair, chat_plan, monkeypatch):
     if chat_plan in ("current-service", "calibration") and not os.environ.get("PILOT_TEST_PLAYWRIGHT"):
         pytest.skip("Chromium and Playwright are required for the Owner acceptance workflow")
     project = Path(__file__).resolve().parents[1]
-    service = request.getfixturevalue("reviewable_calibration")[0].infra if chat_plan == "calibration" else setup(tmp_path)
+    if chat_plan == "calibration":
+        from tests.test_deployment_advice import calibration_fleet
+
+        domain, *_ = calibration_fleet(tmp_path, monkeypatch, [0, 1], free_mib=29500)
+        service = domain.infra
+    else:
+        service = setup(tmp_path)
     if chat_plan == "workbench":
         from tests.test_build_workbench import service as build_fixture
 
@@ -115,6 +119,8 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
         counts[role] += 1
         seen.append((role, names))
         if chat_plan:
+            if chat_plan == "calibration":
+                return None
             if chat_plan == "distributed":
                 return ("pilot_infra_distributed_readiness", {}) if counts[role] == 1 else None
             if chat_plan == "workbench":
@@ -229,11 +235,29 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
             assert "@pilot/infra-domain" in html.text
             if chat_plan == "calibration":
                 from pilot_infra.worker import run
+                from tests.test_capacity_calibration import (
+                    eligible_calibration_traces,
+                    install_calibration_node,
+                )
+                from tests.test_deployment_advice import (
+                    activate_review_template,
+                    run_calibrated_trial_fixture,
+                )
                 from tests.test_pilot_infra import start
 
                 browser = ["node", str(project / "tests/calibration_browser.mjs")]
                 entry = json.loads((home / "entry.json").read_text())["url"]
-                subprocess.run(browser, input=json.dumps({"url": entry}), text=True, check=True, timeout=90)
+                def visit(**stage):
+                    subprocess.run(browser, input=json.dumps({"url": entry, **stage}), text=True, check=True, timeout=140)
+
+                def current_advice():
+                    return domain.readiness({"model_asset": "model-0"}, owner=True)["deployment_advice"]
+
+                def activate(template):
+                    root = rpc(client, "new-session", {}, "pilot-infra-api")["sessionId"]
+                    return activate_review_template(domain, root, template)
+
+                visit()
                 with service.store.db() as db:
                     proposals = [json.loads(row[0]) for row in db.execute("SELECT data FROM resource_proposals")]
                     assert len(proposals) == 1 and proposals[0]["status"] == "activated"
@@ -241,13 +265,51 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
                     assert task["plan"]["kind"] == "capacity_calibration" and task["state"]["status"] == "draft"
                     assert task["state"]["session_id"] == proposals[0]["root_session"]
                     assert db.execute("SELECT COUNT(*) FROM operations").fetchone()[0] == 0
-                assert not seen
-                request.getfixturevalue("measured_calibration_node")
+                assert not model.requests
+                install_calibration_node(monkeypatch, eligible_calibration_traces)
                 job = start(service, task)["state"]["active_job"]
                 result = run(tmp_path, job)
                 assert result.get("passed") is True, result
-                subprocess.run(browser, input=json.dumps({"url": entry, "measuredJob": job}), text=True, check=True, timeout=100)
-                assert len(service.store.operations(task["id"])) == 1 and not seen
+                memory = result["observations"]["phase_memory_samples"]
+                visit(measurement={"job": job, **{phase: memory[phase]["sampled_max_used_mib"][0] for phase in ("loaded", "generated")}})
+                with service.store.db() as db:
+                    reviewed = [json.loads(row[0]) for row in db.execute("SELECT data FROM resource_proposals WHERE id<>?", (proposals[0]["id"],))]
+                assert len(reviewed) == 1 and reviewed[0]["status"] == "activated"
+                assert reviewed[0]["recommendation_evidence"]["calibration"]["job_id"] == job
+                trial = service.store.get(reviewed[0]["task_id"])
+                assert trial["state"]["status"] == "draft" and trial["plan"]["kind"] == "deploy_verify"
+                assert trial["state"]["session_id"] != task["state"]["session_id"]
+                assert trial["plan"]["authorization_id"] != task["plan"]["authorization_id"]
+                assert not service.store.operations(trial["id"]) and len(service.store.operations(task["id"])) == 1
+                assert not model.requests
+                first_job = run_calibrated_trial_fixture(domain, trial, monkeypatch)
+                target = next(t for t in current_advice()["calibration"]["targets"] if t["gpu_ids"] == [0, 1])
+                second_calibration = activate(target["proposal_template"])
+                second_job = start(service, second_calibration)["state"]["active_job"]
+                assert run(tmp_path, second_job)["passed"]
+                advice = current_advice()
+                second_trial = next(o for o in [advice["preferred"], *advice["alternatives"]] if o["tensor_parallel_size"] == 2)
+                paired = activate(second_trial["proposal_template"])
+                paired_job = run_calibrated_trial_fixture(domain, paired, monkeypatch)
+                report = current_advice()["layout_comparison"]
+                assert report["status"] == "measured" and report["winner"], report
+                assert [r["job_id"] for r in report["results"]] == [first_job, paired_job]
+                trial_jobs = set()
+                for tested in (trial, paired):
+                    wait = rpc(client, "session/wait", {"request": {"sessionId": tested["state"]["session_id"], "timeoutMs": 30000}})
+                    assert wait["reason"] == "idle"
+                    trial_jobs.update(op["id"] for op in service.store.operations(tested["id"]))
+                for body in model.requests:
+                    notices = [json.dumps(m["content"], ensure_ascii=False) for m in body["messages"]
+                               if m["role"] == "user" and "The bounded Infra Job settled." in str(m["content"])]
+                    assert notices and any(job in notices[-1] for job in trial_jobs)
+                before_review = len(model.requests)
+                visit(decision={"jobs": [first_job, paired_job]})
+                with service.store.db() as db:
+                    assert [row[0] for row in db.execute("SELECT id FROM deployment_decisions")] == [report["evidence_sha256"]]
+                    assert not db.execute("SELECT 1 FROM locks").fetchone()
+                    assert not db.execute("SELECT 1 FROM deployment_decision_shares").fetchone()
+                assert len(model.requests) == before_review
                 return
             if chat_plan == "current-service":
                 from pilot_infra.worker import run

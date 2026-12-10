@@ -168,6 +168,12 @@ def check_cpu_affinity(limits, cpu):
         raise ValueError("申请的 CPU 编号超出当前观测允许的亲和集")
 
 
+class CalibrationReference(Contract):
+    task_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    job_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    evidence_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class RecommendationEvidence(Contract):
     model_manifest_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     image_digest: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
@@ -175,6 +181,7 @@ class RecommendationEvidence(Contract):
     model_revision: int | None = Field(default=None, strict=True, ge=1)
     image_revision: int | None = Field(default=None, strict=True, ge=1)
     executor_binding_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    calibration: CalibrationReference | None = None
 
 
 class ResourceProposal(Contract):
@@ -188,7 +195,10 @@ class ResourceProposal(Contract):
     def reviewed_scope(self):
         if self.plan.kind not in {"deploy_verify", "capacity_calibration"} or self.plan.authorization_id:
             raise ValueError("Resource review creates a new deployment, never imports a grant")
-        if self.plan.kind == "capacity_calibration":
+        if self.recommendation_evidence and self.recommendation_evidence.calibration:
+            if self.plan.kind != "deploy_verify" or not self.recommendation_evidence.executor_binding_sha256:
+                raise ValueError("A calibrated trial requires a separate deployment proposal bound to the measured executor")
+        elif self.plan.kind == "capacity_calibration":
             if not self.recommendation_evidence or not self.recommendation_evidence.executor_binding_sha256:
                 raise ValueError("Capacity calibration requires the current registered recommendation evidence")
         elif self.recommendation_evidence and self.recommendation_evidence.executor_binding_sha256:

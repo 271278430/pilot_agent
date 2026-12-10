@@ -1,5 +1,5 @@
 {
-  "capacity-calibration": ["test_capacity_calibration.py", "test_deployment_advice.py", "test_remote_fleet_lifecycle.py", "node_business_ui.test.mjs", "test_infra_official_host.py"],
+  "capacity-calibration": ["test_capacity_calibration.py", "test_deployment_advice.py", "test_remote_fleet_lifecycle.py", "test_inference_metrics.py", "node_business_ui.test.mjs", "infra_interaction.test.mjs", "test_infra_official_host.py"],
   "business_intent": ["business_intent.test.mjs", "request_intent.test.mjs", "test_request_intent_host.py", "test_intent_scope_host.py"],
   "workspace_folders": ["workspace_folders.test.mjs", "workspace_picker.test.mjs", "test_workspace_folders.py"],
   "planning": ["test_pilot_infra.py", "test_plan_revision.py", "test_deployment_advice.py", "test_capacity_calibration.py", "test_deployment_knowledge.py", "test_inference_metrics.py", "node_business_ui.test.mjs", "infra_interaction.test.mjs"],

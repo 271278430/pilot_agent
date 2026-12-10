@@ -474,15 +474,23 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
     if not registered:
         blocked.add("register_server")
     measurement_plan = _calibration(service, calibration, targets, executors, images_by_node, namespace) if capacity else None
+    if measurement_plan:
+        from .deployment_advice import calibrated_trial
+        from .deployment_history import attach_calibration_observations
+
+        attach_calibration_observations(service, measurement_plan, observations, executors, owner=owner, session_id=session_id)
+        for target in measurement_plan["targets"]:
+            option, gap = calibrated_trial(target, matches[target["model_asset"]], observations[target["server_id"]], request.ttft_slo_ms)
+            if option:
+                options.append(option)
+            if gap:
+                target["trial_blocker"] = gap
+                blocked.add(gap)
     advice = advice_result(request, options, blocked, exploratory, hybrid_capacity=capacity, calibration=measurement_plan)
     from .deployment_history import attach_observations
 
     attach_observations(service, advice, matches, images_by_node, observations, executors, registered,
                         owner=owner, session_id=session_id)
-    if advice.get("calibration"):
-        from .deployment_history import attach_calibration_observations
-
-        attach_calibration_observations(service, advice, observations, executors, owner=owner, session_id=session_id)
     advice["knowledge"] = _deployment_knowledge(service, advice, registered, model_digest, images, observations, targets if baselines else ())
     result["deployment_advice"] = advice
     return result

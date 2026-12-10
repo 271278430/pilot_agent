@@ -160,7 +160,14 @@ export function apply(ctx) {
       }
       return bridge(endpoint, '', args, signal)
     }
-    if (['catalog', 'probe', 'guide', 'architecture', 'evaluation-catalog', 'compare-deployments'].includes(endpoint)) return bridge(endpoint, '', args, signal)
+    if (endpoint === 'layout-decision-share' || endpoint === 'layout-decision-unshare' || (endpoint === 'layout-decision-get' && id)) {
+      if (!id) throw new Error('Select a Pilot root Session')
+      const agent = await resolveAgent(id)
+      if (agent.session.header?.parentSession || ctx.agentPresets.composedPreset(agent.ctx) !== 'infra-lead') throw new Error('Pilot root Session required')
+      return bridge(endpoint, id, args, signal)
+    }
+    if (['catalog', 'probe', 'guide', 'architecture', 'evaluation-catalog', 'compare-deployments',
+      'layout-decision-save', 'layout-decision-list', 'layout-decision-get'].includes(endpoint)) return bridge(endpoint, '', args, signal)
     if (endpoint === 'new-session') {
       // A domain-bound Session can still be blank to the official chat UI.
       // A new Pilot request must never reuse that existing business identity.
@@ -234,7 +241,7 @@ export function apply(ctx) {
     if (peer.principal.kind !== 'owner') return { ok: false, error: { code: 'pilot/forbidden', message: 'Owner required', details: {} } }
     const key = endpoint.startsWith('workspace-') ? 'workspace-'+payload?.request_id :
       endpoint.startsWith('distributed-') && payload?.task_id ? 'distributed-'+payload.task_id : payload?.session_id ?? payload?.task_id ?? 'new-task'
-    const mutation = !['workspace-catalog','runtime-diagnostics','catalog', 'view', 'evidence', 'evidence-download', 'report', 'probe', 'guide', 'architecture', 'evaluation-catalog', 'compare-deployments', 'resource-catalog', 'resource-review', 'resource-assess','asset-catalog','asset-match','asset-review-retirement','asset-refresh','network-catalog','network-view','distributed-catalog','distributed-view','distributed-readiness','distributed-preflight','distributed-inspect','distributed-probe','distributed-site-check','distributed-workload-result','distributed-paired-settings'].includes(endpoint)
+    const mutation = !['workspace-catalog','runtime-diagnostics','catalog', 'view', 'evidence', 'evidence-download', 'report', 'probe', 'guide', 'architecture', 'evaluation-catalog', 'compare-deployments', 'layout-decision-list', 'layout-decision-get', 'resource-catalog', 'resource-review', 'resource-assess','asset-catalog','asset-match','asset-review-retirement','asset-refresh','network-catalog','network-view','distributed-catalog','distributed-view','distributed-readiness','distributed-preflight','distributed-inspect','distributed-probe','distributed-site-check','distributed-workload-result','distributed-paired-settings'].includes(endpoint)
     const cleanup = endpoint==='distributed-stop'||endpoint==='distributed-recover'
     let claimed = false
     try {

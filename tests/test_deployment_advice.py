@@ -85,6 +85,15 @@ def test_single_node_template_can_be_approved_below_the_old_pid_default(fleet):
     service.infra.resources.within_policy(server, template["plan"], template["limits"])
 
 
+@pytest.mark.parametrize("concurrency", [1, 4, 5, 8])
+def test_ordinary_baseline_request_batch_reaches_requested_concurrency(fleet, concurrency):
+    service = fleet[0]
+    args = {"model_asset": "model-0", "server_ids": ["node-0"], "context_length": 512, "concurrency": concurrency}
+    template = service.readiness(args)["deployment_advice"]["preferred"]["proposal_template"]
+    workload = ResourceProposal.model_validate({"request_id": "verify-concurrency", **template}).plan.workload
+    assert workload.concurrency == [concurrency] and workload.requests_per_case == max(4, concurrency)
+
+
 @pytest.mark.parametrize(("engine", "context", "expected_input"), [
     ("sglang", 512, 462), ("vllm", 512, 464),
     ("sglang", 1024, 974), ("vllm", 1024, 976),
@@ -218,6 +227,10 @@ def configure_hybrid(model, image):
 
 @pytest.fixture
 def reviewable_calibration(tmp_path, monkeypatch, request):
+    return calibration_fleet(tmp_path, monkeypatch, getattr(request, "param", [0]))
+
+
+def calibration_fleet(tmp_path, monkeypatch, ids, *, free_mib=None):
     import hashlib
     from pathlib import Path
 
@@ -230,7 +243,6 @@ def reviewable_calibration(tmp_path, monkeypatch, request):
     domain = DistributedService(InfraService(tmp_path, spawn_jobs=False))
     node = "node-0"
     server = servers[node]
-    ids = getattr(request, "param", [0])
     server.update(label="Fixture node", baseline_gpu_ids=ids, docker={"mode": "direct"})
     server["policy"]["approvable_gpu_ids"] = ids
     server["connection"] = {"transport": "ssh", "target": {"host": "fixture.invalid", "port": 22,
@@ -243,7 +255,11 @@ def reviewable_calibration(tmp_path, monkeypatch, request):
     manifest = configure_hybrid(model, image)
     stack = image["stack_recipe"]
     stack.update(image_probe_profile="sglang_pd", python_path="/usr/bin/python3")
-    image["environment"]["python_path"] = stack["python_path"]
+    env = image["environment"]
+    env.update(python_path=stack["python_path"], probe_accelerator="musa")
+    env.setdefault("packages", {}).update(torch="2.5.0", torch_musa="2.5.0", sglang="0.5.17")
+    env["modules"].update(torch=True, torch_musa=True)
+    env["cli_checks"].update(sglang_runtime_import=True, sglang_model_class_import=True)
     prepared_model = {"path": model["path"], "manifest": manifest}
     prepared_image = {"digest": image["digest"], "environment": image["environment"],
                       "runtime_fingerprint": {"schema_version": 1, "image_digest": image["digest"], "runtime_sha256": "d" * 64}}
@@ -259,7 +275,7 @@ def reviewable_calibration(tmp_path, monkeypatch, request):
                    if k not in {"id", "digest", "received_at", "server_revision", "policy_revision", "server_id"}}
     gpu = observation["gpus"][0]
     observation["gpus"] = [{**gpu, "index": i, "uuid": f"musa-{i + 1:02x}:00.0", "name": "Fixture GPU",
-                            "free_mib": 8400 if len(ids) > 1 else gpu["free_mib"]} for i in ids]
+                            "free_mib": free_mib if free_mib is not None else (8400 if len(ids) > 1 else gpu["free_mib"])} for i in ids]
     monkeypatch.setattr(ResourceTransport, "observe", lambda self, server, **options: copy.deepcopy(observation))
     resources = domain.infra.resources
     resources.observe({"server_id": node})
@@ -274,6 +290,282 @@ def calibration_template(domain, **changes):
     assert advice["preferred"] is None and result["ready_for_execution"] is False
     assert calibration["ready_for_execution"] is False and calibration["execution_blockers"] == []
     return calibration["targets"][0]["proposal_template"]
+
+
+def activate_review_template(domain, session, template):
+    resources = domain.infra.resources
+    proposed = resources.dispatch("resource-propose", session, "owner", {"request_id": "proposal-" + session, **template})
+    target = {"proposal_id": proposed["id"], "expected_digest": proposed["digest"]}
+    resources.decide({**target, "decision": "allowed-once"}, owner=True)
+    return resources.activate(target, owner=True)["task"]
+
+
+def run_calibrated_trial_fixture(domain, task, monkeypatch):
+    import base64
+    import hashlib
+    import threading
+    import uuid
+    from itertools import count
+
+    import httpx
+
+    from pilot_infra import worker
+    from pilot_infra.fleet_transport import FleetTransport
+    from pilot_infra.remote_engine import RemoteEngine
+
+    service = domain.infra
+    jobs, live = {}, {}
+    answers = iter(["A", "4", "猫", '{"ok":true}'])
+    native_requests = count()
+    batch = threading.Barrier(task["plan"]["workload"]["concurrency"][0])
+
+    def node_call(self, server, executor, action, payload):
+        if action == "probe":
+            return {**executor["probe"], "node_identity": executor["node_identity"]}
+        if action == "identity":
+            return copy.deepcopy(live.get(payload["task_id"], {"passed": False}))
+        if action == "manifest":
+            return domain.infra.assets.validate(task["plan"])[1]["manifest"]
+        if action == "logs":
+            return {"text": ""}
+        operation = payload["operation_id"]
+        if action == "cancel":
+            assert operation == live[task["id"]]["launch_operation"]
+            return {"cancelled": True}
+        if action == "lookup":
+            return jobs.get(operation)
+        if action == "submit":
+            req = payload["request"]
+            assert req["task_id"] == task["id"] and operation not in jobs
+            selected = req["gpu_ids"]
+            if req["action"] == "launch":
+                reviewed = req["trial_devices"]
+                assert reviewed["boot_id"] == req["boot_id"]
+                assert reviewed["gpu_uuids"] == [f"musa-{i + 1:02x}:00.0" for i in selected]
+                assert len(reviewed["min_free_mib"]) == len(selected) and min(reviewed["min_free_mib"]) > 0
+                instance = {"passed": True, "runtime": "remote-docker", "engine": "sglang", "container_id": digest(operation),
+                            "started_at": operation, "launch_operation": operation, "model_manifest": req["model"]["manifest_digest"],
+                            "image": req["image"]["digest"], "config_digest": req["candidate"]["digest"],
+                            "machine_identity": req["machine_identity"], "boot_id": req["boot_id"], "gpu_ids": selected,
+                            "checks": dict.fromkeys(("devices", "command", "container", "node", "weights", "environment",
+                                                      "cpu", "memory", "isolation", "running", "lease", "labels", "image"), True)}
+                live[task["id"]] = instance
+                result = {"passed": True, "identity": instance}
+            elif req["action"] == "adapter_check":
+                result = {"options": {}, "source_sha256": hashlib.sha256(base64.b64decode(req["adapter_source"])).hexdigest(),
+                          "image": req["image"]["digest"]}
+            else:
+                assert req["action"] == "stop" and req["expected_launch"] == live.pop(task["id"])["launch_operation"]
+                result = {"stopped": True}
+            jobs[operation] = {"operation_id": operation, "request": req, "request_digest": digest(req), "status": "completed",
+                               "result": result, "boot_id": req["boot_id"]}
+        assert action in {"submit", "status"}
+        return jobs[operation]
+
+    def inference(request):
+        payload = json.loads(request.content)
+        identifier = uuid.uuid4().hex
+        if "messages" in payload:
+            event = {"id": identifier, "model": payload["model"], "choices": [{"delta": {"content": next(answers)}}],
+                     "usage": {"completion_tokens": 1}}
+        else:
+            assert request.url.path == "/generate"
+            if next(native_requests) >= 2:
+                batch.wait(timeout=15)
+            event = {"text": "sample", "meta_info": {"id": identifier, "prompt_tokens": len(payload["input_ids"]),
+                     "completion_tokens": payload["sampling_params"]["max_new_tokens"], "cached_tokens": 0}}
+        return httpx.Response(200, text="data: " + json.dumps(event) + "\n\ndata: [DONE]\n\n")
+
+    with monkeypatch.context() as patch:
+        original, transport = httpx.AsyncClient, httpx.MockTransport(inference)
+        patch.setattr(httpx, "AsyncClient", lambda **args: original(transport=transport, **args))
+        patch.setattr(FleetTransport, "call", node_call)
+        patch.setattr(RemoteEngine, "endpoint", lambda self: "http://inference.invalid")
+        task = service.control(task["id"], "start", {"request_id": "start-trial", "expected_revision": task["revision"]})["task"]
+        candidate = service.candidate(task, {"request_id": "measured-trial", "serving": task["plan"]["serving"],
+                                             "reason": "Measure the approved calibrated settings"})
+        for action in ("launch", "test"):
+            job = service.submit(task, action, candidate["id"])["job_id"]
+            result = worker.run(domain.root, job)
+            assert service.store.operation(job)["status"] == "completed", result
+        assert result["passed"], result
+        assert service.finish(task)["passed"]
+        current = service.store.get(task["id"])
+        stopped = service.control(task["id"], "stop_service", {"request_id": "stop-trial", "expected_revision": current["revision"]})
+        assert worker.run(domain.root, stopped["task"]["state"]["active_job"])["passed"]
+        assert not live and service.store.get(task["id"])["state"]["service_candidate"] is None
+        return job
+
+
+def test_calibrated_layouts_require_new_approval_and_complete_independent_serving_jobs(tmp_path, monkeypatch):
+    from pilot_infra import worker
+    from pilot_infra.deployment_comparison import load_run
+    from tests.test_capacity_calibration import (
+        eligible_calibration_traces,
+        install_calibration_node,
+        start,
+    )
+
+    domain, _, _, _, _, resources = calibration_fleet(tmp_path, monkeypatch, [0, 1], free_mib=29500)
+    install_calibration_node(monkeypatch, eligible_calibration_traces)
+    query = {"model_asset": "model-0", "server_ids": ["node-0"], "context_length": 512, "concurrency": 2}
+    def advice(**scope):
+        return domain.readiness(query, **scope)["deployment_advice"]
+    targets = advice(owner=True)["calibration"]["targets"]
+    assert [t["gpu_ids"] for t in targets] == [[0], [0, 1]]
+    for width, target in enumerate(targets, 1):
+        task = activate_review_template(domain, f"calibration-{width}", target["proposal_template"])
+        job = start(domain.infra, task)["task"]["state"]["active_job"]
+        result = worker.run(domain.root, job)
+        assert result["passed"], result
+    current = advice(owner=True)
+    options = [current["preferred"], *current["alternatives"]]
+    assert [o["tensor_parallel_size"] for o in options] == [1, 2]
+    tests_by_width = {}
+    for option in options:
+        width = option["tensor_parallel_size"]
+        template = option["proposal_template"]
+        assert option["basis"] == "calibrated_trial" and len(option["required_free_mib"]) == width
+        with pytest.raises(ValueError):
+            resources.propose({"request_id": f"unbound-{width}", **template}, f"unbound-{width}")
+        session = f"trial-{width}"
+        task = activate_review_template(domain, session, template)
+        scoped = advice(session_id=session)["calibration"]["targets"]
+        assert [t["gpu_ids"] for t in scoped if t.get("calibration_observation")] == [task["plan"]["gpu_ids"]]
+        test_job = run_calibrated_trial_fixture(domain, task, monkeypatch)
+        tests_by_width[width] = test_job
+        with domain.store.db() as db:
+            summary = {"job_id": test_job}
+            _, _, cases, _, _ = load_run(domain.infra, db, summary)
+            assert summary["quality"] == {"attempted": 4, "passed": 4}
+            assert cases[462, 2]["peak_client_concurrency"] == 2
+            assert not db.execute("SELECT 1 FROM locks WHERE task_id=?", (task["id"],)).fetchone()
+    report = advice(owner=True)["layout_comparison"]
+    assert report["status"] == "measured", report
+    assert {len(r["gpu_ids"]): r["job_id"] for r in report["results"]} == tests_by_width
+    assert all(r["successful"] == r["attempted"] == 4 and r.get("calibration") for r in report["results"])
+    if report["winner"]:
+        assert report["winner"]["value"] == min(r["value"] for r in report["results"])
+    else:
+        assert report["reason"] == "tied"
+    key = report["evidence_sha256"]
+    saved = domain.infra.dispatch("layout-decision-save", "", "owner", {"query": query, "expected_sha256": key})
+    assert saved["id"] == key and saved["report"] == report and saved["source_status"] == "verified"
+    assert domain.infra.dispatch("layout-decision-get", "", "owner", {"id": key}) == saved
+
+
+def test_calibrated_trial_fences_changed_resources_protocol_and_evidence(reviewable_calibration, monkeypatch):
+    from pilot_infra import worker
+    from pilot_infra.deployment_advice import calibrated_trial
+    from tests.test_capacity_calibration import (
+        eligible_calibration_traces,
+        install_calibration_node,
+        start,
+    )
+
+    domain, _, observation, model, _, resources = reviewable_calibration
+    service = domain.infra
+    query = {"model_asset": "model-0", "server_ids": ["node-0"], "context_length": 512, "concurrency": 1}
+    base = calibration_template(domain, context_length=512, concurrency=1)
+    source = activate_review_template(domain, "trusted-calibration", base)
+    install_calibration_node(monkeypatch, eligible_calibration_traces)
+    job = start(service, source)["task"]["state"]["active_job"]
+    result = worker.run(domain.root, job)
+    assert result["passed"], result
+    advice = domain.readiness(query, owner=True)["deployment_advice"]
+    target, = advice["calibration"]["targets"]
+    model = {**model, "basis": "current"}
+    for field, value in (("slots", 0), ("layers", 29), ("gpu_id", 2)):
+        invalid = copy.deepcopy(target)
+        invalid["calibration_observation"]["observations"]["rank_state_pool"][0][field] = value
+        assert calibrated_trial(invalid, model, observation, None) == (None, "verify_rank_state_pool")
+    incomplete = copy.deepcopy(target)
+    incomplete["calibration_observation"]["missing_measurements"].append("phase_memory_samples")
+    assert calibrated_trial(incomplete, model, observation, None) == (None, "verify_phase_samples")
+    template = advice["preferred"]["proposal_template"]
+    for data in ({"calibration": {**template["recommendation_evidence"]["calibration"], "job_id": "c" * 32}},
+                 {"calibration": {**template["recommendation_evidence"]["calibration"], "evidence_sha256": "d" * 64}}):
+        changed = {**template, "recommendation_evidence": {**template["recommendation_evidence"], **data}}
+        with pytest.raises(ValueError):
+            resources.propose({"request_id": "changed-provenance", **changed}, "untrusted-reference", owner=True)
+    with pytest.raises(ValidationError):
+        ResourceProposal.model_validate({"request_id": "recursive-grant", **base,
+                                         "recommendation_evidence": template["recommendation_evidence"]})
+    session = "verified-trial"
+    task = activate_review_template(domain, session, template)
+    task = start(service, task)["task"]
+    candidate_request = {"request_id": "fixed-candidate", "reason": "Check fixed trial", "serving": task["plan"]["serving"]}
+    with pytest.raises(ValueError, match="固定推理参数"):
+        service.candidate(task, {**candidate_request, "serving": {**candidate_request["serving"], "mem_fraction_static": 0.5}})
+    adapter = service.workspace(task) / "adapter.py"
+    original = adapter.read_bytes()
+    adapter.write_text("def build_options():\n    return {'temperature': 1}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="默认适配器"):
+        service.candidate(task, candidate_request)
+    adapter.write_bytes(original)
+    candidate = service.candidate(task, candidate_request)
+    for action in ("test", "rollback"):
+        different = {**task["plan"], "workload": {**task["plan"]["workload"], "requests_per_case": 1}}
+        with pytest.raises(ValueError, match="原请求负载"):
+            resources.check_task(task, action, candidate, consumer_plan=different)
+    grant = resources.check_task(task, "launch", candidate)
+    executor = domain.assets.executor("node-0")
+    for change in ("insufficient_memory", "swapped_gpu", "busy_gpu", "insufficient_cpu"):
+        live = copy.deepcopy(observation)
+        if change == "insufficient_memory":
+            live["gpus"][0]["free_mib"] = advice["preferred"]["required_free_mib"][0] - 1
+            assert calibrated_trial(target, model, live, None) == (None, "verify_rank_capacity")
+        elif change == "swapped_gpu":
+            live["gpus"][0]["uuid"] = "swapped-card"
+        elif change == "busy_gpu":
+            live["gpu_processes"] = [{"gpu_uuid": live["gpus"][0]["uuid"], "pid": 999}]
+        else:
+            live["cpu"]["affinity_cores"] = 0
+        with pytest.raises(ValueError):
+            resources.trial_launch_devices(task, grant, live, executor)
+    raw = domain.store.path(source["id"], f"jobs/{job}/result.json")
+    original = raw.read_bytes()
+    raw.write_bytes(original + b" ")
+    with pytest.raises(ValueError):
+        resources.trial_launch_devices(task, grant, observation, executor)
+    raw.write_bytes(original)
+    with monkeypatch.context() as patch:
+        from pilot_infra.fleet_transport import FleetTransport
+
+        calls = []
+        def read_node(self, server, runtime, action, args):
+            calls.append(action)
+            return {"text": ""} if action == "logs" else None
+        patch.setattr(FleetTransport, "call", read_node)
+        job = service.submit(task, "launch", candidate["id"])["job_id"]
+        observation["gpu_processes"] = [{"gpu_uuid": observation["gpus"][0]["uuid"], "pid": 999}]
+        try:
+            refused = worker.run(domain.root, job)
+        finally:
+            observation["gpu_processes"] = []
+        assert not refused["passed"] and service.store.operation(job)["status"] == "failed"
+        assert not set(calls) & {"submit", "cancel", "probe"}
+    resources.revoke({"grant_id": grant["id"]})
+    with pytest.raises(ValueError, match="撤销"):
+        service.submit(task, "launch", candidate["id"])
+    assert len(domain.store.operations(task["id"])) == 1
+
+
+def test_node_rechecks_per_device_trial_floors(monkeypatch):
+    from types import SimpleNamespace
+
+    from pilot_infra import fleet_worker
+
+    def observe(cmd, **kwargs):
+        raw = "" if "compute-apps" in cmd[1] else "1, GPU-first, 8400\n3, GPU-second, 7600"
+        return SimpleNamespace(stdout=raw)
+    monkeypatch.setattr(fleet_worker, "command", observe)
+    record = {"gpu_ids": [1, 3], "platform": "cuda"}
+    request = {"gpu_uuids": ["GPU-first", "GPU-second"], "min_free_mib": [8300, 7500]}
+    assert fleet_worker.calibration_idle(record, request, per_rank=True) == [8400, 7600]
+    for changed in ({"min_free_mib": [7500, 8300]}, {"min_free_mib": [7500]}, {"gpu_uuids": ["GPU-second", "GPU-first"]}):
+        with pytest.raises(ValueError):
+            fleet_worker.calibration_idle(record, {**request, **changed}, per_rank=True)
 
 
 def test_calibration_review_is_read_only_until_approval_and_never_authorizes_deployment(reviewable_calibration):

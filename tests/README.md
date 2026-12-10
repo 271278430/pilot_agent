@@ -13,7 +13,7 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [business_intent.test.mjs](business_intent.test.mjs) | 验证业务 意图的交互或插件行为。 |
 | [business_test_map.json](business_test_map.json) | 业务功能到测试文件的机器可读映射。 |
 | [BUSINESS_TEST_MATRIX.md](BUSINESS_TEST_MATRIX.md) | 业务功能与相关测试脚本的映射。 |
-| [calibration_browser.mjs](calibration_browser.mjs) | 在手机宽度的真实浏览器中提交容量校准申请、批准配额并核对原会话的任务草稿。 |
+| [calibration_browser.mjs](calibration_browser.mjs) | 在真实浏览器中验收容量校准、普通部署试跑、布局比较及归档操作。 |
 | [chat_history_browser.mjs](chat_history_browser.mjs) | 从原生 Web 侧栏重开历史会话并核对对话内容。 |
 | [conftest.py](conftest.py) | 为 pytest 提供共享配置和测试夹具。 |
 | [current_service_browser.mjs](current_service_browser.mjs) | 从真实浏览器为暂停任务提交当前服务的验收，核对原任务详情。 |

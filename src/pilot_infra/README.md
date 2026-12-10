@@ -16,12 +16,13 @@
 | [build_service.py](build_service.py) | Durable reviewed source/environment workbench, with pinned SSH executors. |
 | [build_validation.py](build_validation.py) | Candidate-scoped evidence; build and restoration never attest service quality. |
 | [build_worker.py](build_worker.py) | Standalone Python 3.10 worker. Guest code never runs in the host interpreter. |
-| [calibration_evidence.py](calibration_evidence.py) | 核对校准作业的节点、容器、固定负载输出、阶段末显存和状态池记录。 |
+| [calibration_evidence.py](calibration_evidence.py) | 从节点原件核验固定负载输出、各阶段显存、逐 rank 状态池及回收结果。 |
 | [compatibility_sources.py](compatibility_sources.py) | Bounded domain references. Retrieved text is evidence, never authority. |
 | [container_runtime.py](container_runtime.py) | Frozen OCI runtime contract. Never install host software or fall back to a process. |
 | [contracts.py](contracts.py) | Domain requests, independent of the official Session/turn lifecycle. |
 | [deployment_advice.py](deployment_advice.py) | 按模型、目标负载、设备容量及权限比较单卡、单机 TP 与 PD 候选，生成资源申请参数。 |
 | [deployment_comparison.py](deployment_comparison.py) | 从两次普通部署的正式作业、启动与请求原件复核同节点 TP 对照。 |
+| [deployment_decision.py](deployment_decision.py) | 按相同负载的独立作业选择单机布局，保存原件引用并管理任务会话的分享。 |
 | [deployment_history.py](deployment_history.py) | 按当前访问权限为单机候选核对历史部署条件，从匹配作业的原件还原测量结果。 |
 | [deployment_knowledge.py](deployment_knowledge.py) | 按平台、物理节点、模型与镜像查询资料和已结算的导入探测，标出失效条件。 |
 | [diagram.py](diagram.py) | Orthogonal architecture drawings, shared by Web and standalone SVG files. |

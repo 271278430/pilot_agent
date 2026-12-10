@@ -11,7 +11,7 @@ from pilot_infra.inference_http import request
 from pilot_infra.metrics import compare_measurements, summarize, target_assessment
 
 
-def record_tp_test(service, gpu_ids, defect=None, *, placement=None):
+def record_tp_test(service, gpu_ids, defect=None, *, placement=None, concurrency=1, requests=2):
     import hashlib
     import uuid
 
@@ -28,7 +28,7 @@ def record_tp_test(service, gpu_ids, defect=None, *, placement=None):
 
     task, launch, job, auth, proposal, observation = (ident() for _ in range(6))
     plan = make_plan(gpu_ids=gpu_ids, authorization_id=auth, ttft_slo_ms=100, workload={
-        "input_lengths": [32], "concurrency": [1], "requests_per_case": 2, "max_new_tokens": 8})
+        "input_lengths": [32], "concurrency": [concurrency], "requests_per_case": requests, "max_new_tokens": 8})
     if placement:
         plan = InfraPlan.model_validate({**placement["template"]["plan"], "authorization_id": auth}).model_dump()
     workload = plan["workload"]
@@ -78,6 +78,8 @@ def record_tp_test(service, gpu_ids, defect=None, *, placement=None):
     approved = {"root_session": task, "observation_id": observation, "observation_digest": observed["digest"],
                 "server_id": plan["machine_id"], "server_revision": 1, "policy_revision": 1,
                 "plan": {**plan, "authorization_id": None}, "limits": limits, "assets": assets}
+    if placement and (placement["template"].get("recommendation_evidence") or {}).get("calibration"):
+        approved["recommendation_evidence"] = placement["template"]["recommendation_evidence"]
     approved.update(digest=digest(approved), decision="allowed-once", status="activated", grant_id=auth, task_id=task,
                     id=proposal, decided_at=1)
     grant = {"task_id": task, "id": auth, "proposal_id": proposal, "server_id": plan["machine_id"], "root_session": task,
@@ -102,6 +104,15 @@ def record_tp_test(service, gpu_ids, defect=None, *, placement=None):
                 "container_id": ident(), "boot_id": "other-boot" if defect == "boot" else placement["boot_id"] if placement else "same-boot",
                 "machine_identity": observed["identity"]["machine_fingerprint"], "gpu_ids": gpu_ids,
                 "launch_operation": uuid.uuid5(uuid.NAMESPACE_URL, "pilot:" + launch + ":launch").hex}
+    if placement and image["platform"] == "cuda":
+        from pilot_infra.fleet_worker import cuda_driver_binding
+
+        cards = {g["index"]: g["uuid"] for g in observed["gpus"]}
+        identity.update(cuda_visible_devices_sha256=digest([cards[i] for i in gpu_ids]), cuda_driver_binding_sha256=cuda_driver_binding("nvidia", []))
+        if defect == "cuda_visible":
+            identity["cuda_visible_devices_sha256"] = "0" * 64
+        if defect == "cuda_driver":
+            identity.pop("cuda_driver_binding_sha256")
     if defect == "jit_different":
         identity["jit_compile_jobs"] = 1
     if defect and defect.startswith("page_") and defect != "page_missing":
@@ -118,20 +129,46 @@ def record_tp_test(service, gpu_ids, defect=None, *, placement=None):
                for (prompt, _), out in zip(QUALITY, ["A", "4", "猫", '{"ok":true}'], strict=True)]
     if defect == "quality":
         quality[0]["events"][0]["choices"][0]["delta"]["content"] = "B"
-    times = (20, 120) if len(gpu_ids) == 1 else (10, 50)
+    times = (20, 120) if len(gpu_ids) == 1 or defect == "same_timing" else (10, 50)
     length, tokens, requests = workload["input_lengths"][0], workload["max_new_tokens"], workload["requests_per_case"]
+    concurrency = workload["concurrency"][0]
     def request(i):
         cached = int(defect == "cache")
+        start = 3 + .25 * (i // concurrency)
+        if defect == "touching_requests":
+            start = 3 + .25 * i
+        elif defect == "excess_overlap":
+            start = 3
         return {"client_request_id": ident(), "ok": True, "output": "text", "input_tokens": length, "output_tokens": tokens, "cached_input_tokens": cached,
-                "ttft_ms": times[i % 2], "latency_ms": 150, "started_at": 2, "finished_at": 2.2,
+                "ttft_ms": times[i % 2], "latency_ms": 150, "started_at": start, "finished_at": start + .25,
                 "events": [{"text": "text", "meta_info": {"id": ident(), "prompt_tokens": length, "completion_tokens": tokens, "cached_tokens": cached}}]}
     base = {"sampling_params": {"max_new_tokens": tokens, "temperature": 0, "ignore_eos": True}}
-    case = {"input_length": length, "concurrency": 1, "expected_output_tokens": tokens, "elapsed_seconds": 2 if len(gpu_ids) == 1 else 1.5,
-            "input_payload_digests": [digest(benchmark.payload(base, length, workload, f"1:sample-{i}", benchmark.model_vocabulary(model)))
+    case = {"input_length": length, "concurrency": concurrency, "expected_output_tokens": tokens, "elapsed_seconds": 2 if len(gpu_ids) == 1 else 1.5,
+            "input_payload_digests": [digest(benchmark.payload(base, length, workload, f"{concurrency}:sample-{i}", benchmark.model_vocabulary(model)))
                                       for i in range(requests)],
             "warmup": [request(i) for i in range(2)], "rows": [request(i) for i in range(requests)], "output_tokens_per_second": 9999}
     if defect == "tokens":
         case["rows"][0]["events"][0]["meta_info"]["completion_tokens"] = 7
+    if defect and defect.startswith("native_trailer"):
+        for row in [*case["warmup"], *case["rows"]]:
+            frame, = row["events"]
+            meta = frame["meta_info"]
+            count = meta.pop("completion_tokens")
+            meta["prompt_tokens_details"] = {"cached_tokens": meta.pop("cached_tokens")}
+            trailer = {"id": meta["id"], "completion_tokens": count, "finish_reason": {"type": "length"}}
+            if defect == "native_trailer_wrong_id":
+                trailer["id"] = ident()
+            if defect == "native_trailer_wrong_count":
+                trailer["completion_tokens"] -= 1
+            if defect == "native_trailer_abort":
+                trailer["finish_reason"] = {"type": "abort"}
+            if defect == "native_trailer_stale_count":
+                frame["text"] = "partial"
+                meta["completion_tokens"] = trailer.pop("completion_tokens")
+                row["events"].append({"text": row["output"], "meta_info": {"id": meta["id"]}})
+            if defect == "native_trailer_wrong_text":
+                frame["text"] = "different"
+            row["events"].append({"meta_info": trailer})
     if defect == "payload":
         case["input_payload_digests"].reverse()
     if defect == "elapsed":
@@ -180,6 +217,156 @@ def record_tp_test(service, gpu_ids, defect=None, *, placement=None):
     return job
 
 
+@pytest.mark.parametrize("concurrency,requests,defect,eligible", [
+    (8, 4, None, False), (2, 4, "touching_requests", False), (2, 4, "excess_overlap", False),
+    (2, 4, None, True), (8, 8, None, True),
+])
+def test_layout_comparison_requires_observed_timed_request_concurrency(tmp_path, concurrency, requests, defect, eligible):
+    from pilot_infra.deployment_comparison import compare_runs
+    from pilot_infra.service import InfraService
+
+    service = InfraService(tmp_path)
+    baseline = record_tp_test(service, [0], concurrency=concurrency, requests=max(requests, concurrency))
+    candidate = record_tp_test(service, [0, 1], defect, concurrency=concurrency, requests=requests)
+    result = compare_runs(service, {"baseline_job_id": baseline, "candidate_job_id": candidate})
+    if eligible:
+        assert result["status"] == "paired_observation"
+        assert all(result["cases"][0][side]["peak_client_concurrency"] == concurrency for side in ("baseline", "candidate"))
+    else:
+        assert result["status"] == "not_comparable" and result["side"] == "candidate" and result["reason"] == "concurrency_unverified"
+
+
+@pytest.mark.parametrize("platform,objective,slo,defect,reason,winner", [
+    ("musa", "latency", None, None, None, [0, 1]), ("cuda", "resource_efficiency", None, None, None, [0]),
+    ("cuda", "latency", 30, None, "slo_unmet", None), ("musa", "latency", None, "same_timing", "tied", None),
+    ("cuda", "throughput", 100, None, None, [0, 1]), ("musa", "throughput", None, None, "needs_ttft_slo", None),
+    ("musa", "latency", None, "cache", "workload_mismatch", None), ("cuda", "latency", None, "cuda_visible", "awaiting_tests", None),
+    ("musa", "latency", None, "native_trailer", None, [0, 1]),
+    ("cuda", "latency", None, "cuda_driver", "awaiting_tests", None),
+])
+def test_scoped_layout_selection_recomputes_and_archives_two_real_job_records(tmp_path, monkeypatch, capsys, platform, objective, slo, defect, reason, winner):
+    from pilot_infra.store import digest
+    from tests.test_pd_runtime_recipe import make_plan_catalog
+
+    domain, servers, observations, models, images = make_plan_catalog(tmp_path, monkeypatch)
+    monkeypatch.setattr("pilot_infra.distributed_service.DistributedService", lambda _: domain)
+    model, image = models[0], images[0]
+    server = servers[model["server_id"]]
+    server["connection"]["transport"] = "ssh"
+    server["policy"]["approvable_gpu_ids"] = [0, 1]
+    obs = observations[server["id"]]
+    executor = domain.assets.executor(server["id"])
+    executor.update(platform=platform)
+    executor["probe"]["boot_id"] = "same-boot"
+    gpu = obs["gpus"][0]
+    gpu.update(name="matching fixture", uuid="GPU-0", platform=platform)
+    obs["gpus"].append({**gpu, "index": 1, "uuid": "GPU-1"})
+    obs.update(accelerator_platform=platform, digest="b" * 64)
+    files = [{"path": "model.safetensors", "bytes": 1024**3, "sha256": "a"*64}, {"path": "tokenizer.json", "bytes": 128, "sha256": "b"*64}]
+    model["manifest_digest"] = digest(files)
+    model["manifest"].update(files=files, digest=digest(files))
+    image["stack_recipe"]["platform"] = image["platform"] = platform
+    image["runtime_fingerprint"] = {"schema_version": 1, "image_digest": image["digest"], "runtime_sha256": "c"*64}
+    env = image["environment"]
+    env["probe_model"]["manifest_digest"] = model["manifest_digest"]
+    packages = ("sglang", "torch") if platform == "cuda" else ("sglang", "torch", "torch_musa")
+    env["packages"] = dict.fromkeys(packages, "1.0")
+    env["modules"].update(dict.fromkeys(packages, True))
+    if platform == "musa":
+        env["probe_accelerator"] = platform
+    else:
+        env.pop("probe_model")
+        env.update(probe_profile="standard", cli_checks={})
+    query = {"server_ids": [server["id"]], "model_asset": model["id"], "context_length": 512, "concurrency": 1,
+             "objective": objective, "ttft_slo_ms": slo}
+    def current():
+        return domain.readiness(query, owner=True)["deployment_advice"]
+    advice = current()
+    assert advice["layout_comparison"]["tested_layouts"] == 0
+    for option in (advice["preferred"], *advice["alternatives"]):
+        ids = option["nodes"][0]["gpu_ids"]
+        record_tp_test(domain.infra, ids, defect if len(ids) == 2 else None,
+                       placement={"template": option["proposal_template"], "model": model, "image": image, "observation": obs, "boot_id": "same-boot"})
+    advice = current()
+    report = advice["layout_comparison"]
+    assert report["reason"] == reason, report
+    assert report["total_layouts"] == 2 and (report.get("winner") or {}).get("gpu_ids") == winner
+    foreign = domain.readiness(query, session_id="unrelated-root")["deployment_advice"]["layout_comparison"]
+    assert foreign["tested_layouts"] == 0 and "results" not in foreign
+    dispatch = domain.infra.dispatch
+    assert dispatch("layout-decision-list", "", "owner", {}) == {"decisions": []}
+    if report["status"] != "measured":
+        assert not report.get("evidence_sha256")
+        return
+    if winner:
+        assert advice["preferred"]["nodes"][0]["gpu_ids"] == winner
+    assert report["tested_layouts"] == 2 and all(r["attempted"] == r["successful"] == 4 for r in report["results"])
+    assert "GPU-0" not in json.dumps(report)
+    key = report["evidence_sha256"]
+    save = {"query": query, "expected_sha256": key}
+    with pytest.raises(ValueError):
+        dispatch("layout-decision-save", "", "owner", {**save, "expected_sha256": "0"*64})
+    for action, args in (("save", save), ("list", {}), ("get", {"id": key}), ("share", {"id": key}), ("unshare", {"id": key})):
+        with pytest.raises(ValueError, match="Owner"):
+            dispatch("layout-decision-"+action, "", "infra-lead", args)
+    kept = dispatch("layout-decision-save", "", "owner", save)
+    assert kept["id"] == key and kept["report"] == report and kept["source_status"] == "verified"
+    assert dispatch("layout-decision-save", "", "owner", save) == kept
+    assert [r["id"] for r in dispatch("layout-decision-list", "", "owner", {})["decisions"]] == [key]
+    rec = report["results"][0]
+    session = "shared-root"
+    domain.store.bind(session, rec["task_id"])
+    def shared_view(**filters):
+        return domain.readiness({**query, **filters}, session_id=session).get("deployment_advice", {}).get("shared_layout_decision")
+    def share(action, recipient=session):
+        return dispatch("layout-decision-" + action, recipient, "owner", {"id": key})
+    assert shared_view() is None and not share("get")["shared"]
+    with pytest.raises(ValueError, match="owning Pilot"):
+        share("share", "unbound-root")
+    assert share("share") == share("share") == {"id": key, "session_id": session, "shared": True}
+    assert share("get")["shared"] and shared_view()["source_status"] == "verified"
+    assert (shared_view()["winner"] or {}).get("gpu_ids") == winner
+    assert "shared_layout_decision" not in domain.readiness(query, session_id="unrelated-root")["deployment_advice"]
+    assert domain.readiness(query, session_id=session)["deployment_advice"]["layout_comparison"]["tested_layouts"] == 0
+    for filters in ({"server_ids": []}, {"server_ids": [models[1]["server_id"]]}, {"model_asset": models[1]["id"]},
+                    {"concurrency": 2}, {"ttft_slo_ms": 499}, {"context_length": 2048}):
+        assert shared_view(**filters) is None
+    assert not share("unshare")["shared"] and shared_view() is None
+    assert share("share")["shared"]
+    if platform == "musa" and objective == "latency" and defect is None:
+        from pilot_host.business_cli import main
+
+        base = ["--root", str(domain.store.root), "deployment"]
+        query_file = tmp_path / "selection.json"
+        query_file.write_text(json.dumps(query), encoding="utf-8")
+        main([*base, "save-comparison", "--file", str(query_file), "--review-digest", key])
+        assert json.loads(capsys.readouterr().out)["id"] == key
+        main([*base, "saved-comparisons"])
+        assert json.loads(capsys.readouterr().out)["decisions"][0]["id"] == key
+        main([*base, "show-comparison", "--review-digest", key])
+        assert json.loads(capsys.readouterr().out)["report"] == report
+        alias = models[1]
+        monkeypatch.setitem(alias, "manifest", model["manifest"])
+        monkeypatch.setitem(alias, "manifest_digest", model["manifest_digest"])
+        alias_query = {**query, "model_asset": alias["id"]}
+        replica = domain.readiness(alias_query, owner=True)["deployment_advice"]["layout_comparison"]
+        assert replica["model_asset"] == alias["id"] and all(r["model_asset"] == model["id"] for r in replica["results"])
+        alias_key = replica["evidence_sha256"]
+        dispatch("layout-decision-save", "", "owner", {"query": alias_query, "expected_sha256": alias_key})
+        dispatch("layout-decision-share", session, "owner", {"id": alias_key})
+        assert shared_view(model_asset=alias["id"])["id"] == alias_key and shared_view()["id"] == key
+    artifact = "candidates/c1/adapter.py" if objective == "resource_efficiency" else "jobs/" + rec["job_id"] + "/result.json"
+    path = domain.store.path(rec["task_id"], artifact)
+    path.write_bytes(path.read_bytes() + b" ")
+    assert current()["layout_comparison"]["status"] != "measured"
+    archived = dispatch("layout-decision-get", "", "owner", {"id": key})
+    assert archived["source_status"] == "changed_or_missing" and archived["report"] == report
+    assert shared_view()["source_status"] == "changed_or_missing" and "winner" not in shared_view()
+    with pytest.raises(ValueError, match="evidence changed"):
+        share("share")
+    assert not share("unshare")["shared"] and shared_view() is None
+
+
 @pytest.mark.parametrize("defect,reason", [(None, None), ("grant", "approval_mismatch"), ("quality", "quality_failed"),
     ("jit_different", "configuration_mismatch"), ("jit_unverified", "configuration_mismatch"),
     ("page_same", None), ("page_different", "configuration_mismatch"), ("page_wrong", "configuration_mismatch"),
@@ -193,6 +380,9 @@ def record_tp_test(service, gpu_ids, defect=None, *, placement=None):
     ("cpuset_unchecked", "configuration_mismatch"), ("cpuset_bool", "configuration_mismatch"), ("cpuset_unobserved", "approval_mismatch"),
     ("restarted", "launch_mismatch"), ("tamper", "evidence_changed"), ("tokens", "incomplete_measurements"),
     ("packages", "runtime_mismatch"), ("boot", "node_mismatch"), ("duplicate_gpu", "device_mismatch"),
+    ("native_trailer_wrong_id", "incomplete_measurements"), ("native_trailer_wrong_count", "incomplete_measurements"),
+    ("native_trailer_abort", "incomplete_measurements"), ("native_trailer_stale_count", "incomplete_measurements"),
+    ("native_trailer_wrong_text", "incomplete_measurements"),
     ("payload", "workload_mismatch"), ("elapsed", "incomplete_measurements"), ("duplicate_request", "incomplete_measurements"),
     ("missing", "evidence_missing"), ("same_gpu_count", "same_layout"), ("different_cards", "device_mismatch"),
     ("probe_drift", "device_mismatch"), ("duplicate_stream", "incomplete_measurements"), ("fabricated_id", "incomplete_measurements"),

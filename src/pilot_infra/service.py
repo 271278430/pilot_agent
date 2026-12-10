@@ -791,7 +791,7 @@ class InfraService:
         self.running(task)
         request = CandidateRequest.model_validate(args)
         owner = self.owner(task)
-        self.resources.check_task(owner, "candidate", {"serving": request.serving.model_dump()})
+        grant = self.resources.check_task(owner, "candidate", {"serving": request.serving.model_dump()})
         if task["plan"]["kind"] in {"test", "compare"}:
             raise ValueError("Test/comparison cannot modify deployment candidates")
         if task["state"]["active_job"] or owner["state"]["active_job"]:
@@ -839,6 +839,8 @@ class InfraService:
             "digest": digest(identity),
             "created": now(),
         }
+        if grant and grant.get("calibration"):
+            self.resources.check_task(owner, "candidate", candidate)
         if engine_source:
             engine_source.freeze(owner, candidate["id"])
         atomic_json(
@@ -868,7 +870,7 @@ class InfraService:
                 and candidate_id not in task["plan"]["candidate_ids"]):
             raise ValueError("Comparison can only run its two selected candidates")
         candidate = next(c for c in owner["state"]["candidates"] if c["id"] == candidate_id)
-        self.resources.check_task(owner, action, candidate)
+        self.resources.check_task(owner, action, candidate, consumer_plan=task["plan"])
         if action in {"launch", "test", "rollback"} and candidate.get("engine_source"):
             from .engine_source import EngineSource
 
@@ -1706,6 +1708,12 @@ class InfraService:
                 ],
                 "note": "登记不是连通或验收。宿主驱动、他人服务与未登记执行器不在可执行范围。",
             }
+        if endpoint in {"layout-decision-save", "layout-decision-get", "layout-decision-list", "layout-decision-share", "layout-decision-unshare"}:
+            if role != "owner":
+                raise ValueError("Saved cross-task comparisons require authenticated Owner")
+            from .deployment_decision import layout_decisions
+
+            return layout_decisions(self, endpoint.removeprefix("layout-decision-"), args, session_id)
         if endpoint == "compare-deployments":
             if role != "owner":
                 raise ValueError("Cross-task deployment comparison requires authenticated Owner")

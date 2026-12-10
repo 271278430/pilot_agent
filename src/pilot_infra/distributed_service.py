@@ -144,7 +144,13 @@ class DistributedService:
         if request.model_asset is not None:
             from .pd_recommend import recommend
 
-            return recommend(self, request, servers, owner=owner, session_id=session_id)
+            result = recommend(self, request, servers, owner=owner, session_id=session_id)
+            if session_id and not owner and len(servers) == 1 and result.get("model_manifest_digest"):
+                from .deployment_decision import shared_decision
+
+                if shared := shared_decision(self, session_id, request, result["model_manifest_digest"], servers[0]["id"]):
+                    result["deployment_advice"]["shared_layout_decision"] = shared
+            return result
         readiness = {item["server_id"]: item for item in self.assets.node_readiness()}
         assets = self.assets.rows("fleet_assets")
         executors = {item["server_id"]: item for item in self.assets.executors()}

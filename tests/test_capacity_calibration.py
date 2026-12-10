@@ -49,7 +49,7 @@ def install_calibration_node(monkeypatch, measurements=None):
                       "machine_identity": req["machine_identity"], "gpu_ids": req["gpu_ids"], "container_id": "c" * 64,
                       "workload": req["workload"], "observations": {"device_free_mib": samples,
                           "output_token_sha256": [digest(index) for index in range(req["workload"]["concurrency"])]}}
-            result.update(measurements(req, result) if measurements else {"rank_evidence": None, "memory_trace": None})
+            result.update(measurements(req, result) if measurements else {"rank_evidence": None, "memory_trace": None, "pool_evidence": None})
             jobs[operation] = {"operation_id": operation, "request": req, "request_digest": digest(req), "result": result,
                                "status": "completed", "boot_id": req["boot_id"]}
         if action in {"submit", "status", "recover_calibration"}:
@@ -76,7 +76,30 @@ def measured_traces(req, result):
               "elapsed_ns": 5_000_000_000, "windows_ns": {"loaded": [0, 1_400_000_000], "warmed": [2_000_000_000, 3_000_000_000],
                                                           "generated": [3_500_000_000, 4_500_000_000]},
               "samples": [[start * 1_000_000, end * 1_000_000, used] for start, end, used in samples]}
-    return {"rank_evidence": calibration_rank_evidence(ids, uuids, container_id=container, operation_id=operation), "memory_trace": memory}
+    return {"rank_evidence": calibration_rank_evidence(ids, uuids, container_id=container, operation_id=operation),
+            "memory_trace": memory, "pool_evidence": None}
+
+
+def eligible_calibration_traces(req, result):
+    from tests.test_remote_fleet_lifecycle import calibration_pool_evidence
+
+    traces = measured_traces(req, result)
+    ranks, memory = traces["rank_evidence"], traces["memory_trace"]
+    memory["source"] = "mthreads-gmi" if ranks["platform"] == "musa" else "nvidia-smi"
+    totals = list(map(int, req["gpu_total_mib"]))
+    count = len(totals)
+    resident = 7168 // count
+    initial = [min(total, 8400 if count > 1 else 29500) for total in totals]
+    available = {phase: [free - resident - overhead for free in initial]
+                 for phase, overhead in (("loaded", 0), ("warmed", 64), ("generated", 128))}
+    memory["samples"] = [[start * 1_000_000, (start + 10) * 1_000_000,
+                          [total - free for total, free in zip(totals, available[phase], strict=True)]]
+                         for start, phase in ((100, "loaded"), (850, "loaded"), (2500, "warmed"), (3900, "generated"))]
+    for snapshot in ranks["samples"].values():
+        for pid in snapshot["processes"]:
+            pid["memory_mib"] = {uid: resident for uid in pid["memory_mib"]}
+    return {**traces, "pool_evidence": calibration_pool_evidence(ranks),
+            "observations": {**result["observations"], "device_free_mib": {"before_start": initial, **available}}}
 
 
 @pytest.fixture
@@ -148,6 +171,35 @@ def test_calibration_refuses_measurements_outside_reviewed_hardware(calibration,
     result = worker.run(domain.root, job)
     assert not result["passed"] and result.get("capacity_verified") is not True
     assert "observations" not in result and calls.count("submit") == 1
+
+
+@pytest.mark.parametrize("changed", ["derived", "file"])
+def test_planning_rechecks_original_rank_pool_before_reusing_capacity(calibration, monkeypatch, changed):
+    domain, session, task, _ = calibration
+    install_calibration_node(monkeypatch, eligible_calibration_traces)
+    job = start(domain.infra, task)["task"]["state"]["active_job"]
+    result = worker.run(domain.root, job)
+    assert result.get("passed"), result
+    query = {"server_ids": ["node-0"], "model_asset": "model-0", "context_length": 512, "concurrency": 1}
+    def recalled():
+        target = domain.readiness(query, session_id=session)["deployment_advice"]["calibration"]["targets"][0]
+        return target.get("calibration_observation")
+    prior = recalled()
+    pool = prior["observations"]["rank_state_pool"]
+    assert pool == result["observations"]["rank_state_pool"] and len(pool) == 1
+    assert pool[0]["slots"] == 127 and pool[0]["storage_bytes"] == 127795200
+    assert prior["missing_measurements"] == ["phase_memory_peaks"] and prior["capacity_verified"] is False
+    path = domain.store.path(task["id"], f"jobs/{job}/result.json")
+    original = json.loads(path.read_bytes())
+    if changed == "derived":
+        original["observations"]["rank_state_pool"][0]["slots"] += 1
+    else:
+        original["measurement_evidence"]["pool_evidence"][0]["fd_samples"]["warmed"]["ino"] += 1
+    path.write_text(json.dumps(original), encoding="utf-8")
+    with domain.store.db() as db:
+        db.execute("UPDATE operations SET data=json_set(data,'$.result.evidence_sha256',?) WHERE id=?",
+                   (hashlib.sha256(path.read_bytes()).hexdigest(), job))
+    assert recalled() is None
 
 
 def test_owner_start_runs_once_and_only_matching_readiness_recalls_evidence(calibration, calibration_node, capsys):

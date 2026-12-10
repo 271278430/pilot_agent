@@ -38,6 +38,8 @@ class InfraStore:
             CREATE TABLE IF NOT EXISTS bindings(session_id TEXT PRIMARY KEY, task_id TEXT, kind TEXT);
             CREATE TABLE IF NOT EXISTS controls(task_id TEXT, request_id TEXT, payload TEXT, PRIMARY KEY(task_id, request_id));
             CREATE TABLE IF NOT EXISTS operations(id TEXT PRIMARY KEY, task_id TEXT, action TEXT, status TEXT, data TEXT);
+            CREATE TABLE IF NOT EXISTS deployment_decisions(id TEXT PRIMARY KEY, created TEXT NOT NULL, report TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS deployment_decision_shares(session_id TEXT NOT NULL, decision_id TEXT NOT NULL, PRIMARY KEY(session_id,decision_id));
             CREATE INDEX IF NOT EXISTS deployment_task_placement ON tasks(
                 json_extract(plan,'$.machine_id'),json_extract(plan,'$.model_asset'),
                 json_extract(plan,'$.image_asset'),json_extract(plan,'$.gpu_ids')

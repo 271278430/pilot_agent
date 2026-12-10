@@ -40,7 +40,7 @@ def advice_result(request, candidates=(), checks=(), exploratory=(), *, hybrid_c
     metric = {"resource_efficiency": "gpu_seconds_per_success",
               "latency": "ttft_p95_ms", "throughput": "ttft_goodput.requests_per_second"}[request.objective]
     return {
-        "objective": request.objective, "context_length": request.context_length or 1024,
+        "model_asset": request.model_asset, "objective": request.objective, "context_length": request.context_length or 1024,
         "concurrency": request.concurrency or 1, "preferred": preferred, "alternatives": alternatives,
         "alternatives_total": len(others), "status": "baseline_available" if preferred else "needs_evidence",
         "blocking_checks": [] if preferred else sorted(set(checks)),
@@ -139,14 +139,14 @@ def calibration_static_mib(model, capacity, ranks):
     return sglang_static_mib(known, ranks)
 
 
-def _calibration_target(image, model, asset, observation, devices, capacity, executor, limits):
+def _calibration_targets(image, model, asset, observation, devices, capacity, executor, limits):
     groups = {}
     for gpu in devices:
         free, total = gpu.get("free_mib"), gpu.get("total_mib")
         if (all(type(n) in (int, float) and math.isfinite(n) for n in (free, total))
                 and 2048 < free <= total):
             groups.setdefault((gpu.get("name"), gpu.get("driver"), total), []).append(gpu)
-    choices, bounded = [], []
+    choices = []
     for (name, driver, _), group in groups.items():
         group.sort(key=lambda g: (-g["free_mib"], g["index"]))
         limit = min(8, len(group)) if name and driver and "tensor_parallel" in image["stack_recipe"]["capabilities"] else 1
@@ -158,30 +158,29 @@ def _calibration_target(image, model, asset, observation, devices, capacity, exe
             free = group[ranks - 1]["free_mib"]
             if static <= free - 2048:
                 choice = (ranks, -free, sorted(g["index"] for g in group[:ranks]))
-                choices.append(choice)
                 fraction = min(0.6, math.floor((1 - 2048 / free) * 1000) / 1000)
-                if (name and driver and fraction >= 0.18 and static <= free * fraction and free * (1 - fraction) >= 2048
-                        and _compatible_image(image, {**observation, "gpus": group[:ranks]}, model["manifest"]["config"], model["manifest"]["digest"])):
-                    bounded.append((*choice, fraction))
-                    break
-    if not choices:
-        return None
+                bounded = (name and driver and fraction >= 0.18 and static <= free * fraction and free * (1 - fraction) >= 2048
+                           and _compatible_image(image, {**observation, "gpus": group[:ranks]}, model["manifest"]["config"], model["manifest"]["digest"]))
+                choices.append((*choice, fraction if bounded else None))
+    binding = calibration_binding(executor)
+    return [_calibration_target(image, model, asset, observation, capacity, binding, limits, ids, fraction)
+            for _, _, ids, fraction in sorted(choices)]
+
+
+def _calibration_target(image, model, asset, observation, capacity, binding, limits, ids, fraction):
     target = {"server_id": model["server_id"], "model_asset": asset, "model_manifest_sha256": model["manifest"]["digest"],
             "image_asset": image["id"], "image_digest": image["digest"], "engine": image["engine"],
-            "gpu_ids": min(choices)[2], "observation_digest": observation["digest"],
+            "gpu_ids": ids, "observation_digest": observation["digest"],
             "context_length": capacity["context_length"], "concurrency": capacity["concurrency"]}
-    binding = calibration_binding(executor)
     if not binding:
         return {**target, "review_blocker": "verify_calibration_executor"}
     if type(model.get("revision")) is not int or model["revision"] < 1:
         return {**target, "review_blocker": "verify_local_asset"}
     if type(image.get("fleet_asset_revision")) is not int or image["fleet_asset_revision"] < 1:
         return {**target, "review_blocker": "verify_serving_image"}
-    if not bounded:
+    if fraction is None:
         return {**target, "review_blocker": "verify_rank_capacity"}
-    _, _, ids, fraction = min(bounded)
     context = capacity["context_length"]
-    target["gpu_ids"] = ids
     target["proposal_template"] = {
         "plan": {
             "title": "Hybrid attention capacity calibration",
@@ -199,6 +198,52 @@ def _calibration_target(image, model, asset, observation, devices, capacity, exe
             "model_revision": model["revision"], "image_revision": image["fleet_asset_revision"]},
     }
     return target
+
+
+def calibrated_trial(target, model, observation, ttft_slo_ms):
+    source = target.get("calibration_observation")
+    if not source:
+        return None, None
+    readings = source["observations"]
+    ids = target["gpu_ids"]
+    pools = readings.get("rank_state_pool")
+    capacity = hybrid_capacity(model, target["context_length"], target["concurrency"])
+    if (not pools or [row["gpu_id"] for row in pools] != ids or not capacity
+            or any(row["slots"] < target["concurrency"] or row["layers"] != capacity["linear_attention_layers"] for row in pools)):
+        return None, "verify_rank_state_pool"
+    if set(source["missing_measurements"]) - {"phase_memory_peaks"} or not readings.get("phase_memory_samples"):
+        return None, "verify_phase_samples"
+    template = target["proposal_template"]
+    plan = template["plan"]
+    fraction = plan["serving"]["mem_fraction_static"]
+    known_static = calibration_static_mib(model, capacity, len(ids))
+    free = readings["device_free_mib"]
+    windows = readings["phase_memory_samples"]
+    devices = {g["index"]: g for g in observation["gpus"]}
+    floors = []
+    for i, device in enumerate(ids):
+        gpu = devices[device]
+        occupied = gpu["total_mib"] - free["before_start"][i]
+        observed_free = min(min(free[phase][i], gpu["total_mib"] - row["sampled_max_used_mib"][i])
+                            for phase, row in windows.items())
+        growth = max(0, gpu["total_mib"] - observed_free - occupied)
+        limit = math.ceil(max((known_static + pools[i]["storage_bytes"] / 1024**2) / fraction,
+                              2048 / (1 - fraction), growth + 2048))
+        if observed_free < 2048 or gpu["free_mib"] < limit:
+            return None, "verify_rank_capacity"
+        floors.append(limit)
+    workload = {**plan["workload"], "requests_per_case": max(4, 2 * target["concurrency"])}
+    trial = {**plan, "title": "Calibrated inference trial", "goal": "Measure quality, latency and throughput at the calibrated load.",
+             "kind": "deploy_verify", "performance_required": True, "workload": workload}
+    if ttft_slo_ms is not None:
+        trial["ttft_slo_ms"] = ttft_slo_ms
+    evidence = {**template["recommendation_evidence"], "calibration": {k: source[k] for k in ("task_id", "job_id", "evidence_sha256")}}
+    return {"topology": "single_gpu" if len(ids) == 1 else "single_node_tp", "engine": target["engine"],
+            "basis": "calibrated_trial", "nodes": [{**{k: target[k] for k in ("server_id", "gpu_ids", "model_asset", "image_asset")}, "role": "serve"}],
+            "tensor_parallel_size": len(ids), "total_gpus": len(ids), "min_free_mib": min(devices[i]["free_mib"] for i in ids),
+            "required_free_mib": floors, "mem_fraction_static": fraction, "memory_parameter": "--mem-fraction-static",
+            "proposal_template": {"plan": trial, "limits": template["limits"], "recommendation_evidence": evidence,
+                                  "reason": "Run an independent serving trial at the calibrated placement and workload."}}, None
 
 
 def single_node_candidates(request, server, row, observation, executor, matches, images, local_root):
@@ -244,10 +289,9 @@ def single_node_candidates(request, server, row, observation, executor, matches,
             continue
         if capacity:
             remote = executor if server["connection"]["transport"] in {"ssh", "ssh_chain", "existing_tunnel"} else None
-            target = _calibration_target(image, model, asset, observation, devices, capacity, remote, limits)
-            if target:
-                calibrations.append(target)
-            gaps.add("measure_state_pool" if target else "verify_rank_capacity")
+            targets = _calibration_targets(image, model, asset, observation, devices, capacity, remote, limits)
+            calibrations.extend(targets)
+            gaps.add("measure_state_pool" if targets else "verify_rank_capacity")
             continue
         stack = image["stack_recipe"]
         output_tokens = 48
@@ -270,7 +314,7 @@ def single_node_candidates(request, server, row, observation, executor, matches,
                 "serving": {"context_length": context, "mem_fraction_static": fraction,
                             "attention_backend": stack["attention_backends"][0]},
                 "workload": {"concurrency": [concurrency], "input_lengths": [input_tokens],
-                             "max_new_tokens": output_tokens},
+                             "requests_per_case": max(4, concurrency), "max_new_tokens": output_tokens},
             }
             if request.ttft_slo_ms is not None:
                 plan["ttft_slo_ms"] = request.ttft_slo_ms

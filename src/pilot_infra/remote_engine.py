@@ -148,6 +148,11 @@ class RemoteEngine(SGLangEngine):
             else self.task["state"].get("deadline_epoch", time.time() + 120),
         }
         request.update(extra or {})
+        if action == "launch" and self.task.get("_trial_devices"):
+            reviewed = self.task["_trial_devices"]
+            if probe["boot_id"] != reviewed["boot_id"]:
+                raise ValueError("Calibrated trial node restarted before launch")
+            request["trial_devices"] = reviewed
         if action in {"launch", "calibrate"}:
             planned = self.task["plan"].get("serving", {}).get("page_size")
             size = checked_page_size(self.candidate.get("serving", {}), planned, self.image.get("engine", "sglang"))
@@ -230,7 +235,7 @@ class RemoteEngine(SGLangEngine):
         request = {"gpu_uuids": gpu_uuids, "min_free_mib": min_free_mib,
                    "workload": {"input_tokens": inputs[0], "concurrency": concurrency[0], "output_tokens": load["max_new_tokens"]}}
         if gpu_total_mib is not None:
-            request["gpu_total_mib"] = gpu_total_mib
+            request.update(gpu_total_mib=gpu_total_mib, calibration_schema=3)
         return self.operation("calibrate", cancelled, request)
 
     def verify_identity(self, ready=True):

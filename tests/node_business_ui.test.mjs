@@ -11,7 +11,7 @@ const english=JSON.parse(readFileSync(new URL('../harness/runtime/plugins/brand/
 function fixture(handler,component,props={},language){
  const values=[],effects=[],calls=[],downloads=[];let cursor=0,plugin,components,subscriptions=0,previousSubscriptions
  const React={createElement:(type,props,...children)=>({type,props:props??{},children}),useState:initial=>{const i=cursor++;if(!(i in values))values[i]=initial;return [values[i],v=>{values[i]=typeof v==='function'?v(values[i]):v}]},useRef:initial=>{const i=cursor++;return values[i]??={current:initial}},useEffect:(fn,deps)=>{const i=cursor++;if(!values[i]||deps.some((v,j)=>v!==values[i][j])){values[i]=deps;effects.push(fn)}},useSyncExternalStore:(_subscribe,read)=>{subscriptions++;return read()}}
- const code=readFileSync(new URL('../harness/runtime/plugins/infra-domain/client.js',import.meta.url),'utf8').replace('function BuildWorkbench(', 'window.capture({WorkloadEfficiency,comparisonDetails,SoftwareRecipeForm,DockerControl,AssetWorkbench,NetworkWorkbench,DistributedWorkbench,DistributedPreparation,DistributedLiveProbe,PDSiteCheck,PDRecommendation,PairRetestPreview,ProfileResults,BuildWorkbench,Resources,CalibrationTask});function BuildWorkbench(')
+ const code=readFileSync(new URL('../harness/runtime/plugins/infra-domain/client.js',import.meta.url),'utf8').replace('function BuildWorkbench(', 'window.capture({WorkloadEfficiency,comparisonDetails,SoftwareRecipeForm,DockerControl,AssetWorkbench,NetworkWorkbench,DistributedWorkbench,DistributedPreparation,DistributedLiveProbe,PDSiteCheck,PDRecommendation,SavedLayoutDecisions,PairRetestPreview,ProfileResults,BuildWorkbench,Resources,CalibrationTask});function BuildWorkbench(')
  vm.runInNewContext(code,{window:{__pilotEnglish:english,__ModuleLoader__:{load:p=>{plugin=p}},capture:v=>{components=v}},document:{addEventListener(){},removeEventListener(){},createElement:()=>({remove(){},click(){downloads.push({filename:this.download,href:this.href,blob:resolveObjectURL(this.href)})}}),head:{append(){}}},crypto:globalThis.crypto,setInterval:()=>1,clearInterval(){},setTimeout:fn=>fn(),atob:globalThis.atob,structuredClone,Uint8Array,Date,Blob,URL})
  plugin.factory(()=>React).apply({locale:language?{getSnapshot:()=>({active:language}),subscribe:()=>()=>{}}:undefined,effect:fn=>fn(),slots:{inject:(_s,fn)=>fn(),register(){}},sidebarRightTabs:{register(){}},uiConversation:{events:{register(){}}},connection:{rpc:{call:async(_p,op,payload)=>{calls.push({op,payload});return handler(op,payload)}}}})
  return {calls,downloads,render:()=>{
@@ -415,6 +415,84 @@ function calibrationSamples(){
   warmed:{sample_count:0,failed_samples:2,window_ms:600,max_gap_ms:600,sampled_max_used_mib:null},
   generated:{sample_count:1,failed_samples:1,window_ms:350,max_gap_ms:350,sampled_max_used_mib:[5000,6300]}}
 }
+test('calibrated trials submit separate reviews and layout decisions stay tied to the selected workload and jobs',async()=>{
+ for(const language of ['zh','en']){
+  const tr=k=>language==='zh'?k:english[k],{advice,target,proposal}=calibrationExample()
+  const source={task_id:'1'.repeat(32),job_id:'2'.repeat(32),evidence_sha256:'3'.repeat(64)}
+  function candidate(gpus,i){
+   const plan={...proposal.plan,kind:'deploy_verify',performance_required:true,gpu_ids:gpus,workload:{...proposal.plan.workload,requests_per_case:4}}
+   const node={role:'serve',server_id:target.server_id,model_asset:target.model_asset,image_asset:target.image_asset,gpu_ids:gpus}
+   const sample={input_length:1024,concurrency:2,expected_output_tokens:48,attempted:4,successful:4,warmup_attempted:2,peak_client_concurrency:2,gpu_count:gpus.length,
+    elapsed_seconds:2,ttft_p95_ms:100,latency_p95_ms:200,output_tokens_per_second:96,gpu_seconds_per_success:gpus.length/2}
+   return {basis:'calibrated_trial',topology:gpus.length===1?'single_gpu':'single_node_tp',total_gpus:gpus.length,tensor_parallel_size:gpus.length,engine:'sglang',nodes:[node],required_free_mib:gpus.map(()=>12345),
+    proposal_template:{...proposal,plan,recommendation_evidence:{...proposal.recommendation_evidence,calibration:source}},
+    observed_baseline:{status:'measured',action:'test',task_id:String(i).repeat(32),job_id:String(i+1).repeat(32),evidence_sha256:String(i).repeat(64),launch_job_id:'a'.repeat(32),
+      server_id:node.server_id,gpu_ids:gpus,model_manifest_sha256:target.model_manifest_sha256,image_digest:target.image_digest,launch_evidence_sha256:'b'.repeat(64),tp_size:gpus.length,
+      quality:{attempted:4,passed:4},cases:[sample]}}
+  }
+  const left=candidate([2],3),right=candidate([2,4],5),options=[left,right]
+  const results=options.map(o=>{const b=o.observed_baseline;return {server_id:b.server_id,gpu_ids:b.gpu_ids,job_id:b.job_id,task_id:b.task_id,evidence_sha256:b.evidence_sha256,
+    launch_job_id:b.launch_job_id,launch_evidence_sha256:b.launch_evidence_sha256,model_manifest_sha256:b.model_manifest_sha256,image_digest:b.image_digest,
+    input_tokens:1024,output_tokens:48,peak_client_concurrency:2,attempted:4,successful:4,value:b.cases[0].gpu_seconds_per_success}})
+  const report={status:'measured',metric:'gpu_seconds_per_success',objective:'resource_efficiency',model_asset:'weights',context_length:2048,concurrency:2,
+    tested_layouts:2,total_layouts:2,winner:results[0],results,evidence_sha256:'a'.repeat(64)}
+  advice.preferred=left;advice.alternatives=[right];advice.layout_comparison=report;advice.status='baseline_available'
+  const wrap={model_asset:'weights',model_manifest_digest:target.model_manifest_sha256,deployment_advice:advice}
+  let damage=false,saved,origin
+  const ui=fixture((op,args)=>{
+   if(op==='distributed-readiness')return {ok:true,value:wrap}
+   if(op==='new-session')return {ok:true,value:{sessionId:'trial-root'}}
+   if(op==='resource-propose')return {ok:true,value:{...left.proposal_template,server_id:server.id,root_session:'trial-root',id:'9'.repeat(32),digest:'a'.repeat(64)}}
+   assert.equal(op,'layout-decision-save')
+   return {ok:true,value:{id:report.evidence_sha256,source_status:'verified',report:damage?{...report,results:[]}:report}}
+  },'PDRecommendation',{tasks:[],servers:[server],models:[{id:'weights'}],openProposal:r=>saved=r,openTask:id=>origin=id},language)
+  const tree=()=>nodes(ui.render()),btn=k=>tree().find(n=>n.type==='button'&&text(n)===tr(k)),compare=()=>btn('比较当前条件').props.onClick()
+  tree().find(n=>n.props.list).props.onChange({target:{value:'weights'}})
+  await compare();assert.ok(text(ui.render()).includes(tr('本批实测优选')))
+  btn('查看验收任务').props.onClick();assert.equal(origin,results[0].task_id)
+  btn('查看校准任务').props.onClick();assert.equal(origin,source.task_id)
+  const submit=btn('提交部署试跑申请').props.onClick;await Promise.all([submit(),submit()])
+  btn('查看这份部署试跑申请').props.onClick();assert.equal(saved.root_session,'trial-root')
+  const request=ui.calls.find(c=>c.op==='resource-propose')
+  assert.deepEqual(request.payload.recommendation_evidence.calibration,source);assert.deepEqual(request.payload.plan.gpu_ids,[2])
+  damage=true;await btn('保存比较结论').props.onClick();assert.ok(text(ui.render()).includes(tr('未能核对已保存的比较结论。')))
+  damage=false;await btn('保存比较结论').props.onClick();assert.ok(text(ui.render()).includes(tr('比较结论已保存。')))
+  const call=ui.calls.at(-1);assert.deepEqual(JSON.parse(JSON.stringify(call.payload)),{expected_sha256:report.evidence_sha256,query:{model_asset:'weights',server_ids:[],objective:'resource_efficiency'}})
+  for(const [patch,expected] of [[{status:'awaiting_tests',reason:'awaiting_tests',tested_layouts:1},'请完成其余布局的独立验收后再次比较。'],
+    [{status:'not_comparable',reason:'node_mismatch'},'实验节点或节点启动身份不同。'],[{status:'not_comparable',reason:'concurrency_unverified'},'客户端请求的重叠时段未能证明达到目标并发。'],
+    [{results:[{...results[0],peak_client_concurrency:1},results[1]]},'比较结论与本次实测作业不一致。'],[{winner:null,reason:'tied'},'本批测量的最优值并列。'],
+    [{winner:null,reason:'slo_unmet'},'本批布局都未满足首 token 延迟目标。'],[{winner:{...results[0],task_id:source.task_id}},'比较结论与本次实测作业不一致。'],
+    [{results:[results[0],{...results[1],evidence_sha256:'9'.repeat(64)}]},'比较结论与本次实测作业不一致。']]){
+   advice.layout_comparison={...report,...patch};await compare();assert.ok(text(ui.render()).includes(tr(expected)),expected)
+  }
+  const entry={id:report.evidence_sha256,created:'2026-01-10T10:20:00Z',model_asset:'weights',objective:report.objective}
+  let damaged=false,sourceStatus='verified',shared=false,wrongTarget=false,archivedReport=report
+  const conversation={id:'task-root',title:'Fixture trial'}
+  const archive=fixture((op,args)=>{
+   if(op==='layout-decision-list')return {ok:true,value:{decisions:[entry]}}
+   assert.equal(args.session_id,conversation.id)
+   if(op==='layout-decision-get')return {ok:true,value:{id:args.id,report:damaged?{...report,model_asset:'unrelated'}:archivedReport,source_status:sourceStatus,shared}}
+   assert.ok(['layout-decision-share','layout-decision-unshare'].includes(op))
+   if(!wrongTarget)shared=op==='layout-decision-share'
+   return {ok:true,value:{id:args.id,session_id:wrongTarget?'other-root':conversation.id,shared}}
+  },'SavedLayoutDecisions',{conversation},language)
+  archive.render();await settle();assert.deepEqual(archive.calls,[])
+  archive.render().props.onToggle({currentTarget:{open:true}});archive.render();await settle()
+  const entryButton=()=>nodes(archive.render()).find(n=>n.type==='button'&&text(n).startsWith('weights · '))
+  const accessButton=key=>nodes(archive.render()).find(n=>n.type==='button'&&text(n)===tr(key))
+  await entryButton().props.onClick();assert.ok(text(archive.render()).includes(tr('验收原件已核对')))
+  assert.ok(text(archive.render()).includes(conversation.title)&&text(archive.render()).includes(conversation.id))
+  wrongTarget=true;await accessButton('供此任务对话引用').props.onClick();assert.ok(text(archive.render()).includes(tr('请重新核对结论与目标对话。')))
+  wrongTarget=false;const grant=accessButton('供此任务对话引用').props.onClick;await Promise.all([grant(),grant()])
+  assert.equal(archive.calls.filter(c=>c.op==='layout-decision-share').length,2)
+  await entryButton().props.onClick();assert.ok(accessButton('撤销对话引用'))
+  sourceStatus='changed_or_missing';await entryButton().props.onClick();assert.ok(text(archive.render()).includes(tr('验收原件已变更或缺失。以下为保存时的结论。')))
+  await accessButton('撤销对话引用').props.onClick();assert.ok(!accessButton('供此任务对话引用'))
+  archivedReport={...report,results:report.results.map(({peak_client_concurrency,...record})=>record)}
+  await entryButton().props.onClick();assert.ok(!text(archive.render()).includes(tr('客户端在途请求峰值'))&&text(archive.render()).includes(results[0].job_id))
+  damaged=true;await entryButton().props.onClick();assert.ok(text(archive.render()).includes(tr('未能核对已保存的比较结论。')))
+ }
+})
 test('calibration proposals stay in the reviewed scope and retry against the same root and request',async()=>{
  for(const language of ['zh','en']){
   const tr=key=>language==='zh'?key:english[key],{target,proposal,advice}=calibrationExample()

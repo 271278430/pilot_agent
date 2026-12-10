@@ -23,7 +23,7 @@ Python 测试脚本：134；Node 测试脚本：24；辅助脚本：11。
 - [test_build_validation.py](test_build_validation.py)：9 个测试定义；False success, candidate changes and cleanup have separate outcome semantics.
 - [test_build_workbench.py](test_build_workbench.py)：20 个测试定义；Safety and recovery behavior; real S5000 builds have separate evidence.
 - [test_business_intent.py](test_business_intent.py)：1 个测试定义；Read-only capability hints shared with the semantic route; no secret paths.
-- [test_capacity_calibration.py](test_capacity_calibration.py)：11 个测试定义；Exercise approved fixed calibration Jobs from planning through cleanup and scoped reuse.
+- [test_capacity_calibration.py](test_capacity_calibration.py)：12 个测试定义；Exercise approved fixed calibration Jobs from planning through cleanup and scoped reuse.
 - [test_cli.py](test_cli.py)：2 个测试定义
 - [test_compaction_policy.py](test_compaction_policy.py)：1 个测试定义；Small models retain headroom; long-history summaries cannot use a fixed 1K cap.
 - [test_composition_settings_scope.py](test_composition_settings_scope.py)：2 个测试定义；Native scripted fixtures must not consume the user's live model catalogue.
@@ -33,7 +33,7 @@ Python 测试脚本：134；Node 测试脚本：24；辅助脚本：11。
 - [test_delivery_analysis.py](test_delivery_analysis.py)：2 个测试定义；Ensure the evidence report cannot hide failures or overstate certainty.
 - [test_delivery_engine_assets.py](test_delivery_engine_assets.py)：2 个测试定义；Model version evidence covers the tokenizer assets actually used by inference.
 - [test_delivery_terminal.py](test_delivery_terminal.py)：2 个测试定义
-- [test_deployment_advice.py](test_deployment_advice.py)：29 个测试定义；Exercise the normal fleet selection entry point and its hand-off to resource review.
+- [test_deployment_advice.py](test_deployment_advice.py)：33 个测试定义；Exercise the normal fleet selection entry point and its hand-off to resource review.
 - [test_deployment_knowledge.py](test_deployment_knowledge.py)：13 个测试定义
 - [test_deployment_scope.py](test_deployment_scope.py)：10 个测试定义；Release manifests must reject user/model/private paths before SSH access.
 - [test_directory_readmes.py](test_directory_readmes.py)：4 个测试定义；Directory inventories and Git exclusions must follow the published tree.
@@ -61,7 +61,7 @@ Python 测试脚本：134；Node 测试脚本：24；辅助脚本：11。
 - [test_host_settings.py](test_host_settings.py)：2 个测试定义；Actual installed Host registry, blank Sessions, CLI and cold restoration.
 - [test_host_settings_contract.py](test_host_settings_contract.py)：7 个测试定义；Applied settings bridge, native profile layering and Owner preflight.
 - [test_inference_controls.py](test_inference_controls.py)：9 个测试定义
-- [test_inference_metrics.py](test_inference_metrics.py)：15 个测试定义
+- [test_inference_metrics.py](test_inference_metrics.py)：17 个测试定义
 - [test_infra.py](test_infra.py)：10 个测试定义
 - [test_infra_benchmark.py](test_infra_benchmark.py)：2 个测试定义
 - [test_infra_download.py](test_infra_download.py)：6 个测试定义
@@ -130,7 +130,7 @@ Python 测试脚本：134；Node 测试脚本：24；辅助脚本：11。
 - [test_rdma_topology.py](test_rdma_topology.py)：4 个测试定义
 - [test_recovery.py](test_recovery.py)：5 个测试定义
 - [test_registration_retirement.py](test_registration_retirement.py)：8 个测试定义
-- [test_remote_fleet_lifecycle.py](test_remote_fleet_lifecycle.py)：38 个测试定义；Lifecycle effects are owned, bounded and recoverable; scripted GPU reads.
+- [test_remote_fleet_lifecycle.py](test_remote_fleet_lifecycle.py)：41 个测试定义；Lifecycle effects are owned, bounded and recoverable; scripted GPU reads.
 - [test_request_intent_host.py](test_request_intent_host.py)：3 个测试定义；Adversarial scripted model over the installed native tool admission pipeline.
 - [test_resource_authority.py](test_resource_authority.py)：43 个测试定义；Behavioral authorization and machine decisions, without real GPU effects.
 - [test_resource_official_approval.py](test_resource_official_approval.py)：1 个测试定义；Real installed Harness turn/approval/preset integration; scripted model, no GPU.

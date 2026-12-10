@@ -121,6 +121,28 @@ test('deployment comparison is an Owner read independent of the selected session
   release();assert.ok((await active).ok)
 })
 
+test('sharing a layout decision requires an Owner and the selected Pilot root',async()=>{
+  const calls=[], args={id:'a'.repeat(64)}
+  const rpc=rpcFixture(async(op,id,role,payload)=>{
+    calls.push({op,id,role,payload:{...payload}})
+    return {id:payload.id}
+  },{
+    sessionController:{resolveAgent:async id=>({agent:{ctx:id,session:{header:id==='child'?{parentSession:'root'}:{}}}})},
+    agentPresets:{composedPreset:id=>id==='other'?'repo-expert':'infra-lead'},
+  })
+  for(const endpoint of ['layout-decision-share','layout-decision-unshare']){
+    for(const id of ['','child','other']) assert.equal((await rpc(endpoint,id,args)).ok,false)
+    assert.equal((await rpc(endpoint,'root',args,'agent')).ok,false)
+    assert.equal((await rpc(endpoint,'root',args)).value.id,args.id)
+    assert.deepEqual(calls.pop(),{op:'infra-'+endpoint,id:'root',role:'owner',payload:args})
+  }
+  for(const id of ['','root']){
+    assert.equal((await rpc('layout-decision-get',id,args)).value.id,args.id)
+    assert.equal(calls.pop().id,id)
+  }
+  assert.equal(calls.length,0)
+})
+
 test('a two-node settings preview uses the existing Owner read channel during another operation',async()=>{
   let release
   const gate=new Promise(resolve=>{release=resolve}),calls=[]

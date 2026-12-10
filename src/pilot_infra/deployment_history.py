@@ -14,7 +14,7 @@ from .deployment_comparison import (
     runtime_conditions,
     sha,
 )
-from .fleet_worker import pid_budget, pid_limit_matches
+from .fleet_worker import cuda_driver_binding, pid_budget, pid_limit_matches
 from .node_authority import allowed_operations
 from .resource_assessment import calibration_conditions, calibration_devices
 from .service import DEFAULT_ADAPTER
@@ -30,7 +30,8 @@ def _quota(limits):
 
 def _recent(db, plan, owner, session_id):
     return db.execute("""
-        SELECT o.*, t.plan FROM tasks t INDEXED BY deployment_task_placement
+        SELECT o.*, t.plan, json_extract(p.data,'$.recommendation_evidence.calibration') AS calibration_source
+        FROM tasks t INDEXED BY deployment_task_placement
         JOIN resource_grants g ON g.id=json_extract(t.plan,'$.authorization_id') AND g.task_id=t.id
         JOIN resource_proposals p ON p.id=g.proposal_id
         CROSS JOIN operations o
@@ -48,7 +49,7 @@ def _recent(db, plan, owner, session_id):
         """, (plan["machine_id"], plan["model_asset"], plan["image_asset"], json.dumps(plan["gpu_ids"]), owner, session_id))
 
 
-def _observation(service, db, option, model, image, observation, executor, owner, session_id):
+def _observation(service, db, option, model, image, observation, executor, owner, session_id, runs):
     template = option["proposal_template"]
     plan = InfraPlan.model_validate(template["plan"]).model_dump()
     gpu_ids = plan["gpu_ids"]
@@ -56,8 +57,9 @@ def _observation(service, db, option, model, image, observation, executor, owner
     boot = executor["probe"]["boot_id"]
     manifest = model["manifest"]["digest"]
     environment = image["environment"]
-    if (not sha(machine) or executor["machine_identity"] != machine or not boot
-            or not sha(manifest) or environment["probe_model"]["manifest_digest"] != manifest
+    target = environment.get("probe_model")
+    if (not sha(machine) or executor["machine_identity"] != machine or not boot or not sha(manifest)
+            or image["platform"] == "musa" and not target or target and target["manifest_digest"] != manifest
             or len(plan["workload"]["concurrency"]) != 1 or len(plan["workload"]["input_lengths"]) != 1):
         return None
     current_devices = physical_devices(observation, gpu_ids)
@@ -66,6 +68,9 @@ def _observation(service, db, option, model, image, observation, executor, owner
     default_source = hashlib.sha256(DEFAULT_ADAPTER.encode()).hexdigest()
     for job in _recent(db, plan, owner, session_id):
         historical, data = json.loads(job["plan"]), json.loads(job["data"])
+        source = (template.get("recommendation_evidence") or {}).get("calibration")
+        if source and (not job["calibration_source"] or digest(json.loads(job["calibration_source"])) != digest(source)):
+            continue
         if (any(digest(plan[k]) != digest(historical[k]) for k in fields) or historical.get("engine_source_profile")
                 or historical.get("target_task_id")):
             continue
@@ -95,6 +100,8 @@ def _observation(service, db, option, model, image, observation, executor, owner
         provenance = {"server_id": plan["machine_id"], "gpu_ids": gpu_ids, "model_manifest_sha256": manifest,
                       "image_digest": image["digest"], "tp_size": len(gpu_ids), "task_id": task_id,
                       "job_id": job_id, "action": job["action"]}
+        if source:
+            provenance["calibration"] = source
         if job["status"] not in {"completed", "failed"}:
             return None
         launch = job if job["action"] == "launch" else db.execute("""
@@ -109,6 +116,10 @@ def _observation(service, db, option, model, image, observation, executor, owner
             return None
         if live["boot_id"] != boot or live.get("machine_identity") != machine:
             continue
+        if image["platform"] == "cuda":
+            cuda = executor.get("cuda_runtime") or {}
+            if live.get("cuda_driver_binding_sha256") != cuda_driver_binding(cuda.get("mode", "nvidia"), cuda.get("driver_mounts", [])):
+                continue
         if (live.get("passed") is not True or live.get("gpu_ids") != gpu_ids or live.get("config_digest") != candidate["digest"]
                 or live.get("image") != image["digest"] or not pid_limit_matches(live, limits.get("pid_limit"))):
             return None
@@ -120,12 +131,14 @@ def _observation(service, db, option, model, image, observation, executor, owner
                 return {**provenance, "status": "incomplete", "reason": "job_failed" if job["status"] == "failed" else "test_required",
                         "evidence_sha256": data["result"]["evidence_sha256"]}
             summary = {"job_id": job_id}
-            conditions, devices, cases, _, _ = load_run(service, db, summary, max_bytes=MAX_ARTIFACT_BYTES)
+            run = load_run(service, db, summary, max_bytes=MAX_ARTIFACT_BYTES)
+            conditions, devices, cases, _, _ = run
             if (conditions["node"] != (plan["machine_id"], machine, boot) or devices != current_devices[0]
                     or conditions["settings"][-1] != digest({})):
                 continue
             rows = [{"input_length": key[0], "concurrency": key[1], "expected_output_tokens": plan["workload"]["max_new_tokens"],
                      **{k: v for k, v in sample.items() if k != "cached_input_tokens"}} for key, sample in cases.items()]
+            runs[job_id] = run
             return {**provenance, **summary, "status": "measured", "cases": rows}
         except Incomparable as exc:
             return {**provenance, "status": "incomplete", "reason": str(exc)}
@@ -137,6 +150,7 @@ def _observation(service, db, option, model, image, observation, executor, owner
 def attach_observations(service, advice, models, images, observations, executors, servers, *, owner=False, session_id=None):
     if owner is not True and not session_id:
         return
+    runs = {}
     with service.store.db() as db:
         db.execute("BEGIN")
         for option in [advice["preferred"], *advice["alternatives"]]:
@@ -150,16 +164,20 @@ def attach_observations(service, advice, models, images, observations, executors
                 server = servers[server_id]
                 policy = server["policy"]
                 if (not server["enabled"] or policy["mode"] != "review" or not {"inference", "containers"} <= allowed_operations(policy)
-                        or model.get("basis") != "current" or image["platform"] != "musa"
+                        or model.get("basis") != "current" or image["platform"] not in ("musa", "cuda")
                         or not set(node["gpu_ids"]) <= set(policy["approvable_gpu_ids"])
                         or pid_budget(option["proposal_template"]["limits"].get("pid_limit")) > pid_budget(policy.get("max_pid_limit"))):
                     continue
                 observed = _observation(service, db, option, model, image,
-                                        observations[server_id], executors[server_id], owner is True, session_id)
+                                        observations[server_id], executors[server_id], owner is True, session_id, runs)
                 if observed:
                     option["observed_baseline"] = observed
             except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError, sqlite3.DatabaseError):
                 continue
+    if "experiment_protocol" in advice:
+        from .deployment_decision import attach_layout_comparison
+
+        attach_layout_comparison(advice, runs)
 
 
 def _calibration_result(service, db, target, observation, executor, owner, session_id):
@@ -193,10 +211,18 @@ def _calibration_result(service, db, target, observation, executor, owner, sessi
           AND json_extract(o.data,'$.calibration_conditions')=?
           AND (? OR (p.root_session=? AND json_extract(p.data,'$.root_session')=p.root_session
               AND json_extract(t.state,'$.session_id')=p.root_session AND EXISTS
-              (SELECT 1 FROM bindings WHERE task_id=t.id AND session_id=p.root_session)))
+              (SELECT 1 FROM bindings WHERE task_id=t.id AND session_id=p.root_session))
+              OR EXISTS (SELECT 1 FROM resource_proposals trial JOIN resource_grants grant_row ON grant_row.proposal_id=trial.id
+                 JOIN bindings b ON b.task_id=grant_row.task_id AND b.session_id=trial.root_session
+                 WHERE trial.root_session=? AND json_extract(trial.data,'$.decision')='allowed-once'
+                   AND json_extract(trial.data,'$.status')='activated'
+                   AND json_extract(grant_row.data,'$.revoked')=0
+                   AND json_extract(trial.data,'$.recommendation_evidence.calibration.task_id')=t.id
+                   AND json_extract(trial.data,'$.recommendation_evidence.calibration.job_id')=o.id
+                   AND json_extract(trial.data,'$.recommendation_evidence.calibration.evidence_sha256')=json_extract(o.data,'$.result.evidence_sha256')))
         ORDER BY o.rowid DESC LIMIT 8
         """, (node, plan["model_asset"], plan["image_asset"], json.dumps(ids),
-              calibration_conditions(plan, template.limits.model_dump(), evidence, observation), owner is True, session_id))
+              calibration_conditions(plan, template.limits.model_dump(), evidence, observation), owner is True, session_id, session_id))
     for row in rows:
         old, proposal, data = (json.loads(row[k]) for k in ("plan", "proposal", "data"))
         if (old["serving"] != plan["serving"] or old["workload"] != plan["workload"]
@@ -236,7 +262,7 @@ def _calibration_result(service, db, target, observation, executor, owner, sessi
         totals = [d[-1] for d in devices]
         verified = trace_observations(result.get("measurement_evidence", {}), result, [d[1] for d in devices],
                                       assets["image"]["stack_recipe"]["platform"], totals)
-        recorded = {k: observations[k] for k in ("rank_device_mapping", "phase_memory_samples") if k in observations}
+        recorded = {k: observations[k] for k in ("rank_device_mapping", "phase_memory_samples", "rank_state_pool") if k in observations}
         if digest(verified) != digest(recorded):
             return
         missing = calibration_measurements(observations, ids, workload, totals)
@@ -250,8 +276,8 @@ def _calibration_result(service, db, target, observation, executor, owner, sessi
                 "missing_measurements": sorted(missing)}
 
 
-def attach_calibration_observations(service, advice, observations, executors, *, owner=False, session_id=None):
-    targets = (advice.get("calibration") or {}).get("targets", [])
+def attach_calibration_observations(service, plan, observations, executors, *, owner=False, session_id=None):
+    targets = plan["targets"]
     if not targets or owner is not True and not session_id:
         return
     with service.store.db() as db:

@@ -9,7 +9,9 @@ description: Pilot 主控在登记节点上选择推理部署方案、排查性�
 
 询问“用现有机器怎么部署或优化”时，先用 `pilot_infra_asset_catalog` 确认模型资产。将资产、工作负载、优先目标以及用户指定的节点交给 `pilot_infra_distributed_readiness`。省略节点可比较已登记设备。根据 `deployment_advice` 说明首选基线、可替代的布局及各自待核实的条件。建议实验时固定模型、输入和精度，每次只调整一个因素，给出指标、通过条件及清理动作。已有运行的实测值和容量估算要分别标明。用户明确要求提请审阅单机草稿时，完整保留候选 `proposal_template`（含 `recommendation_evidence`），添加新请求编号，交给 `pilot_infra_resource_propose` 进入原有权限流程。
 
-混合注意力模型出现 `measure_state_pool` 时，从 `deployment_advice.calibration.targets` 读取可测的节点、镜像、设备和负载。用户要求实测且目标提供 `proposal_template` 时，按单机审批流程申请。Owner 开始后，固定作业执行并回收容器，重连沿用原作业。回答时引用同条件 `calibration_observation` 的负载与作业编号。使用 `rank_device_mapping` 说明核验过的物理卡。报告 `phase_memory_samples` 时注明阶段、样本数、最长采样间隙和逐卡最大观测占用，另列阶段末剩余显存及 `missing_measurements`。状态池日志保留引擎的 TP 标签。设备级峰值和持续服务能力各自需要独立验收。
+混合注意力模型出现 `measure_state_pool` 时，从 `deployment_advice.calibration.targets` 读取可测的节点、镜像、设备和负载。用户要求实测且目标提供 `proposal_template` 时，按单机审批流程申请。Owner 开始后，固定作业执行并回收容器，重连沿用原作业。回答时引用同条件 `calibration_observation` 的负载与作业编号。用 `rank_device_mapping` 和 `rank_state_pool` 说明每个 rank 的物理卡、槽数及实际分配。说明 `phase_memory_samples` 的样本数、最长采样间隙、逐卡最大观测占用和 `missing_measurements`。设备级峰值和持续服务能力需另行验收。
+
+当候选的 `basis` 为 `calibrated_trial`，按该布局申请新的普通部署租约，保留模板的校准引用。独立检查质量、预热、固定负载和资源回收。比较同节点布局时读取 `layout_comparison`。说明目标、上下文、并发、样本分母和已测布局数。仅在 `measured` 且有唯一胜者时推荐该实测布局。并列、均未达标、缺测或协议不匹配时报告原因。Owner 可保存比较，并选择分享给当前根会话。读取 `shared_layout_decision` 时标明其为历史结论，只有 `source_status=verified` 才引用其结果。当前环境仍须独立审阅。
 
 已获批的单机任务可沿用当前事实中的 `baseline_candidate` 创建首个候选。测试时核对实际输入、输出 token 数和结束原因，预热与正式样本分别计数。若固定长度的请求被引擎截短，保留原协议和失败分母，在小对照中逐步缩短输入、保持期望输出不变。用新方案验收修正后的负载。对话暂停时，Owner 可在任务页验收当前服务或停止并回收。
 

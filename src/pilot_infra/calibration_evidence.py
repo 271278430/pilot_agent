@@ -5,6 +5,7 @@ from .fleet_worker import (
     calibration_memory_windows,
     calibration_rank_mapping,
     calibration_workload,
+    rank_state_pool,
 )
 from .pd_container import checked_state_pool_log, parse_state_pool_log
 from .store import digest
@@ -26,7 +27,7 @@ def trace_observations(raw, receipt, gpu_uuids, platform, total_mib):
         raise ValueError("Invalid reviewed device memory totals")
     if raw == {}:
         return {}
-    if not isinstance(raw, dict) or set(raw) != {"rank_evidence", "memory_trace"}:
+    if not isinstance(raw, dict) or set(raw) not in ({"rank_evidence", "memory_trace"}, {"rank_evidence", "memory_trace", "pool_evidence"}):
         raise ValueError("Incomplete calibration trace envelope")
     ids = receipt["gpu_ids"]
     binding = {"container_id": receipt["container_id"], "operation_id": receipt["node_operation_id"]}
@@ -46,7 +47,10 @@ def trace_observations(raw, receipt, gpu_uuids, platform, total_mib):
         if trace and any(used > limit for _, _, row in trace["samples"] if row is not None
                          for used, limit in zip(row, total_mib, strict=True)):
             raise ValueError("Calibration reading exceeds physical device memory")
-    return {"rank_device_mapping": ranks, "phase_memory_samples": phases}
+    observations = {"rank_device_mapping": ranks, "phase_memory_samples": phases}
+    if "pool_evidence" in raw:
+        observations["rank_state_pool"] = rank_state_pool(raw["pool_evidence"], ranks, rank_evidence, gpu_uuids, total_mib)
+    return observations
 
 
 def checked_calibration(row, binding):
@@ -73,9 +77,11 @@ def checked_calibration(row, binding):
     readings = value.get("observations")
     if not isinstance(readings, dict) or set(readings) != {"device_free_mib", "output_token_sha256"}:
         raise ValueError("Invalid fixed-load observations")
-    raw = {key: value[key] for key in ("rank_evidence", "memory_trace") if key in value}
+    raw = {key: value[key] for key in ("rank_evidence", "memory_trace", "pool_evidence") if key in value}
     totals = request.get("gpu_total_mib")
-    if "gpu_total_mib" in request and (not raw or totals is None):
+    if ("gpu_total_mib" in request and (not raw or totals is None)
+            or "calibration_schema" in request and
+            (type(request["calibration_schema"]) is not int or request["calibration_schema"] != 3 or "pool_evidence" not in raw or totals is None)):
         raise ValueError("Incomplete calibration trace envelope or reviewed device memory totals")
     traces = trace_observations(raw, value, request.get("gpu_uuids"), request.get("recipe", {}).get("platform"), totals)
     observations = {**readings, "state_pool_log": allocation, **traces}
@@ -89,7 +95,8 @@ def checked_calibration(row, binding):
 
 def calibration_measurements(observations, gpu_ids, workload, total_mib=None):
     base = {"state_pool_log", "device_free_mib", "output_token_sha256"}
-    if not isinstance(observations, dict) or set(observations) not in (base, base | {"rank_device_mapping", "phase_memory_samples"}):
+    measured = base | {"rank_device_mapping", "phase_memory_samples"}
+    if not isinstance(observations, dict) or set(observations) not in (base, measured, measured | {"rank_state_pool"}):
         raise ValueError("Invalid calibration observations")
     rows = observations["output_token_sha256"]
     if (not isinstance(rows, list) or len(rows) != workload["concurrency"]
@@ -113,10 +120,19 @@ def calibration_measurements(observations, gpu_ids, workload, total_mib=None):
                                      for v, limit in zip(reading, total_mib, strict=True)):
         raise ValueError("Calibration reading exceeds physical device memory")
     allocation = observations["state_pool_log"]
-    if allocation is None:
+    rank_pool = observations.get("rank_state_pool")
+    if "rank_state_pool" in observations and rank_pool is None:
+        missing.append("rank_state_pool")
+    if allocation is None and rank_pool is None:
         missing.append("state_pool_allocation")
-    elif checked_state_pool_log(allocation, cards) is None:
+    if allocation is not None and checked_state_pool_log(allocation, cards) is None:
         raise ValueError("Invalid calibration state pool allocation")
+    if allocation is not None and rank_pool is not None:
+        for logged, actual in zip(allocation["rows"], rank_pool, strict=True):
+            if (logged["slots"] != actual["slots"] or "intermediate_ssm_gb_x100" in logged
+                    or any(abs(logged[key] * 2**30 - actual[field] * 100) > 2**29
+                           for key, field in (("ssm_gb_x100", "ssm_bytes"), ("conv_gb_x100", "conv_bytes")))):
+                raise ValueError("State pool tensors differ from the engine allocation log")
     if None in samples.values():
         missing.append("device_memory_samples")
     return missing

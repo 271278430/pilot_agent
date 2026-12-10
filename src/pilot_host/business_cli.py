@@ -19,7 +19,7 @@ def main(argv=None):
     parser.add_argument("--objective", choices=["resource_efficiency", "latency", "throughput"])
     parser.add_argument("--ttft-slo-ms", type=float, help="First-token latency target for measuring SLO-qualified requests per second")
     parser.add_argument("--pd-transport", choices=["rdma", "ssh_tcp"], help="Filter the PD candidates by transport")
-    parser.add_argument("--review-digest", help="Owner-reviewed digest for distributed start")
+    parser.add_argument("--review-digest", help="Reviewed digest for a distributed start or a saved layout comparison")
     parser.add_argument("--run-id")
     parser.add_argument("--phase", choices=["warm", "cold"])
     parser.add_argument("--baseline-id")
@@ -38,8 +38,16 @@ def main(argv=None):
             result = InfraService(args.root).dispatch("compare-deployments", "", "owner", {
                 "baseline_job_id": args.baseline_job, "candidate_job_id": args.candidate_job,
             })
+        elif args.action == "save-comparison" and options == {"file", "review_digest"}:
+            result = InfraService(args.root).dispatch("layout-decision-save", "", "owner", {
+                "query": json.loads(args.file.read_text(encoding="utf-8-sig")), "expected_sha256": args.review_digest})
+        elif args.action == "saved-comparisons" and not options:
+            result = InfraService(args.root).dispatch("layout-decision-list", "", "owner", {})
+        elif args.action == "show-comparison" and options == {"review_digest"}:
+            result = InfraService(args.root).dispatch("layout-decision-get", "", "owner", {"id": args.review_digest})
         else:
-            parser.error("Use deployment compare --baseline-job ID --candidate-job ID or calibration-status --task-id ID")
+            parser.error("Use deployment compare --baseline-job ID --candidate-job ID, calibration-status --task-id ID, "
+                         "save-comparison --file QUERY --review-digest SHA, saved-comparisons or show-comparison --review-digest SHA")
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return
     if args.baseline_job or args.candidate_job:

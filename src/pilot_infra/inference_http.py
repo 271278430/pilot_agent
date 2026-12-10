@@ -50,10 +50,42 @@ class RequestGuard:
         self.thread.join(timeout=0.5)
 
 
+def stream_frame(item, sglang_native, output, usage):
+    if item.get("error") is not None:
+        raise ValueError("Inference stream reported an engine error")
+    if sglang_native:
+        text = item.get("text", output)
+        if not isinstance(text, str):
+            raise ValueError("Native text generation returned an invalid text snapshot")
+        changed = bool(text and text != output)
+        meta = item.get("meta_info") or {}
+        usage = dict(usage)
+        if changed:
+            usage.pop("completion_tokens", None)
+        usage.update(meta)
+        finish = meta.get("finish_reason")
+        if isinstance(finish, dict):
+            finish = finish.get("type", "unknown")
+    else:
+        choice = (item.get("choices") or [{}])[0]
+        finish = choice.get("finish_reason")
+        delta = choice.get("text") or choice.get("delta", {}).get("content") or ""
+        changed = bool(delta)
+        text = output + delta
+        usage = item.get("usage") or usage
+    if finish not in (None, "stop", "length"):
+        raise ValueError("Engine did not finish the requested text generation")
+    return text, usage, changed
+
+
+def cached_input_tokens(usage):
+    return usage.get("cached_tokens", (usage.get("prompt_tokens_details") or {}).get("cached_tokens"))
+
+
 async def _stream(url, payload, sglang_native, timeout, guard, client_request_id):
     started = time.perf_counter()
     first, last_content, content_chunks = None, None, 0
-    final, events, ended, output = None, [], False, ""
+    final, events, ended, output = {}, [], False, ""
 
     async def consume():
         nonlocal first, last_content, content_chunks, final, ended, output
@@ -72,33 +104,7 @@ async def _stream(url, payload, sglang_native, timeout, guard, client_request_id
                         continue
                     item = json.loads(line[5:].strip())
                     events.append(item)
-                    if item.get("error") is not None:
-                        raise ValueError("Inference stream reported an engine error")
-                    if sglang_native:
-                        text = item.get("text", output)
-                        if not isinstance(text, str):
-                            raise ValueError("Native text generation returned an invalid text snapshot")
-                        changed = bool(text and text != output)
-                        output = text
-                        meta = item.get("meta_info") or {}
-                        # A native usage-only trailer can complete the last text
-                        # snapshot. Output counts apply only to their snapshot.
-                        if changed and final:
-                            final.pop("completion_tokens", None)
-                        final = {**(final or {}), **meta}
-                        finish = meta.get("finish_reason")
-                        if isinstance(finish, dict):
-                            finish = finish.get("type", "unknown")
-                    else:
-                        choice = (item.get("choices") or [{}])[0]
-                        finish = choice.get("finish_reason")
-                        delta = choice.get("text") or choice.get("delta", {}).get("content") or ""
-                        changed = bool(delta)
-                        output += delta
-                        if item.get("usage"):
-                            final = item["usage"]
-                    if finish not in (None, "stop", "length"):
-                        raise ValueError("Engine did not finish the requested text generation")
+                    output, final, changed = stream_frame(item, sglang_native, output, final)
                     if changed:
                         stamp = time.perf_counter() - started
                         if first is None:
@@ -128,15 +134,14 @@ async def _stream(url, payload, sglang_native, timeout, guard, client_request_id
             return {"ok": False, "error": "Request total timeout reached", "events": events,
                     "latency_ms": (time.perf_counter() - started) * 1000}
         consumer.result()
-        tokens = (final or {}).get("completion_tokens")
+        tokens = final.get("completion_tokens")
         complete = ended and bool(output) and first is not None and type(tokens) is int and tokens > 0
-        details = (final or {}).get("prompt_tokens_details") or {}
         return {
             "ok": complete, "output": output,
             "ttft_ms": first * 1000 if first is not None else None,
             "latency_ms": (time.perf_counter() - started) * 1000,
-            "input_tokens": (final or {}).get("prompt_tokens"), "output_tokens": tokens,
-            "cached_input_tokens": (final or {}).get("cached_tokens", details.get("cached_tokens")),
+            "input_tokens": final.get("prompt_tokens"), "output_tokens": tokens,
+            "cached_input_tokens": cached_input_tokens(final),
             "tpot_estimate_ms": (last_content - first) * 1000 / (tokens - 1)
             if complete and tokens > 1 and content_chunks > 1 else None,
             "content_chunks": content_chunks,

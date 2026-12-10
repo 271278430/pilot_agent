@@ -225,6 +225,7 @@
         "src/pilot_infra/resource_assessment.py",
         "src/pilot_infra/deployment_advice.py",
         "src/pilot_infra/deployment_comparison.py",
+        "src/pilot_infra/deployment_decision.py",
         "src/pilot_infra/deployment_history.py",
         "src/pilot_infra/deployment_knowledge.py",
         "src/pilot_infra/pd_sglang_guard.py",
@@ -10382,7 +10383,7 @@
             "tone": "store",
             "component": "receipt",
             "label": "Host 复核原始测量",
-            "subtitle": "rank 对应的物理卡与逐卡采样窗口"
+            "subtitle": "逐 rank 状态池、物理卡和显存采样"
           },
           {
             "id": "calibration_reuse",
@@ -10390,10 +10391,10 @@
             "y": 945,
             "w": 360,
             "h": 100,
-            "tone": "output",
+            "tone": "owner",
             "component": "domain",
-            "label": "部署建议引用校准回执",
-            "subtitle": "核对负载、设备与权限，列出缺测项"
+            "label": "另行审批该布局的部署试跑",
+            "subtitle": "校准原件、相同负载、新租约"
           },
           {
             "id": "s0_run",
@@ -10472,6 +10473,18 @@
             "component": "resume",
             "label": "保留原因并暂停",
             "subtitle": "Owner处理 /未知副作用",
+            "subtitle_size": 16
+          },
+          {
+            "id": "layout_decision",
+            "x": 910,
+            "y": 1245,
+            "w": 360,
+            "h": 75,
+            "tone": "store",
+            "component": "domain",
+            "label": "比较布局并保存结论",
+            "subtitle": "核验各布局原件，按任务分享或撤销",
             "subtitle_size": 16
           },
           {
@@ -11005,6 +11018,18 @@
             "to": "calibration_reuse",
             "kind": "data",
             "points": [[1090, 875], [1090, 945]]
+          },
+          {
+            "from": "calibration_reuse",
+            "to": "s0_run",
+            "kind": "control",
+            "points": [[910, 995], [840, 995], [840, 825], [770, 825]]
+          },
+          {
+            "from": "s0_report",
+            "to": "layout_decision",
+            "kind": "data",
+            "points": [[770, 1280], [910, 1280]]
           },
           {
             "from": "s0_job",

@@ -210,8 +210,9 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
         store.operation(operation_id, "running", calibration_binding=value)
 
     result, state, failure_layer = None, "failed", "runtime"
+    launch_attempted = False
     try:
-        grant = service.resources.check_task(owner, job["action"], candidate)
+        grant = service.resources.check_task(owner, job["action"], candidate, consumer_plan=task["plan"])
         engine = engine_factory(
             service.assets,
             {
@@ -263,7 +264,10 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
                                           gpu_total_mib=[gpu["total_mib"] for gpu in selected], min_free_mib=minimum)
             elif action in {"launch", "rollback"}:
                 failure_layer = "engine" if candidate.get("engine_source") else "runtime"
+                if grant and grant.get("calibration"):
+                    engine.task["_trial_devices"] = service.resources.trial_launch_devices(owner, grant, probe, engine.executor)
                 previous = owner["state"].get("service_candidate")
+                launch_attempted = True
                 if previous and previous != candidate["id"]:
                     old = next(c for c in owner["state"]["candidates"] if c["id"] == previous)
                     engine_factory(service.assets, owner, old).stop()
@@ -350,7 +354,7 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
                         status="paused",
                         error="构建容器副作用尚未结算；核对原Job后再继续。",
                     )
-        if job["action"] in {"launch", "rollback"} and engine is not None:
+        if launch_attempted and engine is not None:
             save_engine_log(directory, engine, job["action"])
             try:
                 engine.stop()

@@ -98,7 +98,7 @@ WORDS = {
     "single": "单角色", "ml": "机器学习", "issue": "问题",
 }
 FILES = {
-    "calibration_evidence.py": "核对校准作业的节点、容器、固定负载输出、阶段末显存和状态池记录。",
+    "calibration_evidence.py": "从节点原件核验固定负载输出、各阶段显存、逐 rank 状态池及回收结果。",
     "test_capacity_calibration.py": "验证从资源审批、唯一作业到回收及按原件回填推荐的完整校准流程。",
     "owner_rpc.py": "CLI 通过当前本机 Host 的 Owner 会话提交业务或设置操作。",
     "pd_site_adapter.py": "核对站点身份与冻结配方，协调双机 PD 的启动、独立请求验收和回收。",
@@ -151,7 +151,7 @@ FILES = {
     "distributed_preparation.py": "整理跨机方案中每个角色的资源、资产与命令检查。",
     "distributed_readiness_browser.mjs": "在真实浏览器核对两种屏宽下的当前准备项、历史镜像证据与授权缺口。",
     "current_service_browser.mjs": "从真实浏览器为暂停任务提交当前服务的验收，核对原任务详情。",
-    "calibration_browser.mjs": "在手机宽度的真实浏览器中提交容量校准申请、批准配额并核对原会话的任务草稿。",
+    "calibration_browser.mjs": "在真实浏览器中验收容量校准、普通部署试跑、布局比较及归档操作。",
     "pd_participants.py": "根据已审阅布局核对当前请求实际参与的 DP 设备。",
     "pd_baseline_history.py": "按物理节点、模型内容与镜像匹配已成功的单机生成，给新方案返回带来源的历史实测。",
     "pd_baseline_report.py": "重建两次单机冻结配方，核对权重、运行材料和测量条件，给出单项调优的实测差异。",
@@ -204,6 +204,7 @@ FILES = {
     "pd_cpu_affinity.py": "按实际引擎绑核算法与节点可用 CPU 分配各 TP rank 的核，并核对已预置的容器。",
     "deployment_advice.py": "按模型、目标负载、设备容量及权限比较单卡、单机 TP 与 PD 候选，生成资源申请参数。",
     "deployment_comparison.py": "从两次普通部署的正式作业、启动与请求原件复核同节点 TP 对照。",
+    "deployment_decision.py": "按相同负载的独立作业选择单机布局，保存原件引用并管理任务会话的分享。",
     "deployment_history.py": "按当前访问权限为单机候选核对历史部署条件，从匹配作业的原件还原测量结果。",
     "registration_retirement.py": "退役临时登记前，核对引用它的任务、原始审批、运行记录和租约。",
     "test_registration_retirement.py": "复核跨会话实验登记的全部消费任务、租约、并发变动和退役回执。",

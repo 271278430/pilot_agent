@@ -421,6 +421,98 @@ def calibration_rank_evidence(gpu_ids, gpu_uuids, container_id, operation_id):
             "markers": markers, "samples": {phase: json.loads(json.dumps(sample)) for phase in ("loaded", "warmed")}}
 
 
+def calibration_pool_evidence(ranks):
+    def tensor(marker, width, dtype, storage):
+        device = [ranks["platform"], marker["local_gpu"]]
+        return {"device": device, "shape": [30, 128, width], "stride": [128 * width, width, 1],
+                "dtype": dtype, "offset": 0, "storage": storage}
+    conv_width, ssm_width = 256 // len(ranks["markers"]), 8192 // len(ranks["markers"])
+    rows = [{**m, "pool": {"layers": 30, "slots": 127, "conv": [tensor(m, conv_width, "bfloat16", 0)],
+             "ssm": tensor(m, ssm_width, "float32", 1), "storages": [30 * 128 * conv_width * 2, 30 * 128 * ssm_width * 4]}}
+            for m in ranks["markers"]]
+    for row in rows:
+        bind_pool_file(row, ranks)
+    return rows
+
+
+def bind_pool_file(row, ranks):
+    data = json.dumps({k: v for k, v in row.items() if k != "fd_samples"}, sort_keys=True, separators=(",", ":")).encode()
+    process = next(p for p in ranks["samples"]["loaded"]["processes"] if p["pid"] == row["pid"])
+    live = {"dev": 1, "ino": 900 + row["rank"], "seals": 15, "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+            "host_pid": process["host_pid"]}
+    row["fd_samples"] = {phase: live.copy() for phase in ("loaded", "warmed")}
+
+
+def pool_phase_sample(rows, phase):
+    return {row["fd_samples"][phase]["host_pid"]: ({k: v for k, v in row.items() if k != "fd_samples"}, row["fd_samples"][phase])
+            for row in rows}
+
+
+@pytest.mark.parametrize("change", ["flat", "page_major", "missing", "duplicate", "other_job", "wrong_pid", "wrong_device",
+                                    "wrong_slots", "unused_storage", "overlap", "other_allocation", "noncontiguous", "over_residency",
+                                    "replaced_fd", "mutable_fd", "other_owner", "wrong_digest"])
+def test_state_pool_attribution_replays_tensor_storage_and_process_identity(change):
+    ids, uuids, op, container = [3, 1], ["musa-3", "musa-1"], "b" * 32, "a" * 64
+    ranks = calibration_rank_evidence(ids, uuids, container, op)
+    layout = worker.calibration_rank_mapping(ranks, ids, uuids, container, op)
+    pools = calibration_pool_evidence(ranks)
+    first, second = pools
+    pool = first["pool"]
+    conv, ssm = pool["conv"][0], pool["ssm"]
+    if change in {"page_major", "overlap"}:
+        storage = sum(pool["storages"])
+        pool["storages"] = [storage]
+        conv["stride"] = [128, storage // (128 * 2), 1]
+        ssm.update(stride=[4096, storage // (128 * 4), 1], offset=30 * 128 * 2 // 4, storage=0)
+        if change == "overlap":
+            ssm["offset"] -= 1
+    elif change == "missing":
+        pools.pop()
+    elif change == "duplicate":
+        pools[1] = first
+    elif change == "other_job":
+        first["operation_id"] = "c" * 32
+    elif change == "wrong_pid":
+        first["pid"] = second["pid"]
+    elif change == "wrong_device":
+        conv["device"] = ["musa", 1]
+    elif change == "wrong_slots":
+        pool["slots"] += 1
+    elif change == "unused_storage":
+        pool["storages"][0] += 1
+    elif change == "other_allocation":
+        pool["storages"].append(10)
+    elif change == "noncontiguous":
+        ssm["stride"][-1] = 0
+    elif change == "over_residency":
+        pool["storages"][0] = 4200 * 2**20
+    bind_pool_file(first, ranks)
+    if change == "replaced_fd":
+        first["fd_samples"]["warmed"]["ino"] += 1
+    elif change == "mutable_fd":
+        for snapshot in first["fd_samples"].values():
+            snapshot["seals"] = 7
+    elif change == "other_owner":
+        for snapshot in first["fd_samples"].values():
+            snapshot["host_pid"] = 999
+    elif change == "wrong_digest":
+        for snapshot in first["fd_samples"].values():
+            snapshot["sha256"] = "b" * 64
+    pools.reverse()
+    samples = {phase: pool_phase_sample(pools, phase) for phase in ("loaded", "warmed")}
+    captured = worker.calibration_pool_receipt(samples, ranks, ids, uuids, [65536, 65536])
+    if change not in {"flat", "page_major"}:
+        assert captured is None
+        with pytest.raises(ValueError):
+            worker.rank_state_pool(pools, layout, ranks, uuids, [65536, 65536])
+        return
+    assert captured == pools
+    result = worker.rank_state_pool(captured, layout, ranks, uuids, [65536, 65536])
+    assert [(row["rank"], row["gpu_id"]) for row in result] == [(0, 3), (1, 1)]
+    assert result[0] == {"rank": 0, "gpu_id": 3, "slots": 127, "layers": 30, "conv_bytes": 983040, "ssm_bytes": 62914560,
+                         "storage_bytes": 63897600, "conv_dtypes": ["bfloat16"], "ssm_dtype": "float32"}
+
+
 @pytest.mark.parametrize("change", ["valid", "rank_swap", "repeated_rank", "wrong_gpu", "host_pid_reuse", "new_start", "other_namespace",
                                     "other_container", "other_job", "ambiguous_memory", "replaced_gpu", "wrong_visibility",
                                     "duplicate_process", "other_pid", "other_init", "missing_stage", "unapproved_gpu", "bool_id",
@@ -563,6 +655,98 @@ def test_calibration_scheduler_emits_native_rank_only_at_matching_ready_handshak
                           "start_ticks": 301}
 
 
+@pytest.mark.parametrize("mode", ["standard", "legacy", "extended", "wrong_device", "other_worker", "wrong_parallel_state"])
+def test_frozen_scheduler_observes_live_model_state_before_notifying_engine(monkeypatch, mode):
+    from dataclasses import dataclass
+
+    class MambaPool:
+        @dataclass
+        class State:
+            conv: list
+            temporal: object
+            replay: object = None
+
+    class Tensor:
+        layout = "strided"
+        ndim = 3
+        def __init__(self, width, dtype, itemsize, address):
+            self.shape = (30, 128, width)
+            self.stride = lambda: (128 * width, width, 1)
+            self.dtype = "torch." + dtype
+            self.device = SimpleNamespace(type="cuda", index=0)
+            self.storage_offset = lambda: 0
+            self.untyped_storage = lambda: SimpleNamespace(data_ptr=lambda: address, nbytes=lambda: 30 * 128 * width * itemsize)
+    pool = MambaPool()
+    pool.size, pool.num_mamba_layers = 127, 30
+    pool.mamba_cache = MambaPool.State([Tensor(256, "bfloat16", 2, 100)], Tensor(8192, "float32", 4, 200))
+    if mode == "wrong_device":
+        pool.mamba_cache.temporal.device.index = 1
+    if mode == "extended":
+        pool.mamba_cache.replay = object()
+    requests = SimpleNamespace(mamba_pool=pool)
+    runner = SimpleNamespace(req_to_token_pool=object() if mode == "other_worker" else requests)
+    def run_scheduler_process(server_args, tp_rank, gpu_id, pipe_writer):
+        parallel = {"tp_rank": tp_rank, "gpu_id": gpu_id + int(mode == "wrong_parallel_state")}
+        scheduler = SimpleNamespace(req_to_token_pool=requests, tp_worker=SimpleNamespace(model_runner=runner),
+                                    **(parallel if mode == "legacy" else {"ps": SimpleNamespace(**parallel)}))
+        assert scheduler.req_to_token_pool.mamba_pool is pool
+        pipe_writer.send({"status": "ready"})
+    program = {"__name__": "calibration"}
+    exec(worker.CALIBRATION_RUNNER, program)
+    monkeypatch.setitem(sys.modules, "sglang.srt.managers.scheduler", SimpleNamespace(run_scheduler_process=run_scheduler_process))
+    monkeypatch.setitem(sys.modules, "sglang.srt.distributed.parallel_state", SimpleNamespace(get_tensor_model_parallel_rank=lambda: 0))
+    monkeypatch.setitem(sys.modules, "sglang.srt.mem_cache.memory_pool", SimpleNamespace(MambaPool=MambaPool))
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(is_tensor=lambda t: isinstance(t, Tensor), strided="strided",
+                        get_device_module=lambda d: SimpleNamespace(current_device=lambda: 0)))
+    class Proc:
+        def __truediv__(self, _):
+            return self
+        def stat(self):
+            return SimpleNamespace(st_ino=4500)
+        def read_text(self):
+            return "20 (Scheduler) S " + "0 " * 18 + "110"
+    program["Path"] = lambda _: Proc()
+    written, allocations, ready = [], [], []
+    program["os"] = SimpleNamespace(getpid=lambda: 20, write=lambda fd, data: written.append(data))
+    program["state_pool_fd"] = lambda marker, data: allocations.append({**marker, "pool": data})
+    program["observed_scheduler"]("b" * 32, SimpleNamespace(device="cuda"), 0, 0, SimpleNamespace(send=ready.append))
+    assert ready == [{"status": "ready"}] and len(written) == 1
+    assert bool(allocations) == (mode in {"standard", "legacy"})
+    if allocations:
+        original = calibration_pool_evidence(calibration_rank_evidence([3], ["GPU-3"], "a" * 64, "b" * 32))[0]
+        assert allocations[0] == {k: v for k, v in original.items() if k != "fd_samples"}
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux sealed memfd and procfs")
+def test_calibration_reads_only_the_sealed_file_owned_by_the_live_process(monkeypatch):
+    operation = "a" * 32
+    program = {"__name__": "calibration"}
+    exec(worker.CALIBRATION_RUNNER, program)
+    ranks = calibration_rank_evidence([3], ["GPU-3"], "b" * 64, operation)
+    row = calibration_pool_evidence(ranks)[0]
+    marker = {k: v for k, v in row.items() if k not in {"fd_samples", "pool"}}
+    kernel_fd = program["state_pool_fd"](marker, row["pool"])
+    try:
+        with pytest.raises(PermissionError):
+            os.write(kernel_fd, b"x")
+        pid = os.getpid()
+        snapshot = ranks["samples"]["loaded"]
+        snapshot["processes"][0]["host_pid"] = pid
+        identity = {k: snapshot["processes"][0][k] for k in ("host_pid", "pid", "pid_ns", "start_ticks")}
+        monkeypatch.setattr(worker, "calibration_process", lambda _: identity)
+        observed = worker.calibration_pool_sample(snapshot, operation)
+        assert observed[pid][0] == {**marker, "pool": row["pool"]}
+        assert observed[pid][1]["ino"] == os.fstat(kernel_fd).st_ino and observed[pid][1]["seals"] & 15 == 15
+        assert worker.calibration_pool_sample(snapshot, "c" * 32) is None
+        duplicate = os.dup(kernel_fd)
+        try:
+            assert worker.calibration_pool_sample(snapshot, operation) is None
+        finally:
+            os.close(duplicate)
+    finally:
+        os.close(kernel_fd)
+
+
 @pytest.mark.parametrize("invalid", [False, True])
 def test_calibration_program_checks_exact_token_batch_and_shuts_down(monkeypatch, capsys, invalid):
     checkpoints, batches, closed = [], [], []
@@ -612,7 +796,7 @@ def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp
     req = {"action": "calibrate", "task_id": task, "candidate": {"kind": "capacity_calibration", "digest": record["candidate_digest"],
            "model_manifest_digest": record["model_manifest"], "image_digest": record["image"], "serving": serving},
            "deadline": time.time() + 60, "workload": shape, "gpu_ids": record["gpu_ids"], "gpu_uuids": ["GPU-7"], "min_free_mib": 4096,
-           "boot_id": "boot", "machine_identity": "machine", "recipe": {"platform": "cuda"}, "gpu_total_mib": [20000]}
+           "boot_id": "boot", "machine_identity": "machine", "recipe": {"platform": "cuda"}, "gpu_total_mib": [20000], "calibration_schema": 3}
     space = worker.calibration_space({"disk_gib": 0.2, "memory_gib": 1})
     assert space["shm"] * 2 + 2 * 1024**2 <= 0.2 * 1024**3
     record.update(container_id=container, network=None, kind="capacity_calibration", space=space)
@@ -628,7 +812,7 @@ def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp
     sampled = []
     clock = [1000.0]
     rank_evidence = calibration_rank_evidence(record["gpu_ids"], req["gpu_uuids"], container, op)
-    pool_line = "[2026-01-01 12:00:00] Mamba Cache is allocated. max_mamba_cache_size: 80, conv_state size: 0.30GB, ssm_state size: 2.50GB"
+    pool_line = "[2026-01-01 12:00:00] Mamba Cache is allocated. max_mamba_cache_size: 127, conv_state size: 0.00GB, ssm_state size: 0.12GB"
 
     def docker(args, **kwargs):
         effects.append(args)
@@ -660,6 +844,8 @@ def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp
         return rank_evidence["samples"][phase]
     if mode in {"ranked", "cancel_during_sample"}:
         monkeypatch.setattr(worker, "calibration_rank_sample", sample)
+    if mode == "ranked":
+        monkeypatch.setattr(worker, "calibration_pool_sample", lambda *args: pool_phase_sample(calibration_pool_evidence(rank_evidence), sampled[-1]))
     monkeypatch.setattr(worker, "cancelled", lambda *args: mode == "expired" or mode == "cancel_during_sample" and len(sampled) == 2)
     monkeypatch.setattr(worker.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(worker, "calibration_memory", lambda *_, **kwargs: ([1234], [18766]) if len(phases) == 0 else None)
@@ -679,18 +865,30 @@ def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp
                "scope": {"boot_id": "boot", "machine_identity": "machine"}}
     verified = checked_calibration(row, binding)
     assert verified["cleanup_confirmed"] and not verified["capacity_verified"]
-    assert verified["observations"]["state_pool_log"]["rows"][0]["slots"] == 80
+    assert verified["observations"]["state_pool_log"]["rows"][0]["slots"] == 127
     gaps = {"phase_memory_peaks", "phase_memory_samples", "device_memory_samples"}
     if mode == "ranked":
         assert result["rank_evidence"] == rank_evidence
         assert verified["observations"]["rank_device_mapping"] == [{"rank": 0, "gpu_id": 7}]
+        assert verified["observations"]["rank_state_pool"][0]["gpu_id"] == 7
+        with pytest.raises(ValueError, match="differ from the engine"):
+            checked_calibration({**row, "result": {**result, "pool_log_lines": pool_line.replace("127", "128") + "\n"}}, binding)
     else:
         assert result["rank_evidence"] is None
-        gaps.add("rank_device_mapping")
+        gaps.update({"rank_device_mapping", "rank_state_pool"})
     assert set(verified["missing_measurements"]) == gaps
-    old_request = {k: v for k, v in req.items() if k != "gpu_total_mib"}
+    previous_request = {k: v for k, v in req.items() if k != "calibration_schema"}
+    previous_digest = worker.digest(previous_request)
+    old_value = {k: v for k, v in result.items() if k != "pool_evidence"}
+    with pytest.raises(ValueError, match="trace envelope"):
+        checked_calibration({**row, "result": old_value}, binding)
+    previous = checked_calibration({**row, "request": previous_request, "request_digest": previous_digest,
+                                    "result": {**old_value, "node_request_sha256": previous_digest}},
+                                   {**binding, "request_sha256": previous_digest})
+    assert "rank_state_pool" not in previous["observations"]
+    old_request = {k: v for k, v in previous_request.items() if k != "gpu_total_mib"}
     old_digest = worker.digest(old_request)
-    old_value = {k: v for k, v in result.items() if k not in {"memory_trace", "rank_evidence"}}
+    old_value = {k: v for k, v in old_value.items() if k not in {"memory_trace", "rank_evidence"}}
     legacy = checked_calibration({**row, "request": old_request, "request_digest": old_digest,
                                   "result": {**old_value, "node_request_sha256": old_digest}}, {**binding, "request_sha256": old_digest})
     assert set(legacy["missing_measurements"]) == {"device_memory_samples", "rank_device_mapping", "phase_memory_peaks"}
@@ -700,7 +898,8 @@ def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp
         with pytest.raises(ValueError):
             checked_calibration({**row, "result": {**result, field: value}}, binding)
     missing = checked_calibration({**row, "result": {**result, "pool_log_lines": pool_line.replace("Cache", "cache")}}, binding)
-    assert "state_pool_allocation" in missing["missing_measurements"] and missing["observations"]["state_pool_log"] is None
+    assert ("state_pool_allocation" in missing["missing_measurements"]) == (mode != "ranked")
+    assert missing["observations"]["state_pool_log"] is None
 
 
 @pytest.mark.parametrize("platform", ["cuda", "musa"])
@@ -916,7 +1115,9 @@ def test_remote_calibration_records_intent_before_dispatch_and_cancels_original_
 )
 def test_live_identity_rejects_contract_drift(tmp_path, monkeypatch, field):
     task, obj, record, network = contract(tmp_path, monkeypatch)
-    assert worker.service_identity(tmp_path, task)["passed"]
+    checked = worker.service_identity(tmp_path, task)
+    assert checked["passed"] and checked["cuda_visible_devices_sha256"] == worker.digest(["GPU-7"])
+    assert checked["cuda_driver_binding_sha256"] == worker.cuda_driver_binding("nvidia", [])
     if field == "env":
         obj["Config"]["Env"] = ["CUDA_VISIBLE_DEVICES=7"]
     elif field == "security":
