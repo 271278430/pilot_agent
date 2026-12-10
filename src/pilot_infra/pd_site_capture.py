@@ -16,7 +16,7 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from .pd_site_decode import AUX_SOURCES, CANDIDATE, collect_site_decode, read_engine_packet
+from .pd_site_decode import CANDIDATE, DECODE_PINS, collect_site_decode, read_engine_packet
 from .pd_site_runtime import observe_runtime
 
 MAX_PACKETS = 512
@@ -300,7 +300,7 @@ class SiteDecodeCapture(_SiteCapture):
 
     def arm(self, frozen):
         with self.lock:
-            if self.frozen is not None or frozen.get("loaded_sources") not in (CANDIDATE, AUX_SOURCES):
+            if self.frozen is not None or frozen.get("loaded_sources") not in DECODE_PINS:
                 raise ValueError("Original Decode sources are unavailable or have changed")
             self.sources = dict(frozen["loaded_sources"])
             super().arm(frozen)

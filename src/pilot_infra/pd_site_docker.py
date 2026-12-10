@@ -19,7 +19,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path, PurePosixPath
 
 from . import fleet_worker as worker
-from .pd_site_protocol import ADMISSION, AdmissionIssue
+from .pd_site_protocol import ADMISSION, AUX_TCP_ENV, AdmissionIssue
 
 HEX32 = r"[0-9a-f]{32}"
 HEX64 = r"[0-9a-f]{64}"
@@ -143,7 +143,7 @@ def freeze_recipe(raw, role, model_path, *, image_python_path=None, runtime_pack
     if role not in {"prefill", "decode"} or plan["mode"] != "sglang_pd" or plan["pd_transport"] != "ssh_tcp":
         raise ValueError("This site backend supports SGLang PD with the SSH/TCP relay")
     node, = (n for n in plan["nodes"] if n["role"] == role)
-    material = review_material(plan)
+    material = review_material(plan, site=True)
     if material.get("files"):
         raise ValueError("This site backend does not provision additional engine config files")
     roles = {role, "router"} if role == "prefill" else {role}
@@ -665,6 +665,9 @@ class PDSiteDocker:
         from .pd_site_lane import active
         from .pd_site_packages import verified_cache
 
+        environment = profile["recipe"]["material"]["environment"]
+        if environment[node["role"]].get(AUX_TCP_ENV) != "1" or AUX_TCP_ENV in environment.get("router", {}):
+            raise ValueError("The approved model role requires TCP auxiliary transfer")
         if active(self.state,scope["task_id"]):
             raise ValueError("The original CPU carrier probe still holds its loopback port")
         self._daemon(profile["daemon_id"])

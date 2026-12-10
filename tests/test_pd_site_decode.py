@@ -60,6 +60,73 @@ def test_authenticated_decode_window_uses_physical_order_and_actual_request(capt
     assert all(r["engine_request_id"] == "engine-received" and r["bootstrap_room"] == 12 for r in result["ranks"])
 
 
+@pytest.mark.parametrize("defect", ["none", "partial", "unchanged", "wrong_room", "wrong_request", "wrong_location",
+                                    "before_missing", "double_after", "post_commit", "reverse", "bad_count", "wrong_metadata",
+                                    "wrong_rank", "bad_tokens", "late_aux", "foreign_aux", "legacy", "legacy_aux"])
+def test_decode_receipt_requires_each_segment_changed_in_the_bound_interval(capture, monkeypatch, defect):
+    from test_pd_site_content import decode_content_packets
+
+    _, frozen, window, collect = capture
+    packets, expected, locations = decode_content_packets(monkeypatch, frozen, 12, "engine-received", hybrid=True)
+    before, after, commit = packets[1:4]
+    if defect == "partial":
+        after["event"]["changed_segments"] -= 1
+    elif defect == "unchanged":
+        after["event"]["content"] = dict(before["event"]["content"])
+    elif defect == "wrong_room":
+        after["event"].update(room=99, metadata_room=99)
+    elif defect == "wrong_request":
+        after["event"]["rid"] = "another"
+    elif defect == "wrong_location":
+        after["event"]["location_sha256"] = "a"*64
+    elif defect == "before_missing":
+        packets.remove(before)
+    elif defect == "double_after":
+        packets.insert(3, copy.deepcopy(after))
+    elif defect == "post_commit":
+        packets[2:4] = [commit, after]
+    elif defect == "reverse":
+        packets[1:3] = [after, before]
+    elif defect == "bad_count":
+        after["event"]["changed_segments"] = True
+    elif defect == "wrong_metadata":
+        after["event"]["metadata_room"] = 99
+    elif defect == "wrong_rank":
+        after["event"]["rank"] = 1
+    elif defect == "bad_tokens":
+        after["event"]["input_tokens"] = 25
+    elif defect in ("late_aux", "foreign_aux"):
+        frozen["loaded_sources"] = decode.AUX_SOURCES
+        aux = {**commit, "event": {"kind": "aux_tcp_written", "room": 12, "rank": 0, "aux_index":
+               before["event"]["aux_index"] if defect == "late_aux" else before["event"]["aux_index"] + 1,
+               "buffer_index": 0, "buffer_count": 1, "payload_bytes": 4, "payload_sha256": "a"*64}}
+        packets.insert(4 if defect == "late_aux" else 2, aux)
+    elif defect in ("legacy", "legacy_aux"):
+        frozen["loaded_sources"] = decode.LEGACY_CANDIDATE if defect == "legacy" else decode.LEGACY_AUX_SOURCES
+    window["packets"] = packets
+    for i, pid in enumerate(frozen["rank_pids"]):
+        group = [p for p in packets if p["pid"] == pid]
+        for seq, packet in enumerate(group, 1):
+            packet["sequence"] = seq
+        window["watermarks"][f"rank-{i}"]["attempts"] = len(group)
+    if defect in ("bad_count", "wrong_metadata", "wrong_rank", "bad_tokens", "legacy", "legacy_aux"):
+        with pytest.raises(ValueError):
+            collect()
+        return
+    result = collect()
+    assert result["ranks"][1]["received_content"] == expected[1]
+    assert result["ranks"][1]["received_location_sha256"] == locations[1]
+    assert ("received_content" in result["ranks"][0]) == (defect == "none")
+    assert ("received_location_sha256" in result["ranks"][0]) == (defect == "none")
+
+
+@pytest.mark.parametrize("pins", [decode.LEGACY_CANDIDATE, decode.LEGACY_AUX_SOURCES])
+def test_previous_receive_pins_stay_readable_without_content(capture, pins):
+    _, frozen, _, collect = capture
+    frozen["loaded_sources"] = pins
+    assert all("received_content" not in row for row in collect()["ranks"])
+
+
 @pytest.mark.parametrize("defect", [
     "archive", "unsealed", "generation", "before_generation", "after_generation", "unreviewed_source",
     "foreign_window", "foreign_uid", "foreign_pid", "wrong_rank_process", "extra_dp", "duplicate_room",

@@ -2,6 +2,9 @@
 
 import copy
 import json
+import os
+import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -15,8 +18,7 @@ from tests.test_distributed_planning import lock_count, plan, preflight_fixture
 from tests.test_pd_site_adapter import Site, extend_with_tcp_observations, write_config
 
 
-@pytest.fixture
-def host_site(tmp_path, monkeypatch):
+def prepare_host_site(tmp_path, monkeypatch):
     data, servers, *_ = preflight_fixture(tmp_path, monkeypatch, simulated_state_inspector=False)
     runtime = Site()
     for server in servers.values():
@@ -45,6 +47,11 @@ def host_site(tmp_path, monkeypatch):
     return call, data, runtime, site_path
 
 
+@pytest.fixture
+def host_site(tmp_path, monkeypatch):
+    return prepare_host_site(tmp_path, monkeypatch)
+
+
 def test_owner_reviews_both_nodes_and_reopens_the_original_run(host_site):
     call, data, runtime, path = host_site
     draft = call("create", **plan())
@@ -53,6 +60,7 @@ def test_owner_reviews_both_nodes_and_reopens_the_original_run(host_site):
     assert not runtime.calls
     reviewed = call("review", task_id=task_id)
     assert reviewed["preflight"]["ready_for_execution"] and not reviewed["preflight"]["execution_blockers"]
+    assert reviewed["task"]["review"]["scope"]["auxiliary_transport"] == "tcp"
     assert all("pd_site_binding" in row for row in reviewed["task"]["review"]["scope"]["nodes"])
     assert [action for _, action, _ in runtime.calls] == ["inventory", "inventory", "admit", "admit"]
     payload = {"task_id": task_id, "expected_digest": reviewed["review_digest"]}
@@ -79,6 +87,7 @@ def test_owner_reviews_both_nodes_and_reopens_the_original_run(host_site):
     assert all(receipt["restored"] for receipt in stopped["cleanup_receipts"].values())
     summary = call("inspect", task_id=task_id, run_id=running["run_id"])["formal_run"]
     assert summary["request_verified"] and summary["prefill_ranks"] == summary["decode_ranks"] == 1
+    assert summary["transfer_verification"] == {"status": "verified", "verified_ranks": 1}
     assert all(summary["restored_roles"].values())
     assert not any(key in json.dumps(summary) for key in ("model_path", "control_uid", "fixture.invalid"))
 
@@ -127,6 +136,7 @@ def test_owner_reads_completed_observations_after_lost_replies_without_reissuing
 @pytest.mark.parametrize("case", ["matched", "timeout", "wrong_checksum"])
 def test_owner_preserves_received_decode_before_prefill_and_its_separate_tcp_verdict(host_site, case):
     call, db, runtime, _ = host_site
+    runtime.content = False
     task = call("create", **plan())
     reviewed = call("review", task_id=task["id"])
     prior = []
@@ -147,6 +157,170 @@ def test_owner_preserves_received_decode_before_prefill_and_its_separate_tcp_ver
     summary = call("inspect", task_id=task["id"], run_id=closed["run_id"])["formal_run"]
     assert not summary["request_verified"] and all(summary["restored_roles"].values())
     assert summary["auxiliary_tcp"] == saved["auxiliary_tcp"] and "receipt" not in summary
+
+
+@pytest.mark.parametrize(("defect", "reason"), [
+    ("legacy", "expected_range_missing"), ("tail", "send_incomplete"), ("expected", "expected_range_missing"),
+    ("page", "kv_mismatch"), ("layer", "kv_mismatch"), ("payload", "kv_mismatch"),
+    ("state", "state_mismatch"), ("hybrid_payload", "content_mismatch"), ("unsupported", "unsupported_layout"),
+    ("location", "destination_mismatch"), ("receive", "receive_incomplete"), ("aux", "auxiliary_unconfirmed"),
+    ("sync_aux", "auxiliary_unconfirmed"),
+    ("commit", "decode_unconfirmed"), ("room", "request_mismatch"),
+])
+def test_incomplete_site_request_restores_both_roles_and_reopens_the_same_verdict(host_site, defect, reason):
+    call, data, runtime, _ = host_site
+    if defect == "legacy":
+        runtime.content = False
+    def observe(action, reply):
+        role, result = reply["scope"]["role"], reply["result"]
+        if action == "inventory" and role == "prefill" and defect in {"state", "hybrid_payload", "unsupported"}:
+            result["pd_state_manifest"]["ranks"][0]["required_types"] = ["swa" if defect == "unsupported" else "mamba"]
+        if action != "collect" or defect == "legacy":
+            return
+        if role == "prefill":
+            rank = result["diagnostic"]["ranks"][0]
+            if defect == "tail":
+                rank["complete_direct_kv"] = False
+            if defect == "expected":
+                del rank["transfer_source"], rank["destination_location_sha256"]
+            if defect == "sync_aux":
+                rank.update(aux_tcp_sends=[], observed_sync_aux=True)
+            return
+        rank = result["ranks"][0]
+        content = rank["received_content"]
+        if defect == "page":
+            content.update(pages=1, kv_bytes=16, segments=4)
+        elif defect == "layer":
+            content.update(kv_buffers=2, kv_bytes=16, segments=4)
+        elif defect in {"payload", "hybrid_payload"}:
+            content["payload_sha256"] = "0" * 64
+        elif defect == "state":
+            content["state_bytes"] -= 1
+        elif defect == "location":
+            rank["received_location_sha256"] = "0" * 64
+        elif defect == "receive":
+            del rank["received_content"], rank["received_location_sha256"]
+        elif defect == "aux":
+            result["aux_tcp_writes"].pop()
+        elif defect == "sync_aux":
+            result["aux_tcp_writes"] = []
+        elif defect == "commit":
+            rank["metadata_valid"] = False
+        elif defect == "room":
+            result["route"]["bootstrap_room"] += 1
+    runtime.mutate = observe
+    task_id = call("create", **plan())["id"]
+    approved = call("review", task_id=task_id)
+    task = call("start", task_id=task_id, expected_digest=approved["review_digest"])
+    assert task["status"] == "failed" and task["restored"] and lock_count(data) == 0
+    receipt = call("inspect", task_id=task_id, run_id=task["run_id"])["formal_run"]
+    assert receipt["transfer_verification"] == task["site_collection"]["transfer_verification"]
+    assert receipt["transfer_verification"]["reason"] == reason
+    assert not receipt["request_verified"] and receipt["restored_roles"] == {"decode": True, "prefill": True}
+    assert sum(action == "probe" for _, action, _ in runtime.calls) == 1
+
+
+def test_site_result_is_recomputed_from_the_original_generation_and_both_receipts(host_site):
+    call, data, _, _ = host_site
+    task_id = call("create", **plan())["id"]
+    scope = call("review", task_id=task_id)["review_digest"]
+    task = call("start", task_id=task_id, expected_digest=scope)
+    assert data.verified_evidence(task, task["evidence"])
+    changed = copy.deepcopy(task)
+    changed["site_collection"]["transfer_verification"] = {"status": "unconfirmed"}
+    assert data._formal_run_summary(changed)["request_verified"]
+    for role in ("prefill", "decode"):
+        changed = copy.deepcopy(task)
+        changed["site_collection"][role]["receipt"]["engine_identity"]["runtime_sha256"] = "9" * 64
+        assert not data._formal_run_summary(changed)["request_verified"]
+    changed = copy.deepcopy(task)
+    del changed["site_collection"]["decode"]["receipt"]["ranks"][0]["received_content"]
+    assert not data._formal_run_summary(changed)["request_verified"]
+    changed = copy.deepcopy(task)
+    changed["site_collection"]["prefill"]["receipt"]["diagnostic"]["diagnostic_sha256"] = "0" * 64
+    assert not data._formal_run_summary(changed)["request_verified"]
+    assert call("stop", task_id=task_id)["restored"] and lock_count(data) == 0
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_formal_host_accepts_the_two_sealed_collectors_after_a_device_buffer_copy(host_site, monkeypatch, tmp_path, hybrid):
+    from pilot_infra import pd_site_capture, pd_site_decode, pd_site_prefill
+    from pilot_infra.pd_site_docker import freeze_recipe
+    from pilot_infra.pd_site_prefill_capture import SitePrefillCapture, diagnostic_receipt
+    from tests.pd_prefill_cpu_scenario import prefill_content_packets
+    from tests.test_pd_site_content import decode_content_packets
+
+    call, data, runtime, _ = host_site
+    identity = {"container_id": "e" * 64, "runtime_sha256": "7" * 64}
+    for module in (pd_site_decode, pd_site_prefill):
+        monkeypatch.setattr(module, "observe_runtime", lambda *_: dict(identity))
+    if not hasattr(os, "O_DIRECTORY"):
+        monkeypatch.setattr(pd_site_capture, "_sync_directory", lambda folder: None)
+    shared = {}
+
+    def observe(action, reply):
+        scope = reply["scope"]
+        role = scope["role"]
+        if action == "inventory" and role == "prefill" and hybrid:
+            reply["result"]["pd_state_manifest"]["ranks"][0]["required_types"] = ["mamba"]
+        if action == "launch":
+            body = runtime.calls[-1][2]["body"]
+            recipe = freeze_recipe(runtime.task["plan"], role, body["model_path"])["recipe"]
+            assert body["material"] == recipe["material"]
+        if action != "collect":
+            return
+        request = runtime.calls[-1][2]
+        task = runtime.task
+        node = next(n for n in task["plan"]["nodes"] if n["role"] == role)
+        reviewed = next(n for n in task["review"]["scope"]["nodes"] if n["role"] == role)
+        marker, room = task["acceptance_probe_id"], 97
+        pid = 100 if role == "prefill" else 200
+        frozen = {"scope": scope, "acceptance_probe_id": marker, "engine_identity": identity, "gpu_ids": node["gpu_ids"],
+                  "engine_watch": {"init_pid": pid, "role_pids": [pid + 1, pid + 2]}, "engine_uid": pid + 10,
+                  "engine_netns": [4, pid], "route_pid": pid + 1, "rank_pids": [pid + 2], "lease_deadline": task["deadline"],
+                  "parallel": {"tp": 1, "dp": 1, "pp": 1}}
+        aux = {"rank": 0, "room": room, "buffer_index": 0, "buffer_count": 1, "aux_index": 7,
+               "payload_bytes": 8, "payload_sha256": "b" * 64}
+        if role == "decode":
+            frozen["loaded_sources"] = pd_site_decode.AUX_SOURCES
+            packets, shared["summaries"], shared["locations"] = decode_content_packets(monkeypatch, frozen, room, "decode-rid", hybrid=hybrid)
+            packets.insert(2, {"pid": pid + 2, "uid": frozen["engine_uid"], "event": {"kind": "aux_tcp_written", **aux}})
+            for i, packet in enumerate(packets[1:], 1):
+                packet["sequence"] = i
+        else:
+            frozen.update(pd_state_manifest=reviewed["pd_state_manifest"], loaded_sources=pd_site_prefill.PREFILL_CANDIDATE,
+                          loaded_connector_sha256=pd_site_prefill.CANDIDATE_SHA256)
+            packets = prefill_content_packets(frozen, room, "prefill-rid", shared["summaries"], shared["locations"], aux_sends=[[aux]])
+        marks = {slot: {"attempts": sum(p["pid"] == producer for p in packets), "busy": False, "lost": False}
+                 for slot, producer in (("route", pid + 1), ("rank-0", pid + 2))}
+        directory = tmp_path / role
+        directory.mkdir()
+        window = {"scope": scope, "request_id": marker, "engine_identity": identity, "complete": True,
+                  "watermarks": marks, "packets": packets}
+        capture = SimpleNamespace(lock=threading.RLock(), folder=directory, scope=scope, frozen=frozen, thread=True,
+                                  closed=False, failed=False, marker=marker, sources=frozen["loaded_sources"],
+                                  packets=packets, final_marks=marks, lease=task["deadline"], _seal=lambda *_: window, close=lambda: None)
+        if role == "decode":
+            reply["result"] = pd_site_capture.SiteDecodeCapture.collect(capture, request)
+        else:
+            reply["result"] = diagnostic_receipt(SitePrefillCapture.collect_diagnostic(capture, request))
+
+    runtime.mutate = observe
+    topology = {**plan(), "pd_transport": "ssh_tcp"}
+    for node in topology["nodes"]:
+        node["rdma_device"] = None
+    task_id = call("create", **topology)["id"]
+    approved = call("review", task_id=task_id)
+    task = call("start", task_id=task_id, expected_digest=approved["review_digest"])
+    assert task["status"] == "running", task.get("site_collection", {}).get("transfer_verification")
+    stored = json.loads((tmp_path / "decode" / "result.json").read_text(encoding="utf-8"))
+    assert stored == task["site_collection"]["decode"]["receipt"]
+    seal = json.loads((tmp_path / "prefill" / "diagnostic-seal.json").read_text(encoding="utf-8"))
+    assert seal["diagnostic_sha256"] == task["site_collection"]["prefill"]["receipt"]["diagnostic"]["diagnostic_sha256"]
+    assert stored["ranks"][0]["received_content"]["state_bytes"] == (6 if hybrid else 0)
+    assert call("stop", task_id=task_id)["restored"] and lock_count(data) == 0
+    result = call("inspect", task_id=task_id, run_id=task["run_id"])["formal_run"]
+    assert result["request_verified"] and all(result["restored_roles"].values())
 
 
 def test_changed_inventory_or_failed_baseline_never_starts_a_node(host_site):

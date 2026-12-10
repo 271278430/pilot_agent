@@ -76,6 +76,38 @@ def seed_browser_image_history(root, draft):
     return model["asset_id"], hybrid["asset_id"]
 
 
+def record_browser_pd_runs(root, monkeypatch):
+    from tests.test_distributed_planning import plan as distributed_plan
+    from tests.test_pd_host_lifecycle import prepare_host_site
+
+    examples = []
+    with monkeypatch.context() as patch:
+        call, _, site, pins = prepare_host_site(root, patch)
+        def wrong_destination(action, reply):
+            if action == "collect" and reply["scope"]["role"] == "decode":
+                reply["result"]["ranks"][0]["received_location_sha256"] = "0" * 64
+
+        for case in ("verified", "destination_mismatch"):
+            title = "Browser PD " + case
+            task = call("create", **{**distributed_plan(), "request_id": "browser-" + case, "title": title})
+            if case == "destination_mismatch":
+                site.mutate = wrong_destination
+            review = call("review", task_id=task["id"])
+            running = call("start", task_id=task["id"], expected_digest=review["review_digest"])
+            if case == "verified":
+                assert running["status"] == "running"
+                assert call("stop", task_id=task["id"])["restored"]
+            else:
+                assert running["status"] == "failed" and running["restored"]
+            result = call("inspect", task_id=task["id"], run_id=running["run_id"])["formal_run"]
+            assert result["request_verified"] == (case == "verified") and all(result["restored_roles"].values())
+            if case == "destination_mismatch":
+                assert result["transfer_verification"]["reason"] == case
+            examples.append({"title": title, "run": result})
+        pins.unlink()
+    return examples
+
+
 @pytest.mark.parametrize(
     "repo_repair,chat_plan",
     [(False, False), (True, False), ("both", False), (False, True), (False, "workbench"),
@@ -90,6 +122,11 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
 
         domain, *_ = calibration_fleet(tmp_path, monkeypatch, [0, 1], free_mib=29500)
         service = domain.infra
+    elif chat_plan == "distributed" and os.environ.get("PILOT_TEST_PLAYWRIGHT"):
+        from pilot_infra.service import InfraService
+
+        formal_examples = record_browser_pd_runs(tmp_path, monkeypatch)
+        service = InfraService(tmp_path)
     else:
         service = setup(tmp_path)
     if chat_plan == "workbench":
@@ -444,7 +481,8 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
                             ["node", str(project / "tests/distributed_readiness_browser.mjs")],
                             input=json.dumps({"url": json.loads((home / "entry.json").read_text())["url"],
                                               "inspection": inspection, "modelAsset": model_asset, "hybridAsset": hybrid_asset,
-                                              "experimentLabel": experiment_label, "artifacts": str(artifacts)}),
+                                              "experimentLabel": experiment_label, "formalExamples": formal_examples,
+                                              "artifacts": str(artifacts)}),
                             text=True, check=True, timeout=240,
                         )
                         after = rpc(client, "asset-catalog", {}, "pilot-infra-api")

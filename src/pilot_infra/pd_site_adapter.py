@@ -289,8 +289,9 @@ class PDSiteAdapter:
         return {"pd_site_binding": binding, **result}
 
     def _node_recipe(self, task, node, row):
-        recipe = review_material(task["plan"])
-        if digest(recipe) != task["review"]["scope"]["commands_digest"]:
+        recipe = review_material(task["plan"], site=True)
+        scope = task["review"]["scope"]
+        if scope.get("auxiliary_transport") != "tcp" or digest(recipe) != scope["commands_digest"]:
             raise ValueError("PD 执行配方已变化，请重新审阅")
         roles = {"prefill", "router"} if node["role"] == "prefill" else {"decode"}
         material = {section: {k: v for k, v in values.items() if k in roles}
@@ -456,7 +457,13 @@ class PDSiteAdapter:
 
     def verify_and_record(self, task, publish):
         from .pd_evidence import PDEvidenceAccumulator, ready_component_identity
-        from .pd_site_collection import auxiliary_tcp_result, check_prefill_diagnostic, valid_buffer
+        from .pd_site_collection import (
+            auxiliary_tcp_result,
+            check_decode_receipt,
+            check_prefill_diagnostic,
+            collection_digest,
+            transfer_verification,
+        )
 
         evidence = PDEvidenceAccumulator(task)
         nodes = {node["role"]: node for node in task["plan"]["nodes"]}
@@ -488,17 +495,21 @@ class PDSiteAdapter:
         evidence.add("http", http)
         generations = {"router": probe["router_identity"]}
         saved = {"run_id": task["run_id"], "review_digest": task["review"]["digest"], "request_id": probe_id,
-                 "http": http, "recovered_receipts": recovered}
+                 "http": http, "router_identity": probe["router_identity"], "recovered_receipts": recovered}
         publish(dict(saved))
         diagnostic, destination, failures = None, None, []
         for role in ("decode", "prefill"):
             node = nodes[role]
+            gap = None
             try:
                 body = {"request_id": probe_id, "engine_identity": engines[role]}
                 observed = observe(role, "collect", body, "read_collection", body)
                 if observed.get("engine_identity") != engines[role]:
+                    gap = "request_mismatch"
                     raise ValueError("PD 独立节点采集的引擎已变化")
                 if role == "prefill" and set(observed) == {"engine_identity", "diagnostic"}:
+                    if isinstance(observed["diagnostic"], dict) and observed["diagnostic"].get("request_id") != probe_id:
+                        gap = "request_mismatch"
                     check_prefill_diagnostic(task, node, observed["diagnostic"])
                     diagnostic = observed["diagnostic"]
                 else:
@@ -508,31 +519,38 @@ class PDSiteAdapter:
                             or observed["route"].get("role") != role or not isinstance(observed["ranks"], list)
                             or not 1 <= len(observed["ranks"]) <= len(node["gpu_ids"])):
                         raise ValueError("PD 独立节点采集与本角色不匹配")
-                    if "aux_tcp_writes" in observed and (type(observed["aux_tcp_writes"]) is not list
-                            or len(observed["aux_tcp_writes"]) > 512
-                            or any(not valid_buffer(s) for s in observed["aux_tcp_writes"])):
-                        raise ValueError("PD 辅助缓冲区回执包含未登记字段或超出限额")
+                    if role == "decode":
+                        check_decode_receipt(observed)
+                    if observed["route"].get("observed_marker") != probe_id:
+                        gap = "request_mismatch"
                     evidence.add("route", observed["route"])
                     for row in observed["ranks"]:
+                        if isinstance(row, dict):
+                            gap = "request_mismatch" if row.get("request_id") != probe_id else "rank_mismatch"
                         evidence.add("source" if role == "prefill" else "destination", row)
+                        gap = None
                     if role == "decode":
                         destination = observed
+                    else:
+                        observed = {"engine_identity": engines[role], "legacy_observation_sha256": digest(observed)}
                 generations[role] = observed["engine_identity"]
                 saved[role] = {"status": "collected", "receipt": observed}
             except (ValueError, TimeoutError) as exc:
                 failures.append(exc)
-                saved[role] = {"status": "unconfirmed"}
+                saved[role] = {"status": "unconfirmed", **({"reason": gap} if gap else {})}
             publish(dict(saved))
-        diagnostic_only = diagnostic is not None or destination is not None and "aux_tcp_writes" in destination
-        if diagnostic_only:
+        if diagnostic is not None or destination is not None and "aux_tcp_writes" in destination:
             saved["auxiliary_tcp"] = auxiliary_tcp_result(task, diagnostic, destination)
-            publish(dict(saved))
+        decision = transfer_verification(task, saved)
+        saved["transfer_verification"] = decision
+        publish(dict(saved))
         if failures:
             raise failures[0]
-        if diagnostic_only:
+        if decision["status"] != "verified":
             return {"passed": False, "status": "diagnostic_only", "run_id": task["run_id"],
                     "review_digest": task["review"]["digest"], "request_id": probe_id}
-        return evidence.finish(site_generations=generations)
+        return {"passed": True, "run_id": task["run_id"], "review_digest": task["review"]["digest"], "http": http,
+                "site_generations": generations, "site_collection_sha256": collection_digest(saved)}
 
     def fence(self, task, node):
         result = self._call(task, node, "fence")

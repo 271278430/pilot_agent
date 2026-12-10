@@ -8,6 +8,7 @@ import time
 from contextvars import ContextVar
 
 from .pd_participants import prefill_state_requirements
+from .pd_site_content import _pilot_pd_content, valid_content
 from .pd_site_decode import (
     CHAT,
     ORIGINAL,
@@ -19,7 +20,7 @@ from .pd_site_runtime import observe_runtime, validate_watch
 
 CONNECTOR = "srt/disaggregation/mooncake/conn.py"
 ORIGINAL_SHA256 = "c149d3444cacb94604fc296b4429dd9a082f7b8c2453761af1e74f7396ab8f31"
-CANDIDATE_SHA256 = "39a187abde28a5c394191a7ca3e643d39c8a057d95e0b54fc75de711237ce0a2"
+CANDIDATE_SHA256 = "a3e58ae70758f423d74ceb8c39400a7326ee20a0439239703868946cf4931bdf"
 TCP_ONLY_SHA256 = "55dba45264a06ca03e0228451ae5b2d52a6c2eccc15b2a5f1f109a274930e85c"
 SLOT_ONLY_SHA256 = "5fb2f7ac900db449fcd637bf9fb9b35e51f289b3aeeb348654876fc3e9ff086a"
 UNMETERED_LAYOUT_SHA256 = "de68633a42c20192d585193444901323faa2e0745adf781444d9593659d0bd99"
@@ -27,10 +28,13 @@ SCHEDULER = "srt/disaggregation/prefill.py"
 PREFILL_ORIGINAL = {CHAT: ORIGINAL[CHAT], SCHEDULER: "479fa850b27f590a0078da2ac66e719ab1bf4cd25a51a30bcb00b2f024d06cac",
                     CONNECTOR: ORIGINAL_SHA256}
 PREFILL_CANDIDATE = {CHAT: "5ccced292852d01a9e86ab4649650bb583cdf2170ddb2025238295bf6926c08e",
-                     SCHEDULER: "8beb7396ba95180dd5f2b449f12b07ee7cc78095ffc5fa62bb955a4df8819534",
+                     SCHEDULER: "23039da8c386fa56b56b41ea4804de8320c4494eff53a07a179a98813a2e5b37",
                      CONNECTOR: CANDIDATE_SHA256}
+PRE_CONTENT_SOURCES = {**PREFILL_CANDIDATE, SCHEDULER: "8beb7396ba95180dd5f2b449f12b07ee7cc78095ffc5fa62bb955a4df8819534",
+                       CONNECTOR: "39a187abde28a5c394191a7ca3e643d39c8a057d95e0b54fc75de711237ce0a2"}
 _pilot_batch_scope = ContextVar("pilot_site_kv_batch", default=None)
 _pilot_component_scope = ContextVar("pilot_site_final_transfer", default=None)
+_pilot_prefill_measured = set()
 
 
 def _pilot_emit_rank(manager, event):
@@ -74,7 +78,7 @@ def _pilot_kv_mapping(src, dst, sizes, src_layers, dst_layers, src_pages, dst_pa
     context = _pilot_batch_scope.get()
     if context is None:
         return
-    manager, chunk, facts = context
+    manager, chunk, facts, peer, registration = context
     try:
         import operator
         import os
@@ -94,10 +98,13 @@ def _pilot_kv_mapping(src, dst, sizes, src_layers, dst_layers, src_pages, dst_pa
                 or min(first + target) < 0 or len(set(first)) != pages or len(set(target)) != pages):
             return
         if src_layers or dst_layers:
-            if len(src_layers) != n or len(dst_layers) != n or len(set(src_layers)) != n or set(src_layers) != set(dst_layers):
+            if len(src_layers) != n or len(dst_layers) != n or set(src_layers) != set(dst_layers):
                 return
-            destinations = dict(zip(dst_layers, dst, strict=True))
-            dst = [destinations[layer] for layer in src_layers]
+            if len(set(src_layers)) == n:
+                destinations = dict(zip(dst_layers, dst, strict=True))
+                dst = [destinations[layer] for layer in src_layers]
+            elif list(src_layers) != list(dst_layers):
+                return
         if set(layers) != set(zip(src, dst, sizes, strict=True)):
             return
         spans = []
@@ -120,6 +127,38 @@ def _pilot_kv_mapping(src, dst, sizes, src_layers, dst_layers, src_pages, dst_pa
     except Exception:
         # Inspection may decline a layout without changing the transfer or its return.
         facts["registered_kv_mapping"] = False
+    if not facts.get("registered_kv_mapping") or peer is None or registration is None:
+        return
+    try:
+        import hashlib
+        import json
+        args = manager.kv_args
+        if (not chunk.is_last_chunk or chunk.room != peer.room or manager.attn_tp_size != registration.dst_attn_tp_size
+                or manager.attn_tp_rank != registration.dst_tp_rank or list(registration.dst_kv_ptrs) != dst
+                or any(size != registration.dst_kv_item_len for size in sizes)
+                or len(peer.dst_kv_indices) != pages or list(map(operator.index, peer.dst_kv_indices)) != target):
+            return
+        state_ptrs = [list(map(operator.index, group)) for group in args.state_data_ptrs]
+        state_sizes = [list(map(operator.index, group)) for group in args.state_item_lens]
+        indices = chunk.state_indices
+        remote = peer.dst_state_indices
+        if (len(state_ptrs) != len(state_sizes) or len(state_ptrs) > 1 or indices is None or len(indices) != len(state_ptrs)
+                or len(registration.dst_state_data_ptrs) != len(state_ptrs) or registration.dst_state_item_lens != state_sizes
+                or len(remote) != len(state_ptrs)):
+            return
+        if state_ptrs and (len(indices[0]) != 1 or len(remote[0]) != 1):
+            return
+        source_slot = operator.index(indices[0][0]) if state_ptrs else None
+        target_slot = operator.index(remote[0][0]) if state_ptrs else None
+        for name, location in (
+                ("source", [first, source_slot, src, sizes, state_ptrs, state_sizes]),
+                ("destination", [target, target_slot, dst, sizes, registration.dst_state_data_ptrs, state_sizes])):
+            facts[name + "_location_sha256"] = hashlib.sha256(json.dumps(location, separators=(",", ":")).encode()).hexdigest()
+            if state_ptrs:
+                state = [location[1], location[4][0], location[5][0]]
+                facts[name + "_state_sha256"] = hashlib.sha256(json.dumps(state, separators=(",", ":")).encode()).hexdigest()
+    except Exception:
+        return
 
 
 def _pilot_batch_return(lengths, result):
@@ -128,7 +167,7 @@ def _pilot_batch_return(lengths, result):
     if component is not None or context is not None:
         try:
             if component is None:
-                manager, chunk, slot = context
+                manager, chunk, slot = context[:3]
                 kind = "batch_return"
             else:
                 manager, chunk, transfer, slot = component
@@ -168,7 +207,7 @@ def _pilot_state_layout(manager, chunk):
         _pilot_emit_rank(manager, None)
 
 
-def _pilot_mamba_mapping(pairs, src, dst, src_sizes, dst_sizes, src_indices, dst_indices, src_layers, dst_layers):
+def _pilot_mamba_mapping(pairs, src, dst, src_sizes, dst_sizes, src_indices, dst_indices, src_layers, dst_layers, blocks):
     context = _pilot_component_scope.get()
     if context is None:
         return
@@ -184,14 +223,30 @@ def _pilot_mamba_mapping(pairs, src, dst, src_sizes, dst_sizes, src_indices, dst
                     and {i for i, _ in pairs} == set(range(n)) and {j for _, j in pairs} == set(range(m))
                     and all(0 < int(src_sizes[i]) == int(dst_sizes[j]) for i, j in pairs))
         if complete and (src_layers or dst_layers):
-            complete = (len(src_layers) == len(dst_layers) == len(set(src_layers)) == n
-                        and all(src_layers[i] == dst_layers[j] for i, j in pairs))
+            complete = (len(src_layers) == len(dst_layers) == n and all(src_layers[i] == dst_layers[j] for i, j in pairs)
+                        and (len(set(src_layers)) == n or all(i == j for i, j in pairs)))
         elif complete:
             complete = manager.pp_size == 1 and all(i == j for i, j in pairs)
         if complete:
+            index = slot["state_index"]
+            complete = (src == manager.kv_args.state_data_ptrs[index] and src_sizes == manager.kv_args.state_item_lens[index]
+                        and int(src_indices[0]) == int(chunk.state_indices[index][0]) and len(blocks) == n
+                        and all(block == (int(src[i]) + int(src_indices[0]) * int(src_sizes[i]),
+                                          int(dst[j]) + int(dst_indices[0]) * int(dst_sizes[j]), int(src_sizes[i]))
+                                for (i, j), block in zip(pairs, blocks, strict=True)))
+        locations = {}
+        if complete:
             size = sum(int(v) for v in src_sizes)
+            import hashlib
+            import json
+            import os
+            gate = _pilot_site_pages.get((os.getpid(), "rank-" + str(getattr(manager, "attn_tp_rank", None))))
+            if gate is not None and gate[0][0] == 1:
+                for name, indices, ptrs, sizes in (("source", src_indices, src, src_sizes), ("destination", dst_indices, dst, dst_sizes)):
+                    state = [int(indices[0]), list(map(int, ptrs)), list(map(int, sizes))]
+                    locations[name + "_state_sha256"] = hashlib.sha256(json.dumps(state, separators=(",", ":")).encode()).hexdigest()
         _pilot_worker_event(manager, chunk, "state_mapping", **slot, source_count=n, destination_count=m,
-                            complete=bool(complete), expected_bytes=size)
+                            complete=bool(complete), expected_bytes=size, **locations)
     except Exception:
         _pilot_emit_rank(context[0], None)
 
@@ -239,11 +294,11 @@ def _pilot_component(manager, chunk, kind, call, *args):
     return result
 
 
-def _pilot_direct(manager, chunk, *args):
+def _pilot_direct(manager, chunk, *args, peer=None, registration=None):
     if manager.enable_custom_mem_pool:
         _pilot_worker_event(manager, chunk, "custom_pool")
         return manager.send_kvcache(*args)
-    token = _pilot_batch_scope.set((manager, chunk, {}))
+    token = _pilot_batch_scope.set((manager, chunk, {}, peer, registration))
     try:
         result = manager.send_kvcache(*args)
     except BaseException:
@@ -267,7 +322,7 @@ def _patched(source):
             "                            if kv_chunk.state_indices",
         "        return self._transfer_data(req.mooncake_session_id, transfer_blocks)\n\n    def _send_mamba_state_slice(":
             "        _pilot_mamba_mapping(pairs, src_state_data_ptrs, dst_state_data_ptrs, src_state_item_lens,\n"
-            "                             dst_state_item_lens, prefill_mamba_index, dst_mamba_index, src_layer_ids, dst_layer_ids)\n"
+            "                             dst_state_item_lens, prefill_mamba_index, dst_mamba_index, src_layer_ids, dst_layer_ids, transfer_blocks)\n"
             "        return self._transfer_data(req.mooncake_session_id, transfer_blocks)\n\n    def _send_mamba_state_slice(",
         "        if should_skip:\n            return\n":
             '        _pilot_chunk_event(self.kv_mgr, self.bootstrap_room, index_slice, is_last_chunk, "schedule",\n'
@@ -301,6 +356,9 @@ def _patched(source):
             "                            ret = 0",
         "                            ret = self.send_kvcache(\n":
             "                            ret = _pilot_direct(self, kv_chunk,\n",
+        "                                target_rank_registration_info.dst_kv_layer_ids,\n                            )\n                        elif (":
+            "                                target_rank_registration_info.dst_kv_layer_ids,\n"
+            "                                peer=req, registration=target_rank_registration_info,\n                            )\n                        elif (",
         "                            ret, deferred = self._do_staging_transfer(\n":
             '                            _pilot_worker_event(self, kv_chunk, "staging")\n'
             "                            ret, deferred = self._do_staging_transfer(\n",
@@ -379,6 +437,49 @@ def _pilot_prefill_binding(manager, req, fake):
             connector._pilot_emit_rank(manager, None)
 
 
+def _pilot_prefill_expected(scheduler, req, last_chunk, end_idx):
+    try:
+        import os
+        import sys
+        queue = scheduler.disagg_prefill_bootstrap_queue
+        manager = queue.kv_manager
+        connector = sys.modules.get("sglang.srt.disaggregation.mooncake.conn")
+        if connector is None or not isinstance(manager, connector.MooncakeKVManager):
+            return
+        key = (os.getpid(), "rank-" + str(manager.attn_tp_rank))
+        gate = connector._pilot_site_pages.get(key)
+        if gate is None or gate[0][0] != 1 or not last_chunk or req.start_send_idx != 0:
+            return
+        length = len(req.origin_input_ids)
+        prefix = getattr(req, "prefix_indices", None)
+        args = manager.kv_args
+        page_size = args.page_size
+        if (not 0 < length == end_idx <= 65536 or req.extend_range.end < length
+                or (prefix is not None and len(prefix)) or getattr(req, "host_hit_length", 0)
+                or type(page_size) is not int or not 1 <= page_size <= 65536
+                or scheduler.token_to_kv_pool_allocator.page_size != page_size
+                or scheduler.token_to_kv_pool_allocator.get_kvcache() is not queue.token_to_kv_pool
+                or key in _pilot_prefill_measured):
+            return
+        _pilot_prefill_measured.add(key)
+        tokens = scheduler.req_to_token_pool.req_to_token[req.req_pool_idx, :length].detach().cpu().tolist()
+        if (len(tokens) != length or any(type(t) is not int or t < 0 for t in tokens)
+                or any(t != tokens[i - i % page_size] + i % page_size or t % page_size != i % page_size
+                       for i, t in enumerate(tokens))):
+            return
+        pages = [t // page_size for t in tokens[::page_size]]
+        state_slot = None
+        if args.state_types:
+            if scheduler.req_to_token_pool.mamba_pool is not queue.token_to_kv_pool.mamba_pool:
+                return
+            state_slot = scheduler.req_to_token_pool.req_index_to_mamba_index_mapping[req.req_pool_idx].item()
+        summary, location, _ = _pilot_pd_content(queue.token_to_kv_pool, args, pages, state_slot, scheduler.model_config.num_hidden_layers)
+        connector._pilot_chunk_event(manager, req.bootstrap_room, None, False, "expected_content",
+                                     rid=req.rid, summary=summary, location_sha256=location)
+    except Exception:
+        return
+
+
 def _request_sources(originals):
     hooks = {CHAT: ("        return adapted_request, request\n", "        _pilot_prefill_route(request, raw_request)\n",
                     "_pilot_site_pages = {}\n_pilot_site_loss = set()\n\n" + inspect.getsource(_pilot_emit_site_decode) + "\n\n",
@@ -391,6 +492,13 @@ def _request_sources(originals):
         if originals[name].count(anchor) != 1:
             raise ValueError("Unsupported SGLang Prefill request binding")
         result[name] = originals[name].replace(anchor, call + anchor) + "\n\n" + prefix + inspect.getsource(helper)
+        if name == SCHEDULER:
+            send = "        req.disagg_kv_sender.send(page_indices, state_indices)\n"
+            if result[name].count(send) != 1:
+                raise ValueError("Unsupported SGLang Prefill send boundary")
+            result[name] = (result[name].replace(send, "        _pilot_prefill_expected(self, req, last_chunk, end_idx)\n" + send)
+                            + "\n\n_pilot_prefill_measured = set()\n\n" + inspect.getsource(_pilot_pd_content)
+                            + "\n\n" + inspect.getsource(_pilot_prefill_expected))
         compile(result[name], name, "exec")
     return result
 
@@ -470,7 +578,8 @@ def _component_event(event):
                 or (not (type(size) is int and size > 0 and 0 < n == m <= 4096) if event["complete"] else size is not None)):
             raise ValueError("Invalid engine Mamba tensor mapping")
         return {"kind": kind, **_state_slot(event), "source_count": n, "destination_count": m,
-                "complete": event["complete"], "expected_bytes": size}
+                "complete": event["complete"], "expected_bytes": size,
+                **_location_digests(event, ("source_state_sha256", "destination_state_sha256"))}
     if kind in {"state_batch", "aux_batch"}:
         return {"kind": kind, **(_state_slot(event) if kind == "state_batch" else {}), **_batch(event)}
     raise ValueError("Unrecognized Prefill connector event")
@@ -522,10 +631,17 @@ def _tcp_sends(events, room, rank):
     return [{k: v for k, v in e.items() if k != "kind"} for e in sends]
 
 
+def _location_digests(event, names):
+    values = {key: event[key] for key in names if key in event}
+    if any(not isinstance(value, str) or not re.fullmatch("[a-f0-9]{64}", value) for value in values.values()):
+        raise ValueError("Invalid registered buffer location digest")
+    return values
+
+
 def _chunks(events, room):
     chunks = {}
     for event in sorted(events, key=lambda e: e["seq"]):
-        if event["room"] != room or event["kind"] == "request_binding":
+        if event["room"] != room or event["kind"] in ("request_binding", "expected_content"):
             continue
         start, stop, step = event["start"], event["stop"], event["step"]
         if (any(value is not None and type(value) is not int for value in (start, stop, step))
@@ -559,6 +675,8 @@ def _chunks(events, room):
             row["direct_return_codes"].append(_return_code(event))
         elif kind == "batch_return":
             row["batches"].append(_batch(event))
+            row.update(_location_digests(event, ("source_location_sha256", "destination_location_sha256",
+                                                 "source_state_sha256", "destination_state_sha256")))
             if "registered_kv_mapping" in event:
                 if type(event["registered_kv_mapping"]) is not bool:
                     raise ValueError("Invalid KV mapping observation")
@@ -574,6 +692,35 @@ def read_prefill_packet(receiver):
     return read_engine_packet(receiver, sequenced=False)
 
 
+def _transfer_source(events, room, row, required):
+    if len(row["chunks"]) != 1 or not row["complete_direct_kv"] or not row["reviewed_state_slots_covered"]:
+        return None
+    chunk = row["chunks"][0]
+    selected = sorted((e for e in events if e["room"] == room), key=lambda e: e["seq"])
+    if ([e["kind"] for e in selected[:6]] != ["request_binding", "expected_content", "schedule", "peer", "batch_return", "direct_return"]
+            or any(not e["kind"].startswith(("state_", "aux_")) for e in selected[6:])):
+        return None
+    binding, expected = selected[:2]
+    summary = expected.get("summary")
+    if (binding.get("fake") is not False or not isinstance(binding.get("rid"), str) or not 0 < len(binding["rid"]) <= 128
+            or binding["rid"] != expected.get("rid") or not valid_content(summary)
+            or not chunk.get("source_location_sha256") or chunk["source_location_sha256"] != expected.get("location_sha256")
+            or not chunk.get("destination_location_sha256") or chunk["stop"] != summary["pages"]
+            or chunk["batches"][0]["acknowledged_bytes"] != summary["kv_bytes"]):
+        return None
+    states = [e for e in chunk["terminal_transfers"] if e["kind"].startswith("state_")]
+    if required == {"mamba"}:
+        if states[0]["types"] != ["mamba"]:
+            return None
+        mapping = next(e for e in states if e["kind"] == "state_mapping")
+        if (mapping["source_count"] != summary["state_buffers"] or mapping["expected_bytes"] != summary["state_bytes"]
+                or any(not mapping.get(key) or mapping[key] != chunk.get(key) for key in ("source_state_sha256", "destination_state_sha256"))):
+            return None
+    elif required != set() or summary["state_buffers"]:
+        return None
+    return {"transfer_source": summary, "destination_location_sha256": chunk["destination_location_sha256"]}
+
+
 def inspect_site_prefill(frozen, room, read_window):
     """Inspect one independently identified room from a sealed credentialed connector capture.
 
@@ -585,7 +732,8 @@ def inspect_site_prefill(frozen, room, read_window):
     gpus, pids, watch = frozen["gpu_ids"], frozen["rank_pids"], frozen["engine_watch"]
     validate_watch(watch)
     if (type(room) is not int or room <= 0 or scope.get("role") != "prefill"
-            or frozen.get("loaded_connector_sha256") not in (CANDIDATE_SHA256, TCP_ONLY_SHA256, UNMETERED_LAYOUT_SHA256, SLOT_ONLY_SHA256)
+            or frozen.get("loaded_connector_sha256") not in (CANDIDATE_SHA256, PRE_CONTENT_SOURCES[CONNECTOR],
+                                                            TCP_ONLY_SHA256, UNMETERED_LAYOUT_SHA256, SLOT_ONLY_SHA256)
             or not isinstance(gpus, list)
             or not 1 <= len(gpus) <= 8 or not isinstance(pids, list) or len(gpus) != len(pids)
             or any(type(i) is not int or not 0 <= i <= 127 for i in gpus) or len(gpus) != len(set(gpus))
@@ -626,7 +774,8 @@ def inspect_site_prefill(frozen, room, read_window):
             good = (chunk["events"] == ["schedule", "peer", "batch_return", "direct_return"]
                     and chunk.get("sender_skipped") is False and chunk.get("dummy_peer") is False
                     and chunk["direct_return_codes"] == [0] and len(chunk["batches"]) == 1
-                    and frozen["loaded_connector_sha256"] == CANDIDATE_SHA256 and chunk.get("registered_kv_mapping") is True
+                    and frozen["loaded_connector_sha256"] in (CANDIDATE_SHA256, PRE_CONTENT_SOURCES[CONNECTOR])
+                    and chunk.get("registered_kv_mapping") is True
                     and chunk["batches"][0]["return_code"] == 0 and chunk["batches"][0]["acknowledged_bytes"] > 0
                     and chunk["start"] == cursor and type(chunk["stop"]) is int and chunk["stop"] > cursor
                     and chunk["step"] in (None, 1) and chunk["final"] is (i == len(chunks) - 1))
@@ -647,9 +796,14 @@ def inspect_site_prefill(frozen, room, read_window):
                        "aux_tcp_sends": _tcp_sends(aux, room, rank) if tcp_peer else [],
                        "reviewed_state_slots_covered": complete and _covered_state_types(states, required.get(rank)),
                        "observed_sync_state_slots": complete and _observed_sync_states(states), "chunks": chunks})
+        if frozen.get("loaded_sources") == PREFILL_CANDIDATE and frozen["loaded_connector_sha256"] == CANDIDATE_SHA256:
+            proof = _transfer_source(events, room, result[-1], required.get(rank))
+            result[-1].update(proof or {"transfer_blocker": "prefill_content_unverified"})
     if observe_runtime(watch, frozen["engine_netns"]) != identity or time.time() >= frozen["lease_deadline"]:
         raise ValueError("Prefill diagnostic engine or lease changed during collection")
-    missing = ["request_marker_and_engine_rid", "independent_decode_commit", "sealed_producer_watermarks", "model_required_kv_layer_inventory"]
+    missing = ["request_marker_and_engine_rid", "independent_decode_commit", "sealed_producer_watermarks"]
+    if not all("transfer_source" in row for row in result):
+        missing.append("model_required_kv_layer_inventory")
     if not all(row["complete_direct_kv"] for row in result):
         missing.append("registered_kv_mapping_or_transfer")
     if not all(row["reviewed_state_slots_covered"] for row in result):

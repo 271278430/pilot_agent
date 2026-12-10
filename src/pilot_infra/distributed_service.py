@@ -50,8 +50,8 @@ FORMAL_EXECUTOR_UNAVAILABLE = "本站 PD 执行器尚未接入。正式启动和
 _CONFIGURED_ADAPTER = object()
 
 
-def current_review_material(raw):
-    return review_material(raw, commands=render_commands(raw), environment=render_environment(raw))
+def current_review_material(raw, *, site=False):
+    return review_material(raw, commands=render_commands(raw), environment=render_environment(raw), site=site)
 
 
 def authority_for_node(server, node):
@@ -530,7 +530,18 @@ class DistributedService:
             row = db.execute("SELECT data FROM pd_tasks WHERE id=?", (task_id,)).fetchone()
         if not row:
             raise ValueError("分布式任务不存在")
-        return json.loads(row[0])
+        return self._read_record(row[0])
+
+    @staticmethod
+    def _read_record(data):
+        task = json.loads(data)
+        collection = task.get("site_collection")
+        if (task.get("execution_backend") == "pd_site_v1" and isinstance(collection, dict)
+                and ("transfer_verification" in collection or {"decode", "prefill"} <= collection.keys())):
+            from .pd_site_collection import transfer_verification
+
+            collection["transfer_verification"] = transfer_verification(task, collection)
+        return task
 
     def probe(self, args, *, session_id=None):
         from .distributed_probe import probe_plan
@@ -553,9 +564,10 @@ class DistributedService:
 
     def list(self):
         with self.store.db() as db:
-            return [json.loads(r[0]) for r in db.execute("SELECT data FROM pd_tasks ORDER BY rowid DESC")]
+            return [self._read_record(r[0]) for r in db.execute("SELECT data FROM pd_tasks ORDER BY rowid DESC")]
 
     def _formal_run_summary(self, task):
+        from .pd_site_collection import transfer_verification
         from .pd_site_probe import expected_word
 
         run_id = task.get("run_id")
@@ -581,6 +593,7 @@ class DistributedService:
         summary = {"run_id": run_id, "status": task["status"], "request_verified": accepted,
                    "restored_roles": settlement}
         collection = task.get("site_collection") or {}
+        summary["transfer_verification"] = transfer_verification(task, collection)
         if (collection.get("run_id") == run_id and collection.get("request_id") == task.get("acceptance_probe_id")
                 and collection.get("review_digest") == (task.get("review") or {}).get("digest")):
             summary["collected_roles"] = {role: (collection.get(role) or {}).get("status") == "collected"
@@ -588,9 +601,9 @@ class DistributedService:
             if "auxiliary_tcp" in collection:
                 summary["auxiliary_tcp"] = collection["auxiliary_tcp"]
         if accepted:
-            kv = evidence["kv_transfer"]
+            ranks = summary["transfer_verification"]["verified_ranks"]
             summary.update(request_id=task["acceptance_probe_id"], evidence_sha256=digest(evidence),
-                           prefill_ranks=len(kv["source_evidence"]), decode_ranks=len(kv["destination_evidence"]))
+                           prefill_ranks=ranks, decode_ranks=ranks)
         return summary
 
     def inspect_for_agent(self, args, *, session_id=None):
@@ -816,8 +829,10 @@ class DistributedService:
 
     @staticmethod
     def _scope(task, checked):
+        site = task["plan"]["mode"] == "sglang_pd" and any("pd_site_binding" in n for n in checked["nodes"])
         return {"plan_digest": task["plan_digest"], "nodes": checked["nodes"],
-                "commands_digest": digest(current_review_material(task["plan"]))}
+                "commands_digest": digest(current_review_material(task["plan"], site=site)),
+                **({"auxiliary_transport": "tcp"} if site else {})}
 
     def _inspect_site(self, task, checked):
         """Add independent observations only after local preflight, outside the DB transaction."""
@@ -1038,23 +1053,28 @@ class DistributedService:
             requirements = DistributedService.reviewed_pd_state_requirements(task)
             if requirements is None:
                 return False
-            transfer = evidence.get("kv_transfer")
-            if (not isinstance(transfer, dict) or transfer.get("backend") != "mooncake"
-                    or transfer.get("request_id") != request_id
-                    or http.get("path") != "/v1/chat/completions"):
+            if http.get("path") != "/v1/chat/completions":
                 return False
             by_role = {node["role"]: node for node in nodes}
-            if task.get("execution_backend") == "pd_site_v1":
+            if task.get("execution_backend") == "pd_site_v1" or any("pd_site_binding" in node for node in reviewed_nodes):
                 from .pd_evidence import ready_component_identity
+                from .pd_site_collection import collection_digest, transfer_verification
                 from .pd_site_probe import expected_word
 
                 try:
                     expected = {role: ready_component_identity(task, node, "engine") for role, node in by_role.items()}
                     expected["router"] = ready_component_identity(task, by_role["prefill"], "router")
-                except (ValueError, KeyError, AttributeError, TypeError):
+                    collection = task["site_collection"]
+                    return (evidence.get("site_generations") == expected and collection["router_identity"] == expected["router"]
+                            and http == collection["http"] and http["output"].strip() == expected_word(probe_id)
+                            and transfer_verification(task, collection)["status"] == "verified"
+                            and evidence.get("site_collection_sha256") == collection_digest(collection))
+                except (ValueError, KeyError, AttributeError, TypeError, RecursionError, OverflowError):
                     return False
-                if evidence.get("site_generations") != expected or http["output"].strip() != expected_word(probe_id):
-                    return False
+            transfer = evidence.get("kv_transfer")
+            if (not isinstance(transfer, dict) or transfer.get("backend") != "mooncake"
+                    or transfer.get("request_id") != request_id):
+                return False
             partitions = None
             if task["plan"].get("pd_parallel") is not None:
                 partitions = reviewed_device_partitions(task)
@@ -1239,10 +1259,11 @@ class DistributedService:
             # Recheck after taking it, so a change between the initial check
             # and this claim cannot start a task with a stale review.
             locked_check = self.preflight(current["plan"])
+            material = current_review_material(current["plan"], site=current_scope.get("auxiliary_transport") == "tcp")
             # External observations are already authenticated and compared above.
             # Under the lock compare every local input again without contacting a node.
             if (not locked_check["ready_for_review"] or digest(locked_check["nodes"]) != local_nodes_digest
-                    or digest(current_review_material(current["plan"])) != current_scope["commands_digest"]):
+                    or digest(material) != current_scope["commands_digest"]):
                 raise ValueError("节点观测、授权或资产变化；请重新审阅")
             for key in self.resources(current):
                 holder = db.execute("SELECT task_id FROM locks WHERE resource=?", (key,)).fetchone()

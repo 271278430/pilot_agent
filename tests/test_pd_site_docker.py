@@ -224,6 +224,7 @@ def test_owner_enrollment_matches_adapter_and_scoped_docker_lifecycle(tmp_path, 
     assert sum(row["HostConfig"]["NanoCpus"] for row in rows) == f.recipe["node"]["limits"]["cpu_cores"]*10**9
     for row in rows:
         component = row["Config"]["Labels"]["pilot.pd.component"]
+        assert ("SGLANG_MOONCAKE_SEND_AUX_TCP=1" in row["Config"]["Env"]) == (component != "router")
         assert row["HostConfig"]["NetworkMode"] == "container:"+f.docker.holder
         assert row["Config"]["Cmd"] == ["-c", site.worker.LEASE_SUPERVISOR, str(f.deadline),
                                         *f.recipe["material"]["commands"][component]]
@@ -231,6 +232,17 @@ def test_owner_enrollment_matches_adapter_and_scoped_docker_lifecycle(tmp_path, 
     assert call("fence", {}) == {"fenced": True}
     assert call("settle", {}) == {"fenced": True, "restored": True, "submitted": True, "baseline_sha256": "a"*64}
     assert not list((f.root / "locks").glob("*.json")) and set(f.docker.rows) == {f.docker.holder}
+
+
+def test_old_auxiliary_recipe_can_be_settled_but_requires_a_new_review_to_launch(tmp_path, monkeypatch):
+    f = fixture(tmp_path, monkeypatch)
+    assert launch(f)
+    del f.recipe["material"]["environment"]["prefill"]["SGLANG_MOONCAKE_SEND_AUX_TCP"]
+    site.worker.atomic(f.approved, f.profile)
+    with pytest.raises(ValueError, match="TCP auxiliary"):
+        f.backend.admit(f.scope, f.recipe)
+    assert f.backend.fence(f.scope) and f.backend.settle(f.scope)
+    assert set(f.docker.rows) == {f.docker.holder}
 
 
 @pytest.mark.parametrize("change", ["recipe", "epoch", "review", "model", "daemon", "busy", "locked", "relay", "expired", "absent"])

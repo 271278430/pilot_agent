@@ -1,9 +1,12 @@
-"""Cross-check independently collected auxiliary TCP sends and post-write observations."""
+"""Correlate request-scoped Prefill and Decode observations from the two sites."""
 
 import re
 
+from .pd_evidence import ready_component_identity
+from .pd_participants import prefill_state_requirements, reviewed_device_partitions
 from .pd_site_aux import FIELDS as SAMPLE
 from .pd_site_aux import received_buffer
+from .pd_site_content import valid_content
 from .store import digest
 
 
@@ -59,60 +62,189 @@ def check_prefill_diagnostic(task, node, value):
         raise ValueError("Prefill 诊断缺少本次请求的已封存观察")
     flags = {"complete_direct_kv", "reviewed_state_slots_covered", "observed_sync_aux"}
     for i, row in enumerate(value["ranks"]):
-        if (type(row) is not dict or set(row) != flags | {"rank", "gpu_id", "aux_tcp_sends"}
+        fields = flags | {"rank", "gpu_id", "aux_tcp_sends"}
+        if (type(row) is not dict or set(row) not in (fields, fields | {"transfer_source", "destination_location_sha256"},
+                                                       fields | {"transfer_blocker"})
+                or "transfer_source" in row and (not valid_content(row["transfer_source"]) or not _hash(row["destination_location_sha256"]))
+                or "transfer_blocker" in row and row["transfer_blocker"] != "prefill_content_unverified"
                 or type(row["rank"]) is not int or row["rank"] != i or type(row["gpu_id"]) is not int
                 or row["gpu_id"] != node["gpu_ids"][i] or any(type(row[k]) is not bool for k in flags)
                 or row["aux_tcp_sends"] != [] and not _valid_samples(row["aux_tcp_sends"], i, route["bootstrap_room"])):
             raise ValueError("Prefill 诊断的设备或 TCP 发送记录不完整")
 
 
-def auxiliary_tcp_result(task, prefill, decode):
-    """A matching auxiliary write is a separate result from successful inference or full KV transfer."""
-    if not prefill or prefill.get("status") != "observed" or not decode or "aux_tcp_writes" not in decode:
-        return {"status": "unconfirmed", "reason": "observation_missing"}
+def _decode_correlation(task, prefill, decode):
     nodes = {node["role"]: node for node in task["plan"]["nodes"]}
     if (len(nodes["prefill"]["gpu_ids"]) != len(nodes["decode"]["gpu_ids"])
             or (task["plan"].get("pd_parallel") or {}).get("dp_size", 1) != 1):
-        return {"status": "unconfirmed", "reason": "rank_map"}
+        return "rank_map"
     marker = task["acceptance_probe_id"]
     room = prefill["route"]["bootstrap_room"]
     route = decode["route"]
     expected = {"run_id": task["run_id"], "review_digest": task["review"]["digest"],
         "server_id": nodes["decode"]["server_id"], "node_identity": next(r["node_identity"] for r in
             task["review"]["scope"]["nodes"] if r["role"] == "decode")}
-    if (any(route.get(k) != v for k, v in expected.items()) or route.get("bootstrap_room") != room
+    if (any(route.get(k) != v for k, v in expected.items()) or route.get("role") != "decode" or route.get("bootstrap_room") != room
             or type(route.get("bootstrap_room")) is not int or route.get("marker_source") != prefill["route"]["marker_source"]
             or route.get("observed_marker") != marker or route.get("path") != prefill["route"]["path"]):
-        return {"status": "unconfirmed", "reason": "request_route"}
+        return "request_route"
     records = decode["ranks"]
     if (not isinstance(records, list) or len(records) != len(nodes["decode"]["gpu_ids"])
-            or any(type(r) is not dict or type(r.get("rank")) is not int for r in records)):
-        return {"status": "unconfirmed", "reason": "rank_map"}
+            or any(type(r) is not dict or type(r.get("rank")) is not int for r in records)
+            or {r["rank"] for r in records} != set(range(len(records)))):
+        return "rank_map"
     # SGLang may allocate a different local RID in each backend. Within a role,
     # every rank must observe one local generation; the forwarded marker and
     # unique bootstrap room join the roles independently of their local RIDs.
     if (not _rid(prefill["engine_request_id"]) or any(not _rid(r.get("engine_request_id")) for r in records)
             or len({r["engine_request_id"] for r in records}) != 1):
-        return {"status": "unconfirmed", "reason": "decode_commit"}
-    by_rank = {r["rank"]: r for r in records}
-    writes = decode["aux_tcp_writes"]
-    if (type(writes) is not list or not 0 < len(writes) <= 512 or any(type(s) is not dict or type(s.get("rank")) is not int
-            or s["rank"] not in range(len(prefill["ranks"])) for s in writes)):
-        return {"status": "unconfirmed", "reason": "write_inventory"}
-    all_sends = []
-    for rank, src in enumerate(prefill["ranks"]):
-        dst = by_rank.get(rank, {})
+        return "decode_commit"
+    for dst in records:
+        rank = dst["rank"]
         if (any(dst.get(k) != v for k, v in expected.items()) or dst.get("request_id") != marker
                 or type(dst.get("bootstrap_room")) is not int or dst["bootstrap_room"] != room
                 or type(dst.get("gpu_id")) is not int or dst["gpu_id"] != nodes["decode"]["gpu_ids"][rank]
                 or dst.get("status") != "committed" or dst.get("metadata_valid") is not True or dst.get("transfer_kind") != "kv"
                 or dst.get("fake") is not False or dst.get("aborted") is not False):
-            return {"status": "unconfirmed", "reason": "decode_commit"}
+            return "decode_commit"
+    return None
+
+
+def auxiliary_tcp_result(task, prefill, decode):
+    if not prefill or prefill.get("status") != "observed" or not decode or "aux_tcp_writes" not in decode:
+        return {"status": "unconfirmed", "reason": "observation_missing"}
+    reason = _decode_correlation(task, prefill, decode)
+    if reason:
+        return {"status": "unconfirmed", "reason": reason}
+    writes = decode["aux_tcp_writes"]
+    if (type(writes) is not list or not 0 < len(writes) <= 512 or any(type(s) is not dict or type(s.get("rank")) is not int
+            or s["rank"] not in range(len(prefill["ranks"])) for s in writes)):
+        return {"status": "unconfirmed", "reason": "write_inventory"}
+    room = prefill["route"]["bootstrap_room"]
+    all_sends = []
+    for rank, src in enumerate(prefill["ranks"]):
         sends, received = src["aux_tcp_sends"], [s for s in writes if s["rank"] == rank]
         if not sends:
             return {"status": "unconfirmed", "reason": "send_inventory"}
         if not _valid_samples(received, rank, room) or sends != received:
             return {"status": "unconfirmed", "reason": "buffer_mismatch"}
         all_sends.extend(sends)
-    return {"status": "matched", "ranks": len(by_rank), "buffers": len(all_sends),
+    return {"status": "matched", "ranks": len(prefill["ranks"]), "buffers": len(all_sends),
             "payload_bytes": sum(s["payload_bytes"] for s in all_sends), "samples_sha256": digest(all_sends)}
+
+
+def check_decode_receipt(value):
+    fields = {"engine_identity", "route", "ranks"}
+    scope = {"run_id", "review_digest", "server_id", "node_identity"}
+    route = scope | {"role", "path", "marker_source", "observed_marker", "bootstrap_room"}
+    rank = scope | {"rank", "gpu_id", "request_id", "engine_request_id", "bootstrap_room",
+                    "status", "metadata_valid", "fake", "aborted", "transfer_kind"}
+    if (type(value) is not dict or set(value) not in (fields, fields | {"aux_tcp_writes"})
+            or type(value["route"]) is not dict or set(value["route"]) != route
+            or type(value["ranks"]) is not list or not 1 <= len(value["ranks"]) <= 8
+            or any(type(row) is not dict or set(row) not in (rank, rank | {"received_content", "received_location_sha256"})
+                   or "received_content" in row and (not valid_content(row["received_content"])
+                                                       or not _hash(row["received_location_sha256"])) for row in value["ranks"])):
+        raise ValueError("Decode 观察的请求、设备或内容摘要字段无效")
+    for row in [value["route"], *value["ranks"]]:
+        if (any(not _rid(row[k]) for k in scope)
+                or type(row["bootstrap_room"]) is not int or not 0 < row["bootstrap_room"] < 2**64):
+            raise ValueError("Decode 观察的运行或请求身份无效")
+    if (value["route"]["role"] != "decode" or value["route"]["path"] != "/v1/chat/completions"
+            or value["route"]["marker_source"] != "user" or not _rid(value["route"]["observed_marker"])
+            or any(type(row["rank"]) is not int or type(row["gpu_id"]) is not int
+                   or not _rid(row["engine_request_id"]) or not _rid(row["request_id"])
+                   or row["status"] != "committed" or row["transfer_kind"] != "kv"
+                   or any(type(row[key]) is not bool for key in ("metadata_valid", "fake", "aborted"))
+                   for row in value["ranks"])):
+        raise ValueError("Decode 观察的路由或提交字段无效")
+    if "aux_tcp_writes" in value and (type(value["aux_tcp_writes"]) is not list or len(value["aux_tcp_writes"]) > 512
+                                      or any(not valid_buffer(s) for s in value["aux_tcp_writes"])):
+        raise ValueError("PD 辅助缓冲区回执包含未登记字段或超出限额")
+
+
+def _rank_gap(src, dst, required):
+    if not ({"transfer_source", "transfer_blocker"} & src.keys()):
+        return "expected_range_missing", "prefill"
+    if not src["complete_direct_kv"]:
+        return "send_incomplete", "prefill"
+    if required not in (set(), {"mamba"}):
+        return "unsupported_layout", "prefill"
+    if not src["reviewed_state_slots_covered"]:
+        return "state_mismatch", "prefill"
+    expected, received = src.get("transfer_source"), dst.get("received_content")
+    if expected is None:
+        return "expected_range_missing", "prefill"
+    if bool(required) != bool(expected["state_buffers"]):
+        return "state_mismatch", "prefill"
+    if received is None:
+        return "receive_incomplete", "decode"
+    if src["destination_location_sha256"] != dst["received_location_sha256"]:
+        return "destination_mismatch", "decode"
+    if any(received[key] != expected[key] for key in ("pages", "kv_buffers", "kv_bytes")):
+        return "kv_mismatch", "decode"
+    if any(received[key] != expected[key] for key in ("state_buffers", "state_bytes")):
+        return "state_mismatch", "decode"
+    if received != expected:
+        return ("content_mismatch" if required else "kv_mismatch"), "decode"
+    return None
+
+
+def transfer_verification(task, collection):
+    missing = {"status": "unconfirmed", "reason": "observation_missing"}
+    try:
+        review, plan = task["review"], task["plan"]
+        if (type(collection) is not dict or collection.get("request_id") != task["acceptance_probe_id"]
+                or collection.get("run_id") != task["run_id"] or collection.get("review_digest") != review["digest"]
+                or digest(review["scope"]) != review["digest"] or digest(plan) != task["plan_digest"]
+                or review["scope"]["plan_digest"] != task["plan_digest"]):
+            return missing
+        nodes = {n["role"]: n for n in plan["nodes"]}
+        if (len(nodes["prefill"]["gpu_ids"]) != len(nodes["decode"]["gpu_ids"])
+                or plan.get("pd_parallel") is not None and
+                (plan["pd_parallel"]["dp_size"] != 1 or reviewed_device_partitions(task) is None)):
+            return {**missing, "reason": "unsupported_layout"}
+        receipts = {}
+        for role, node in nodes.items():
+            part = collection.get(role) or {}
+            if part.get("status") != "collected":
+                reason = part.get("reason")
+                if reason in ("request_mismatch", "rank_mismatch"):
+                    return {**missing, "role": role, "reason": reason}
+                return {**missing, "role": role}
+            receipt = part["receipt"]
+            if receipt["engine_identity"] != ready_component_identity(task, node, "engine"):
+                return {**missing, "reason": "request_mismatch", "role": role}
+            receipts[role] = receipt
+        prefill = receipts["prefill"].get("diagnostic")
+        if prefill is None:
+            return {**missing, "reason": "expected_range_missing", "role": "prefill"}
+        check_prefill_diagnostic(task, nodes["prefill"], prefill)
+        if prefill["status"] != "observed":
+            return {**missing, "reason": "send_incomplete", "role": "prefill"}
+        decode = receipts["decode"]
+        check_decode_receipt(decode)
+        reason = _decode_correlation(task, prefill, decode)
+        if reason:
+            return {**missing, "reason": {"request_route": "request_mismatch", "rank_map": "rank_mismatch",
+                                         "decode_commit": "decode_unconfirmed"}[reason], "role": "decode"}
+        reviewed = next(r for r in review["scope"]["nodes"] if r["role"] == "prefill")
+        required = prefill_state_requirements(reviewed["pd_state_manifest"], reviewed, nodes["prefill"]["gpu_ids"])
+        destinations = {r["rank"]: r for r in decode["ranks"]}
+        for rank, src in enumerate(prefill["ranks"]):
+            gap = _rank_gap(src, destinations[rank], required[rank])
+            if gap:
+                return {**missing, "reason": gap[0], "role": gap[1], "rank": rank, "verified_ranks": rank}
+        if auxiliary_tcp_result(task, prefill, decode)["status"] != "matched":
+            return {**missing, "reason": "auxiliary_unconfirmed"}
+        commitment = (task.get("evidence") or {}).get("site_collection_sha256")
+        if commitment is not None and commitment != collection_digest(collection):
+            return missing
+        return {"status": "verified", "verified_ranks": len(destinations)}
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, StopIteration, RecursionError, OverflowError):
+        return missing
+
+
+def collection_digest(collection):
+    return digest({key: collection[key] for key in ("run_id", "review_digest", "request_id", "http", "router_identity",
+                                                     "prefill", "decode")})

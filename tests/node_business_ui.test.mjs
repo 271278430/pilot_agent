@@ -1678,6 +1678,7 @@ test('request receipts survive refresh and distinguish auxiliary buffers from fu
    ui.render();await settle()
    assert.ok(text(ui.render()).includes('Decode · '+label('已保存站点回执')))
    assert.ok(text(ui.render()).includes('Prefill · '+label('等待观测')))
+   assert.ok(text(ui.render()).includes(label('逐 rank 传输待核验')))
    sample.prefill={status:'collected'}
    sample.auxiliary_tcp={status:'matched',ranks:2,buffers:4,payload_bytes:16,samples_sha256:'1'.repeat(64)}
    await button('刷新任务状态').props.onClick()
@@ -1688,10 +1689,48 @@ test('request receipts survive refresh and distinguish auxiliary buffers from fu
    assert.deepEqual(JSON.parse(await exported.blob.text()),sample)
    sample.auxiliary_tcp.status='unconfirmed'
    assert.ok(text(ui.render()).includes(label('辅助 TCP 缓冲区尚未确认')))
+   sample.transfer_verification={status:'unconfirmed',reason:'receive_incomplete',role:'decode',rank:0,verified_ranks:0}
+   await button('刷新任务状态').props.onClick()
+   assert.ok(text(ui.render()).replace(/\s+/g,' ').includes(label('未确认全部数据写入接收端')+' · Decode · Rank 0 · '+label('已核验的 rank 数')+' 0'))
+   sample.transfer_verification.reason='content_mismatch'
+   assert.ok(text(ui.render()).includes(label('KV 与附加状态的联合内容摘要不一致')))
+   sample.transfer_verification.reason='destination_mismatch'
+   assert.ok(text(ui.render()).includes(label('发送目标页或状态槽与 Decode 实际分配不符')))
+   sample.transfer_verification={status:'verified',verified_ranks:2}
+   assert.ok(text(ui.render()).includes(label('逐 rank 传输已核验')))
+   assert.ok(!text(ui.render()).includes(label('本次模型请求已通过验收')))
    sample.request_id='e'.repeat(32)
    assert.ok(text(ui.render()).includes(label('请求采集记录与本次运行不一致，请刷新后核查。')))
    assert.equal(button('下载本次采集回执'),undefined)
    assert.ok(ui.calls.every(c=>['distributed-catalog','resource-catalog'].includes(c.op)))
+ }
+})
+
+test('formal request acceptance, per-rank transfers and node restoration remain separate on reload',async()=>{
+ for(const language of ['zh','en']){
+   const label=key=>language==='en'?english[key]:key
+   const taskId='1'.repeat(32),run={run_id:'2'.repeat(32),request_verified:false,restored_roles:{prefill:true,decode:false}}
+   const data={task_id:taskId,mode:'sglang_pd',title:'PD',integrity:true,nodes:[],formal_run:run}
+   const ui=fixture((op,payload)=>{
+     assert.equal(op,'distributed-inspect');assert.equal(payload.task_id,taskId)
+     return {ok:true,value:data}
+   },'DistributedPreparation',{taskId},language)
+   const reload=()=>nodes(ui.render()).find(n=>n.type==='button'&&text(n)===label('重新读取')).props.onClick()
+   const verdict=()=>text(nodes(ui.render()).find(n=>n.props['aria-label']===label('正式请求验收')))
+   ui.render();await settle()
+   assert.ok(verdict().includes(label('本次模型请求待验收'))&&verdict().includes(run.run_id))
+   assert.ok(verdict().includes(label('逐 rank 传输待核验')))
+   assert.ok(verdict().includes('Prefill '+label('已确认'))&&verdict().includes('Decode '+label('未确认')))
+   run.transfer_verification={status:'verified',verified_ranks:2}
+   reload();ui.render();await settle()
+   assert.ok(verdict().includes(label('逐 rank 传输已核验'))&&verdict().includes(label('本次模型请求待验收')))
+   Object.assign(run,{request_verified:true,request_id:'3'.repeat(32),evidence_sha256:'b'.repeat(64)})
+   reload();ui.render();await settle()
+   assert.ok(verdict().includes(label('本次模型请求已通过验收'))&&verdict().includes(run.request_id))
+   assert.ok(!text(ui.render()).includes(label('正式跨机推理待验收')))
+   run.evidence_sha256=null
+   reload();ui.render();await settle()
+   assert.ok(!verdict().includes(label('本次模型请求已通过验收')))
  }
 })
 

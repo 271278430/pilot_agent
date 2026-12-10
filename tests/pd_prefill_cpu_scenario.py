@@ -18,6 +18,43 @@ from pilot_infra.pd_site_docker import _channel
 from pilot_infra.pd_site_prefill_capture import SitePrefillCapture, diagnostic_digest
 
 
+def prefill_content_packets(frozen, room, rid, summaries, destination_locations, *, aux_sends=None):
+    uid = frozen["engine_uid"]
+    ranks = frozen["rank_pids"]
+    packets = [{"pid": frozen["route_pid"], "uid": uid, "sequence": 1,
+                "event": {"kind": "route", "room": room, "path": "/v1/chat/completions", "marker": frozen["acceptance_probe_id"]}}]
+    for rank, (pid, summary, destination) in enumerate(zip(ranks, summaries, destination_locations, strict=True)):
+        source = hashlib.sha256(f"cpu-source-{rank}".encode()).hexdigest()
+        topology = {"room": room, "rank": rank, "logical_gpu": rank, "tp": len(ranks), "dp_rank": 0, "cp": 1, "pp": 1}
+        start = {"start": None, "stop": None, "step": None, "final": False}
+        final = {"start": 0, "stop": summary["pages"], "step": None, "final": True}
+        state = bool(summary["state_buffers"])
+        slots = ({"source_state_sha256": hashlib.sha256(f"cpu-source-state-{rank}".encode()).hexdigest(),
+                  "destination_state_sha256": hashlib.sha256(f"cpu-target-state-{rank}".encode()).hexdigest()} if state else {})
+        events = [{"kind": "request_binding", **start, "rid": rid, "fake": False},
+                  {"kind": "expected_content", **start, "rid": rid, "location_sha256": source, "summary": dict(summary)},
+                  {"kind": "schedule", **final, "should_skip": False}, {"kind": "peer", **final, "dummy": False},
+                  {"kind": "batch_return", **final, "block_count": summary["kv_buffers"], "submitted_bytes": summary["kv_bytes"],
+                   "return_code": 0, "registered_kv_mapping": True, "source_location_sha256": source,
+                   "destination_location_sha256": destination, **slots},
+                  {"kind": "direct_return", **final, "return_code": 0}, {"kind": "state_layout", **final, "types": ["mamba"] if state else []}]
+        if state:
+            slot = {"state_index": 0, "state_type": "mamba"}
+            events.extend([{"kind": "state_begin", **final}, {"kind": "state_slot", **final, **slot, "has_indices": True},
+                           {"kind": "state_mapping", **final, **slot, **slots, "source_count": summary["state_buffers"],
+                            "destination_count": summary["state_buffers"], "complete": True, "expected_bytes": summary["state_bytes"]},
+                           {"kind": "state_batch", **final, **slot, "return_code": 0, "block_count": summary["state_buffers"],
+                            "submitted_bytes": summary["state_bytes"]}, {"kind": "state_return", **final, "return_code": 0}])
+        else:
+            events.append({"kind": "state_skipped", **final, "skip_state": False})
+        if aux_sends is not None:
+            events.extend([{"kind": "aux_begin", **final}, {"kind": "aux_tcp", **final},
+                           *({"kind": "aux_tcp_send", **final, **send} for send in aux_sends[rank]),
+                           {"kind": "aux_return", **final, "return_code": 0}])
+        packets.extend({"pid": pid, "uid": uid, "sequence": seq, "event": {**topology, **event}} for seq, event in enumerate(events, 1))
+    return packets
+
+
 def _function(source, name):
     tree = ast.parse(source)
     node, = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == name]

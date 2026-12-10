@@ -127,6 +127,7 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_pd_site_bundle.py](test_pd_site_bundle.py) | 验证候选归档、只读权限、失联后重试和并发发布，拒绝源码或文件身份被替换。 |
 | [test_pd_site_candidates.py](test_pd_site_candidates.py) | 验证候选导出、原件校验、文件路径及并发导出的完整性。 |
 | [test_pd_site_check.py](test_pd_site_check.py) | 检查节点诊断的只读权限、套接字身份与登记变更处理。 |
+| [test_pd_site_content.py](test_pd_site_content.py) | 用可独立改写的模拟张量核验 Prefill 和 Decode 的范围、位置及逐片段内容。 |
 | [test_pd_site_control.py](test_pd_site_control.py) | 验证并发、未知提交、进程退出、租约到期及原控制回执的恢复。 |
 | [test_pd_site_decode.py](test_pd_site_decode.py) | 验证 Decode 事件的内核发送者、进程代次、设备映射、提交与中止状态。 |
 | [test_pd_site_docker.py](test_pd_site_docker.py) | 验证冻结配方与设备、Docker 容器身份、实际沙箱限制和原运行的故障回收。 |

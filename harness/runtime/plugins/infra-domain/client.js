@@ -989,7 +989,9 @@ window.__ModuleLoader__.load({
           h('div',{className:'infra-heading'},h('h3',{ref:heading,tabIndex:-1},T('方案准备状态')),btn(T('重新读取'),()=>setRevision(v=>v+1),!current)),
           !current?h('p',{role:'status'},T('正在读取方案…')):!data?h('p',{role:'alert'},domainDiagnostic(error||'请求失败')):
           data.integrity!==true?h('p',{role:'alert'},T('方案内容与保存的摘要不一致')):h('div',null,
-            h('strong',null,data.title),h('p',{className:'infra-meta'},T(data.formal_execution_blocker??'正式跨机推理待验收')),
+            h('strong',null,data.title),
+            (data.formal_execution_blocker||!data.formal_run)&&h('p',{className:'infra-meta'},T(data.formal_execution_blocker??'正式跨机推理待验收')),
+            data.mode==='sglang_pd'&&formalPDRun(data.formal_run),
             data.mode==='sglang_pd'&&h('label',null,T('导入试跑回执'),h('input',{type:'file',accept:'.json,application/json',disabled:importing,onChange:importReceipt})),
             data.mode==='sglang_pd'&&h('label',null,T('导入推理负载测量'),h('input',{type:'file',accept:'.json,application/json',disabled:importing,onChange:e=>importReceipt(e,true)})),
             importError&&h('p',{role:'alert'},domainDiagnostic(importError)),
@@ -1716,6 +1718,39 @@ window.__ModuleLoader__.load({
         }
         return enrollment
       }
+      const transferReasons=localizedMap({
+        observation_missing:'缺少本次请求的站点观察',
+        unsupported_layout:'此布局尚无逐 rank 传输核验',
+        request_mismatch:'两端记录未关联到同一请求',
+        rank_mismatch:'收发记录与预期 rank 布局不符',
+        destination_mismatch:'发送目标页或状态槽与 Decode 实际分配不符',
+        expected_range_missing:'缺少独立的应传范围清单',
+        kv_mismatch:'KV 页与应传范围不符',
+        state_mismatch:'模型附加状态与应传范围不符',
+        content_mismatch:'KV 与附加状态的联合内容摘要不一致',
+        send_incomplete:'未确认全部数据发送完成',
+        receive_incomplete:'未确认全部数据写入接收端',
+        decode_unconfirmed:'未确认同一请求的 Decode 提交',
+        auxiliary_unconfirmed:'未确认辅助缓冲区传输'
+      })
+      function transferVerification(value){
+        const verified=value?.status==='verified'
+        const reason=value?.status==='unconfirmed'&&Object.hasOwn(transferReasons,value.reason)&&transferReasons[value.reason]
+        const role=value?.role==='prefill'?'Prefill':value?.role==='decode'?'Decode':null
+        return h('p',null,T(verified?'逐 rank 传输已核验':'逐 rank 传输待核验'),
+          reason&&' · '+reason,role&&' · '+role,
+          Number.isSafeInteger(value?.rank)&&value.rank>=0&&' · Rank '+value.rank,
+          Number.isSafeInteger(value?.verified_ranks)&&value.verified_ranks>=0&&' · '+T('已核验的 rank 数')+' '+value.verified_ranks)
+      }
+      function formalPDRun(run){
+        if(!run||!jobId(run.run_id))return null
+        const accepted=run.request_verified===true&&jobId(run.request_id)&&evidenceSha(run.evidence_sha256)
+        return h('section',{'aria-label':T('正式请求验收')},h('h4',null,T('正式请求验收')),
+          h('p',null,T(accepted?'本次模型请求已通过验收':'本次模型请求待验收'),' · ',T(accepted?'请求编号':'运行编号'),' ',h('code',null,accepted?run.request_id:run.run_id)),
+          transferVerification(run.transfer_verification),
+          run.restored_roles&&h('p',null,T('节点恢复记录'),' · Prefill '+T(run.restored_roles.prefill===true?'已确认':'未确认'),
+            ' · Decode '+T(run.restored_roles.decode===true?'已确认':'未确认')))
+      }
       function siteCollection(task) {
         const sample=task.site_collection
         if(!sample)return null
@@ -1732,6 +1767,7 @@ window.__ModuleLoader__.load({
           h('p',null,'HTTP 200 · ',sample.http.model,' · ',h('code',null,sample.request_id)),
           ...['prefill','decode'].map(role=>h('p',{key:role},(role==='prefill'?'Prefill':'Decode')+' · '+T(
             sample[role]?.status==='collected'?'已保存站点回执':sample[role]?'未确认':'等待观测'))),
+          transferVerification(sample.transfer_verification),
           aux&&h('p',null,T(matched?'辅助 TCP 缓冲区已逐项匹配':'辅助 TCP 缓冲区尚未确认'),
             matched&&(' · '+T('{ranks} 个 rank，{buffers} 个缓冲区，{bytes} 字节')
               .replace('{ranks}',aux.ranks).replace('{buffers}',aux.buffers).replace('{bytes}',aux.payload_bytes))),
@@ -1867,7 +1903,7 @@ window.__ModuleLoader__.load({
                   const state=t.site_readiness?.[node.server_id]?.[component]?.state
                   return T(component==='engine'?'引擎':'路由器')+' '+(coldStartStates[state]??T('等待观测'))
                 }).join(' · ')))),
-            t.run_id&&h('details',null,h('summary',null,T('运行与恢复回执')),h('code',null,t.run_id),
+            t.run_id&&h('details',{'aria-label':T('运行与恢复回执')},h('summary',null,T('运行与恢复回执')),h('code',null,t.run_id),
               siteCollection(t),
               t.started_nodes?.length>0&&h('p',null,T('已记录启动意图的节点')+' · '+t.started_nodes.join(', ')),
               t.site_submissions?.length>0&&h('p',null,T('已确认提交的节点')+' · '+t.site_submissions.join(', ')),

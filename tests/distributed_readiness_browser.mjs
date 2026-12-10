@@ -338,6 +338,33 @@ try{
   const rows=input.inspection.nodes.map(n=>({role:n.role,count:n.preparation.length}))
   measurements.push({width,height,rows,scroll})
  }
+ for(const {title,run} of input.formalExamples){
+  step('Reopen the original PD run / '+run.transfer_verification.status)
+  const entry=page.getByText(new RegExp('^'+title+' · ')).locator('..')
+  await entry.getByRole('button',{name:await label('查看方案准备状态'),exact:true}).click()
+  const verdict=panel.getByRole('region',{name:await label('正式请求验收'),exact:true})
+  const result=await label(run.request_verified?'本次模型请求已通过验收':'本次模型请求待验收')
+  const transfer=await label(run.request_verified?'逐 rank 传输已核验':'发送目标页或状态槽与 Decode 实际分配不符')
+  for(const width of [390,1280]){
+   await page.setViewportSize({width,height:844})
+   await panel.getByText(title,{exact:true}).waitFor()
+   await panel.getByRole('button',{name:'Reload',exact:true}).click()
+   await verdict.getByText(result,{exact:false}).waitFor()
+   assert.equal(await verdict.locator('code').innerText(),run.request_id??run.run_id)
+   await verdict.getByText(transfer,{exact:false}).waitFor()
+   const restored=await label('已确认')
+   await verdict.getByText('Prefill '+restored+' · Decode '+restored,{exact:false}).waitFor()
+   assert(await verdict.evaluate(el=>el.scrollWidth<=el.clientWidth+1))
+  }
+  const receipts=entry.getByRole('group',{name:await label('运行与恢复回执'),exact:true})
+  await receipts.locator('summary').first().click()
+  const [file]=await Promise.all([page.waitForEvent('download'),
+    receipts.getByRole('button',{name:await label('下载本次采集回执'),exact:true}).click()])
+  const original=JSON.parse(readFileSync(await file.path(),'utf8'))
+  assert.equal(original.run_id,run.run_id)
+  assert.deepEqual(original.transfer_verification,run.transfer_verification)
+  if(run.request_verified)assert.equal(original.request_id,run.request_id)
+ }
  writeFileSync(join(input.artifacts,'layout.json'),JSON.stringify(measurements,null,2))
  assert.deepEqual(clientErrors,[])
  step('Completed')

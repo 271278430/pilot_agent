@@ -112,8 +112,11 @@ def diagnostic_digest(record):
 def diagnostic_receipt(record):
     """Expose bounded facts for this request; complete event details remain in the private archive."""
     diagnostic = record.get("diagnostic") or {}
-    rows = [{k: row[k] for k in ("rank", "gpu_id", "complete_direct_kv", "reviewed_state_slots_covered",
-                                  "observed_sync_aux", "aux_tcp_sends")} for row in diagnostic.get("rank_diagnostics", [])]
+    fields = ("rank", "gpu_id", "complete_direct_kv", "reviewed_state_slots_covered", "observed_sync_aux", "aux_tcp_sends")
+    rows = [{k: row[k] for k in fields} for row in diagnostic.get("rank_diagnostics", [])]
+    if record.get("source_sha256") == PREFILL_CANDIDATE and record.get("producer_tail_verified") is True:
+        for item, row in zip(rows, diagnostic.get("rank_diagnostics", []), strict=True):
+            item.update({k: row[k] for k in ("transfer_source", "destination_location_sha256", "transfer_blocker") if k in row})
     return {"engine_identity": record["engine_identity"], "diagnostic": {
         "schema": 1, "scope": record["scope"], "status": record["status"], "request_id": record["request_id"],
         "producer_tail_verified": record["producer_tail_verified"], "diagnostic_sha256": diagnostic_digest(record),

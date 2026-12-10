@@ -259,10 +259,14 @@ def test_restoration_uses_original_before_and_independently_sampled_after(site, 
 
 
 @pytest.mark.parametrize("case", ["ok", "published", "private_path", "tail_drop", "interrupted", "close_window", "source_drift",
-                                  "bad_claim", "corrupted_result", "no_commit", "lost", "wrong_generation"])
+                                  "bad_claim", "corrupted_result", "no_commit", "lost", "wrong_generation",
+                                  "content", "old_content_pin"])
 def test_decode_baseline_reserves_channel_and_ready_arms_original_capture(site, capture, monkeypatch, case):
     root, _, _, _, _ = site
     collect, binding, window, _ = capture
+    if case in ("content", "old_content_pin"):
+        from test_pd_site_content import decode_content_packets
+        window["packets"], _, _ = decode_content_packets(monkeypatch, binding, 12, "engine-received", hybrid=True)
     scope = binding["scope"]
     identity = binding["engine_identity"]
     service = observer(root)
@@ -344,7 +348,7 @@ def test_decode_baseline_reserves_channel_and_ready_arms_original_capture(site, 
             for packet in window["packets"]:
                 event = packet["event"]
                 slot = "route" if event["kind"] == "route" else f"rank-{event['rank']}"
-                recording.pages[slot][8:16] = (1).to_bytes(8, "big")
+                recording.pages[slot][8:16] = packet["sequence"].to_bytes(8, "big")
                 sender.sendto(json.dumps(packet).encode(), recording.receiver.getsockname())
         if case == "tail_drop":
             recording.pages["rank-1"][8:16] = (2).to_bytes(8, "big")
@@ -355,6 +359,8 @@ def test_decode_baseline_reserves_channel_and_ready_arms_original_capture(site, 
             result = service.handle(collect)
             assert result["route"]["observed_marker"] == binding["acceptance_probe_id"]
             assert [rank["gpu_id"] for rank in result["ranks"]] == [7, 5]
+            if case in ("content", "old_content_pin"):
+                assert all(rank["received_content"]["state_bytes"] == 6 for rank in result["ranks"])
             assert json.loads((recording.folder / "result.json").read_text()) == result
             service.close()
             reopened = observer(root)
@@ -377,7 +383,13 @@ def test_decode_baseline_reserves_channel_and_ready_arms_original_capture(site, 
                 publish(path, row)
             elif case == "wrong_generation":
                 monkeypatch.setattr(pd_site_observer, "observe_runtime", lambda *_: {})
-            if case in {"ok", "published"}:
+            elif case == "old_content_pin":
+                from pilot_infra.pd_site_decode import LEGACY_CANDIDATE
+                path = recording.folder / "capture.json"
+                row = json.loads(path.read_text())
+                row["source_sha256"] = LEGACY_CANDIDATE
+                publish(path, row)
+            if case in {"ok", "published", "content"}:
                 assert reopened.handle(collect) == result
                 with pytest.raises(ValueError):
                     reopened.handle({**collect, "body": {**collect["body"], "request_id": "a" * 32}})

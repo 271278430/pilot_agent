@@ -78,6 +78,23 @@ def test_generated_config_is_bound_to_review_material():
     assert digest(review_material(plan)) != previous
 
 
+def test_only_formal_pd_engine_material_enables_tcp_auxiliary_transfer():
+    from tests.test_distributed_planning import plan
+
+    flag = "SGLANG_MOONCAKE_SEND_AUX_TCP"
+    for mode in ("sglang_pd", "sglang_ray", "vllm_ray"):
+        raw = plan(mode)
+        baseline = review_material(raw)
+        assert all(flag not in env for env in baseline["environment"].values())
+        material = review_material(raw, site=True, environment=baseline["environment"])
+        if mode == "sglang_pd":
+            assert digest(material) != digest(baseline)
+            assert all(material["environment"][role][flag] == "1" for role in ("prefill", "decode"))
+            assert flag not in material["environment"].get("router", {})
+        else:
+            assert material == baseline
+
+
 def test_per_gpu_rdma_devices_and_environment_are_explicit():
     plan = runtime_plan()
     for node in plan["nodes"]:

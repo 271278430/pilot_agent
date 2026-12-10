@@ -19,7 +19,11 @@ import pytest
 from pilot_infra import pd_site_decode
 from pilot_infra import pd_site_prefill as pd
 from pilot_infra.store import digest
-from tests.pd_prefill_cpu_scenario import direct_layout_cases, run_cpu_scenario
+from tests.pd_prefill_cpu_scenario import (
+    direct_layout_cases,
+    prefill_content_packets,
+    run_cpu_scenario,
+)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux SCM_CREDENTIALS")
@@ -69,6 +73,80 @@ def test_two_ranks_and_chunk_lengths_never_imply_formal_delivery(capture):
         {"block_count": 2, "submitted_bytes": 128, "acknowledged_bytes": 128, "return_code": 0}]
     assert result["formal_acceptance"] is False and "ranks" not in result and "route" not in result
     assert {"typed_additional_state", "auxiliary_transfer"} <= set(result["missing_evidence"])
+
+
+@pytest.mark.parametrize("defect", ["none", "short_request", "changed_source", "missing_target", "changed_state_slot",
+                                    "changed_state_count", "state_bytes", "missing_tail", "early_state", "changed_rid",
+                                    "duplicate_expected", "old_pin", "unreviewed", "extra_summary_field"])
+def test_source_receipt_binds_independent_request_buffers_to_the_acknowledged_final_batch(capture, defect):
+    from pilot_infra.pd_site_prefill_capture import _observed_request, diagnostic_receipt
+
+    frozen, window, inspect = capture
+    marker, rid = "1" * 32, "engine-test-rid"
+    pins = {"image_digest": "sha256:" + "a" * 64, "model_digest": "c" * 64, "node_identity": "e" * 64}
+    frozen["scope"].update(pins)
+    window["scope"].update(pins)
+    frozen.update(loaded_sources=pd.PREFILL_CANDIDATE, route_pid=33, acceptance_probe_id=marker,
+                  pd_state_manifest={**pins, "schema_version": 1, "inspection_complete": True, "ranks": [
+                      {"rank": i, "gpu_id": gpu, "required_types": ["mamba"] if i == 0 else []}
+                      for i, gpu in enumerate(frozen["gpu_ids"])]})
+    summaries = [{"pages": 2, "kv_buffers": 4, "kv_bytes": 96, "state_buffers": n, "state_bytes": n * 8,
+                  "segments": 8 + n, "layout_sha256": "4" * 64, "payload_sha256": "5" * 64} for n in (2, 0)]
+    locations = ["a" * 64, "b" * 64]
+    packets = prefill_content_packets(frozen, 71, rid, summaries, locations)
+    rank = [p for p in packets if p["pid"] == frozen["rank_pids"][0]]
+    def get(kind):
+        return next(p["event"] for p in rank if p["event"]["kind"] == kind)
+    if defect == "short_request":
+        for p in rank:
+            if p["event"]["final"]:
+                p["event"]["stop"] = 1
+    elif defect == "changed_source":
+        get("batch_return")["source_location_sha256"] = "9" * 64
+    elif defect == "missing_target":
+        del get("batch_return")["destination_location_sha256"]
+    elif defect == "changed_state_slot":
+        get("state_mapping")["source_state_sha256"] = "f" * 64
+    elif defect == "changed_state_count":
+        get("state_mapping").update(source_count=1, destination_count=1)
+        get("state_batch")["block_count"] = 1
+    elif defect == "state_bytes":
+        get("state_mapping")["expected_bytes"] = get("state_batch")["submitted_bytes"] = 15
+    elif defect == "missing_tail":
+        packets.remove(rank[-1])
+    elif defect == "changed_rid":
+        get("expected_content")["rid"] += "-other"
+    elif defect == "early_state":
+        rank[5]["event"], rank[6]["event"] = rank[6]["event"], rank[5]["event"]
+    elif defect == "duplicate_expected":
+        packets.append({**rank[1], "sequence": rank[-1]["sequence"] + 1})
+    elif defect == "old_pin":
+        frozen.update(loaded_sources=pd.PRE_CONTENT_SOURCES, loaded_connector_sha256=pd.PRE_CONTENT_SOURCES[pd.CONNECTOR])
+    elif defect == "unreviewed":
+        del frozen["pd_state_manifest"]
+    elif defect == "extra_summary_field":
+        get("expected_content")["summary"]["addr"] = 1
+    room, actual_rid, window["packets"] = _observed_request(frozen, packets)
+    assert room == 71 and actual_rid == rid
+    result = inspect()
+    record = {"source_sha256": frozen["loaded_sources"], "producer_tail_verified": True, "scope": frozen["scope"],
+              "request_id": marker, "engine_request_id": actual_rid, "engine_identity": frozen["engine_identity"],
+              "diagnostic": result, "status": "observed"}
+    rows = diagnostic_receipt(record)["diagnostic"]["ranks"]
+    assert not result["formal_acceptance"]
+    assert ("model_required_kv_layer_inventory" not in result["missing_evidence"]) == (defect == "none")
+    for i, row in enumerate(rows):
+        expected = defect == "none" or (i == 1 and defect not in ("old_pin", "unreviewed"))
+        assert ("transfer_source" in row) == expected
+        assert ("destination_location_sha256" in row) == expected
+        assert ("transfer_blocker" in row) == (not expected and defect != "old_pin")
+        if expected:
+            assert row["transfer_source"] == summaries[i] and row["destination_location_sha256"] == locations[i]
+        elif defect != "old_pin":
+            assert row["transfer_blocker"] == "prefill_content_unverified"
+        assert "source_location_sha256" not in row
+    record["source_sha256"] = pd.PRE_CONTENT_SOURCES
+    assert all("transfer_source" not in r for r in diagnostic_receipt(record)["diagnostic"]["ranks"])
 
 
 @pytest.mark.parametrize("case", ["match", "unknown_layout", "wrong_model", "wrong_gpu", "missing_type",
@@ -296,6 +374,121 @@ def test_builder_refuses_unbound_sources():
         pd.build_site_prefill_source("class Other: pass")
 
 
+@pytest.mark.parametrize("case", ["plain", "mamba", "inactive", "not_terminal", "cached", "short", "gap", "unaligned",
+                                  "duplicate_page", "wrong_pool", "wrong_state_owner", "unsupported"])
+def test_scheduler_reads_request_page_table_only_for_supported_final_observations(monkeypatch, case):
+    class Manager:
+        attn_tp_rank = 0
+
+    class Row:
+        def __getitem__(self, key):
+            assert key == (12, slice(None, 5))
+            reads.append(key)
+            return SimpleNamespace(detach=lambda: SimpleNamespace(cpu=lambda: SimpleNamespace(tolist=lambda: tokens)))
+
+    reads, samples, events = [], [], []
+    tokens = [8, 9, 20, 21, 32]
+    if case in ("gap", "unaligned", "duplicate_page"):
+        tokens[{"gap": 1, "unaligned": 0, "duplicate_page": 4}[case]] = {"gap": 3, "unaligned": 9, "duplicate_page": 8}[case]
+    manager, mamba = Manager(), object()
+    manager.kv_args = SimpleNamespace(page_size=2, state_types=["mamba"] if case in ("mamba", "wrong_state_owner") else [])
+    pool = SimpleNamespace(mamba_pool=mamba)
+    scheduler = SimpleNamespace(
+        disagg_prefill_bootstrap_queue=SimpleNamespace(kv_manager=manager, token_to_kv_pool=pool),
+        token_to_kv_pool_allocator=SimpleNamespace(page_size=2, get_kvcache=lambda: object() if case == "wrong_pool" else pool),
+        req_to_token_pool=SimpleNamespace(req_to_token=Row(), mamba_pool=object() if case == "wrong_state_owner" else mamba,
+                                          req_index_to_mamba_index_mapping={12: SimpleNamespace(item=lambda: 7)}),
+        model_config=SimpleNamespace(num_hidden_layers=3))
+    req = SimpleNamespace(rid="rid", bootstrap_room=71, req_pool_idx=12, start_send_idx=0, origin_input_ids=list(range(5)),
+                          extend_range=SimpleNamespace(end=5), prefix_indices=[0] if case == "cached" else [])
+    def content(*args):
+        samples.append(args)
+        if case in ("unsupported", "duplicate_page"):
+            raise ValueError("unsupported layout")
+        return {"pages": 3}, "c" * 64, []
+    monkeypatch.setattr(pd, "_pilot_pd_content", content)
+    monkeypatch.setattr(pd, "_pilot_prefill_measured", set())
+    monkeypatch.setitem(sys.modules, "sglang.srt.disaggregation.mooncake.conn", SimpleNamespace(
+        MooncakeKVManager=Manager, _pilot_site_pages={(os.getpid(), "rank-0"): (bytes([case != "inactive"]), None)},
+        _pilot_chunk_event=lambda *args, **kw: events.append((args, kw))))
+    pd._pilot_prefill_expected(scheduler, req, case != "not_terminal", 4 if case == "short" else 5)
+    pd._pilot_prefill_expected(scheduler, req, case != "not_terminal", 4 if case == "short" else 5)
+    if case in ("plain", "mamba"):
+        assert samples == [(pool, manager.kv_args, [4, 10, 16], 7 if case == "mamba" else None, 3)]
+        assert events == [((manager, 71, None, False, "expected_content"), {"rid": "rid", "summary": {"pages": 3}, "location_sha256": "c" * 64})]
+    else:
+        assert not events
+    assert bool(reads) == (case not in ("inactive", "not_terminal", "cached", "short", "wrong_pool"))
+
+
+def test_final_batch_hashes_exact_source_and_peer_registration(monkeypatch):
+    args = SimpleNamespace(state_data_ptrs=[[2000]], state_item_lens=[[5]])
+    manager = SimpleNamespace(kv_args=args, attn_tp_rank=0, attn_tp_size=1, pp_size=1)
+    chunk = SimpleNamespace(room=71, index_slice=slice(0, 2), is_last_chunk=True, state_indices=[[6]])
+    peer = SimpleNamespace(room=71, dst_kv_indices=[0, 3], dst_state_indices=[[8]])
+    registration = SimpleNamespace(dst_kv_ptrs=[4000, 5000], dst_tp_rank=0, dst_attn_tp_size=1, dst_kv_item_len=4,
+                                   dst_state_data_ptrs=[[6000]], dst_state_item_lens=[[5]])
+    monkeypatch.setattr(pd, "_pilot_site_pages", {(os.getpid(), "rank-0"): (bytes([1]), None)})
+    src, dst, sizes = [500, 900], [4000, 5000], [4, 4]
+    first, target = [1, 4], [0, 3]
+    groups = ([[i] for i in first], [[i] for i in target])
+    layers = list(zip(src, dst, sizes, strict=True))
+    exact = [(p + a * n, q + b * n, n) for p, q, n in layers for a, b in zip(first, target, strict=True)]
+    def fingerprint(value):
+        return hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()
+    def measure(blocks):
+        facts = {}
+        token = pd._pilot_batch_scope.set((manager, chunk, facts, peer, registration))
+        try:
+            pd._pilot_kv_mapping(src, dst, sizes, [], [], first, target, *groups, layers, blocks)
+        finally:
+            pd._pilot_batch_scope.reset(token)
+        return facts
+    good = measure(exact)
+    assert good == {"registered_kv_mapping": True,
+                    "source_location_sha256": fingerprint([first, 6, src, sizes, [[2000]], [[5]]]),
+                    "destination_location_sha256": fingerprint([target, 8, dst, sizes, [[6000]], [[5]]]),
+                    "source_state_sha256": fingerprint([6, [2000], [5]]), "destination_state_sha256": fingerprint([8, [6000], [5]])}
+    wrong = [(p + 1, q, n) for p, q, n in exact]
+    assert measure(wrong) == {"registered_kv_mapping": False}
+    registration.dst_kv_item_len = 3
+    assert measure(exact) == {"registered_kv_mapping": True}
+
+
+@pytest.mark.parametrize("defect", ["none", "wrong_source_slot", "wrong_target_address", "short_write", "omitted_block", "other_registration"])
+def test_mamba_source_and_target_hashes_require_the_original_registered_blocks(monkeypatch, defect):
+    src, target, sizes = [100, 200], [300, 400], [8, 16]
+    manager = SimpleNamespace(attn_tp_rank=0, pp_size=1,
+                              kv_args=SimpleNamespace(state_data_ptrs=[src.copy()], state_item_lens=[sizes.copy()]))
+    chunk = SimpleNamespace(state_indices=[[2]])
+    blocks = [(116, 340, 8), (232, 480, 16)]
+    if defect == "wrong_source_slot":
+        chunk.state_indices = [[3]]
+    elif defect == "wrong_target_address":
+        blocks[1] = (232, 464, 16)
+    elif defect == "short_write":
+        blocks[0] = (116, 340, 7)
+    elif defect == "omitted_block":
+        blocks.pop()
+    elif defect == "other_registration":
+        manager.kv_args.state_data_ptrs = [[110, 200]]
+    events = []
+    monkeypatch.setattr(pd, "_pilot_site_pages", {(os.getpid(), "rank-0"): (bytes([1]), None)})
+    monkeypatch.setattr(pd, "_pilot_worker_event", lambda _manager, _chunk, kind, **facts: events.append({"kind": kind, **facts}))
+    token = pd._pilot_component_scope.set((manager, chunk, "state", {"state_index": 0, "state_type": "mamba"}))
+    try:
+        pd._pilot_mamba_mapping([(0, 0), (1, 1)], src, target, sizes, sizes, [2], [5], [0, 0], [0, 0], blocks)
+    finally:
+        pd._pilot_component_scope.reset(token)
+    fields = pd._component_event(events[0])
+    assert fields["complete"] == (defect == "none") and fields["expected_bytes"] == (24 if defect == "none" else None)
+    if defect == "none":
+        assert fields["source_state_sha256"] == hashlib.sha256(b"[2,[100,200],[8,16]]").hexdigest()
+        assert fields["destination_state_sha256"] == hashlib.sha256(b"[5,[300,400],[8,16]]").hexdigest()
+    else:
+        assert "source_state_sha256" not in fields and "destination_state_sha256" not in fields
+
+
 def test_unreadable_terminal_metadata_preserves_result_exception_and_worker_context():
     def fail():
         raise OSError("engine failure")
@@ -347,6 +540,37 @@ def test_pinned_sources_correlate_real_cpu_producers_and_release_temporary_chann
 def test_pinned_direct_worker_can_return_success_while_omitting_registered_kv_layers_or_pages(archived_prefill_sources):
     candidate = pd.build_site_prefill_source(archived_prefill_sources[pd.CONNECTOR])
     assert direct_layout_cases(candidate) == 6
+
+
+def test_original_scheduler_calls_observation_at_the_successful_send_boundary(archived_prefill_sources):
+    import __future__
+
+    sources = pd.build_site_prefill_sources(archived_prefill_sources)
+    scheduler = ast.parse(sources[pd.SCHEDULER])
+    method, = [node for node in ast.walk(scheduler) if isinstance(node, ast.FunctionDef) and node.name == "send_kv_chunk"]
+    seen = []
+    req = SimpleNamespace(start_send_idx=0, origin_input_ids=[9, 4], extend_range=SimpleNamespace(end=2), req_pool_idx=10,
+                          disagg_kv_sender=SimpleNamespace(should_send_kv_chunk=lambda *args: True,
+                                                          send=lambda *args: seen.append(("send", args))))
+    def observe(engine, bound, final, stop):
+        assert bound is req and bound.start_send_idx == 0 and final and stop == 2
+        seen.append(("observe", engine))
+    namespace = {"_pilot_prefill_expected": observe, "kv_to_page_indices": lambda *_: [6, 7]}
+    exec(compile(ast.Module(body=[method], type_ignores=[]), pd.SCHEDULER, "exec", flags=__future__.annotations.compiler_flag), namespace)
+    class Row:
+        def __getitem__(self, key):
+            assert key == (10, slice(0, 2))
+            return [6, 7]
+    engine = SimpleNamespace(token_to_kv_pool_allocator=SimpleNamespace(page_size=1), req_to_token_pool=SimpleNamespace(req_to_token=Row()),
+                             disagg_prefill_bootstrap_queue=SimpleNamespace(kv_manager=SimpleNamespace(kv_args=SimpleNamespace(state_types=[]))),
+                             disagg_metadata_buffers=SimpleNamespace(set_buf=lambda obj: None))
+    namespace["send_kv_chunk"](engine, req, True)
+    assert seen == [("observe", engine), ("send", ([6, 7], []))] and req.start_send_idx == 2
+    seen.clear()
+    req.start_send_idx = 0
+    req.disagg_kv_sender.should_send_kv_chunk = lambda *_: False
+    namespace["send_kv_chunk"](engine, req, True)
+    assert not seen and req.start_send_idx == 0
 
 
 @pytest.mark.parametrize("case", ["absent", "false", "non_boolean", "old_binary"])

@@ -45,6 +45,7 @@ class Site:
         self.calls = []
         self.task = {}
         self.fail = None
+        self.content = True
         self.mutate = lambda action, reply: None
 
     def observe_files(self, server, command, arguments, timeout):
@@ -102,6 +103,8 @@ class Site:
             raise AssertionError(action)
         reply = {k: copy.deepcopy(request[k]) for k in ("protocol", "action", "scope", "nonce")}
         reply["result"] = result
+        if action == "collect" and self.content:
+            extend_with_content_observations(self.task, reply)
         self.mutate(action, reply)
         return reply
 
@@ -129,7 +132,7 @@ def site(tmp_path):
                                    transport=transport)
     for node, row in zip(raw["nodes"], rows, strict=True):
         row.update(adapter.inspect_node(raw, node, row))
-    scope = {"nodes": rows, "plan_digest": digest(raw), "commands_digest": digest(review_material(raw))}
+    scope = {"nodes": rows, "plan_digest": digest(raw), "commands_digest": digest(review_material(raw, site=True)), "auxiliary_transport": "tcp"}
     task = {"id": "a" * 32, "plan": raw, "run_id": "d" * 32, "acceptance_probe_id": "f" * 32,
             "plan_digest": digest(raw), "review": {"scope": scope, "digest": digest(scope)}, "deadline": time.time() + 900}
     transport.task = task
@@ -161,6 +164,19 @@ def test_round_trip_two_roles_and_revoked_execution_authority(site):
         assert set(result["remaining"]) == REMAINING
 
 
+def test_original_review_without_tcp_auxiliary_can_still_fence_its_run(site):
+    adapter, task, transport, _ = site
+    scope = task["review"]["scope"]
+    del scope["auxiliary_transport"]
+    scope["commands_digest"] = digest(review_material(task["plan"]))
+    task["review"]["digest"] = digest(scope)
+    with pytest.raises(ValueError, match="重新审阅"):
+        adapter.site_enrollment(task)
+    for node in task["plan"]["nodes"]:
+        assert adapter.fence(task, node)["fenced"]
+    assert [action for _, action, _ in transport.calls] == ["inventory", "inventory", "fence", "fence"]
+
+
 def test_host_relay_sends_only_reviewed_prelaunch_probe_to_control(site):
     adapter, task, transport, servers = site
     task.update(status="draft", run_id=None)
@@ -169,7 +185,7 @@ def test_host_relay_sends_only_reviewed_prelaunch_probe_to_control(site):
         node["rdma_device"] = None
     task["plan_digest"] = digest(task["plan"])
     scope = task["review"]["scope"]
-    scope.update(plan_digest=task["plan_digest"], commands_digest=digest(review_material(task["plan"])))
+    scope.update(plan_digest=task["plan_digest"], commands_digest=digest(review_material(task["plan"], site=True)))
     task["review"]["digest"] = digest(scope)
     calls = []
     def exchange(server, command, arguments, timeout):
@@ -284,11 +300,31 @@ def extend_with_tcp_observations(task, reply, defect):
     reply["result"] = {"engine_identity": result["engine_identity"], "diagnostic": receipt}
 
 
+def extend_with_content_observations(task, reply):
+    role = reply["scope"]["role"]
+    reviewed = next(node for node in task["review"]["scope"]["nodes"] if node["role"] == "prefill")
+    extend_with_tcp_observations(task, reply, "role_local_rids")
+    observed = reply["result"]
+    ranks = observed["diagnostic"]["ranks"] if role == "prefill" else observed["ranks"]
+    for row in ranks:
+        rank = row["rank"]
+        state = int("mamba" in reviewed["pd_state_manifest"]["ranks"][rank]["required_types"])
+        location = digest({"room": 123, "rank": rank, "pages": [8, 9], "state_slot": 5 if state else None})
+        content = {"pages": 2, "kv_buffers": 4, "kv_bytes": 32, "state_buffers": state, "state_bytes": state * 4,
+                   "segments": 8 + state, "layout_sha256": digest([2, 4, state]),
+                   "payload_sha256": digest([rank, "fixture keys and values", state])}
+        if role == "prefill":
+            row.update(reviewed_state_slots_covered=True, transfer_source=content, destination_location_sha256=location)
+        else:
+            row.update(received_content=content, received_location_sha256=location)
+
+
 @pytest.mark.parametrize("case", ["matched", "role_local_rids", "wrong_checksum", "wrong_slot", "wrong_bytes", "wrong_count",
                                   "wrong_room", "wrong_rank", "duplicate", "missing", "reordered", "tail_loss",
                                   "old_destination", "old_source", "old_source_empty_destination", "timeout"])
 def test_host_checks_both_auxiliary_observers_and_keeps_the_original_checkpoint(site, case):
     adapter, task, transport, _ = site
+    transport.content = False
     task["site_readiness"] = adapter.wait_ready(task, lambda: True)
     transport.mutate = lambda action, reply: extend_with_tcp_observations(task, reply, case) if action == "collect" else None
     saved = []
@@ -346,6 +382,7 @@ def test_tcp_verdict_requires_all_buffers_and_commits_on_each_physical_rank(site
 @pytest.mark.parametrize("case", ["invalid_hash_contents", "invalid_byte_count", "invalid_aux_index"])
 def test_malformed_destination_writes_never_reach_host_archives(site, case):
     adapter, task, transport, _ = site
+    transport.content = False
     task["site_readiness"] = adapter.wait_ready(task, lambda: True)
     transport.mutate = lambda action, reply: extend_with_tcp_observations(task, reply, case) if action == "collect" else None
     saved = []
@@ -375,6 +412,7 @@ def test_malformed_destination_writes_never_reach_host_archives(site, case):
 ])
 def test_unbound_replies_and_failed_independent_checks_block(site, action, mutate):
     adapter, task, transport, _ = site
+    transport.content = False
     task["site_baselines"] = adapter.capture_baselines(task)
     task["site_readiness"] = adapter.wait_ready(task, lambda: True)
     transport.mutate = lambda name, reply: mutate(reply) if name == action else None

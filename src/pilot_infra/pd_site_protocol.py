@@ -1,6 +1,7 @@
 """Wire limits and Linux socket identities shared by the Host and the PD site services."""
 
 PROTOCOL = "pilot-pd-site-v1"
+AUX_TCP_ENV = "SGLANG_MOONCAKE_SEND_AUX_TCP"
 CONTROL = frozenset({"admit", "lane_probe", "launch", "fence", "settle"})
 OBSERVER = frozenset({"inventory", "baseline", "readiness", "probe", "read_probe", "collect", "read_collection",
                       "close_observation", "restoration"})

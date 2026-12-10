@@ -3,6 +3,7 @@
 import json
 
 from .distributed_contracts import DistributedPlan
+from .pd_site_protocol import AUX_TCP_ENV
 
 
 def rdma_argument(node, runtime):
@@ -170,9 +171,12 @@ def render_materials(raw):
     return {"prefill": {"/config/deepep.json": data}}
 
 
-def review_material(raw, *, commands=None, environment=None):
+def review_material(raw, *, commands=None, environment=None, site=False):
     material = {"commands": render_commands(raw) if commands is None else commands,
                 "environment": render_environment(raw) if environment is None else environment}
+    if site and raw["mode"] == "sglang_pd":
+        base = material["environment"]
+        material["environment"] = {**base, **{role: {**base.get(role, {}), AUX_TCP_ENV: "1"} for role in ("prefill", "decode")}}
     generated = render_materials(raw)
     if generated:
         material["files"] = generated

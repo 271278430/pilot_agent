@@ -82,7 +82,8 @@ def export_site_candidates(source_root, output):
             "prefill": ("Chat request marker and room, rank request binding, Mooncake direct KV, active state slots, "
                         "Mamba tensor mapping, and auxiliary batch returns. The observer verifies each sender's "
                         "sealed attempt count and loss flag. TCP auxiliary delivery requires receiver evidence."),
-            "decode": "Chat request marker and bootstrap room, per-rank engine request ID and output commit.",
+            "decode": ("Chat marker, bootstrap room and per-rank output commit. For supported layouts, a bounded "
+                       "before/after content measurement covers each request-owned destination KV page and state slot."),
         },
     }
     entries["manifest.json"] = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
@@ -121,7 +122,7 @@ def export_site_runtime(output):
         raise FileExistsError("PD site runtime output already exists")
     modules = ("__init__", "pd_site_server", "pd_site_protocol", "pd_site_control", "pd_site_docker",
                "pd_site_observer", "pd_site_observer_store", "pd_site_probe", "pd_site_runtime",
-               "pd_site_capture", "pd_site_decode", "pd_site_prefill", "pd_site_prefill_capture",
+               "pd_site_capture", "pd_site_decode", "pd_site_content", "pd_site_prefill", "pd_site_prefill_capture",
                "pd_participants", "pd_site_aux", "pd_site_bundle", "pd_site_overlay", "pd_site_packages",
                "pd_site_lane", "pd_lanes", "pd_relay", "fleet_worker")
     package = Path(__file__).resolve().parent

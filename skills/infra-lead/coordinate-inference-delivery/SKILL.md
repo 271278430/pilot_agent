@@ -21,6 +21,8 @@ description: Pilot 主控在登记节点上选择推理部署方案、排查性�
 
 双机 PD 优先复用两端已有的权重和镜像。根据目标并发、上下文、可用设备和链路证据选择配方。请求完成后，用 `pilot_infra_distributed_inspect` 核对相同请求的 Prefill、Decode、返回内容与恢复记录。解读性能时给出请求数量、并发和冷热阶段。若 `transfer_timing` 显示混合状态占首 token 时间的大部分，先复测传输路径或批宽。只有 `comparison` 有完整的对照依据时，才根据 `retest_by_objective` 说明哪个运行在目标指标上更好、哪些指标变差。缺少字段时说明缺哪项证据，用已有运行的配方发起下一次审阅。
 
+核对受管 PD 运行时，读取 `formal_run.transfer_verification`。待核验时说明缺少哪一段，引用报告给出的角色和 rank。传输已核验后，用 `formal_run.request_verified` 判断该请求是否通过正式验收，给出原运行编号和可核对的请求编号。按 `restored_roles` 分别报告两端恢复情况。连接中断时只查询原运行已封存的回执。
+
 从 `deployment_advice.knowledge` 按需取证。用 `references` 查当前平台的驱动、运行时或拓扑资料。引用 `experience` 时说明节点、镜像和操作编号；导入失败先检查缺失依赖，标记需复验就重做探测，导入通过后再验证实际生成。引用 `performance` 时给出两次运行、改动项、每组请求数及两项指标，复测沿用原负载。遇到陌生平台、相冲突的结果或没有匹配原件时，从环境核验和最小基线开始。
 
 用户要求实验后恢复节点时，先用 `asset_discover` 的 `image_storage` 核对镜像归属。节点清理器保留共享镜像时，已有的固定镜像可用 `local_only` 核验。用户明确要求独立镜像存储而当前执行器缺少该能力时，先报告所需的独立运行时、内容仓和固定镜像来源，等待这些条件得到核验。

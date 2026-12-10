@@ -15,9 +15,10 @@ from pathlib import Path
 
 from .pd_participants import device_partition, prefill_state_requirements
 from .pd_site_capture import MAX_PACKETS, SiteDecodeCapture
-from .pd_site_decode import AUX_SOURCES, CANDIDATE
+from .pd_site_content import valid_content
+from .pd_site_decode import AUX_SOURCES, CANDIDATE, DECODE_PINS, LEGACY_AUX_SOURCES
 from .pd_site_observer_store import PDObserverStore, _private, _read, _site_scope
-from .pd_site_prefill import CONNECTOR, PREFILL_CANDIDATE
+from .pd_site_prefill import CONNECTOR, PRE_CONTENT_SOURCES, PREFILL_CANDIDATE
 from .pd_site_prefill_capture import SitePrefillCapture, diagnostic_receipt
 from .pd_site_probe import _reject_number, _unique
 from .pd_site_runtime import observe_runtime
@@ -212,7 +213,7 @@ class PDSiteObserver:
         fields = {"route_pid", "rank_pids", "engine_uid", "parallel", "loaded_sources"}
         prefill = scope["role"] == "prefill"
         allowed = (fields, fields | {"review_scope"}) if prefill else (fields,)
-        pins = (PREFILL_CANDIDATE,) if prefill else (CANDIDATE, AUX_SOURCES)
+        pins = (PREFILL_CANDIDATE,) if prefill else DECODE_PINS
         if type(source) is not dict or set(source) not in allowed or source["loaded_sources"] not in pins:
             raise ValueError("Missing observed engine processes and loaded source identities")
         binding = {**{k: source[k] for k in fields}, "scope": scope, "acceptance_probe_id": frozen["acceptance_probe_id"],
@@ -278,8 +279,8 @@ class PDSiteObserver:
         identity = body["engine_identity"]
         if (type(summary) is not dict or type(result) is not dict
                 or summary.get("scope") != scope or summary.get("request_id") != marker
-                or summary.get("source_sha256") not in (CANDIDATE, AUX_SOURCES)
-                or ("aux_tcp_writes" in result) != (summary["source_sha256"] == AUX_SOURCES)
+                or summary.get("source_sha256") not in DECODE_PINS
+                or ("aux_tcp_writes" in result) != (summary["source_sha256"] in (AUX_SOURCES, LEGACY_AUX_SOURCES))
                 or not _sha(summary.get("packets_sha256"))
                 or summary.get("result_sha256") != observation_digest(result)
                 or summary.get("engine_identity") != identity or result.get("engine_identity") != identity):
@@ -287,6 +288,9 @@ class PDSiteObserver:
         ranks = result.get("ranks")
         if (type(ranks) is not list or len(ranks) != len(gpus)
                 or any(type(row) is not dict or row.get("rank") != i or row.get("gpu_id") != gpu
+                       or ("received_content" in row) != ("received_location_sha256" in row)
+                       or "received_content" in row and (summary["source_sha256"] not in (CANDIDATE, AUX_SOURCES)
+                            or not valid_content(row["received_content"]) or not _sha(row["received_location_sha256"]))
                        for i, (row, gpu) in enumerate(zip(ranks, gpus, strict=True)))):
             raise ValueError("Sealed Decode ranks differ from observed physical devices")
         marks = summary.get("watermarks")
@@ -309,7 +313,7 @@ class PDSiteObserver:
         if (type(record) is not dict or record.get("scope") != scope
                 or record.get("request_id") != frozen["acceptance_probe_id"]
                 or record.get("engine_identity") != body["engine_identity"] or record.get("formal_acceptance") is not False
-                or record.get("status") not in ("observed", "unconfirmed") or record.get("source_sha256") != PREFILL_CANDIDATE
+                or record.get("status") not in ("observed", "unconfirmed") or record.get("source_sha256") not in (PREFILL_CANDIDATE, PRE_CONTENT_SOURCES)
                 or type(seal) is not dict or not _gpu_ids(seal.get("gpu_ids")) or seal["gpu_ids"] != gpus
                 or seal.get("diagnostic_sha256") != observation_digest(record)):
             raise ValueError("Sealed Prefill diagnostic differs from its original capture")

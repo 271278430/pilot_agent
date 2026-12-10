@@ -91,8 +91,9 @@
 | [pd_site_capture.py](pd_site_capture.py) | 在独立 Linux 观察进程中限定 Decode 采集窗口，按进程序号、发送计数与代次封存结果。 |
 | [pd_site_check.py](pd_site_check.py) | 从已登记节点只读检查控制与观察套接字、SSH 身份与服务 UID。 |
 | [pd_site_collection.py](pd_site_collection.py) | 按同一请求、角色、rank 和缓冲区逐项匹配发送与实际写入，分别保存已采集和待核实的结果。 |
+| [pd_site_content.py](pd_site_content.py) | 按请求核对直接 KV 和 Mamba 张量的登记布局、字节范围与内容摘要。 |
 | [pd_site_control.py](pd_site_control.py) | 记录本地准入、启动意图和提交结果，隔离迟到的启动，并在租约到期后继续核对回收。 |
-| [pd_site_decode.py](pd_site_decode.py) | 生成固定 SGLang 源码的 Decode 观测候选，按实际进程核对同一请求的路由和逐 rank 提交。 |
+| [pd_site_decode.py](pd_site_decode.py) | 生成固定 SGLang 的 Decode 观察候选，核对请求目标写入、实际提交与进程身份。 |
 | [pd_site_docker.py](pd_site_docker.py) | 按本站冻结的模型、MUSA 设备和专属中继创建隔离容器，核验容器归属并回收该运行。 |
 | [pd_site_lane.py](pd_site_lane.py) | 在原中继容器内收发固定 CPU 探测包，核对进程、端口、阶段顺序和原报文摘要。 |
 | [pd_site_lane_host.py](pd_site_lane_host.py) | 由 Owner 通过两条已登记 SSH 连接转发探测包，核对两端字节摘要并归档结果。 |
@@ -100,7 +101,7 @@
 | [pd_site_observer_store.py](pd_site_observer_store.py) | 分别保存两端启动前基线、原路由登记、一次性 HTTP 探针及退役记录。 |
 | [pd_site_overlay.py](pd_site_overlay.py) | 在冻结镜像中定位和核验各角色的上游原件，确定只读候选文件的挂载位置。 |
 | [pd_site_packages.py](pd_site_packages.py) | 冻结镜像的离线依赖来源和预算，从原审批恢复缓存并验证任务的只读挂载。 |
-| [pd_site_prefill.py](pd_site_prefill.py) | 在指定 Mooncake 连接器中分别记录 KV、末块额外状态和辅助发送的字节、返回码及未观测路径。 |
+| [pd_site_prefill.py](pd_site_prefill.py) | 在调度阶段冻结请求应传的页和状态，核对 Mooncake 实际提交的缓冲区、末块和返回。 |
 | [pd_site_prefill_capture.py](pd_site_prefill_capture.py) | 由独立观察进程采集 Prefill 各 rank 对同一请求的逐块传输，封存现场诊断和未确认项。 |
 | [pd_site_probe.py](pd_site_probe.py) | 在原运行的路由网络命名空间内发出一次固定请求并核验模型短答。 |
 | [pd_site_protocol.py](pd_site_protocol.py) | 定义双端站点操作、期限以及 Linux 套接字和对端 UID 的核验规则。 |
