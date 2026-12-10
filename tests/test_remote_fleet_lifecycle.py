@@ -407,6 +407,162 @@ def contract(root, monkeypatch):
     return task, obj, record, network
 
 
+def calibration_rank_evidence(gpu_ids, gpu_uuids, container_id, operation_id):
+    platform = "musa" if gpu_uuids[0].startswith("musa-") else "cuda"
+    visible = ",".join(str(i) for i in range(len(gpu_ids))) if platform == "musa" else ",".join(gpu_uuids)
+    init = {"pid": 1, "host_pid": 3500, "pid_ns": 4500, "start_ticks": 100}
+    markers, rows = [], []
+    for rank, uid in enumerate(gpu_uuids):
+        process = {"pid": 20 + rank, "pid_ns": init["pid_ns"], "start_ticks": 110 + rank}
+        markers.append({**process, "operation_id": operation_id, "rank": rank, "local_gpu": rank})
+        rows.append({**process, "host_pid": 3600 + rank, "visible_devices": visible, "memory_mib": {uid: 4096}})
+    sample = {"init": init, "devices": [list(pair) for pair in zip(gpu_ids, gpu_uuids, strict=True)], "processes": rows}
+    return {"method": "sglang_tp_residency_v1", "platform": platform, "operation_id": operation_id, "container_id": container_id,
+            "markers": markers, "samples": {phase: json.loads(json.dumps(sample)) for phase in ("loaded", "warmed")}}
+
+
+@pytest.mark.parametrize("change", ["valid", "rank_swap", "repeated_rank", "wrong_gpu", "host_pid_reuse", "new_start", "other_namespace",
+                                    "other_container", "other_job", "ambiguous_memory", "replaced_gpu", "wrong_visibility",
+                                    "duplicate_process", "other_pid", "other_init", "missing_stage", "unapproved_gpu", "bool_id",
+                                    "cuda_per_process", "wrong_single_uuid", "wrong_local_ordinal"])
+def test_rank_mapping_recomputes_two_live_snapshots_for_the_reviewed_physical_cards(change):
+    ids, uids, container, op = [3, 1], ["GPU-3", "GPU-1"], "a" * 64, "b" * 32
+    raw = calibration_rank_evidence(ids, uids, container, op)
+    raw["markers"].reverse()
+    loaded, warmed = raw["samples"]["loaded"], raw["samples"]["warmed"]
+    row = warmed["processes"][0]
+    if change == "rank_swap":
+        for marker in raw["markers"]:
+            marker.update(rank=1 - marker["rank"], local_gpu=1 - marker["local_gpu"])
+    elif change == "repeated_rank":
+        raw["markers"][0].update(rank=0, local_gpu=0)
+    elif change == "wrong_gpu":
+        row["memory_mib"] = {uids[1]: 4096}
+    elif change == "host_pid_reuse":
+        row["host_pid"] += 100
+    elif change == "new_start":
+        row["start_ticks"] += 2
+    elif change == "other_namespace":
+        row["pid_ns"] += 7
+    elif change == "other_container":
+        raw["container_id"] = "c" * 64
+    elif change == "other_job":
+        raw["markers"][0]["operation_id"] = "c" * 32
+    elif change == "ambiguous_memory":
+        row["memory_mib"][uids[1]] = 4000
+    elif change == "replaced_gpu":
+        loaded["devices"][0][1] = "GPU-other"
+    elif change == "wrong_visibility":
+        row["visible_devices"] = ",".join(reversed(uids))
+    elif change == "duplicate_process":
+        warmed["processes"][1] = row
+    elif change == "other_pid":
+        raw["markers"][0]["pid"] += 100
+    elif change == "other_init":
+        warmed["init"]["start_ticks"] -= 2
+    elif change == "missing_stage":
+        del raw["samples"]["loaded"]
+    elif change == "unapproved_gpu":
+        row["memory_mib"]["GPU-other"] = 10
+    elif change == "bool_id":
+        warmed["devices"][1][0] = True
+    elif change in {"cuda_per_process", "wrong_single_uuid", "wrong_local_ordinal"}:
+        for marker in raw["markers"]:
+            marker["local_gpu"] = 0
+        for sample in (loaded, warmed):
+            for proc, uid in zip(sample["processes"], uids, strict=True):
+                proc["visible_devices"] = uid
+        if change == "wrong_single_uuid":
+            row["visible_devices"] = uids[1]
+        elif change == "wrong_local_ordinal":
+            raw["markers"][0]["local_gpu"] = 1
+    else:
+        row["memory_mib"][uids[1]] = 64
+        warmed["processes"].reverse()
+    mapping = worker.calibration_rank_mapping(raw, ids, uids, container, op)
+    assert mapping == ([{"rank": 0, "gpu_id": 3}, {"rank": 1, "gpu_id": 1}] if change in {"valid", "cuda_per_process"} else None)
+
+
+@pytest.mark.parametrize("platform", ["cuda", "musa"])
+def test_rank_capture_joins_vendor_memory_to_the_live_container_process(tmp_path, monkeypatch, platform):
+    ids, container, op = [3, 1], "a" * 64, "b" * 32
+    uids = ["musa-03:00.0", "musa-01:00.0"] if platform == "musa" else ["GPU-3", "GPU-1"]
+    raw = calibration_rank_evidence(ids, uids, container, op)
+    model = raw["samples"]["loaded"]
+    namespace = tmp_path / "namespace"
+    namespace.touch()
+    variable = "MUSA_VISIBLE_DEVICES" if platform == "musa" else "CUDA_VISIBLE_DEVICES"
+    for row in [model["init"], *model["processes"]]:
+        proc = tmp_path / str(row["host_pid"])
+        (proc / "ns").mkdir(parents=True)
+        (proc / "ns/pid").hardlink_to(namespace)
+        (proc / "stat").write_text(f"{row['host_pid']} (scheduler TP) S " + "0 " * 18 + str(row["start_ticks"]))
+        (proc / "status").write_bytes(f"NSpid:\t{row['host_pid']}\t{row['pid']}\n".encode())
+        if "visible_devices" in row:
+            (proc / "environ").write_bytes(("UNRELATED=value\0" + variable + "=" + row["visible_devices"] + "\0").encode())
+        row["pid_ns"] = namespace.stat().st_ino
+    for marker in raw["markers"]:
+        marker["pid_ns"] = namespace.stat().st_ino
+    vendor = [
+        "1 S5000 | 01:00.0 | 5% 8192MiB(32000MiB)\n3 S5000 | 03:00.0 | 2% 4096MiB(32000MiB)\n"
+        "Processes:\n1 3601 sglang 4096MiB\n3 3600 sglang 4096MiB",
+        "1, GPU-1\n3, GPU-3", "GPU-1, 3601, 4096\nGPU-3, 3600, 4096",
+    ]
+    def command(args, **_):
+        return SimpleNamespace(stdout=vendor[0 if platform == "musa" else 2 if "compute-apps" in args[1] else 1])
+    def docker(args, **_):
+        assert args == ["top", container, "-eo", "pid"]
+        return SimpleNamespace(stdout="PID\n3500\n3601\n3600\n")
+    monkeypatch.setattr(worker, "command", command)
+    monkeypatch.setattr(worker, "docker", docker)
+    record = {"container_id": container, "gpu_ids": ids, "platform": platform}
+    obj = {"Id": container, "State": {"Pid": model["init"]["host_pid"]}}
+    samples = {phase: worker.calibration_rank_sample(obj, record, uids, proc=tmp_path) for phase in ("loaded", "warmed")}
+    log = "\n".join("PILOT_TP_RANK " + json.dumps(marker) for marker in raw["markers"])
+    result = worker.calibration_rank_receipt(log, samples, record, uids, op)
+    assert worker.calibration_rank_mapping(result, ids, uids, container, op) == [{"rank": 0, "gpu_id": 3}, {"rank": 1, "gpu_id": 1}]
+    assert result["samples"]["loaded"]["processes"][0]["host_pid"] == 3601
+    assert worker.calibration_rank_receipt(log + "\n" + log, samples, record, uids, op) is None
+    assert worker.calibration_rank_receipt(log.replace("PILOT_TP_RANK ", "PILOT_TP_RANK {"), samples, record, uids, op) is None
+    vendor[0] += "\n1 999 other 1MiB"
+    vendor[2] += "\nGPU-1, 999, 1"
+    assert worker.calibration_rank_sample(obj, record, uids, proc=tmp_path) is None
+
+
+@pytest.mark.parametrize("actual_rank,actual_gpu,expected", [(1, 1, True), (0, 1, False), (1, 0, False)])
+def test_calibration_scheduler_emits_native_rank_only_at_matching_ready_handshake(tmp_path, monkeypatch, actual_rank, actual_gpu, expected):
+    init, emitted = [], []
+    server = SimpleNamespace(device="musa")
+    op = "b" * 32
+    proc = tmp_path / "self"
+    (proc / "ns").mkdir(parents=True)
+    (proc / "ns/pid").touch()
+    (proc / "stat").write_text("12 (real scheduler) S " + "0 " * 18 + "301")
+    def scheduler(server_args, tp_rank, gpu_id, pipe_writer):
+        pipe_writer.send({"status": "starting"})
+        assert not emitted
+        pipe_writer.send({"status": "ready"})
+        return 42
+    class Engine:
+        run_scheduler_process_func = staticmethod(scheduler)
+    program = {"__name__": "calibration"}
+    exec(worker.CALIBRATION_RUNNER, program)
+    program["Path"] = lambda _: proc
+    program["os"] = SimpleNamespace(getpid=lambda: 12, write=lambda fd, data: emitted.append(data))
+    monkeypatch.setitem(sys.modules, "sglang.srt.managers.scheduler", SimpleNamespace(run_scheduler_process=scheduler))
+    monkeypatch.setitem(sys.modules, "sglang.srt.distributed.parallel_state", SimpleNamespace(get_tensor_model_parallel_rank=lambda: actual_rank))
+    device_module = SimpleNamespace(current_device=lambda: actual_gpu)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(get_device_module=lambda device: device_module))
+    engine = program["observed_engine"](Engine, op)
+    assert engine.run_scheduler_process_func(server, 1, 1, SimpleNamespace(send=init.append)) == 42
+    assert init == [{"status": "starting"}, {"status": "ready"}]
+    assert bool(emitted) is expected
+    if expected:
+        marker = json.loads(emitted[0].decode().removeprefix("PILOT_TP_RANK "))
+        assert marker == {"operation_id": op, "rank": 1, "local_gpu": 1, "pid": 12, "pid_ns": (proc/"ns/pid").stat().st_ino,
+                          "start_ticks": 301}
+
+
 @pytest.mark.parametrize("invalid", [False, True])
 def test_calibration_program_checks_exact_token_batch_and_shuts_down(monkeypatch, capsys, invalid):
     checkpoints, batches, closed = [], [], []
@@ -437,13 +593,17 @@ def test_calibration_program_checks_exact_token_batch_and_shuts_down(monkeypatch
     else:
         program["run"]()
         assert checkpoints == list(worker.CALIBRATION_PHASES)
-        marker = capsys.readouterr().out.strip().removeprefix("PILOT_CALIBRATION_" + op + " ")
+        windows, marker = capsys.readouterr().out.splitlines()
+        _, windows = json.loads(windows.removeprefix("PILOT_MEMORY_" + op + " "))
+        times = [point for phase in worker.CALIBRATION_PHASES for point in windows[phase]]
+        assert times == sorted(times) and all(type(point) is int for point in times)
+        marker = marker.removeprefix("PILOT_CALIBRATION_" + op + " ")
         assert len(json.loads(marker)) == 2
     assert [len(ids) for ids in batches[1]] == [32, 32] and batches[1][0] != batches[1][1]
     assert closed == [True]
 
 
-@pytest.mark.parametrize("mode", ["success", "port", "volume", "expired", "replacement"])
+@pytest.mark.parametrize("mode", ["success", "ranked", "port", "volume", "expired", "replacement", "cancel_during_sample", "timed_out"])
 def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp_path, monkeypatch, mode):
     task, obj, record, _ = contract(tmp_path, monkeypatch)
     op, container = record["labels"]["pilot.infra.launch"], "a" * 64
@@ -452,7 +612,7 @@ def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp
     req = {"action": "calibrate", "task_id": task, "candidate": {"kind": "capacity_calibration", "digest": record["candidate_digest"],
            "model_manifest_digest": record["model_manifest"], "image_digest": record["image"], "serving": serving},
            "deadline": time.time() + 60, "workload": shape, "gpu_ids": record["gpu_ids"], "gpu_uuids": ["GPU-7"], "min_free_mib": 4096,
-           "boot_id": "boot", "machine_identity": "machine"}
+           "boot_id": "boot", "machine_identity": "machine", "recipe": {"platform": "cuda"}, "gpu_total_mib": [20000]}
     space = worker.calibration_space({"disk_gib": 0.2, "memory_gib": 1})
     assert space["shm"] * 2 + 2 * 1024**2 <= 0.2 * 1024**3
     record.update(container_id=container, network=None, kind="capacity_calibration", space=space)
@@ -465,6 +625,9 @@ def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp
     if mode == "volume":
         obj["Mounts"].append({"Type": "volume", "Destination": "/data", "RW": True})
     phases, effects = [], []
+    sampled = []
+    clock = [1000.0]
+    rank_evidence = calibration_rank_evidence(record["gpu_ids"], req["gpu_uuids"], container, op)
     pool_line = "[2026-01-01 12:00:00] Mamba Cache is allocated. max_mamba_cache_size: 80, conv_state size: 0.30GB, ssm_state size: 2.50GB"
 
     def docker(args, **kwargs):
@@ -478,9 +641,12 @@ def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp
             if args[-1] == "generated":
                 obj["State"].update(Running=False, Status="exited", ExitCode=0)
         elif args[0] == "exec":
+            if len(phases) == 2 and mode == "timed_out":
+                clock[0] += 101
             return SimpleNamespace(stdout=worker.CALIBRATION_PHASES[len(phases)], returncode=0)
         elif args == ["logs", container]:
-            return SimpleNamespace(stdout=pool_line + "\nPILOT_CALIBRATION_" + op + " " + json.dumps(["d" * 64]) + "\n")
+            rank_line = "PILOT_TP_RANK " + json.dumps(rank_evidence["markers"][0]) + "\n" if mode == "ranked" else ""
+            return SimpleNamespace(stdout=rank_line + pool_line + "\nPILOT_CALIBRATION_" + op + " " + json.dumps(["d" * 64]) + "\n")
         elif args == ["rm", container]:
             obj.clear()
         else:
@@ -488,13 +654,23 @@ def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp
 
     monkeypatch.setattr(worker, "docker", docker)
     monkeypatch.setattr(worker, "command", lambda cmd, **_: SimpleNamespace(stdout="" if "compute-apps" in cmd[1] else "7, GPU-7, 20000"))
-    monkeypatch.setattr(worker, "cancelled", lambda *args: mode == "expired")
-    monkeypatch.setattr(worker, "calibration_memory", lambda *_: [1234] if len(phases) == 0 else None)
+    def sample(*args):
+        phase = worker.CALIBRATION_PHASES[len(phases)]
+        sampled.append(phase)
+        return rank_evidence["samples"][phase]
+    if mode in {"ranked", "cancel_during_sample"}:
+        monkeypatch.setattr(worker, "calibration_rank_sample", sample)
+    monkeypatch.setattr(worker, "cancelled", lambda *args: mode == "expired" or mode == "cancel_during_sample" and len(sampled) == 2)
+    monkeypatch.setattr(worker.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(worker, "calibration_memory", lambda *_, **kwargs: ([1234], [18766]) if len(phases) == 0 else None)
     monkeypatch.setattr(worker.time, "sleep", lambda _: None)
-    if mode != "success":
+    if mode not in {"success", "ranked"}:
         with pytest.raises((ValueError, InterruptedError)):
             worker.run_calibration(tmp_path, req, op, record)
-        assert effects == ([["start", container]] if mode == "replacement" else [])
+        if mode in {"cancel_during_sample", "timed_out"}:
+            assert phases == (["loaded"] if mode == "cancel_during_sample" else ["loaded", "warmed"])
+        else:
+            assert effects == ([["start", container]] if mode == "replacement" else [])
         return
     result = worker.run_calibration(tmp_path, req, op, record)
     assert phases == list(worker.CALIBRATION_PHASES) and effects[-1] == ["rm", container] and not obj
@@ -504,7 +680,22 @@ def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp
     verified = checked_calibration(row, binding)
     assert verified["cleanup_confirmed"] and not verified["capacity_verified"]
     assert verified["observations"]["state_pool_log"]["rows"][0]["slots"] == 80
-    assert set(verified["missing_measurements"]) == {"rank_device_mapping", "phase_memory_peaks", "device_memory_samples"}
+    gaps = {"phase_memory_peaks", "phase_memory_samples", "device_memory_samples"}
+    if mode == "ranked":
+        assert result["rank_evidence"] == rank_evidence
+        assert verified["observations"]["rank_device_mapping"] == [{"rank": 0, "gpu_id": 7}]
+    else:
+        assert result["rank_evidence"] is None
+        gaps.add("rank_device_mapping")
+    assert set(verified["missing_measurements"]) == gaps
+    old_request = {k: v for k, v in req.items() if k != "gpu_total_mib"}
+    old_digest = worker.digest(old_request)
+    old_value = {k: v for k, v in result.items() if k not in {"memory_trace", "rank_evidence"}}
+    legacy = checked_calibration({**row, "request": old_request, "request_digest": old_digest,
+                                  "result": {**old_value, "node_request_sha256": old_digest}}, {**binding, "request_sha256": old_digest})
+    assert set(legacy["missing_measurements"]) == {"device_memory_samples", "rank_device_mapping", "phase_memory_peaks"}
+    with pytest.raises(ValueError, match="trace envelope"):
+        checked_calibration({**row, "result": old_value}, binding)
     for field, value in [("workload", {}), ("container_id", "wrong"), ("cleanup_confirmed", False), ("gpu_ids", [True])]:
         with pytest.raises(ValueError):
             checked_calibration({**row, "result": {**result, field: value}}, binding)
@@ -554,6 +745,100 @@ def test_calibration_recovery_fences_late_submission_and_checks_request_identity
     with pytest.raises(ValueError, match="registration"):
         calibration_scope(executor, {**probe, "boot_id": "restarted"})
     assert calibration_scope(executor, {**probe, "boot_id": "restarted"}, recovering=True)["boot_id"] == "restarted"
+
+
+@pytest.mark.parametrize("platform", ["cuda", "musa"])
+def test_calibration_samples_track_frozen_physical_cards_in_authorized_order(monkeypatch, platform):
+    if platform == "cuda":
+        ids = ["GPU-3", "GPU-1"]
+        lines = ["1, GPU-1, 100, 700", "3, GPU-3, 700, 100"]
+    else:
+        ids = ["musa-03:00.0", "musa-01:00.0"]
+        lines = ["1 S5000 | 01:00.0 | 0% 700MiB(800MiB)", "3 S5000 | 03:00.0 | 0% 100MiB(800MiB)"]
+    monkeypatch.setattr(worker, "command", lambda cmd, *, timeout: SimpleNamespace(stdout="\n".join(lines)))
+    assert worker.calibration_memory(platform, [3, 1], ids) == ([700, 100], [100, 700])
+    assert worker.calibration_memory(platform, [3, 1], ids[::-1]) is None
+    lines.append(lines[0])
+    assert worker.calibration_memory(platform, [3, 1], ids) is None
+    lines.clear()
+    assert worker.calibration_memory(platform, [3, 1], ids) is None
+
+
+def test_calibration_uses_only_device_reads_inside_engine_phase_windows():
+    ms = 1_000_000
+    ids, uuids, op, container = [3, 1], ["GPU-3", "GPU-1"], "a" * 32, "b" * 64
+    windows = {"loaded": [10, 3010], "warmed": [4010, 4540], "generated": [5000, 6200]}
+    samples = [[1, 21, [9999, 9999]], [550, 570, [100, 5000]], [1080, 1100, [4500, 150]],
+               [1610, 1640, None], [2200, 2220, [350, 1500]], [3001, 3025, [9999, 9999]],
+               [4200, 4210, None], [4950, 5100, [9999, 9999]], [6000, 6010, [90, 220]]]
+    trace = {"source": "nvidia-smi", "time_namespace": "time:[42]", "interval_ms": 500, "elapsed_ns": 7000 * ms,
+             "gpu_ids": ids, "gpu_uuids": uuids, "operation_id": op, "container_id": container,
+             "windows_ns": {k: [s * ms, e * ms] for k, (s, e) in windows.items()},
+             "samples": [[s * ms, e * ms, v] for s, e, v in samples]}
+    result = worker.calibration_memory_windows(trace, ids, uuids, op, container)
+    assert result == {
+        "loaded": {"window_ms": 3000, "sample_count": 3, "failed_samples": 1, "max_gap_ms": 1140, "sampled_max_used_mib": [4500, 5000]},
+        "warmed": {"window_ms": 530, "sample_count": 0, "failed_samples": 1, "max_gap_ms": 530, "sampled_max_used_mib": None},
+        "generated": {"window_ms": 1200, "sample_count": 1, "failed_samples": 0, "max_gap_ms": 1010, "sampled_max_used_mib": [90, 220]}}
+    for changed in [
+        {"gpu_ids": [1, 3]}, {"gpu_uuids": uuids[::-1]}, {"gpu_ids": [3, True]}, {"source": "mthreads-gmi"},
+        {"operation_id": "old"}, {"container_id": "other"}, {"time_namespace": None},
+        {"windows_ns": {**trace["windows_ns"], "warmed": trace["windows_ns"]["loaded"]}},
+        {"elapsed_ns": 100_000 * ms, "windows_ns": {**trace["windows_ns"], "generated": [5000 * ms, 96_000 * ms]}},
+        {"samples": trace["samples"][::-1]}, {"samples": [[0, 1, [1]]]}, {"samples": [[0, 1, [True, 2]]]},
+        {"samples": [[0, 1, [1, 2]]] * (worker.CALIBRATION_SAMPLE_LIMIT + 1)}, {"interval_ms": 0},
+    ]:
+        with pytest.raises(ValueError):
+            worker.calibration_memory_windows({**trace, **changed}, ids, uuids, op, container)
+
+
+def test_calibration_memory_sampler_retires_and_matches_single_runner_clock(monkeypatch, capsys):
+    counter = [0]
+    def memory(*args, timeout):
+        assert 0 < timeout <= 2
+        return [1000 - counter[0]], [counter[0]]
+    monkeypatch.setattr(worker, "calibration_memory", memory)
+    monkeypatch.setattr(worker.os, "readlink", lambda _: "time:[42]")
+    monkeypatch.setattr(worker.time, "monotonic_ns", time.perf_counter_ns)
+    record = {"platform": "cuda", "gpu_ids": [1], "container_id": "b" * 64}
+    request = {"gpu_uuids": ["GPU-1"], "deadline": time.time() + 30}
+    op = "a" * 32
+    def observe(used):
+        start = time.monotonic_ns() - sampler.origin
+        counter[0] = used
+        end = time.monotonic() + 5
+        while time.monotonic() < end:
+            if sampler.rows and sampler.rows[-1][0] >= start and sampler.rows[-1][2] == [used]:
+                return
+            time.sleep(0.01)
+        pytest.fail("Sampler did not observe the active engine phase")
+
+    class SGLang:
+        def __init__(self, **_):
+            observe(500)
+
+        def generate(self, *, input_ids, sampling_params):
+            count = sampling_params["max_new_tokens"]
+            observe(600 if count == 1 else 700)
+            return [{"output_ids": [3] * count, "meta_info": {"prompt_tokens": len(ids), "completion_tokens": count}} for ids in input_ids]
+
+        def shutdown(self):
+            pass
+
+    program = {"__name__": "calibration"}
+    exec(worker.CALIBRATION_RUNNER, program)
+    program["checkpoint"] = lambda phase: None
+    monkeypatch.setitem(sys.modules, "sglang", SimpleNamespace(Engine=SGLang))
+    monkeypatch.setattr(sys, "argv", ["calibrate", json.dumps([{"tp_size": 1}, {"concurrency": 1, "input_tokens": 16, "output_tokens": 8}, op])])
+    with worker.CalibrationMemorySampler(record, request, op) as sampler:
+        program["run"]()
+    assert not sampler.thread.is_alive()
+    marker = capsys.readouterr().out
+    trace = sampler.trace(marker)
+    phases = worker.calibration_memory_windows(trace, [1], ["GPU-1"], op, record["container_id"])
+    assert [phases[p]["sampled_max_used_mib"] for p in worker.CALIBRATION_PHASES] == [[500], [600], [700]]
+    for log in ["", marker + "\n" + marker, marker.replace("time:[42]", "time:[43]"), marker.replace(op, "c" * 32)]:
+        assert sampler.trace(log) is None
 
 
 def test_calibration_cleanup_preserves_uncertain_create_then_reclaims_matching_container(tmp_path, monkeypatch):

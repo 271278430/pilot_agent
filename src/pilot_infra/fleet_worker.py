@@ -332,8 +332,55 @@ sys.exit(p.wait())
 
 _ACTIVE_DISTRIBUTED = {}
 
-CALIBRATION_RUNNER = """import hashlib,json,sys,time
+CALIBRATION_RUNNER = """import hashlib,inspect,json,os,sys,time
+from functools import partial
 from pathlib import Path
+
+def emit_rank(operation, server, assigned_rank, assigned_gpu):
+    try:
+        import torch
+        from sglang.srt.distributed.parallel_state import get_tensor_model_parallel_rank
+        rank = get_tensor_model_parallel_rank()
+        device = torch.get_device_module(server.device).current_device()
+        if type(rank) is not int or type(device) is not int or rank != assigned_rank or device != assigned_gpu:
+            return
+        proc = Path('/proc/self')
+        marker = {'operation_id': operation, 'rank': rank, 'local_gpu': device, 'pid': os.getpid(),
+                  'pid_ns': (proc/'ns/pid').stat().st_ino, 'start_ticks': int((proc/'stat').read_text().rsplit(')', 1)[1].split()[19])}
+        os.write(1, ('PILOT_TP_RANK ' + json.dumps(marker) + chr(10)).encode())
+    except (ImportError, AttributeError, KeyError, RuntimeError, OSError, ValueError, TypeError, IndexError):
+        return
+
+def observed_scheduler(operation, *args, **kwargs):
+    from sglang.srt.managers.scheduler import run_scheduler_process
+    try:
+        bound = inspect.signature(run_scheduler_process).bind(*args, **kwargs)
+    except (TypeError, ValueError):
+        return run_scheduler_process(*args, **kwargs)
+    if {'pipe_writer', 'gpu_id', 'tp_rank', 'server_args'} <= bound.arguments.keys():
+        writer = bound.arguments['pipe_writer']
+        class ReadyPipe:
+            def send(self, message):
+                if isinstance(message, dict) and message.get('status') == 'ready':
+                    emit_rank(operation, bound.arguments['server_args'], bound.arguments['tp_rank'], bound.arguments['gpu_id'])
+                return writer.send(message)
+            def __getattr__(self, key):
+                return getattr(writer, key)
+        bound.arguments['pipe_writer'] = ReadyPipe()
+    return run_scheduler_process(*bound.args, **bound.kwargs)
+
+def observed_engine(engine, operation):
+    if not hasattr(engine, 'run_scheduler_process_func'):
+        return engine
+    try:
+        from sglang.srt.managers.scheduler import run_scheduler_process
+    except ImportError:
+        return engine
+    if engine.run_scheduler_process_func is not run_scheduler_process:
+        return engine
+    class Engine(engine):
+        run_scheduler_process_func = staticmethod(partial(observed_scheduler, operation))
+    return Engine
 
 def checkpoint(phase):
     marker = Path('/tmp/pilot-phase')
@@ -344,9 +391,11 @@ def checkpoint(phase):
         time.sleep(0.1)
 
 def run():
+    load_start = time.monotonic_ns()
     import sglang
     settings, workload, operation = json.loads(sys.argv[1])
-    engine = sglang.Engine(model_path='/model', dtype='bfloat16', skip_tokenizer_init=True, log_level='info', **settings)
+    engine = observed_engine(sglang.Engine, operation)(model_path='/model', dtype='bfloat16', skip_tokenizer_init=True, log_level='info', **settings)
+    windows = {'loaded': [load_start, time.monotonic_ns()]}
     try:
         checkpoint('loaded')
         def generate(inputs, count):
@@ -362,16 +411,25 @@ def run():
                     raise ValueError('Unverified token counts')
                 result.append(hashlib.sha256(json.dumps(output).encode()).hexdigest())
             return result
+        warmup_start = time.monotonic_ns()
         generate([[33] * 16], 1)
+        windows['warmed'] = [warmup_start, time.monotonic_ns()]
         checkpoint('warmed')
         prompts = [[i+1] * workload['input_tokens'] for i in range(workload['concurrency'])]
-        started = time.monotonic()
+        started = time.monotonic_ns()
         hashes = generate(prompts, workload['output_tokens'])
-        if time.monotonic() - started > 90:
+        finished = time.monotonic_ns()
+        windows['generated'] = [started, finished]
+        if finished - started > 90_000_000_000:
             raise ValueError('Fixed calibration request exceeded its reviewed timeout')
         checkpoint('generated')
     finally:
         engine.shutdown()
+    try:
+        namespace = str(Path('/proc/self/ns/time').readlink())
+    except OSError:
+        namespace = None
+    print('PILOT_MEMORY_' + operation + ' ' + json.dumps([namespace, windows]), flush=True)
     print('PILOT_CALIBRATION_' + operation + ' ' + json.dumps(hashes), flush=True)
 
 if __name__ == '__main__':
@@ -381,6 +439,7 @@ if __name__ == '__main__':
 CALIBRATION_BOOT = ("import os,sys;from pathlib import Path;p=Path('/tmp/pilot-calibration.py');"
                     "p.write_text(sys.argv[1]);os.execv(sys.executable,[sys.executable,str(p),sys.argv[2]])")
 CALIBRATION_PHASES = ("loaded", "warmed", "generated")
+CALIBRATION_SAMPLE_LIMIT = 4096
 
 
 def calibration_workload(value, serving):
@@ -405,17 +464,27 @@ def calibration_space(limits):
     }}
 
 
-def calibration_memory(platform, gpu_ids):
+def musa_memory_rows(raw):
+    return [(int(i), "musa-" + pci.strip(), int(total) - int(used), int(used)) for i, pci, used, total in re.findall(
+        r"^[ \t]*(\d+)[ \t]+[^|\r\n]+\|([^|\r\n]+)\|[ \t]*\d+%[ \t]+(\d+)MiB\((\d+)MiB\)", raw, re.M)]
+
+
+def calibration_memory(platform, gpu_ids, gpu_uuids, *, timeout=2):
     try:
         if platform == "musa":
-            free, _ = musa_capacity()
+            rows = musa_memory_rows(command(["mthreads-gmi"], timeout=timeout).stdout)
+        elif platform == "cuda":
+            query = ["nvidia-smi", "--query-gpu=index,uuid,memory.free,memory.used", "--format=csv,noheader,nounits"]
+            rows = [(int(i), u.strip(), int(free), int(used)) for i, u, free, used in csv.reader(command(query, timeout=timeout).stdout.splitlines())]
         else:
-            raw = command(["nvidia-smi", "--query-gpu=index,memory.free", "--format=csv,noheader,nounits"], timeout=5).stdout
-            free = {int(index): int(amount) for index, amount in csv.reader(raw.splitlines())}
-        values = [free[gpu] for gpu in gpu_ids]
-        if all(type(amount) is int and amount >= 0 for amount in values):
-            return values
-    except (ValueError, KeyError, OSError, subprocess.SubprocessError):
+            return None
+        devices = {i: (u, free, used) for i, u, free, used in rows}
+        selected = [devices[i] for i in gpu_ids]
+        if (len(devices) == len(rows) == len({u for _, u, _, _ in rows})
+                and [u for u, _, _ in selected] == gpu_uuids
+                and all(0 <= free <= 2**32 and 0 <= used <= 2**32 for _, free, used in selected)):
+            return [free for _, free, _ in selected], [used for _, _, used in selected]
+    except (ValueError, KeyError, OSError, csv.Error, subprocess.SubprocessError):
         pass
     return None
 
@@ -427,8 +496,7 @@ def calibration_idle(record, request):
         raise ValueError("Calibration device and memory grant missing")
     if record["platform"] == "musa":
         raw = command(["mthreads-gmi"], timeout=8).stdout
-        rows = [(int(i), "musa-" + pci.strip(), int(total) - int(used)) for i, pci, used, total in re.findall(
-            r"^\s*(\d+)\s+[^|]+\|([^|]+)\|\s*\d+%\s+(\d+)MiB\((\d+)MiB\)", raw, re.M)]
+        rows = [(i, u, free) for i, u, free, _ in musa_memory_rows(raw)]
         busy = musa_busy_devices(raw, {i for i, _, _ in rows})
     else:
         raw = command(["nvidia-smi", "--query-gpu=index,uuid,memory.free", "--format=csv,noheader,nounits"], timeout=8).stdout
@@ -440,6 +508,305 @@ def calibration_idle(record, request):
             or any(i not in inventory or inventory[i][0] != expected[pos] or inventory[i][1] < minimum for pos, i in enumerate(ids))):
         raise ValueError("Calibration GPU occupied, changed or below its reviewed memory floor")
     return [inventory[i][1] for i in ids]
+
+
+def calibration_process_memory(platform):
+    if platform == "musa":
+        raw = command(["mthreads-gmi"], timeout=4).stdout
+        devices = [(i, uid) for i, uid, _, _ in musa_memory_rows(raw)]
+        inventory = dict(devices)
+        processes = [(inventory[gpu], pid, mib) for gpu, pid, mib in musa_process_memory(raw, inventory)]
+    elif platform == "cuda":
+        raw = command(["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader,nounits"], timeout=4).stdout
+        devices = [(int(i), uid.strip()) for i, uid in csv.reader(raw.splitlines())]
+        fields = ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,used_gpu_memory", "--format=csv,noheader,nounits"]
+        raw = command(fields, timeout=4).stdout
+        processes = [(uid.strip(), int(pid), int(mib)) for uid, pid, mib in csv.reader(raw.splitlines())]
+        inventory = dict(devices)
+    else:
+        raise ValueError("Unknown calibration device platform")
+    identities = set(inventory.values())
+    if len(inventory) != len(devices) or len(identities) != len(devices) or len(processes) > 8192:
+        raise ValueError("Ambiguous calibration device inventory")
+    memory = {}
+    for uid, pid, mib in processes:
+        row = memory.setdefault(pid, {})
+        if uid not in identities or uid in row or pid <= 1 or not 0 < mib <= 2**27:
+            raise ValueError("Incomplete GPU process residency")
+        row[uid] = mib
+    return inventory, memory
+
+
+def calibration_process(path):
+    stat_fields = (path / "stat").read_bytes().rsplit(b")", 1)[1].split()
+    nspid = re.search(rb"^NSpid:[ \t]+(\d+(?:[ \t]+\d+)+)[ \t]*$", (path / "status").read_bytes(), re.M)
+    if not nspid or int(nspid[1].split()[0]) != int(path.name) or stat_fields[0] == b"Z":
+        raise ValueError("Unverified calibration PID namespace")
+    return {"host_pid": int(path.name), "pid": int(nspid[1].split()[-1]), "start_ticks": int(stat_fields[19]),
+            "pid_ns": (path / "ns/pid").stat().st_ino}
+
+
+def calibration_rank_sample(obj, record, gpu_uuids, *, proc=Path("/proc")):
+    try:
+        init_pid = obj["State"]["Pid"]
+        init = calibration_process(proc / str(init_pid))
+        if init["pid"] != 1 or obj["Id"] != record["container_id"]:
+            return None
+        rows = docker(["top", record["container_id"], "-eo", "pid"], timeout=4).stdout.strip().splitlines()
+        if not rows or rows[0].strip() != "PID" or len(rows) > 1025:
+            return None
+        pids = [int(line) for line in rows[1:]]
+        if len(set(pids)) != len(pids) or init_pid not in pids:
+            return None
+        before = {}
+        for pid in pids:
+            try:
+                before[pid] = calibration_process(proc / str(pid))
+            except FileNotFoundError:
+                continue
+        platform, gpu_ids = record["platform"], record["gpu_ids"]
+        inventory, memory = calibration_process_memory(platform)
+        devices = [[gpu, inventory[gpu]] for gpu in gpu_ids]
+        if [uid for _, uid in devices] != gpu_uuids:
+            return None
+        selected = [(pid, allocations) for pid, allocations in memory.items() if set(allocations).intersection(gpu_uuids)]
+        if len(selected) != len(gpu_ids):
+            return None
+        result = []
+        variable = b"MUSA_VISIBLE_DEVICES=" if platform == "musa" else b"CUDA_VISIBLE_DEVICES="
+        for pid, allocations in selected:
+            if pid not in before or before[pid]["pid_ns"] != init["pid_ns"] or not set(allocations) <= set(gpu_uuids):
+                return None
+            path = proc / str(pid)
+            with (path / "environ").open("rb") as source:
+                env = source.read(65537)
+            visible = [v[len(variable):].decode("ascii") for v in env.split(b"\0") if v.startswith(variable)]
+            if len(env) > 65536 or len(visible) != 1 or calibration_process(path) != before[pid]:
+                return None
+            result.append({**before[pid], "visible_devices": visible[0], "memory_mib": allocations})
+        if calibration_process(proc / str(init_pid)) == init:
+            return {"init": init, "devices": devices, "processes": result}
+    except (OSError, subprocess.SubprocessError, ValueError, LookupError, TypeError):
+        pass
+    return None
+
+
+def calibration_rank_mapping(raw, gpu_ids, gpu_uuids, container_id, operation_id):
+    if type(raw) is not dict or set(raw) != {"method", "platform", "operation_id", "container_id", "markers", "samples"}:
+        return None
+    if (raw["method"] != "sglang_tp_residency_v1" or raw["container_id"] != container_id or raw["operation_id"] != operation_id
+            or type(gpu_ids) is not list or not 1 <= len(gpu_ids) <= 128 or type(gpu_uuids) is not list
+            or len(gpu_uuids) != len(gpu_ids) or raw["platform"] not in ("musa", "cuda")):
+        return None
+    count = len(gpu_ids)
+    prefix = "musa-" if raw["platform"] == "musa" else "GPU-"
+    if (not all(type(i) is int and 0 <= i <= 127 for i in gpu_ids) or len(set(gpu_ids)) != count
+            or not all(type(s) is str and s.startswith(prefix) and len(s) <= 128 for s in gpu_uuids) or len(set(gpu_uuids)) != count):
+        return None
+    markers, samples = raw["markers"], raw["samples"]
+    if type(markers) is not list or len(markers) != count or type(samples) is not dict or set(samples) != {"loaded", "warmed"}:
+        return None
+    identity = {"pid", "start_ticks", "pid_ns"}
+    process_keys = identity | {"host_pid"}
+    markers_by_pid = {}
+    for marker in markers:
+        if (type(marker) is not dict or set(marker) != identity | {"rank", "local_gpu", "operation_id"}
+                or not all(type(marker[k]) is int and 0 < marker[k] < 2**63 for k in identity)
+                or marker["pid"] <= 1 or marker["pid"] >= 2**31 or marker["operation_id"] != operation_id
+                or type(marker["rank"]) is not int or not 0 <= marker["rank"] < count
+                or type(marker["local_gpu"]) is not int or not 0 <= marker["local_gpu"] < count):
+            return None
+        markers_by_pid[marker["pid"]] = marker
+    if len(markers_by_pid) != count or len({m["rank"] for m in markers}) != count:
+        return None
+    visible = ",".join(str(i) for i in range(count)) if raw["platform"] == "musa" else ",".join(gpu_uuids)
+    snapshots = []
+    for phase in ("loaded", "warmed"):
+        sample = samples[phase]
+        if type(sample) is not dict or set(sample) != {"init", "devices", "processes"}:
+            return None
+        init, devices, processes = sample["init"], sample["devices"], sample["processes"]
+        if (type(init) is not dict or set(init) != process_keys or not all(type(v) is int and 0 < v < 2**63 for v in init.values())
+                or init["pid"] != 1 or not 1 < init["host_pid"] < 2**31 or type(devices) is not list or len(devices) != count
+                or any(type(pair) is not list or len(pair) != 2 or type(pair[0]) is not int or pair != [i, u]
+                       for pair, i, u in zip(devices, gpu_ids, gpu_uuids, strict=True))
+                or type(processes) is not list or len(processes) != count):
+            return None
+        observed = {}
+        for row in processes:
+            if (type(row) is not dict or set(row) != process_keys | {"visible_devices", "memory_mib"}
+                    or not all(type(row[k]) is int and 0 < row[k] < 2**63 for k in process_keys)
+                    or not 1 < row["host_pid"] < 2**31 or row["host_pid"] == init["host_pid"] or row["host_pid"] in observed
+                    or row["pid_ns"] != init["pid_ns"] or row["start_ticks"] < init["start_ticks"]):
+                return None
+            marker, memory = markers_by_pid.get(row["pid"]), row["memory_mib"]
+            if (not marker or any(row[k] != marker[k] for k in identity)
+                    or type(memory) is not dict or not set(memory) <= set(gpu_uuids)
+                    or not all(type(mib) is int and 0 < mib <= 2**27 for mib in memory.values())):
+                return None
+            claimed = gpu_uuids[marker["rank"]]
+            group_visible = row["visible_devices"] == visible and marker["local_gpu"] == marker["rank"]
+            one_visible = raw["platform"] == "cuda" and row["visible_devices"] == claimed and marker["local_gpu"] == 0
+            if not (group_visible or one_visible):
+                return None
+            primary = memory.get(claimed, 0)
+            secondary = max((mib for uid, mib in memory.items() if uid != claimed), default=0)
+            if primary < 1024 or secondary > 256 or primary < 16 * secondary or primary * 10 < 9 * sum(memory.values()):
+                return None
+            observed[row["host_pid"]] = marker["rank"]
+        if len(set(observed.values())) != count:
+            return None
+        snapshots.append((init, observed))
+    if snapshots[0] != snapshots[1]:
+        return None
+    return [{"rank": rank, "gpu_id": gpu_ids[rank]} for rank in sorted(snapshots[0][1].values())]
+
+
+def calibration_rank_receipt(log, samples, record, gpu_uuids, operation_id):
+    prefix = "PILOT_TP_RANK "
+    lines = [line[len(prefix):] for line in log.splitlines() if line.startswith(prefix)]
+    ids, container = record["gpu_ids"], record["container_id"]
+    if len(lines) != len(ids) or any(len(line) > 512 for line in lines):
+        return None
+    try:
+        markers = [json.loads(line) for line in lines]
+        if any(json.dumps(marker) != line for marker, line in zip(markers, lines, strict=True)):
+            return None
+    except ValueError:
+        return None
+    raw = {"method": "sglang_tp_residency_v1", "platform": record["platform"], "operation_id": operation_id,
+           "container_id": container, "markers": markers, "samples": samples}
+    return raw if calibration_rank_mapping(raw, ids, gpu_uuids, container, operation_id) else None
+
+
+class CalibrationMemorySampler:
+    def __init__(self, record, request, operation):
+        self.platform = record["platform"]
+        self.devices = record["gpu_ids"]
+        self.identities = request["gpu_uuids"]
+        self.operation = operation
+        self.container = record["container_id"]
+        self.deadline = request["deadline"]
+        self.origin = time.monotonic_ns()
+        remaining_ms = max(0, int((self.deadline - time.time()) * 1000))
+        self.until = self.origin + remaining_ms * 1_000_000
+        self.interval_ms = max(500, remaining_ms // (CALIBRATION_SAMPLE_LIMIT - 1) + 1)
+        self.stopped = threading.Event()
+        self.thread = None
+        self.rows = []
+        try:
+            self.namespace = os.readlink("/proc/self/ns/time")
+        except OSError:
+            self.namespace = None
+
+    def __enter__(self):
+        if self.namespace:
+            self.thread = threading.Thread(target=self._poll, daemon=True)
+            try:
+                self.thread.start()
+            except RuntimeError:
+                self.thread = None
+        return self
+
+    def __exit__(self, *args):
+        self.stop()
+
+    def stop(self):
+        if self.stopped.is_set():
+            return
+        self.stopped.set()
+        if self.thread is not None:
+            self.thread.join(timeout=3)
+        self.elapsed_ns = time.monotonic_ns() - self.origin
+
+    def _poll(self):
+        while not self.stopped.is_set() and len(self.rows) < CALIBRATION_SAMPLE_LIMIT:
+            start = time.monotonic_ns()
+            remaining = min(self.deadline - time.time(), (self.until - start) / 1e9)
+            if remaining <= 0:
+                break
+            reading = calibration_memory(self.platform, self.devices, self.identities, timeout=min(2, remaining))
+            self.rows.append([start - self.origin, time.monotonic_ns() - self.origin, reading[1] if reading else None])
+            self.stopped.wait(self.interval_ms / 1000)
+
+    def trace(self, log):
+        if self.thread is None or self.thread.is_alive():
+            return None
+        prefix = "PILOT_MEMORY_" + self.operation + " "
+        markers = [line[len(prefix):] for line in log.splitlines() if line.startswith(prefix)]
+        if len(markers) != 1 or len(markers[0]) > 512:
+            return None
+        try:
+            namespace, windows = json.loads(markers[0])
+            if self.namespace != namespace or not isinstance(windows, dict) or set(windows) != set(CALIBRATION_PHASES):
+                return None
+            if any(type(w) is not list or len(w) != 2 or any(type(t) is not int for t in w) for w in windows.values()):
+                return None
+            offsets = {p: [start - self.origin, end - self.origin] for p, (start, end) in windows.items()}
+            trace = {"source": "nvidia-smi" if self.platform == "cuda" else "mthreads-gmi",
+                     "operation_id": self.operation, "container_id": self.container,
+                     "gpu_ids": self.devices, "gpu_uuids": self.identities, "time_namespace": namespace,
+                     "interval_ms": self.interval_ms, "elapsed_ns": self.elapsed_ns,
+                     "windows_ns": offsets, "samples": self.rows}
+            calibration_memory_windows(trace, self.devices, self.identities, self.operation, self.container)
+            return trace
+        except (ValueError, TypeError):
+            return None
+
+
+def calibration_memory_windows(trace, gpu_ids, gpu_uuids, operation_id, container_id):
+    if trace is None:
+        return None
+    fields = {"source", "operation_id", "container_id", "gpu_ids", "gpu_uuids", "time_namespace", "interval_ms", "elapsed_ns", "windows_ns", "samples"}
+    if (not isinstance(trace, dict) or set(trace) != fields or trace["operation_id"] != operation_id
+            or trace["container_id"] != container_id or trace["gpu_ids"] != gpu_ids or trace["gpu_uuids"] != gpu_uuids
+            or not isinstance(gpu_ids, list) or not 1 <= len(gpu_ids) <= 8
+            or any(type(i) is not int or not 0 <= i <= 127 for i in trace["gpu_ids"])
+            or len(set(gpu_ids)) != len(gpu_ids)
+            or not isinstance(gpu_uuids, list) or len(gpu_uuids) != len(gpu_ids) or not all(isinstance(u, str) and u for u in gpu_uuids)
+            or len(set(gpu_uuids)) != len(gpu_uuids) or trace["source"] not in ("nvidia-smi", "mthreads-gmi")
+            or any(u.startswith("musa-") != (trace["source"] == "mthreads-gmi") for u in gpu_uuids)
+            or not isinstance(trace["time_namespace"], str) or not re.fullmatch(r"time:\[[1-9]\d{0,19}\]", trace["time_namespace"])
+            or type(trace["interval_ms"]) is not int or not 500 <= trace["interval_ms"] <= 30000
+            or type(trace["elapsed_ns"]) is not int or not 0 < trace["elapsed_ns"] <= 86_460_000_000_000
+            or not isinstance(trace["windows_ns"], dict) or set(trace["windows_ns"]) != set(CALIBRATION_PHASES)
+            or not isinstance(trace["samples"], list) or len(trace["samples"]) > CALIBRATION_SAMPLE_LIMIT):
+        raise ValueError("Calibration memory trace differs from its run or device scope")
+    previous = 0
+    for phase in CALIBRATION_PHASES:
+        window = trace["windows_ns"][phase]
+        if (not isinstance(window, list) or len(window) != 2 or not all(type(t) is int for t in window)
+                or not previous <= window[0] < window[1] <= trace["elapsed_ns"]
+                or phase == "generated" and window[1] - window[0] > 90_000_000_000):
+            raise ValueError("Invalid engine phase window")
+        previous = window[1]
+    previous = None
+    for row in trace["samples"]:
+        if not isinstance(row, list) or len(row) != 3:
+            raise ValueError("Invalid memory sample")
+        start, end, used = row
+        if (type(start) is not int or type(end) is not int or not 0 <= start < end <= trace["elapsed_ns"]
+                or previous is not None and start - previous < (trace["interval_ms"] - 1) * 1_000_000
+                or used is not None and (not isinstance(used, list) or len(used) != len(gpu_ids)
+                                         or any(type(m) is not int or not 0 <= m <= 2**32 for m in used))):
+            raise ValueError("Invalid elapsed time or values in memory trace")
+        previous = end
+    result = {}
+    for phase in CALIBRATION_PHASES:
+        begin, finish = trace["windows_ns"][phase]
+        cursor, gap, count, failures, maxima = begin, 0, 0, 0, None
+        for start, end, used in trace["samples"]:
+            if begin <= start <= end <= finish:
+                if used is None:
+                    failures += 1
+                    continue
+                gap = max(gap, end - cursor)
+                cursor = start
+                maxima = used.copy() if maxima is None else list(map(max, maxima, used))
+                count += 1
+        result[phase] = {"window_ms": (finish - begin + 999_999) // 1_000_000, "sample_count": count, "failed_samples": failures,
+                         "max_gap_ms": (max(gap, finish - cursor) + 999_999) // 1_000_000, "sampled_max_used_mib": maxima}
+    return result
 
 
 ADAPTER_RUNNER = """import importlib.util,json
@@ -794,10 +1161,10 @@ def cuda_busy_devices(text, gpu_map):
     return busy
 
 
-def musa_busy_devices(text, gpu_indices):
+def musa_process_memory(text, gpu_indices):
     if "Processes:" not in text:
         raise ValueError("GPU process occupancy could not be verified")
-    busy = set()
+    rows = []
     saw_process = saw_empty = False
     for line in text.split("Processes:", 1)[1].splitlines():
         row = re.fullmatch(r"\s*(\d+)\s+(\d+)\s+(.+?)\s+(\d+)MiB\s*", line)
@@ -806,7 +1173,7 @@ def musa_busy_devices(text, gpu_indices):
             if index not in gpu_indices:
                 raise ValueError("GPU process occupancy could not be verified")
             saw_process = True
-            busy.add(index)
+            rows.append((index, int(row[2]), int(row[4])))
         elif line.strip().lower() == "no running processes found":
             saw_empty = True
         elif not (not line.strip() or re.fullmatch(r"[\s+|=\-]+", line)
@@ -815,7 +1182,11 @@ def musa_busy_devices(text, gpu_indices):
             raise ValueError("GPU process occupancy could not be verified")
     if saw_process == saw_empty:
         raise ValueError("GPU process occupancy could not be verified")
-    return busy
+    return rows
+
+
+def musa_busy_devices(text, gpu_indices):
+    return {gpu for gpu, _, _ in musa_process_memory(text, gpu_indices)}
 
 
 def musa_capacity():
@@ -2921,16 +3292,22 @@ def calibration_container(obj, record):
 
 
 def run_calibration(root, request, operation_id, record):
-    container = record["container_id"]
     obj = inspect(record["name"])
     if not calibration_container(obj, record) or obj["State"].get("Status") != "created":
         raise ValueError("Calibration container differs from the reviewed sandbox")
-    gpu_ids, workload = record["gpu_ids"], request["workload"]
     samples = {"before_start": calibration_idle(record, request)}
     if cancelled(root, operation_id, request["deadline"]):
         raise InterruptedError("Calibration cancelled before start")
+    with CalibrationMemorySampler(record, request, operation_id) as memory:
+        return observe_calibration(root, request, operation_id, record, samples, memory)
+
+
+def observe_calibration(root, request, operation_id, record, samples, memory):
+    container = record["container_id"]
+    gpu_ids, workload = record["gpu_ids"], request["workload"]
     docker(["start", container])
     phases = []
+    rank_samples = {}
     request_deadline = None
     while not cancelled(root, operation_id, request["deadline"]):
         obj = inspect(record["name"])
@@ -2957,7 +3334,14 @@ def run_calibration(root, request, operation_id, record):
                 if (record.get("cpu_ids") and container_cpu_ids(obj) != record["cpu_ids"]
                         or record.get("pid_limit") and container_pid_limit(obj, lambda: inspect(record["name"])) != record["pid_limit"]):
                     raise ValueError("Calibration runtime quota changed")
-            samples[phase] = calibration_memory(record["platform"], gpu_ids)
+            reading = calibration_memory(record["platform"], gpu_ids, request["gpu_uuids"])
+            samples[phase] = reading[0] if reading else None
+            if phase in {"loaded", "warmed"}:
+                rank_samples[phase] = calibration_rank_sample(obj, record, request["gpu_uuids"])
+            if cancelled(root, operation_id, request["deadline"]):
+                raise InterruptedError("Calibration lease expired or was cancelled before the next phase")
+            if request_deadline and time.monotonic() >= request_deadline:
+                raise ValueError("Fixed calibration request exceeded its reviewed timeout")
             if phase in {"warmed", "generated"}:
                 request_deadline = time.monotonic() + 100 if phase == "warmed" else None
             docker(["exec", container, "python3", "-I", "-c",
@@ -2966,6 +3350,7 @@ def run_calibration(root, request, operation_id, record):
         time.sleep(1)
     else:
         raise InterruptedError("Calibration lease expired or was cancelled")
+    memory.stop()
     log = docker(["logs", container], merge_streams=True, encoding="utf-8", errors="replace").stdout
     marker = "PILOT_CALIBRATION_" + operation_id + " "
     receipts = [line.removeprefix(marker) for line in log.splitlines() if line.startswith(marker)]
@@ -2984,7 +3369,8 @@ def run_calibration(root, request, operation_id, record):
             "image_digest": record["image"], "model_manifest_sha256": record["model_manifest"],
             "gpu_ids": gpu_ids, "container_id": container, "machine_identity": record["machine_identity"], "boot_id": record["boot_id"],
             "workload": workload, "observations": {"output_token_sha256": outputs, "device_free_mib": samples},
-            "pool_log_lines": selected}
+            "pool_log_lines": selected, "memory_trace": memory.trace(log),
+            "rank_evidence": calibration_rank_receipt(log, rank_samples, record, request["gpu_uuids"], operation_id)}
 
 
 def wait_for_model(root, request, operation_id, record):

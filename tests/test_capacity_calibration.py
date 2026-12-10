@@ -1,5 +1,6 @@
 """Exercise approved fixed calibration Jobs from planning through cleanup and scoped reuse."""
 
+import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
 
@@ -26,8 +27,7 @@ def calibration(reviewable_calibration):
     return domain, session, task, observation
 
 
-@pytest.fixture
-def calibration_node(monkeypatch):
+def install_calibration_node(monkeypatch, measurements=None):
     jobs, calls = {}, []
     def call(self, server, executor, action, payload):
         calls.append(action)
@@ -49,6 +49,7 @@ def calibration_node(monkeypatch):
                       "machine_identity": req["machine_identity"], "gpu_ids": req["gpu_ids"], "container_id": "c" * 64,
                       "workload": req["workload"], "observations": {"device_free_mib": samples,
                           "output_token_sha256": [digest(index) for index in range(req["workload"]["concurrency"])]}}
+            result.update(measurements(req, result) if measurements else {"rank_evidence": None, "memory_trace": None})
             jobs[operation] = {"operation_id": operation, "request": req, "request_digest": digest(req), "result": result,
                                "status": "completed", "boot_id": req["boot_id"]}
         if action in {"submit", "status", "recover_calibration"}:
@@ -58,11 +59,101 @@ def calibration_node(monkeypatch):
     return calls
 
 
+@pytest.fixture
+def calibration_node(monkeypatch):
+    return install_calibration_node(monkeypatch)
+
+
+def measured_traces(req, result):
+    from tests.test_remote_fleet_lifecycle import calibration_rank_evidence
+
+    ids, uuids = req["gpu_ids"], req["gpu_uuids"]
+    operation, container = result["node_operation_id"], result["container_id"]
+    samples = [[100, 110, [1900 + i for i in range(len(ids))]], [850, 860, [2300 + i for i in range(len(ids))]],
+               [2500, 2510, None], [3900, 3910, [2400 + i for i in range(len(ids))]]]
+    memory = {"source": "mthreads-gmi", "operation_id": operation, "container_id": container,
+              "gpu_ids": ids, "gpu_uuids": uuids, "time_namespace": "time:[18]", "interval_ms": 500,
+              "elapsed_ns": 5_000_000_000, "windows_ns": {"loaded": [0, 1_400_000_000], "warmed": [2_000_000_000, 3_000_000_000],
+                                                          "generated": [3_500_000_000, 4_500_000_000]},
+              "samples": [[start * 1_000_000, end * 1_000_000, used] for start, end, used in samples]}
+    return {"rank_evidence": calibration_rank_evidence(ids, uuids, container_id=container, operation_id=operation), "memory_trace": memory}
+
+
+@pytest.fixture
+def measured_calibration_node(monkeypatch):
+    return install_calibration_node(monkeypatch, measured_traces)
+
+
 def start(service, task):
     return service.control(task["id"], "start", {"expected_revision": task["revision"], "request_id": "start-calibration"})
 
 
+@pytest.mark.parametrize("reviewable_calibration", [[3, 1]], indirect=True)
+def test_calibration_recomputes_tp2_measurements_for_task_and_planner(calibration, measured_calibration_node):
+    domain, session, task, _ = calibration
+    assert task["plan"]["gpu_ids"] == [1, 3]
+    job = start(domain.infra, task)["task"]["state"]["active_job"]
+    result = worker.run(domain.root, job)
+    assert result.get("passed"), result
+    observed = result["observations"]
+    assert observed["rank_device_mapping"] == [{"rank": 0, "gpu_id": 1}, {"rank": 1, "gpu_id": 3}]
+    assert observed["phase_memory_samples"]["loaded"] == {
+        "sample_count": 2, "failed_samples": 0, "max_gap_ms": 760, "sampled_max_used_mib": [2300, 2301], "window_ms": 1400}
+    assert observed["phase_memory_samples"]["warmed"]["sampled_max_used_mib"] is None
+    assert {"phase_memory_samples", "phase_memory_peaks"} <= set(result["missing_measurements"])
+    assert result["capacity_verified"] is False
+    view = domain.infra.dispatch("view", session, "owner", {})
+    settled = next(e["data"] for e in view["events"] if e["kind"] == "job_settled")
+    summary = domain.infra.call_tool("evidence", session, "infra-lead", {"path": settled["evidence"]})["result"]
+    for data in (settled["result"], summary, domain.store.operation(job)["data"]["result"]):
+        assert data["observations"] == observed and "measurement_evidence" not in data
+    query = {"server_ids": ["node-0"], "model_asset": "model-0", "context_length": 512, "concurrency": 1}
+    def recall():
+        advice = domain.readiness(query, session_id=session)["deployment_advice"]
+        assert advice["preferred"] is None
+        return advice["calibration"]["targets"][0].get("calibration_observation")
+    history = recall()
+    assert history["observations"]["rank_device_mapping"] == observed["rank_device_mapping"]
+    assert history["observations"]["phase_memory_samples"] == observed["phase_memory_samples"]
+    assert "measurement_evidence" not in history
+    path = domain.store.path(task["id"], settled["evidence"])
+    original = json.loads(path.read_bytes())
+    assert original["measurement_evidence"]["rank_evidence"] and original["measurement_evidence"]["memory_trace"]
+    original["observations"]["phase_memory_samples"]["loaded"]["sampled_max_used_mib"][0] += 1
+    path.write_text(json.dumps(original), encoding="utf-8")
+    with domain.store.db() as db:
+        db.execute("UPDATE operations SET data=json_set(data,'$.result.evidence_sha256',?) WHERE id=?",
+                   (hashlib.sha256(path.read_bytes()).hexdigest(), job))
+    assert recall() is None and measured_calibration_node.count("submit") == 1
+
+
+@pytest.mark.parametrize("defect", ["process_memory", "phase_sample", "outside_window", "platform"])
+def test_calibration_refuses_measurements_outside_reviewed_hardware(calibration, monkeypatch, defect):
+    domain, _, task, _ = calibration
+    def invalid(req, result):
+        traces = measured_traces(req, result)
+        limit = int(req["gpu_total_mib"][0])
+        if defect == "process_memory":
+            traces["rank_evidence"]["samples"]["loaded"]["processes"][0]["memory_mib"][req["gpu_uuids"][0]] = limit + 1
+        elif defect == "platform":
+            traces["memory_trace"]["source"] = "nvidia-smi"
+        else:
+            sample = traces["memory_trace"]["samples"][-1]
+            sample[2][0] = limit + 1
+            if defect == "outside_window":
+                sample[:2] = [4_800_000_000, 4_810_000_000]
+        return traces
+    calls = install_calibration_node(monkeypatch, invalid)
+    job = start(domain.infra, task)["task"]["state"]["active_job"]
+    result = worker.run(domain.root, job)
+    assert not result["passed"] and result.get("capacity_verified") is not True
+    assert "observations" not in result and calls.count("submit") == 1
+
+
 def test_owner_start_runs_once_and_only_matching_readiness_recalls_evidence(calibration, calibration_node, capsys):
+    import base64
+    import gzip
+
     from pilot_host.business_cli import main
 
     domain, session, task, _ = calibration
@@ -102,10 +193,21 @@ def test_owner_start_runs_once_and_only_matching_readiness_recalls_evidence(cali
     assert advice(owner=True) is None
     query["context_length"] = 512
     path = service.store.path(task["id"], report["evidence"])
+    reference = {"path": report["evidence"]}
+    raw = service.dispatch("evidence", session, "owner", reference)
+    export = service.dispatch("evidence-download", session, "owner", reference)
+    data = gzip.decompress(base64.b64decode(export["data"]))
+    assert data == path.read_bytes() and json.loads(data)["observations"] == evidence["result"]["observations"]
+    assert hashlib.sha256(data).hexdigest() == raw["sha256"] == export["sha256"] == report["evidence_sha256"]
     path.write_text(json.dumps({**result, "capacity_verified": True}), encoding="utf-8")
     assert advice(owner=True) is None
     with pytest.raises(ValueError, match="evidence_changed"):
         service.dispatch("report", session, "owner", {})
+    with pytest.raises(ValueError, match="evidence_changed"):
+        service.call_tool("evidence", session, "infra-lead", reference)
+    for endpoint in ("evidence", "evidence-download"):
+        with pytest.raises(ValueError, match="evidence_changed"):
+            service.dispatch(endpoint, session, "owner", reference)
 
 
 def test_fresh_gpu_occupancy_after_start_prevents_node_submission(calibration, calibration_node):

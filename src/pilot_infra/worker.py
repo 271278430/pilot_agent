@@ -19,7 +19,8 @@ from .service import InfraService
 def compact(result):
     if not isinstance(result, dict):
         return result
-    value = {**result}
+    value = dict(result)
+    value.pop("measurement_evidence", None)
     if "artifact" in value:
         value["artifact"] = {k: v for k, v in value["artifact"].items() if k != "runtime_files"}
     if "quality" in value:
@@ -155,7 +156,7 @@ def recover_calibration(service, task, job):
     path = service.store.path(task["id"], f"jobs/{job['id']}/result.json")
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_json(path, result)
-    summary = {**result, "evidence_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    summary = {**compact(result), "evidence_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
     service.store.settle_operation(job["id"], task["id"], task["id"], state, summary, "calibrate", job["data"]["candidate_id"], recovering=True)
     return result
 
@@ -256,8 +257,10 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
                 minimum = service.resources.check_calibration_capacity(
                     engine.server, owner["plan"], grant["limits"], service.resources.snapshot_assets(owner["plan"]), probe, engine.executor,
                     task_id=owner["id"])
-                devices = {gpu["index"]: gpu["uuid"] for gpu in probe["gpus"]}
-                result = engine.calibrate(cancelled, gpu_uuids=[devices[i] for i in owner["plan"]["gpu_ids"]], min_free_mib=minimum)
+                devices = {gpu["index"]: gpu for gpu in probe["gpus"]}
+                selected = [devices[i] for i in owner["plan"]["gpu_ids"]]
+                result = engine.calibrate(cancelled, gpu_uuids=[gpu["uuid"] for gpu in selected],
+                                          gpu_total_mib=[gpu["total_mib"] for gpu in selected], min_free_mib=minimum)
             elif action in {"launch", "rollback"}:
                 failure_layer = "engine" if candidate.get("engine_source") else "runtime"
                 previous = owner["state"].get("service_candidate")

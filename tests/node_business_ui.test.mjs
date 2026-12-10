@@ -382,7 +382,7 @@ test('capacity calibration shows scoped planning requirements and identifies the
   assert.equal(panel().type,'details');assert.ok(!panel().props.open)
   for(const expected of [server.id,'GPU 2','2048 tokens',tr('目标并发')+' 2',tr('线性状态池槽数与数据类型'),tr('Rank 与物理设备的对应关系'),
     tr('分阶段显存峰值'),tr('模型加载'),tr('预热'),tr('请求处理'),tr('受管校准沙箱'),tr('分阶段显存采集器'),
-    tr('容量按引擎日志精度显示。进程与物理卡的对应关系及分阶段显存峰值需要独立测量。'),tr('槽数')+' 32',run,log.log_sha256])assert.ok(text(panel()).includes(expected),expected)
+    tr('分配量按引擎日志的精度显示。'),tr('槽数')+' 32',run,log.log_sha256])assert.ok(text(panel()).includes(expected),expected)
   assert.ok(text(ui.render()).includes(tr('核验引擎的状态池采集能力')))
   assert.ok(!nodes(panel()).some(n=>n.type==='button'))
   for(const change of [{ready_for_execution:true},{target_count:0},{required_measurements:['unknown']},
@@ -409,6 +409,11 @@ function calibrationExample(){
  const advice={objective:'resource_efficiency',context_length:2048,concurrency:2,status:'needs_evidence',preferred:null,alternatives:[],blocking_checks:[],next_experiment:'measure_state_pool',
   calibration:{target_count:1,ready_for_execution:false,targets:[target],required_measurements:['rank_device_mapping'],phases:['load','warmup','request'],execution_blockers:[]}}
  return {proposal,target,advice}
+}
+function calibrationSamples(){
+ return {loaded:{sample_count:3,failed_samples:0,window_ms:2400,max_gap_ms:1000,sampled_max_used_mib:[5600,7300]},
+  warmed:{sample_count:0,failed_samples:2,window_ms:600,max_gap_ms:600,sampled_max_used_mib:null},
+  generated:{sample_count:1,failed_samples:1,window_ms:350,max_gap_ms:350,sampled_max_used_mib:[5000,6300]}}
 }
 test('calibration proposals stay in the reviewed scope and retry against the same root and request',async()=>{
  for(const language of ['zh','en']){
@@ -454,6 +459,15 @@ test('calibration proposals stay in the reviewed scope and retry against the sam
    workload:{input_tokens:1024,output_tokens:48,concurrency:2},observations:{device_free_mib:{loaded:[700,800]}},missing_measurements:['phase_memory_peaks']}
   target.calibration_observation=prior;await compare()
   assert.ok(text(ui.render()).includes(tr('匹配本次负载的校准回执')));assert.match(text(ui.render()),/GPU 4 800 MiB/)
+  assert.ok(!text(ui.render()).includes(tr('阶段内采到的最大已用显存')))
+  prior.observations.rank_device_mapping=[{rank:0,gpu_id:2},{rank:1,gpu_id:4}]
+  prior.observations.phase_memory_samples=calibrationSamples()
+  prior.missing_measurements.push('phase_memory_samples')
+  await compare()
+  const history=text(ui.render())
+  assert.match(history,/Rank 0 → GPU 2 \/ Rank 1 → GPU 4/)
+  assert.match(history,/GPU 2 5600 MiB \/ GPU 4 7300 MiB/)
+  for(const key of ['分阶段显存峰值','阶段内显存采样不完整','无有效样本'])assert.ok(history.includes(tr(key)),key)
   target.calibration_observation={...prior,workload:{...prior.workload,concurrency:1}};await compare()
   assert.ok(!text(ui.render()).includes(tr('匹配本次负载的校准回执')))
   const click=button('提交校准申请').props.onClick
@@ -496,6 +510,30 @@ test('calibration tasks distinguish observations from capacity and keep recovery
   assert.match(content,/GPU 2 4096 MiB \/ GPU 4 4097 MiB/);assert.ok(!content.includes(tr('模型容器')))
   button('查看原始结果').props.onClick();assert.deepEqual(inspected,[path])
   observation.gpu_ids=[4,2];assert.ok(!text(ui.render()).includes(tr('阶段结束时的剩余显存')))
+  proposal.plan.gpu_ids=[4,2]
+  const mapping=[{rank:0,gpu_id:4,pid:984421,uuid:'internal-device-a'},{rank:1,gpu_id:2,pid:984422,uuid:'internal-device-b'}]
+  const observed=observation.observations
+  Object.assign(observed,{rank_device_mapping:mapping,phase_memory_samples:calibrationSamples()})
+  outcome.missing_measurements.push('phase_memory_samples','internal-device-a')
+  const measured=text(ui.render())
+  assert.match(measured,/Rank 0 → GPU 4 \/ Rank 1 → GPU 2/)
+  assert.match(measured,/GPU 4 5600 MiB \/ GPU 2 7300 MiB/)
+  for(const value of [tr('最长采样空档')+' 1000 ms',tr('采样窗口')+' 2400 ms',tr('有效样本')+' 3',tr('无有效样本'),tr('采样失败')+' 2',
+   tr('阶段内显存采样不完整'),tr('分阶段显存峰值')])assert.ok(measured.includes(value),value)
+  assert.doesNotMatch(measured,/internal-device-|98442[12]/)
+  for(const invalid of [mapping.toReversed(),[mapping[0]],[mapping[0],mapping[0]],[mapping[0],{rank:1,gpu_id:4}]]){
+   observed.rank_device_mapping=invalid
+   assert.ok(!text(ui.render()).includes(tr('已核验的 TP 设备')))
+  }
+  observed.rank_device_mapping=mapping
+  const base=observed.phase_memory_samples.loaded
+  for(const invalid of [{sampled_max_used_mib:[7300]},{sampled_max_used_mib:[-1,7300]},{sample_count:0},{max_gap_ms:4000}]){
+   observed.phase_memory_samples.loaded={...base,...invalid}
+   const body=text(ui.render())
+   assert.ok(!body.includes('7300 MiB')&&body.includes('GPU 4 5000 MiB'))
+  }
+  event.data.evidence='jobs/'+'7'.repeat(32)+'/result.json'
+  assert.ok(!text(ui.render()).includes(tr('已核验的 TP 设备')));event.data.evidence=path
   Object.assign(state,{status:'paused',phase:'recover',active_job:job,outcome:null});view.actions=['open','recover']
   assert.ok(text(ui.render()).includes(tr('容器回收尚待核对。请从原任务恢复。')));assert.equal(button('下载校准报告'),undefined)
   props.sessionId='another';assert.equal(button('核对并回收本次校准容器').props.disabled,true)

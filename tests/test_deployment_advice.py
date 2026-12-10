@@ -217,7 +217,7 @@ def configure_hybrid(model, image):
 
 
 @pytest.fixture
-def reviewable_calibration(tmp_path, monkeypatch):
+def reviewable_calibration(tmp_path, monkeypatch, request):
     import hashlib
     from pathlib import Path
 
@@ -230,7 +230,9 @@ def reviewable_calibration(tmp_path, monkeypatch):
     domain = DistributedService(InfraService(tmp_path, spawn_jobs=False))
     node = "node-0"
     server = servers[node]
-    server.update(label="Fixture node", baseline_gpu_ids=[0], docker={"mode": "direct"})
+    ids = getattr(request, "param", [0])
+    server.update(label="Fixture node", baseline_gpu_ids=ids, docker={"mode": "direct"})
+    server["policy"]["approvable_gpu_ids"] = ids
     server["connection"] = {"transport": "ssh", "target": {"host": "fixture.invalid", "port": 22,
                             "username": "fixture", "auth": "agent"}, "jumps": []}
     executor = catalog.assets.executor(node)
@@ -255,7 +257,9 @@ def reviewable_calibration(tmp_path, monkeypatch):
             db.execute("INSERT INTO fleet_assets VALUES(?,?,?)", (item["id"], 1, json.dumps(asset)))
     observation = {k: v for k, v in observations[node].items()
                    if k not in {"id", "digest", "received_at", "server_revision", "policy_revision", "server_id"}}
-    observation["gpus"][0]["name"] = "Fixture GPU"
+    gpu = observation["gpus"][0]
+    observation["gpus"] = [{**gpu, "index": i, "uuid": f"musa-{i + 1:02x}:00.0", "name": "Fixture GPU",
+                            "free_mib": 8400 if len(ids) > 1 else gpu["free_mib"]} for i in ids]
     monkeypatch.setattr(ResourceTransport, "observe", lambda self, server, **options: copy.deepcopy(observation))
     resources = domain.infra.resources
     resources.observe({"server_id": node})

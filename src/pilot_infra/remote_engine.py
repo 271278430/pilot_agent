@@ -219,7 +219,7 @@ class RemoteEngine(SGLangEngine):
             raise ValueError("Remote launch returned a different effective pid_limit")
         return result
 
-    def calibrate(self, cancelled, *, gpu_uuids, min_free_mib):
+    def calibrate(self, cancelled, *, gpu_uuids, min_free_mib, gpu_total_mib=None):
         if (self.task["plan"]["kind"] != "capacity_calibration" or not self.registered_identity()
                 or self.image.get("backend") != "docker" or self.image.get("engine") != "sglang"):
             raise ValueError("Calibration requires the reviewed SGLang Docker assets")
@@ -227,9 +227,11 @@ class RemoteEngine(SGLangEngine):
         inputs, concurrency = load["input_lengths"], load["concurrency"]
         if len(inputs) != 1 or len(concurrency) != 1 or load["requests_per_case"] != concurrency[0] or load["timeout_seconds"] != 90:
             raise ValueError("Calibration requires one reviewed request batch")
-        return self.operation("calibrate", cancelled, {"gpu_uuids": gpu_uuids, "min_free_mib": min_free_mib,
-                                                       "workload": {"input_tokens": inputs[0], "concurrency": concurrency[0],
-                                                                     "output_tokens": load["max_new_tokens"]}})
+        request = {"gpu_uuids": gpu_uuids, "min_free_mib": min_free_mib,
+                   "workload": {"input_tokens": inputs[0], "concurrency": concurrency[0], "output_tokens": load["max_new_tokens"]}}
+        if gpu_total_mib is not None:
+            request["gpu_total_mib"] = gpu_total_mib
+        return self.operation("calibrate", cancelled, request)
 
     def verify_identity(self, ready=True):
         try:

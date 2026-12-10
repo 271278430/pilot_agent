@@ -36,6 +36,7 @@ DEFAULT_ADAPTER = "def build_options():\n    return {}\n"
 
 def result_summary(result):
     value = dict(result)
+    value.pop("measurement_evidence", None)
     if isinstance(value.get("artifact"), dict):
         artifact = value["artifact"]
         value["artifact"] = {k: v for k, v in artifact.items() if k != "runtime_files"}
@@ -1008,7 +1009,7 @@ class InfraService:
             settled.append({**job, "task_id": task["id"], "status": "cleanup_submitted"})
         return {"tasks": settled}
 
-    def evidence(self, task, args, summary=False):
+    def evidence(self, task, args, summary=False, *, download=False):
         name = args.get("path", "")
         if not re.fullmatch(
             r"jobs/[a-f0-9]{32}/(result.json|engine.log|worker.log|probe.json)", name
@@ -1019,29 +1020,42 @@ class InfraService:
             for e in self.store.events(task["id"])
             if e["kind"] == "job_submitted"
         }
-        if name.split("/")[1] not in allowed:
+        job_id = name.split("/")[1]
+        if job_id not in allowed:
             raise ValueError("Evidence belongs to another task")
         path = self.store.path(task["id"], name)
         if not path.is_file():
             raise ValueError("Evidence not yet available")
-        value = {
-            "path": name,
-            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-            "text": path.read_text(encoding="utf-8")[-60000:],
-            "bytes": path.stat().st_size,
-            "display_limit_chars": 60000,
-        }
-        if summary and name.endswith("result.json"):
-            result = result_summary(json.loads(path.read_text(encoding="utf-8")))
+        result_file = path.name == "result.json"
+        calibration = result_file and task["plan"]["kind"] == "capacity_calibration"
+        with path.open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            if calibration and size > 2 * 1024**2:
+                raise ValueError("evidence_too_large")
+            if download and size > 512 * 1024**2:
+                raise ValueError("Evidence exceeds the 512 MiB export bound")
+            content = stream.read(size)
+        sha = hashlib.sha256(content).hexdigest()
+        if calibration:
+            operation = self.store.operation(job_id)
+            saved = operation["data"].get("result") or {}
+            outcome = task["state"].get("outcome") or {}
+            if (operation["task_id"] != task["id"] or operation["action"] != "calibrate"
+                    or not isinstance(saved, dict) or saved.get("evidence_sha256") != sha
+                    or outcome.get("job_id") == job_id and outcome.get("evidence_sha256") != sha):
+                raise ValueError("evidence_changed")
+        if download:
+            return {"name": f"pilot-{task['id'][:8]}-{job_id[:8]}-{path.name}.gz", "encoding": "base64",
+                    "sha256": sha, "data": base64.b64encode(gzip.compress(content, mtime=0)).decode("ascii")}
+        if summary and result_file:
             return {
                 "path": name,
-                "sha256": value["sha256"],
-                "result": result,
+                "sha256": sha,
+                "result": result_summary(json.loads(content)),
                 "raw_access": "Full raw evidence remains in the Web evidence panel",
             }
-        if summary:
-            value["text"] = value["text"][-6000:]
-        return value
+        chars = 6000 if summary else 60000
+        return {"path": name, "sha256": sha, "text": content.decode("utf-8")[-chars:], "bytes": len(content), "display_limit_chars": chars}
 
     def calibration_status(self, task_id):
         from .deployment_comparison import read_result
@@ -1909,22 +1923,7 @@ class InfraService:
         if endpoint == "evidence-download":
             if role != "owner":
                 raise ValueError("Raw evidence download requires owner")
-            checked = self.evidence(task, args)
-            path = self.store.path(task["id"], checked["path"])
-            if path.stat().st_size > 512 * 1024 * 1024:
-                raise ValueError("Evidence exceeds the 512 MiB export bound")
-            return {
-                "name": "pilot-"
-                + task["id"][:8]
-                + "-"
-                + path.parent.name[:8]
-                + "-"
-                + path.name
-                + ".gz",
-                "encoding": "base64",
-                "sha256": checked["sha256"],
-                "data": base64.b64encode(gzip.compress(path.read_bytes(), mtime=0)).decode("ascii"),
-            }
+            return self.evidence(task, args, download=True)
         if endpoint == "report":
             if "report" not in self.actions(task):
                 raise ValueError("No completed report")

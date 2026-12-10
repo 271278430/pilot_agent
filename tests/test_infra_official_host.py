@@ -15,6 +15,7 @@ from pilot_host.cli import composition
 from repopilot.harness import dsh_executable
 from repopilot.mock_model import ScriptedModel
 from tests.intent_fixture import with_intent_fixture
+from tests.test_capacity_calibration import measured_calibration_node as measured_calibration_node
 from tests.test_deployment_advice import reviewable_calibration as reviewable_calibration
 from tests.test_pilot_infra import plan, setup
 
@@ -227,8 +228,12 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
                 time.sleep(0.2)
             assert "@pilot/infra-domain" in html.text
             if chat_plan == "calibration":
-                subprocess.run(["node", str(project / "tests/calibration_browser.mjs")],
-                               input=json.dumps({"url": json.loads((home / "entry.json").read_text())["url"]}), text=True, check=True, timeout=90)
+                from pilot_infra.worker import run
+                from tests.test_pilot_infra import start
+
+                browser = ["node", str(project / "tests/calibration_browser.mjs")]
+                entry = json.loads((home / "entry.json").read_text())["url"]
+                subprocess.run(browser, input=json.dumps({"url": entry}), text=True, check=True, timeout=90)
                 with service.store.db() as db:
                     proposals = [json.loads(row[0]) for row in db.execute("SELECT data FROM resource_proposals")]
                     assert len(proposals) == 1 and proposals[0]["status"] == "activated"
@@ -237,6 +242,12 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
                     assert task["state"]["session_id"] == proposals[0]["root_session"]
                     assert db.execute("SELECT COUNT(*) FROM operations").fetchone()[0] == 0
                 assert not seen
+                request.getfixturevalue("measured_calibration_node")
+                job = start(service, task)["state"]["active_job"]
+                result = run(tmp_path, job)
+                assert result.get("passed") is True, result
+                subprocess.run(browser, input=json.dumps({"url": entry, "measuredJob": job}), text=True, check=True, timeout=100)
+                assert len(service.store.operations(task["id"])) == 1 and not seen
                 return
             if chat_plan == "current-service":
                 from pilot_infra.worker import run

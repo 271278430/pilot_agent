@@ -163,7 +163,11 @@ def attach_observations(service, advice, models, images, observations, executors
 
 
 def _calibration_result(service, db, target, observation, executor, owner, session_id):
-    from .calibration_evidence import calibration_measurements, calibration_scope
+    from .calibration_evidence import (
+        calibration_measurements,
+        calibration_scope,
+        trace_observations,
+    )
     from .container_runtime import runtime_digest
     from .deployment_advice import calibration_binding
     from .remote_engine import node_operation_id
@@ -229,16 +233,20 @@ def _calibration_result(service, db, target, observation, executor, owner, sessi
                 or not candidate["image_digest"] == expected["image_digest"] == assets["image"]["digest"]):
             return
         observations = result["observations"]
-        missing = calibration_measurements(observations, ids, workload)
-        samples = observations["device_free_mib"]
-        if (missing != result["missing_measurements"] or any(
-                any(v > d[-1] for v, d in zip(values, devices, strict=True)) for values in samples.values() if values is not None)):
+        totals = [d[-1] for d in devices]
+        verified = trace_observations(result.get("measurement_evidence", {}), result, [d[1] for d in devices],
+                                      assets["image"]["stack_recipe"]["platform"], totals)
+        recorded = {k: observations[k] for k in ("rank_device_mapping", "phase_memory_samples") if k in observations}
+        if digest(verified) != digest(recorded):
+            return
+        missing = calibration_measurements(observations, ids, workload, totals)
+        if missing != result["missing_measurements"]:
             return
         return {"task_id": task_id, "job_id": job_id, "evidence_sha256": data["result"]["evidence_sha256"],
                 "server_id": node, "gpu_ids": ids, "model_manifest_sha256": result["model_manifest_sha256"],
                 "image_digest": result["image_digest"], "cleanup_confirmed": True, "capacity_verified": False, "workload": workload,
-                "observations": {"device_free_mib": samples, "completed_sequences": workload["concurrency"],
-                                 "state_pool_log": observations["state_pool_log"]},
+                "observations": {"device_free_mib": observations["device_free_mib"], "completed_sequences": workload["concurrency"],
+                                 "state_pool_log": observations["state_pool_log"], **verified},
                 "missing_measurements": sorted(missing)}
 
 

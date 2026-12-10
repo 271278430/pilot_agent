@@ -185,7 +185,7 @@ def _calibration_target(image, model, asset, observation, devices, capacity, exe
     target["proposal_template"] = {
         "plan": {
             "title": "Hybrid attention capacity calibration",
-            "goal": "Record device memory at phase boundaries and collect available state-pool logs for one fixed batch.",
+            "goal": "Verify TP rank placement, sample device memory during loading, warm-up and generation, and collect available state-pool logs for one fixed batch.",
             "kind": "capacity_calibration", "strategy": "single", "performance_required": False,
             "machine_id": model["server_id"], "gpu_ids": ids, "model_asset": asset, "image_asset": image["id"],
             "deadline_seconds": limits["duration_seconds"],

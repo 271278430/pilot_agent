@@ -871,7 +871,7 @@ window.__ModuleLoader__.load({
             ' · '+T('槽数')+' '+row.slots+' · Conv '+gb(row.conv_gb_x100)+' · SSM '+gb(row.ssm_gb_x100),
             Number.isInteger(row.intermediate_ssm_gb_x100)&&h('span',null,' · '+T('中间缓存')+
               ' SSM '+gb(row.intermediate_ssm_gb_x100)+' / Conv '+gb(row.intermediate_conv_window_gb_x100)))),
-          h('p',null,T('容量按引擎日志精度显示。进程与物理卡的对应关系及分阶段显存峰值需要独立测量。')),
+          h('p',null,T('分配量按引擎日志的精度显示。')),
           h('code',null,'SHA256 '+log.log_sha256))
       }
       function singleComparison(report){
@@ -1268,17 +1268,45 @@ window.__ModuleLoader__.load({
             ' · PID '+(limits.pid_limit??512)+' · '+T('授权时限 秒')+' '+limits.duration_seconds),
           showSandbox&&h('p',{className:'infra-meta'},T('校准使用无网络的临时容器。结束后回收该容器，保留测量回执。')))
       }
+      function calibrationGpuReadings(values,gpus){
+        if(!Array.isArray(values)||values.length!==gpus.length||!values.every(v=>Number.isSafeInteger(v)&&v>=0))return null
+        return values.map((v,i)=>'GPU '+gpus[i]+' '+v+' MiB').join(' / ')
+      }
+      function calibrationMemoryWindows(windows,gpus){
+        const phases=localizedMap({loaded:'模型加载',warmed:'预热',generated:'生成'})
+        if(!windows||!Object.keys(phases).some(key=>Object.hasOwn(windows,key)))return null
+        const duration=value=>Number.isFinite(value)&&value>=0
+        const count=value=>Number.isSafeInteger(value)&&value>=0
+        const rows=Object.entries(phases).map(([key,label])=>{
+          const row=windows[key],usage=calibrationGpuReadings(row?.sampled_max_used_mib,gpus)
+          const valid=row&&count(row.sample_count)&&count(row.failed_samples)&&duration(row.window_ms)&&
+            (row.max_gap_ms===null||duration(row.max_gap_ms)&&row.max_gap_ms<=row.window_ms)&&
+            (row.sample_count===0?row.sampled_max_used_mib===null:usage!==null)
+          if(!valid)return h('div',{key},h('dt',null,label),h('dd',null,T('缺测')))
+          return h('div',{key},h('dt',null,label),h('dd',null,usage??T('无有效样本'),
+            h('p',{className:'infra-meta'},T('采样窗口')+' '+measurementNumber(row.window_ms)+' ms · '+T('有效样本')+' '+row.sample_count,
+              row.failed_samples>0&&' · '+T('采样失败')+' '+row.failed_samples,
+              ' · '+T('最长采样空档')+' '+(row.max_gap_ms===null?T('缺测'):measurementNumber(row.max_gap_ms)+' ms'))))
+        })
+        return h('details',null,h('summary',null,T('阶段内采到的最大已用显存')),h('p',null,T('读数来自整张 GPU。采样间隔内可能出现更高的占用。')),
+          h('dl',{className:'infra-readiness'},...rows))
+      }
       function calibrationMeasurementsView(observations,missing,gpus){
-        const gaps=localizedMap({rank_device_mapping:'Rank 与物理设备的对应关系',phase_memory_peaks:'分阶段显存峰值',state_pool_allocation:'状态池分配量',device_memory_samples:'设备剩余显存采样'})
+        const gaps=localizedMap({rank_device_mapping:'Rank 与物理设备的对应关系',phase_memory_peaks:'分阶段显存峰值',phase_memory_samples:'阶段内显存采样不完整',
+          state_pool_allocation:'状态池分配量',device_memory_samples:'设备剩余显存采样'})
         const stages=localizedMap({before_start:'启动前',loaded:'加载后',warmed:'预热后',generated:'生成后'})
-        const readings=observations?.device_free_mib
-        const samples=readings&&Object.entries(stages).map(([key])=>{
-          const values=readings[key]
-          return Array.isArray(values)&&values.length===gpus.length&&values.every(v=>Number.isSafeInteger(v)&&v>=0)?
-            h('p',{key},stages[key]+' · '+values.map((v,i)=>'GPU '+gpus[i]+' '+v+' MiB').join(' / ')):null
+        const unmeasured=Array.isArray(missing)?missing.filter(key=>Object.hasOwn(gaps,key)):[]
+        const mapping=observations?.rank_device_mapping
+        const mapped=Array.isArray(mapping)&&mapping.length===gpus.length&&new Set(gpus).size===gpus.length&&
+          mapping.every((row,i)=>row?.rank===i&&row.gpu_id===gpus[i])&&!unmeasured.includes('rank_device_mapping')
+        const samples=Object.entries(stages).map(([key,label])=>{
+          const reading=calibrationGpuReadings(observations?.device_free_mib?.[key],gpus)
+          return reading&&h('p',{key},label+' · '+reading)
         }).filter(Boolean)
-        return h('div',null,Array.isArray(missing)&&missing.length>0&&h('p',null,T('仍缺测')+' · '+missing.map(key=>gaps[key]??key).join(' / ')),
-          samples?.length>0&&h('details',null,h('summary',null,T('阶段结束时的剩余显存')),h('p',null,T('每个读数来自该阶段结束时的一次采样。阶段峰值需另行测量。')),...samples),
+        return h('div',null,unmeasured.length>0&&h('p',null,T('仍缺测')+' · '+unmeasured.map(key=>gaps[key]).join(' / ')),
+          mapped&&h('p',null,T('已核验的 TP 设备')+' · '+mapping.map(row=>'Rank '+row.rank+' → GPU '+row.gpu_id).join(' / ')),
+          calibrationMemoryWindows(observations?.phase_memory_samples,gpus),
+          samples.length>0&&h('details',null,h('summary',null,T('阶段结束时的剩余显存')),...samples),
           observations?.state_pool_log&&statePoolLog(observations.state_pool_log))
       }
       function calibrationDetails(advice,scope,modelDigest,requestControl){
@@ -2145,7 +2173,7 @@ window.__ModuleLoader__.load({
         const dispatchFailed=bound&&state.status==='failed'&&!state.active_job&&outcome.passed===false&&outcome.dispatch_state==='not_started'
         const recorded=bound&&!dispatchFailed&&outcome.evidence===path&&outcome.capacity_verified===false&&outcome.cleanup_confirmed===true
         const candidate=view.candidates.find(c=>c.kind==='capacity_calibration'&&c.id===event?.candidate_id)
-        const measured=recorded&&outcome.passed===true&&event?.status==='completed'&&receipt?.passed===true&&receipt.cleanup_confirmed===true&&
+        const measured=recorded&&outcome.passed===true&&event?.status==='completed'&&event.evidence===path&&receipt?.passed===true&&receipt.cleanup_confirmed===true&&
           receipt.capacity_verified===false&&receipt.task_id===task.id&&candidate&&candidate.digest===receipt.candidate_digest&&
           receipt.model_manifest_sha256===candidate.model_manifest_digest&&receipt.image_digest===candidate.image_digest&&
           JSON.stringify(receipt.gpu_ids)===JSON.stringify(plan.gpu_ids)&&receipt.workload?.input_tokens===plan.workload.input_lengths[0]&&
