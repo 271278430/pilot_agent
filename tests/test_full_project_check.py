@@ -204,21 +204,50 @@ def test_catalogue_includes_each_supplemental_suite(tmp_path):
     assert "../model_tests/sample.test.mjs" in result
 
 
-def test_full_run_keeps_supplemental_pytest_roots_separate(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("release", "change", "expected"), [
+    (False, "no_git", True), (True, "no_git", False), (True, "stable_dirty", True),
+    (True, "dirty_edit", False), (True, "new_commit", False),
+])
+def test_full_run_keeps_supplemental_pytest_roots_separate(tmp_path, monkeypatch, release, change, expected):
     for name in ("tests", "agent_checks", "model_tests"):
         directory = tmp_path / name
         directory.mkdir()
         (directory / "test_sample.py").write_text("def test_sample(): pass\n", encoding="utf-8")
         (directory / "sample.test.mjs").write_text("// node test\n", encoding="utf-8")
     calls = []
+    def git(*args):
+        return subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                               "-c", "commit.gpgsign=false", *args], cwd=tmp_path, check=True, capture_output=True)
+    source = tmp_path / "tests/test_sample.py"
+    if change != "no_git":
+        git("init", "-q")
+        git("add", ".")
+        git("commit", "-qm", "fixture")
+        if change in {"stable_dirty", "dirty_edit"}:
+            source.write_text("def test_sample(): return 1\n", encoding="utf-8")
     monkeypatch.setattr(full_project_check, "ROOT", tmp_path)
     monkeypatch.setattr(full_project_check, "plugin_files", lambda _: [])
     monkeypatch.setattr(full_project_check.shutil, "which", lambda _: "node")
     def run(stage, command, report):
         calls.append((stage, command))
+        if stage == "catalog" and change == "dirty_edit":
+            source.write_text("def test_sample(): return 2\n", encoding="utf-8")
+        if stage == "catalog" and change == "new_commit":
+            git("commit", "--allow-empty", "-qm", "another commit")
+        if stage.endswith("node"):
+            (report / (stage + ".log")).write_text("# tests 1\n# pass 1\n# fail 0\n# skipped 0\n")
+        if junit := next((value.split("=", 1)[1] for value in command if value.startswith("--junitxml=")), None):
+            cases = "".join(f'<testcase><properties><property name="pilot_scenario" value="{name}"/></properties></testcase>'
+                            for name in ("resource_selection", "cross_node", "online_optimization"))
+            Path(junit).write_text(f'<testsuite tests="3">{cases}</testsuite>')
         return {"stage": stage, "exit_code": 0}
     monkeypatch.setattr(full_project_check, "run_command", run)
-    assert full_project_check.full_run(tmp_path / "report") == 0
+    report = tmp_path / "report"
+    assert full_project_check.full_run(report, require_scenarios=release) == int(not expected)
+    result = json.loads((report / "summary.json").read_text())
+    assert result["tests_passed"] and result["passed"] is expected
+    assert result["source_verified"] is (change == "stable_dirty")
+    assert result["source_status"] == ("unavailable" if change == "no_git" else "unchanged" if change == "stable_dirty" else "changed")
     for name in ("agent_checks", "model_tests"):
         command = dict(calls)[name + "-python"]
         assert str(tmp_path / name) in command
@@ -260,15 +289,34 @@ def test_report_identifies_clean_and_modified_checkouts_without_listing_private_
     assert full_project_check.source_revision(tmp_path) is None
     git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "fixture")
     commit = git("rev-parse", "HEAD")
-    assert full_project_check.source_revision(tmp_path) == {"commit": commit, "clean": True}
-    (tmp_path / "draft.local").write_text("untracked", encoding="utf-8")
-    assert full_project_check.source_revision(tmp_path) == {"commit": commit, "clean": False}
+    clean = full_project_check.source_revision(tmp_path)
+    assert clean["commit"] == commit and clean["clean"] and len(clean["worktree_sha256"]) == 64
+    draft = tmp_path / "draft.local"
+    draft.write_text("untracked", encoding="utf-8")
+    dirty = full_project_check.source_revision(tmp_path)
+    assert dirty["commit"] == commit and not dirty["clean"] and dirty["worktree_sha256"] != clean["worktree_sha256"]
+    git("add", "draft.local")
+    assert full_project_check.source_revision(tmp_path) == dirty
+    draft.write_text("different", encoding="utf-8")
+    current = full_project_check.source_revision(tmp_path)
+    assert not current["clean"] and current["worktree_sha256"] != dirty["worktree_sha256"]
+    assert all(v not in json.dumps(current) for v in ("draft.local", "different", "untracked"))
+    cache = tmp_path / "private-cache"
+    cache.mkdir()
+    (tmp_path / ".git/info/exclude").write_text("private-cache/\n")
+    (cache / "result").write_text("sensitive local material")
+    assert full_project_check.source_revision(tmp_path) == current
+    assert full_project_check.source_revision(cache) is None
 
 
-@pytest.mark.parametrize(("total", "skipped", "code", "complete"), [
-    (9, 0, 0, True), (9, 1, 0, False), (0, 0, 0, False), (2, 0, 0, False), (9, 0, 1, False),
+@pytest.mark.parametrize(("total", "skipped", "code", "complete", "changed"), [
+    (9, 0, 0, True, False), (9, 1, 0, False, False), (0, 0, 0, False, False), (2, 0, 0, False, False),
+    (9, 0, 1, False, False), (9, 0, 0, True, True),
 ])
-def test_product_scenarios_require_the_selected_workflows_to_finish(tmp_path, monkeypatch, total, skipped, code, complete):
+def test_product_scenarios_require_the_selected_workflows_to_finish(tmp_path, monkeypatch, total, skipped, code, complete, changed):
+    start = {"commit": "a" * 40, "clean": False, "worktree_sha256": "a" * 64}
+    revisions = iter([start, {**start, "worktree_sha256": "e" * 64} if changed else start])
+    monkeypatch.setattr(full_project_check, "source_revision", lambda *_: next(revisions))
     def run(stage, command, report):
         assert stage == "scenarios" and command[command.index("-m", 5) + 1] == "pilot_scenario"
         groups = ("resource_selection", "cross_node", "online_optimization")
@@ -279,9 +327,10 @@ def test_product_scenarios_require_the_selected_workflows_to_finish(tmp_path, mo
 
     monkeypatch.setattr(full_project_check, "run_command", run)
     directory = tmp_path / "scenarios"
-    assert full_project_check.scenario_run(directory) == (0 if complete else 1)
+    assert full_project_check.scenario_run(directory) == int(not complete or changed)
     summary = json.loads((directory / "summary.json").read_text())
-    assert summary["passed"] is complete and summary["counts"]["skipped"] == skipped
+    assert summary["tests_passed"] is complete and summary["source_verified"] is (not changed)
+    assert summary["passed"] is (complete and not changed) and summary["counts"]["skipped"] == skipped
 
 
 @pytest.mark.parametrize("prefix", ["#", "ℹ"])

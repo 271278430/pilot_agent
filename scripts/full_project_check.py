@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -193,36 +195,84 @@ def scenario_summary(report: Path) -> dict:
             "passed": all(groups.values()) and sum(groups.values()) == counts["tests"] == counts["passed"]}
 
 
-def source_revision(root: Path) -> dict | None:
+def source_revision(root: Path, report: Path | None = None) -> dict | None:
+    root = root.resolve()
+    paths = ["--", "."]
+    if report is not None and report.resolve().is_relative_to(root):
+        paths.append(":(exclude,top,literal)" + report.resolve().relative_to(root).as_posix())
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=root, stderr=subprocess.DEVNULL, timeout=30)
+
     try:
-        commit = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD"], cwd=root, stderr=subprocess.DEVNULL, timeout=10).strip()
-        status = subprocess.check_output(["git", "status", "--porcelain"], cwd=root, stderr=subprocess.DEVNULL, timeout=30)
+        if Path(os.fsdecode(git("rev-parse", "--show-toplevel").rstrip(b"\r\n"))).resolve() != root:
+            return None
+        commit = git("rev-parse", "--verify", "HEAD").strip()
+        if not re.fullmatch(b"(?:[a-f0-9]{40}|[a-f0-9]{64})", commit):
+            return None
+        status = git("status", "--porcelain", "-z", *paths)
+        names = git("ls-files", "--cached", "--others", "--exclude-standard", "-z", *paths)
+        tree = hashlib.sha256()
+        for name in sorted(set(names.split(b"\0")) - {b""}):
+            path = root / os.fsdecode(name)
+            if not path.parent.resolve().is_relative_to(root):
+                return None
+            try:
+                mode = path.lstat().st_mode
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            if stat.S_ISLNK(mode):
+                kind = b"link"
+                content = hashlib.sha256(os.fsencode(os.readlink(path))).digest()
+            elif stat.S_ISREG(mode):
+                kind = b"executable" if mode & stat.S_IXUSR else b"file"
+                with path.open("rb") as stream:
+                    content = hashlib.file_digest(stream, "sha256").digest()
+            elif stat.S_ISDIR(mode) and path.resolve() == path and not (path / ".git").exists():
+                continue
+            else:
+                return None
+            tree.update(kind + b"\0" + name + b"\0" + content)
+        if git("rev-parse", "--verify", "HEAD").strip() != commit:
+            return None
+        return {"commit": commit.decode("ascii"), "clean": not status, "worktree_sha256": tree.hexdigest()}
     except (OSError, subprocess.SubprocessError):
         return None
-    if re.fullmatch(b"(?:[a-f0-9]{40}|[a-f0-9]{64})", commit):
-        return {"commit": commit.decode("ascii"), "clean": not status}
-    return None
+
+
+def validation_outcome(tests_passed, start, finish, *, require_source=False):
+    available = start is not None and finish is not None
+    verified = available and (start["commit"], start["worktree_sha256"]) == (finish["commit"], finish["worktree_sha256"])
+    if available and not verified:
+        print("The checkout changed during validation. Rerun to bind the results to one source version.")
+    elif require_source and not verified:
+        print("The release report could not verify the source checkout.")
+    return {"tests_passed": tests_passed, "source_verified": verified,
+            "source_status": "unchanged" if verified else "changed" if available else "unavailable",
+            "passed": tests_passed and (verified or not available and not require_source)}
 
 
 def scenario_run(report: Path) -> int:
+    source = source_revision(ROOT, report)
     files = [str(path) for path in discover(ROOT / "tests")["python"]
              if "pytest.mark.pilot_scenario" in path.read_text(encoding="utf-8")]
     if not files:
         raise RuntimeError("No marked product scenarios were found")
-    source = source_revision(ROOT)
     report.mkdir(parents=True, exist_ok=False)
     result = run_command("scenarios", [sys.executable, "-B", "-m", "pytest", "-v", "-rs", "--tb=short",
                          "--strict-markers", "-m", "pilot_scenario", *files, f"--junitxml={report / 'pytest.xml'}"], report)
     counts = pytest_counts(report)
     scenarios = scenario_summary(report)
     complete = bool(result["exit_code"] == 0 and scenarios["passed"] and counts == scenarios["counts"])
-    result.update({**scenarios, "counts": counts, "passed": complete, "source_at_start": source, "source_at_finish": source_revision(ROOT)})
+    finish = source_revision(ROOT, report)
+    result.update({**scenarios, "counts": counts, "source_at_start": source, "source_at_finish": finish,
+                   **validation_outcome(complete, source, finish)})
     (report / "summary.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     if counts and counts["skipped"]:
         print("Scenario acceptance is incomplete. See the reported skip reasons and docs/DEVELOPMENT.md.")
     if not all(scenarios["groups"].values()):
         print("Missing scenario groups:", ", ".join(group for group, selected in scenarios["groups"].items() if not selected))
-    return 0 if complete else 1
+    return 0 if result["passed"] else 1
 
 
 def completed_suite(counts):
@@ -234,6 +284,7 @@ def completed_suite(counts):
 
 
 def full_run(report: Path, require_scenarios=False) -> int:
+    source = source_revision(ROOT, report)
     inventory = discover(ROOT / "tests")
     if not inventory["python"] or not inventory["node"]:
         raise RuntimeError("Expected both Python and Node test scripts; refusing an incomplete suite")
@@ -244,7 +295,7 @@ def full_run(report: Path, require_scenarios=False) -> int:
     if not node:
         raise RuntimeError("Node.js is required for the complete suite")
     report.mkdir(parents=True, exist_ok=False)
-    state = {"source_at_start": source_revision(ROOT), "test_scripts": {key: len(value) for key, value in inventory.items()},
+    state = {"source_at_start": source, "test_scripts": {key: len(value) for key, value in inventory.items()},
              "supplemental_test_scripts": {name: {key: len(value) for key, value in suite.items()}
                                            for name, suite in supplemental.items()}, "stages": []}
 
@@ -299,10 +350,11 @@ def full_run(report: Path, require_scenarios=False) -> int:
                                      f"--junitxml={report / junit}"], report)
         result["counts"] = pytest_counts(report, junit)
         save(result)
-    state["source_at_finish"] = source_revision(ROOT)
+    state["source_at_finish"] = source_revision(ROOT, report)
     incomplete = [stage["stage"] for stage in state["stages"] if "counts" in stage and not completed_suite(stage["counts"])]
     state["incomplete_test_suites"] = incomplete
-    state["passed"] = all(stage["exit_code"] == 0 for stage in state["stages"]) and (not require_scenarios or (state["scenarios"]["passed"] and not incomplete))
+    complete = all(stage["exit_code"] == 0 for stage in state["stages"]) and (not require_scenarios or (state["scenarios"]["passed"] and not incomplete))
+    state.update(validation_outcome(complete, source, state["source_at_finish"], require_source=require_scenarios))
     if require_scenarios and incomplete:
         print("Incomplete test suite results:", ", ".join(incomplete))
     if require_scenarios and not state["scenarios"]["passed"]:
