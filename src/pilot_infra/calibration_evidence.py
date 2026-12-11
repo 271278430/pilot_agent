@@ -99,11 +99,12 @@ def musa_linker_resource_trace(output):
 
 def failure_log_summary(archive, binding, sha256, *, legacy=False):
     from .inference_optimization import diagnose_failure
+    from .remote_engine import cgroup_window
 
     identities = {"task_id": binding["task_id"], "node_operation_id": binding["operation_id"],
                   "node_request_sha256": binding["request_sha256"], "candidate_digest": binding["candidate_digest"],
                   **{k: binding["scope"][k] for k in ("machine_identity", "boot_id")}}
-    if (not isinstance(archive, dict) or set(archive) != set(identities) | {
+    if (not isinstance(archive, dict) or set(archive) - {"cgroup_window"} != set(identities) | {
             "container_id", "started_at", "container_state", "exit_code", "oom_killed", "stdout", "stderr"}
             or any(archive[k] != v for k, v in identities.items()) or not isinstance(archive["container_id"], str)
             or not re.fullmatch(r"[a-f0-9]{64}", archive["container_id"]) or not isinstance(archive["started_at"], str)
@@ -148,6 +149,21 @@ def failure_log_summary(archive, binding, sha256, *, legacy=False):
             summary["next_check"] = "inspect_linker_threads_and_cgroup_events"
         elif layer in {"unclassified", "dependency_import"} and weight_loader_thread_trace(lines[1]):
             layer = "weight_loader_thread_creation"
+    window = archive.get("cgroup_window")
+    root = binding["scope"].get("root")
+    if isinstance(window, dict) and isinstance(root, str) and root:
+        labels = {"pilot.node.root": digest(root), "pilot.infra.task": binding["task_id"],
+                  "pilot.infra.candidate": binding["candidate_digest"], "pilot.infra.launch": binding["operation_id"]}
+        checked = cgroup_window(window, labels, identities["boot_id"])
+        if (checked and checked["sample_count"] >= 2 and checked["latest"]["observed_at"] > checked["first"]["observed_at"]
+                and all(window["binding"][k] == archive[k] for k in ("container_id", "started_at"))):
+            events = {}
+            for key, field in (("pids.events.local", "max"), ("memory.events.local", "oom_kill")):
+                before, after = ((checked[k]["counters"][key] or {}).get(field) for k in ("first", "latest"))
+                if before is not None and after is not None and after >= before:
+                    events[key + "." + field] = after - before
+            if events:
+                summary["cgroup_events"] = {"sample_count": checked["sample_count"], **events}
     return {**summary, "failure_layer": layer}
 
 

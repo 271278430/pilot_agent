@@ -70,6 +70,11 @@ test('native MCP initialization, canonical output, scoped gating, idle reload, f
     assert.equal(system.clients.get('docs').last_call_result,'passed')
     await assert.rejects(ctx.tools.get('mcp__docs__fail').execute({},run),/fixture failure/)
     assert.equal(system.clients.get('docs').last_call_result,'failed')
+    assert.equal((await echo.execute({text:'after a known error'},run)).content[0].text,'after a known error')
+    await assert.rejects(ctx.tools.get('mcp__docs__close_transport').execute({},run))
+    await assert.rejects(echo.execute({text:'keep pending effects quarantined'},run),/未确认完成/)
+    await system.reconcile('docs')
+    assert.equal((await ctx.tools.get(echo.name).execute({text:'after reconnection'},run)).content[0].text,'after reconnection')
     assert.equal(system.denial(actor,echo.name),undefined)
     actor.role='infra-expert';actor.ctx=ctx.extend({role:'infra-expert'});assert.match(system.denial(actor,echo.name),/role/)
     actor.role='repo-expert';actor.ctx=ctx.extend({role:'repo-expert'});view={task:{state:{status:'running',strategy:{experts:[]}}}};assert.match(system.denial(actor,echo.name),/strategy/);view={}

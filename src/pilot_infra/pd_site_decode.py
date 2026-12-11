@@ -458,6 +458,11 @@ def collect_site_decode(request, lookup_run, read_window):
     if time.time() >= min(limits):
         raise TimeoutError("PD Decode collection expired")
     result = {"engine_identity": identity, "route": route, "ranks": [ranks[i] for i in range(len(gpus))]}
+    if "model_elf_sha256" in window:
+        if (frozen["loaded_sources"] != RDMA_SOURCES or window["model_elf_sha256"] != frozen.get("native_elf_sha256")
+                or not isinstance(window["model_elf_sha256"], str) or not re.fullmatch("[0-9a-f]{64}", window["model_elf_sha256"])):
+            raise ValueError("Decode process evidence differs from the prelaunch library pin")
+        result["model_elf_sha256"] = window["model_elf_sha256"]
     if frozen["loaded_sources"] in AUX_PINS:
         result["aux_tcp_writes"] = [event for _, event in writes if event["room"] == room]
     return result

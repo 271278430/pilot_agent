@@ -107,6 +107,7 @@
 | [pd_site_docker.py](pd_site_docker.py) | 按本站冻结的模型、MUSA 设备和专属中继创建隔离容器，核验容器归属并回收该运行。 |
 | [pd_site_lane.py](pd_site_lane.py) | 在原中继容器内收发固定 CPU 探测包，核对进程、端口、阶段顺序和原报文摘要。 |
 | [pd_site_lane_host.py](pd_site_lane_host.py) | 由 Owner 通过两条已登记 SSH 连接转发探测包，核对两端字节摘要并归档结果。 |
+| [pd_site_model_elf.py](pd_site_model_elf.py) | 从原模型进程的文件映射核对 RDMA 传输库、进程代次和登记摘要。 |
 | [pd_site_observer.py](pd_site_observer.py) | 读取独立采集的节点材料，核验就绪进程、一次性短答、Decode 捕获和恢复记录。 |
 | [pd_site_observer_store.py](pd_site_observer_store.py) | 分别保存两端启动前基线、原路由登记、一次性 HTTP 探针及退役记录。 |
 | [pd_site_overlay.py](pd_site_overlay.py) | 在冻结镜像中定位和核验各角色的上游原件，确定只读候选文件的挂载位置。 |

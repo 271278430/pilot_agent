@@ -65,17 +65,8 @@ def startup_observation(sample):
         return {"observed_at": sample["observed_at"], "counters": result}
 
 
-def launch_cgroup_receipt(row, operation, request, root):
-    archive = row.get("startup_cgroup_v2")
-    if not isinstance(archive, dict) or not isinstance(root, str) or not root:
-        return None
-    labels = {"pilot.node.root": digest(root), "pilot.infra.task": request["task_id"],
-              "pilot.infra.candidate": request["candidate"]["digest"], "pilot.infra.launch": operation}
-    recorded = row.get("request")
-    if (not isinstance(recorded, dict) or row.get("request_digest") != digest(recorded)
-            or not same_node_request(row, request) or request.get("action") != "launch" or row.get("operation_id") != operation
-            or row.get("status") not in {"completed", "failed", "cancelled", "unknown"} or archive.get("labels") != labels
-            or not request.get("boot_id") or row.get("boot_id") != request["boot_id"] or archive.get("boot_id") != request["boot_id"]):
+def cgroup_window(archive, labels, boot):
+    if not isinstance(archive, dict) or not boot or archive.get("boot_id") != boot or archive.get("labels") != labels:
         return None
     binding = archive.get("binding")
     if not isinstance(binding, dict):
@@ -91,19 +82,38 @@ def launch_cgroup_receipt(row, operation, request, root):
             or not all(type(binding.get(k)) is int and minimum <= binding[k] < 10**20
                        for k, minimum in (("init_pid", 1), ("init_start_ticks", 0), ("device", 0), ("inode", 1)))):
         return None
+    count = archive.get("sample_count")
+    first, latest = (startup_observation(archive.get(k)) for k in ("first", "latest"))
+    if (type(count) is not int or not 1 <= count < 10**20 or not first or not latest
+            or latest["observed_at"] < first["observed_at"] or count == 1 and first != latest):
+        return None
+    return {"sample_count": count, "first": first, "latest": latest}
+
+
+def launch_cgroup_receipt(row, operation, request, root):
+    archive = row.get("startup_cgroup_v2")
+    if not isinstance(root, str) or not root:
+        return None
+    labels = {"pilot.node.root": digest(root), "pilot.infra.task": request["task_id"],
+              "pilot.infra.candidate": request["candidate"]["digest"], "pilot.infra.launch": operation}
+    recorded = row.get("request")
+    if (not isinstance(recorded, dict) or row.get("request_digest") != digest(recorded)
+            or not same_node_request(row, request) or request.get("action") != "launch" or row.get("operation_id") != operation
+            or row.get("status") not in {"completed", "failed", "cancelled", "unknown"} or row.get("boot_id") != request.get("boot_id")):
+        return None
+    window = cgroup_window(archive, labels, request.get("boot_id"))
+    if not window:
+        return None
     if row["status"] == "completed":
         result = row.get("result")
         identity = result.get("identity") if isinstance(result, dict) else None
-        if (not isinstance(identity, dict) or identity.get("passed") is not True or identity.get("container_id") != container or identity.get("started_at") != started
+        binding = archive["binding"]
+        if (not isinstance(identity, dict) or identity.get("passed") is not True or identity.get("container_id") != binding["container_id"]
+                or identity.get("started_at") != binding["started_at"]
                 or identity.get("launch_operation") != operation or identity.get("config_digest") != request["candidate"]["digest"]
                 or identity.get("machine_identity") != request.get("machine_identity") or identity.get("boot_id") != request["boot_id"]):
             return None
-    count = archive.get("sample_count")
-    first, latest = (startup_observation(archive.get(k)) for k in ("first", "latest"))
-    if type(count) is not int or not 1 <= count < 10**20 or not first or not latest or count == 1 and first != latest:
-        return None
-    return {"node_operation_id": operation, "node_request_sha256": row.get("original_request_sha256", row["request_digest"]),
-            "sample_count": count, "first": first, "latest": latest}
+    return {"node_operation_id": operation, "node_request_sha256": row.get("original_request_sha256", row["request_digest"]), **window}
 
 
 def same_node_request(row, request):

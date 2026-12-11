@@ -3293,7 +3293,8 @@ def archive_startup_cgroup(root, obj, receipt):
         row = json.loads(path.read_text())
         request = row["request"]
         expected = launch_labels(root, request["task_id"], request["candidate"]["digest"], operation)
-        if (labels != expected or row.get("operation_id") != operation or request["action"] != "launch"
+        action = "calibrate" if receipt.get("kind") == "capacity_calibration" else "launch"
+        if (labels != expected or row.get("operation_id") != operation or request["action"] != action
                 or row.get("status") != "running" or row.get("request_digest") != digest(request)
                 or request["boot_id"] != receipt["boot_id"] or request["machine_identity"] != receipt["machine_identity"]):
             return
@@ -4318,6 +4319,7 @@ def observe_calibration(root, request, operation_id, record, samples, memory):
     allocator = request.get("calibration_schema") == 4 and record["platform"] == "cuda"
     allocator_samples, generated_residency = {}, None
     request_deadline = None
+    next_cgroup_sample = 0
     while not cancelled(root, operation_id, request["deadline"]):
         obj = inspect(record["name"])
         if not obj or not owned_container(obj, record):
@@ -4327,6 +4329,9 @@ def observe_calibration(root, request, operation_id, record, samples, memory):
             if state["Status"] == "exited" and state["ExitCode"] == 0 and phases == list(CALIBRATION_PHASES):
                 break
             raise ValueError("Calibration container exited without the completed request")
+        if time.monotonic() >= next_cgroup_sample:
+            archive_startup_cgroup(root, obj, record)
+            next_cgroup_sample = time.monotonic() + 1
         if request_deadline and time.monotonic() >= request_deadline:
             raise ValueError("Fixed calibration request exceeded its reviewed timeout")
         if len(phases) == len(CALIBRATION_PHASES):
@@ -4492,6 +4497,13 @@ def calibration_failure_log(root, request, operation_id, record):
         raise ValueError("Calibration diagnostic source unavailable or changed")
     archive = {**original, "node_operation_id": operation_id, "node_request_sha256": digest(request), "task_id": request["task_id"],
                "candidate_digest": request["candidate"]["digest"], "machine_identity": request["machine_identity"], "boot_id": request["boot_id"]}
+    row = json.loads(journal(root, operation_id).read_bytes())
+    window = row.get("startup_cgroup_v2")
+    if (isinstance(window, dict) and window.get("labels") == expected and window.get("boot_id") == request["boot_id"]
+            and row.get("operation_id") == operation_id and row.get("request_digest") == digest(request)
+            and isinstance(window.get("binding"), dict)
+            and all(window["binding"].get(key) == original[key] for key in ("container_id", "started_at"))):
+        archive["cgroup_window"] = window
     for channel in ("stdout", "stderr"):
         data = getattr(captured, channel).encode("utf-8")
         tail = data[-16384:]

@@ -3,7 +3,9 @@ import json
 import math
 import os
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Annotated
 
 from pydantic import Field, model_validator
@@ -11,6 +13,7 @@ from pydantic import Field, model_validator
 from repopilot.environment import process_running, process_start_id
 
 from . import pd_site_probe, serving_transport
+from .benchmark import peak_concurrency
 from .inference_http import chat_payload
 from .inference_stream import matches_protocol
 from .remote_engine import timing_origin
@@ -21,6 +24,7 @@ from .store import digest
 SIDES = ("single", "pd")
 BACKENDS = {"single": None, "pd": "pd_site_v1", "ray": "vllm_ray_cuda_v1"}
 FIRST_CONTENT_SCOPE = "host_first_nonempty_progress"
+MAX_TIMED_CALLS = 20
 SAMPLE_FIELDS = {"status": str, "attempt_id": str, "prompt_tokens": int, "completion_tokens": int,
                  "finish_reason": str, "quality_passed": bool}
 WORKLOAD_FIELDS = ("prompt_sha256", "expected_sha256", "max_tokens", "timeout_seconds")
@@ -32,27 +36,33 @@ class Selection(Contract):
 
 
 class Prepare(Selection):
-    single_service_id: ServiceID
-    single_revision: int = Field(ge=1)
-    pd_service_id: ServiceID
-    pd_revision: int = Field(ge=1)
+    single_service_id: ServiceID | None = None
+    single_revision: int | None = Field(default=None, ge=1)
+    pd_service_id: ServiceID | None = None
+    pd_revision: int | None = Field(default=None, ge=1)
     ray_service_id: ServiceID | None = None
     ray_revision: int | None = Field(default=None, ge=1)
     prompt: str = Field(min_length=1, max_length=2048)
     expected_output: str = Field(min_length=1, max_length=2048)
     max_tokens: int = Field(ge=1, le=128)
     timeout_seconds: int = Field(default=10, ge=1, le=20)
+    timed_calls_per_service: int | None = Field(default=None, ge=2, le=MAX_TIMED_CALLS)
+    concurrency: int | None = Field(default=None, ge=1, le=4)
     first_content_slo_ms: int | None = Field(default=None, ge=1, le=20000)
 
     @model_validator(mode="after")
     def selected_services(self):
-        if (self.ray_service_id is None) != (self.ray_revision is None):
-            raise ValueError("Select both the Ray service and its revision")
         services = self.services()
+        if any((side in services) != (getattr(self, side + "_revision") is not None) for side in BACKENDS):
+            raise ValueError("Select the service and its revision for each topology")
+        if len(services) < 2:
+            raise ValueError("Select at least two chat service topologies")
         if len(set(services.values())) != len(services):
             raise ValueError("Select distinct services for each topology")
         if self.first_content_slo_ms is not None and self.first_content_slo_ms > self.timeout_seconds * 1000:
             raise ValueError("The first-content target exceeds the request timeout")
+        if (self.concurrency or 1) > (self.timed_calls_per_service or 2):
+            raise ValueError("Comparison concurrency exceeds the number of timed calls per service")
         return self
 
     def services(self):
@@ -60,7 +70,7 @@ class Prepare(Selection):
 
 
 class Step(Selection):
-    step: int = Field(ge=0, lt=3 * len(BACKENDS))
+    step: int = Field(ge=0, lt=(1 + MAX_TIMED_CALLS) * len(BACKENDS))
 
 
 def sha(text):
@@ -79,23 +89,74 @@ def finite(value):
     return type(value) in (int, float) and math.isfinite(value)
 
 
-def step_order(pins):
-    sides = (*SIDES, "ray") if "ray" in pins else SIDES
-    return sides + sides + sides[::-1]
+def forward_interval(receipt, start, end):
+    sent, finished = receipt.get("host_forward_started_ns"), receipt.get("host_forward_finished_ns")
+    if receipt.get("comparison_batch") is True and type(sent) is type(finished) is int and start <= sent < finished <= end:
+        return [start, end, sent, finished]
+
+
+def target_fraction(spans, requested, duration):
+    events = sorted((t, change) for start, end in spans for t, change in ((start, 1), (end, -1)))
+    active = previous = at_target = 0
+    for stamp, change in events:
+        if active == requested:
+            at_target += stamp - previous
+        previous, active = stamp, active + change
+    return at_target / duration
+
+
+def batch_metrics(rows, requested, limit):
+    host, forward = [], []
+    for row in rows:
+        start, end, sent, finished = row["batch_interval_ns"]
+        host.append((start, end))
+        forward.append((sent, finished))
+    duration = max(end for _, end in host)
+    seconds = duration / 1e9
+    client_peak, dispatch_peak = peak_concurrency(host), peak_concurrency(forward)
+    delivery = ("host_below_target" if client_peak < requested else "dispatch_overlap" if dispatch_peak == requested else
+                "router_serialized" if limit == 1 and dispatch_peak == 1 else "dispatch_below_target")
+    return {"requested": requested, "routing_limit": limit, "window_seconds": seconds, "client_peak": client_peak,
+            "dispatch_peak": dispatch_peak, "client_target_fraction": target_fraction(host, requested, duration),
+            "dispatch_target_fraction": target_fraction(forward, requested, duration), "delivery": delivery,
+            "requests_per_second": len(rows) / seconds, "completion_tokens_per_second": sum(r["completion_tokens"] for r in rows) / seconds}
+
+
+def measured_gpu_allocation(rows, steps, batch, gpu_count, reservations):
+    if not rows or not reservations or not gpu_count:
+        return None
+    windows = [(steps[r["step"]]["started"], steps[r["step"]]["ended"]) for r in rows]
+    if batch:
+        windows = [(min(start for start, _ in windows), max(end for _, end in windows))]
+    if not all(any(acquired <= start <= end <= released for acquired, released in reservations) for start, end in windows):
+        return None
+    seconds = batch["window_seconds"] if batch else sum(r["elapsed_ms"] for r in rows) / 1000
+    gpu_seconds = gpu_count * seconds
+    return {"scope": "host_timed_batch" if batch else "host_timed_calls", "gpus": gpu_count, "window_seconds": seconds,
+            "successful": len(rows), "gpu_seconds": gpu_seconds, "gpu_seconds_per_success": gpu_seconds / len(rows)}
+
+
+def step_order(pins, workload):
+    sides = tuple(side for side in BACKENDS if side in pins)
+    if workload.get("concurrency", 1) > 1:
+        return sides + tuple(side for side in sides for _ in range(workload.get("timed_calls_per_service", 2)))
+    return sides + tuple(side for n in range(workload.get("timed_calls_per_service", 2)) for side in (sides[::-1] if n % 2 else sides))
 
 
 def definition_sha(key, fingerprint, pins, workload):
     fields = {k: workload[k] for k in (*WORKLOAD_FIELDS, "client_sha256")}
-    fields.update({k: workload[k] for k in ("first_content_scope", "first_content_slo_ms") if k in workload})
-    return digest([key, fingerprint, pins, fields, step_order(pins)])
+    fields.update({k: workload[k] for k in ("first_content_scope", "first_content_slo_ms", "timed_calls_per_service", "concurrency") if k in workload})
+    return digest([key, fingerprint, pins, fields, step_order(pins, workload)])
 
 
 def read_definition(saved):
     try:
         pins, workload = json.loads(saved["pins"]), json.loads(saved["workload"])
-        if (type(pins) is dict and set(pins) in (set(SIDES), set(BACKENDS)) and type(workload) is dict
+        if (type(pins) is dict and len(pins) >= 2 and pins.keys() <= BACKENDS.keys() and type(workload) is dict
                 and workload.get("first_content_scope", FIRST_CONTENT_SCOPE) == FIRST_CONTENT_SCOPE
                 and ("ray" not in pins or "first_content_scope" in workload)
+                and type(workload.get("timed_calls_per_service", 2)) is int and 2 <= workload.get("timed_calls_per_service", 2) <= MAX_TIMED_CALLS
+                and type(workload.get("concurrency", 1)) is int and 1 <= workload.get("concurrency", 1) <= min(4, workload.get("timed_calls_per_service", 2))
                 and ("first_content_slo_ms" not in workload or "first_content_scope" in workload
                      and type(workload.get("timeout_seconds")) is int and 1 <= workload["timeout_seconds"] <= 20
                      and type(workload["first_content_slo_ms"]) is int
@@ -117,7 +178,8 @@ def inputs_match(saved, pins, workload):
         selection = {s + "_" + k: p[k] for s, p in pins.items() for k in ("service_id", "revision")}
         spec = Prepare(comparison_id=saved["id"], **selection, prompt=prompt, expected_output=expected,
                        max_tokens=workload["max_tokens"], timeout_seconds=workload["timeout_seconds"],
-                       first_content_slo_ms=workload.get("first_content_slo_ms"))
+                       first_content_slo_ms=workload.get("first_content_slo_ms"), timed_calls_per_service=workload.get("timed_calls_per_service"),
+                       concurrency=workload.get("concurrency"))
         return (digest(spec.model_dump(exclude_none=True)) == saved["fingerprint"] and sha(prompt) == workload["prompt_sha256"]
                 and sha(expected) == workload["expected_sha256"])
     except (KeyError, TypeError, ValueError):
@@ -142,6 +204,10 @@ def matches_route(control, db, group, pin):
         return False
     if pin.get("chat_generation") and "chat_generation" not in frozen:
         frozen["chat_generation"] = pin["chat_generation"]
+    if "routing_limit" in pin:
+        policy = json.loads(group["policy"])
+        if pin["routing_limit"] != min(policy["max_concurrency"], policy["per_replica"], frozen.get("max_concurrency", policy["per_replica"])):
+            return False
     return digest(frozen) == pin["snapshot_sha256"]
 
 
@@ -215,24 +281,26 @@ class ServingComparison:
         if allowed is not None and not set(self.task_ids(db, [p["service_id"] for p in pins.values()], pins.values())) <= set(allowed):
             raise ValueError("Online comparison task scope changed")
 
+    def single_acceptance(self, db, single, checked):
+        job = db.execute("SELECT data,status FROM operations WHERE id=?", (single["test_id"],)).fetchone()
+        if not job or job["status"] != "completed":
+            return False
+        result = json.loads(job["data"])
+        if (result["consumer_task_id"] != single["test_task_id"]
+                or result["result"]["evidence_sha256"] != single["acceptance_sha256"]):
+            return False
+        source = (single["test_task_id"], single["test_id"], single["acceptance_sha256"])
+        if source not in checked:
+            checked[source] = False
+            acceptance_bytes(self.store, *source, 2 << 20)
+            checked[source] = True
+        return checked[source]
+
     def original_acceptances(self, db, pins, checked):
         from .distributed_service import DistributedService
 
-        single = pins["single"]
         try:
-            job = db.execute("SELECT data,status FROM operations WHERE id=?", (single["test_id"],)).fetchone()
-            if not job or job["status"] != "completed":
-                return False
-            result = json.loads(job["data"])
-            if (result["consumer_task_id"] != single["test_task_id"]
-                    or result["result"]["evidence_sha256"] != single["acceptance_sha256"]):
-                return False
-            source = (single["test_task_id"], single["test_id"], single["acceptance_sha256"])
-            if source not in checked:
-                checked[source] = False
-                acceptance_bytes(self.store, *source, 2 << 20)
-                checked[source] = True
-            if not checked[source]:
+            if "single" in pins and not self.single_acceptance(db, pins["single"], checked):
                 return False
             for side in pins.keys() - {"single"}:
                 pin = pins[side]
@@ -277,9 +345,9 @@ class ServingComparison:
                         or spec.max_tokens > min(raw["max_output_tokens"], policy["max_output_tokens"])
                         or len(spec.prompt.encode()) > policy["max_input_bytes"]):
                     raise ValueError("Select current ready chat baselines of the requested topologies within their limits")
-                sources[side] = raw["task_id"]
+                sources[side] = (raw["task_id"], min(policy["max_concurrency"], policy["per_replica"], raw.get("max_concurrency", policy["per_replica"])))
         pins = {}
-        for side, tid in sources.items():
+        for side, (tid, cap) in sources.items():
             frozen = self.control.replicas.freeze(tid)
             verified = self.control.replicas.authority(frozen)
             pin = {"service_id": services[side], "revision": getattr(spec, side + "_revision"), "task_id": tid, "snapshot_sha256": digest(frozen),
@@ -299,12 +367,18 @@ class ServingComparison:
                 if side == "ray":
                     pin["ray_ranks"] = ray_rank_bindings(verified.task["evidence"]["ray"]["workers"])
             pins[side] = pin
+            if (spec.concurrency or 1) > 1:
+                pin["routing_limit"] = cap
         if len({p["model"] for p in pins.values()}) != 1:
             raise ValueError("The accepted model manifests differ")
         workload = {"prompt_sha256": sha(spec.prompt), "expected_sha256": sha(spec.expected_output),
                     "max_tokens": spec.max_tokens, "timeout_seconds": spec.timeout_seconds, "first_content_scope": FIRST_CONTENT_SCOPE}
         if spec.first_content_slo_ms is not None:
             workload["first_content_slo_ms"] = spec.first_content_slo_ms
+        if spec.timed_calls_per_service is not None:
+            workload["timed_calls_per_service"] = spec.timed_calls_per_service
+        if spec.concurrency is not None:
+            workload["concurrency"] = spec.concurrency
         origin = timing_origin(self.store.root, "local")
         if not origin:
             raise ValueError("The comparison timing host could not be verified")
@@ -333,31 +407,84 @@ class ServingComparison:
             pins, workload = definition
             self.authorize(db, pins, allowed)
             report = self.report(db, saved)
+            if number >= len(report["rows"]):
+                raise ValueError("Advance the next online comparison step")
             if report["next_step"] != number:
                 if report["next_step"] is not None and number > report["next_step"]:
                     raise ValueError("Advance the next online comparison step")
+                if report["reason"] == "dispatch_unknown" and workload.get("concurrency", 1) > 1 and saved["inputs"] is not None:
+                    pending = db.execute("SELECT pid,process_start FROM serving_comparison_steps WHERE comparison_id=? AND ended IS NULL AND reason IS NULL", (key,)).fetchall()
+                    if pending and not any(process_running(r["pid"], r["process_start"]) for r in pending):
+                        self.archive(db, key, report)
                 return report
-            side = step_order(pins)[number]
-            pin, row = pins[side], report["rows"][number]
+            row = report["rows"][number]
+            side = row["side"]
+            pin = pins[side]
             prompt, expected = json.loads(saved["inputs"])
-            request = Generate(service_id=pin["service_id"], request_id=row["request_id"], prompt=prompt, expected_output=expected,
-                               max_tokens=report["workload"]["max_tokens"], timeout_seconds=report["workload"]["timeout_seconds"])
+            batch = workload.get("concurrency", 1) > 1 and row["phase"] == "measured"
+            group = report["rows"][number:number + (workload.get("timed_calls_per_service", 2) if batch else 1)]
             reason = None
             if (timing_origin(self.store.root, "local") or {}).get("client_sha256") != workload["client_sha256"]:
                 reason = "timing_unavailable"
             elif any(not matches_route(self.control, db, self.control.group(db, p["service_id"]), p) for p in pins.values()):
                 reason = "service_changed"
-            elif self.control.requests.lookup(db, pin["service_id"], request.request_id):
+            elif any(self.control.requests.lookup(db, pin["service_id"], item["request_id"]) for item in group):
                 reason = "receipt_changed"
-            db.execute("INSERT INTO serving_comparison_steps(comparison_id,step,request_id,started,pid,process_start,reason) VALUES(?,?,?,?,?,?,?)",
-                       (key, number, request.request_id, time.time(), os.getpid(), process_start_id(os.getpid()), reason))
+            pid, identity = os.getpid(), process_start_id(os.getpid())
+            if batch and not identity:
+                reason = reason or "timing_unavailable"
+            db.executemany("INSERT INTO serving_comparison_steps(comparison_id,step,request_id,started,pid,process_start,reason,sample) VALUES(?,?,?,?,?,?,?,?)",
+                           [(key, item["step"], item["request_id"], time.time(), pid, identity, reason, '{"status":"reserved"}' if batch and not reason else None)
+                            for item in group])
             if reason:
                 db.execute("UPDATE serving_comparisons SET inputs=NULL WHERE id=?", (key,))
                 return self.report(db, saved)
+        stop = threading.Event()
+        def run(item):
+            if batch:
+                with self.store.db() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    current = self.find(db, key)
+                    latest = read_definition(current)
+                    fault = None
+                    if not latest or latest[1]["definition_sha256"] != workload["definition_sha256"] or not inputs_match(current, *latest):
+                        fault = "receipt_changed"
+                    elif stop.is_set():
+                        fault = "batch_stopped"
+                    elif not matches_route(self.control, db, self.control.group(db, pin["service_id"]), pin):
+                        fault = "service_changed"
+                    db.execute("UPDATE serving_comparison_steps SET started=?,sample=NULL,reason=? WHERE comparison_id=? AND step=?",
+                               (time.time(), fault, key, item["step"]))
+                    if fault:
+                        stop.set()
+                        return
+            request = Generate(service_id=pin["service_id"], request_id=item["request_id"], prompt=prompt, expected_output=expected,
+                               max_tokens=workload["max_tokens"], timeout_seconds=workload["timeout_seconds"])
+            if self.execute_step(key, item["step"], side, pins, workload, request, allowed, batch):
+                stop.set()
+        if batch:
+            with ThreadPoolExecutor(max_workers=workload["concurrency"]) as pool:
+                list(pool.map(run, group))
+        else:
+            run(row)
+        with self.store.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            report = self.report(db, self.find(db, key))
+            if report["status"] in {"measured", "incomplete"}:
+                self.archive(db, key, report)
+            return report
+
+    @staticmethod
+    def archive(db, key, report):
+        outcome = {"reason": report["reason"], "other_requests": report["other_requests"]}
+        db.execute("UPDATE serving_comparisons SET inputs=NULL,outcome=? WHERE id=?", (json.dumps(outcome), key))
+
+    def execute_step(self, key, number, side, pins, workload, request, allowed, batch):
+        pin = pins[side]
         wall_start = time.time()
         started = time.perf_counter_ns()
         try:
-            reply = self.control.requests.generate(request, allowed, route={**pin, "comparison_id": key, "step": number})
+            reply = self.control.requests.generate(request, allowed, route={**pin, "comparison_id": key, "step": number, "batch": batch})
         except Exception:
             reply = {}
         stopped = time.perf_counter_ns()
@@ -371,6 +498,8 @@ class ServingComparison:
             first = receipt.get("host_first_content_ns")
             if not reason and "first_content_scope" in workload and (type(first) is not int or not started <= first <= stopped):
                 reason = "timing_unavailable"
+            if batch and not reason and not forward_interval(receipt, started, stopped):
+                reason = "timing_unavailable"
             if not reason and any(not matches_route(self.control, db, self.control.group(db, p["service_id"]), p) for p in pins.values()):
                 reason = "service_changed"
             sample = {k: receipt[k] for k in SAMPLE_FIELDS if k in receipt}
@@ -381,14 +510,11 @@ class ServingComparison:
             if not latest or latest[1]["definition_sha256"] != seal or current["inputs"] is None or not inputs_match(current, *latest):
                 reason = "receipt_changed"
             timing = [started, stopped, digest([seal, number, request.request_id, original["fingerprint"] if original else None,
-                                               wall_start, ended, started, stopped, receipt_sha, sample, reason])]
+                                               wall_start, ended, started, stopped, receipt_sha, sample, reason,
+                                               *([os.getpid(), process_start_id(os.getpid())] if batch else [])])]
             db.execute("UPDATE serving_comparison_steps SET started=?,ended=?,elapsed_ms=?,receipt_sha256=?,reason=?,sample=?,timing=? WHERE comparison_id=? AND step=?",
                        (wall_start, ended, elapsed, receipt_sha, reason, json.dumps(sample), json.dumps(timing), key, number))
-            report = self.report(db, current)
-            if report["status"] in {"measured", "incomplete"}:
-                outcome = {"reason": report["reason"], "other_requests": report["other_requests"]}
-                db.execute("UPDATE serving_comparisons SET inputs=NULL,outcome=? WHERE id=?", (json.dumps(outcome), key))
-            return report
+            return reason
 
     @staticmethod
     def receipt_reason(side, number, pin, request, original, receipt, reply, key):
@@ -421,17 +547,20 @@ class ServingComparison:
         if any(type(receipt.get(k)) is not int or receipt[k] <= 0 for k in ("prompt_tokens", "completion_tokens")):
             return "token_mismatch"
 
-    def report(self, db, saved, checked=None):
+    def report(self, db, saved, checked=None, *, include_allocation=True):
         key = saved["id"]
         definition = read_definition(saved)
         if not definition:
             return damaged_report(key)
         pins, workload = definition
-        order = step_order(pins)
+        order = step_order(pins, workload)
+        baseline_side = order[0]
         has_first = "first_content_scope" in workload
+        concurrency = workload.get("concurrency", 1)
         steps = {r["step"]: r for r in db.execute("SELECT * FROM serving_comparison_steps WHERE comparison_id=?", (key,))}
         intact = inputs_match(saved, pins, workload)
-        rows, reason = [], None if intact and self.original_acceptances(db, pins, {} if checked is None else checked) else "receipt_changed"
+        verified = intact and self.original_acceptances(db, pins, {} if checked is None else checked)
+        rows, reason = [], None if verified else "receipt_changed"
         for n, side in enumerate(order):
             sid, rid = pins[side]["service_id"], "cmp-" + key + "-" + str(n)
             row = {"step": n, "phase": "warmup" if n < len(pins) else "measured", "side": side, "service_id": sid, "request_id": rid,
@@ -439,6 +568,9 @@ class ServingComparison:
                    "finish_reason": None, "reason": None}
             if has_first:
                 row["first_content_ms"] = None
+            batch = concurrency > 1 and n >= len(pins)
+            if batch:
+                row["batch_interval_ns"] = None
             if step := steps.get(n):
                 original = self.control.requests.lookup(db, sid, rid)
                 fault = step["reason"]
@@ -452,7 +584,8 @@ class ServingComparison:
                 elif not finite(step["started"]) or step["ended"] is not None and not finite(step["ended"]):
                     fault = "timing_unavailable"
                 elif step["ended"] is None and not fault:
-                    if not process_running(step["pid"], step["process_start"]) or time.time() > step["started"] + workload["timeout_seconds"] + 30:
+                    seconds = workload["timeout_seconds"] * (workload.get("timed_calls_per_service", 2) if batch and step["sample"] else 1)
+                    if not process_running(step["pid"], step["process_start"]) or time.time() > step["started"] + seconds + 30:
                         fault = "dispatch_unknown"
                 elif step["ended"] is not None and (step["ended"] < step["started"] or not finite(elapsed) or elapsed <= 0):
                     fault = "timing_unavailable"
@@ -466,19 +599,39 @@ class ServingComparison:
                             or clock[1] <= clock[0] or (clock[1] - clock[0]) / 1e6 != step["elapsed_ms"]
                             or step["request_id"] != rid
                             or clock[2] != digest([workload.get("definition_sha256"), n, rid, original["fingerprint"] if original else None,
-                                                  step["started"], step["ended"], *clock[:2], step["receipt_sha256"], sample, step["reason"]])):
-                        fault = fault or "timing_unavailable"
+                                                  step["started"], step["ended"], *clock[:2], step["receipt_sha256"], sample, step["reason"],
+                                                  *([step["pid"], step["process_start"]] if batch else [])])):
+                        fault = "receipt_changed" if fault else "timing_unavailable"
                     elif has_first and not fault:
                         first = receipt.get("host_first_content_ns")
                         if type(first) is int and clock[0] <= first <= clock[1]:
                             row["first_content_ms"] = (first - clock[0]) / 1e6
                         else:
                             fault = "timing_unavailable"
+                        if batch and not fault:
+                            row["batch_interval_ns"] = forward_interval(receipt, *clock[:2])
+                            if not row["batch_interval_ns"]:
+                                fault = "timing_unavailable"
                 state = "not_dispatched" if step["reason"] and step["ended"] is None else "unknown" if fault else "running"
                 row.update({k: sample[k] for k in SAMPLE_FIELDS if k in sample})
                 row.update(status=sample.get("status", state), reason=fault, elapsed_ms=elapsed if finite(elapsed) and elapsed >= 0 else None)
-                reason = reason or fault
+                if batch and step["receipt_sha256"] and fault != "receipt_changed" and receipt.get("reason"):
+                    row["request_reason"] = receipt["reason"]
+                if row["status"] == "reserved" and fault:
+                    row["status"] = "not_dispatched"
+                if not reason or reason == "batch_stopped" or fault == "receipt_changed":
+                    reason = fault or reason
             rows.append(row)
+        if concurrency > 1:
+            for side in pins:
+                intervals = [r["batch_interval_ns"] for r in rows if r["side"] == side and r.get("batch_interval_ns") is not None]
+                if intervals:
+                    origin = min(span[0] for span in intervals)
+                    for span in intervals:
+                        span[:] = [t - origin for t in span]
+                    if (peak_concurrency(span[:2] for span in intervals) > concurrency
+                            or peak_concurrency(span[2:] for span in intervals) > pins[side]["routing_limit"]):
+                        reason = reason or "timing_unavailable"
         settled = [r for r in rows if r["status"] == "succeeded" and r["elapsed_ms"] is not None]
         if len({(r["prompt_tokens"], r["completion_tokens"]) for r in settled}) > 1:
             reason = reason or "token_mismatch"
@@ -488,9 +641,13 @@ class ServingComparison:
             SELECT count(*) FROM serving_requests r WHERE r.service_id=? AND NOT EXISTS (
                 SELECT 1 FROM serving_comparison_steps own WHERE own.comparison_id=? AND own.request_id=r.request_id
                     AND own.step IN (SELECT value FROM json_each(?)))
-                AND EXISTS(SELECT 1 FROM serving_comparison_steps s WHERE s.comparison_id=? AND s.ended IS NOT NULL
+                AND (EXISTS(SELECT 1 FROM serving_comparison_steps s WHERE s.comparison_id=? AND s.ended IS NOT NULL
                     AND r.created<=s.ended AND (r.ended IS NULL OR r.ended>=s.started))
-            """, (pins[side]["service_id"], key, json.dumps([i for i, assigned in enumerate(order) if assigned == side]), key)).fetchone()[0] for side in pins}
+                    OR (? AND EXISTS(SELECT 1 FROM serving_comparison_steps s WHERE s.comparison_id=? AND s.ended IS NOT NULL
+                        AND s.step IN (SELECT value FROM json_each(?)) GROUP BY s.comparison_id
+                        HAVING r.created<=max(s.ended) AND (r.ended IS NULL OR r.ended>=min(s.started)))))
+            """, (pins[side]["service_id"], key, json.dumps([i for i, assigned in enumerate(order) if assigned == side]), key,
+                  concurrency > 1, key, json.dumps([i for i, assigned in enumerate(order) if i >= len(pins) and assigned == side]))).fetchone()[0] for side in pins}
         if saved["outcome"]:
             archived = stored_json(saved["outcome"], dict)
             if not archived or "reason" not in archived or type(archived.get("other_requests")) is not dict or any(
@@ -507,29 +664,63 @@ class ServingComparison:
         status = "incomplete" if reason else "running" if running else "measured" if len(steps) == len(order) else "ready"
         summary = {}
         for side in pins:
-            timed = [r for r in rows if r["side"] == side and r["phase"] == "measured" and r["status"] not in {"pending", "not_dispatched"}]
+            timed = [r for r in rows if r["side"] == side and r["phase"] == "measured" and r["status"] not in {"pending", "reserved", "not_dispatched"}]
             successful = [r for r in timed if r["status"] == "succeeded" and r["quality_passed"] is True and not r["reason"]]
             summary[side] = {"attempted": len(timed), "successful": len(successful),
                              "elapsed_ms_mean": sum(r["elapsed_ms"] for r in successful) / len(successful) if status == "measured" else None}
+            quality = [r for r in timed if r["status"] == "succeeded" and r["reason"] in (None, "quality_mismatch", "finish_mismatch", "token_mismatch")
+                       and type(r["quality_passed"]) is bool]
+            elapsed = sorted(r["elapsed_ms"] for r in successful if finite(r["elapsed_ms"]) and r["elapsed_ms"] > 0)
+            summary[side]["timed_evidence"] = {
+                "planned": workload.get("timed_calls_per_service", 2), "quality_checked": len(quality),
+                "quality_matched": sum(r["quality_passed"] and r["reason"] != "quality_mismatch" for r in quality),
+                "latency_samples": len(elapsed), "host_e2e_p95_ms": elapsed[math.ceil(.95 * len(elapsed)) - 1] if status == "measured" else None,
+                "delta_vs_single_ms": None, **({"delta_vs_pd_ms": None} if baseline_side == "pd" else {}),
+            } if verified and reason != "receipt_changed" else None
             if has_first:
                 summary[side]["first_content_ms_mean"] = sum(r["first_content_ms"] for r in successful) / len(successful) if status == "measured" else None
+            if concurrency > 1:
+                summary[side]["batch"] = batch_metrics(timed, concurrency, pins[side]["routing_limit"]) if status == "measured" else None
+            if include_allocation:
+                reservations = self.task_reservations(db, pins[side]) if verified and reason != "receipt_changed" else None
+                summary[side]["task_allocation"] = reservations[0] if reservations else None
+                summary[side]["timed_allocation"] = (measured_gpu_allocation(timed, steps, summary[side].get("batch"), *reservations[1:])
+                                                     if reservations and status == "measured" else None)
             if "first_content_slo_ms" in workload:
                 summary[side]["first_content_goodput"] = None
                 if status == "measured":
                     target = workload["first_content_slo_ms"]
                     met = sum(r["first_content_ms"] <= target for r in timed)
-                    seconds = sum(r["elapsed_ms"] for r in timed) / 1000
+                    seconds = summary[side]["batch"]["window_seconds"] if concurrency > 1 else sum(r["elapsed_ms"] for r in timed) / 1000
                     summary[side]["first_content_goodput"] = {
                         "target_ms": target, "met": met, "measured": len(timed), "active_seconds": seconds,
                         "requests_per_second": met / seconds,
                     }
+        load_comparable = all(s["batch"]["client_peak"] == concurrency for s in summary.values()) if concurrency > 1 and status == "measured" else None
+        if status == "measured" and load_comparable is not False:
+            baseline = summary[baseline_side]["timed_evidence"]["host_e2e_p95_ms"]
+            for side in pins:
+                evidence = summary[side]["timed_evidence"]
+                evidence[f"delta_vs_{baseline_side}_ms"] = evidence["host_e2e_p95_ms"] - baseline
         return {"comparison_id": key, "status": status, "reason": reason, "next_step": len(steps) if status == "ready" else None,
                 "timing_scope": "host_serving_call_e2e", "traffic_scope": "pilot_managed_services_during_calls",
+                **({"load_comparable": load_comparable} if concurrency > 1 else {}),
                 **({"first_content_scope": FIRST_CONTENT_SCOPE} if has_first else {}),
-                "model_manifest_sha256": pins["pd"]["model"], "services": {s: {k: pins[s][k] for k in (
-                    "service_id", "revision", "task_id", "launch_id", "test_id", "acceptance_sha256")} for s in pins},
-                "workload": {k: workload[k] for k in (*WORKLOAD_FIELDS, "first_content_slo_ms") if k in workload},
+                "model_manifest_sha256": pins[baseline_side]["model"], "services": {s: {k: pins[s][k] for k in (
+                    "service_id", "revision", "task_id", "launch_id", "test_id", "acceptance_sha256", "routing_limit") if k in pins[s]} for s in pins},
+                "workload": {k: workload[k] for k in (*WORKLOAD_FIELDS, "first_content_slo_ms", "timed_calls_per_service", "concurrency") if k in workload},
                 "rows": rows, "summary": summary, "other_requests": others}
+
+    def task_reservations(self, db, pin):
+        from .inference_optimization import serving_reservations
+
+        row = db.execute("SELECT snapshot FROM serving_members WHERE service_id=? AND task_id=?", (pin["service_id"], pin["task_id"])).fetchone()
+        frozen = stored_json(row[0], dict) if row else None
+        if frozen and frozen.get("task_id") == pin["task_id"]:
+            if "chat_generation" in pin:
+                frozen.setdefault("chat_generation", pin["chat_generation"])
+            if digest(frozen) == pin["snapshot_sha256"]:
+                return serving_reservations(db, frozen)
 
     def call(self, action, args, allowed_tasks=None):
         if action == "compare":
@@ -550,7 +741,7 @@ class ServingComparison:
             comparisons = []
             checked = {}
             for saved in db.execute("SELECT * FROM serving_comparisons ORDER BY rowid DESC LIMIT 20"):
-                report = self.report(db, saved, checked)
+                report = self.report(db, saved, checked, include_allocation=False)
                 comparisons.append({"comparison_id": saved["id"], "status": report["status"],
                                     **{s + "_service_id": p["service_id"] for s, p in report["services"].items()}})
             return {"comparisons": comparisons}

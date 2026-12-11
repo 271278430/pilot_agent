@@ -268,6 +268,8 @@ def test_unsafe_local_enrollment_permissions_are_rejected(site):
 def prelaunch(root, frozen, role):
     fields = ("scope", "acceptance_probe_id", "served_model_name", "lease_deadline", "boot_id", "site_netns", "baseline_sha256")
     before = {key: copy.deepcopy(frozen[key]) for key in fields}
+    if "native_elf_sha256" in frozen:
+        before["native_elf_sha256"] = frozen["native_elf_sha256"]
     before["scope"]["role"] = role
     if role == "prefill":
         before["router_port"] = frozen["router_port"]

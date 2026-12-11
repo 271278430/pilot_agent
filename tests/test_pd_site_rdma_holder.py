@@ -1,6 +1,7 @@
 import ast
 import copy
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -237,8 +238,11 @@ def qualification_site(tmp_path, enrolled, inspection, monkeypatch):
             ident = args[-1]
             original = json.loads(daemon.rows[ident]["Config"]["Cmd"][-1])
             daemon(args)
-            return json.dumps({"challenge": original["challenge"], "elf_sha256": controls.get("loaded", original["elf_sha256"]),
-                               "vf_count": len(original["verbs"])})
+            receipt = {"challenge": original["challenge"], "elf_sha256": controls.get("loaded", original["elf_sha256"]),
+                       "vf_count": len(original["verbs"])}
+            if capture := controls.get("capture", original.get("required_capture")):
+                receipt["capture_abi_exercised"] = capture
+            return json.dumps(receipt)
         return daemon(args)
     backend.docker = docker
     return backend, (task, plan_digest, run), enrolled, grant, folders, daemon, saved, controls
@@ -259,6 +263,83 @@ def test_registered_container_qualifies_library_vf_then_reclaims_only_its_member
     assert set(daemon.rows) == {vf["container_id"]} and daemon.removed == daemon.started and len(daemon.started) == 1
     assert qualification.qualify(backend, *scope, recover=True) == complete
     assert qualification.qualify(backend, *scope) == complete and len(daemon.started) == 1
+
+
+@pytest.mark.parametrize("fault", ["none", "sender_only", "wrong_capture", "unknown_grant", "upgrade_prior", "downgrade_prior"])
+def test_capture_qualification_binds_the_approved_abi_and_preserves_original(qualification_site, fault):
+    backend, scope, vf, grant, folders, daemon, saved, controls = qualification_site
+    approval = folders["rdma-runtime-approved"] / (scope[0] + ".json")
+    if fault == "upgrade_prior":
+        prior = qualification.qualify(backend, *scope)
+        assert "capture_abi_exercised" not in prior
+    grant["required_capture"] = "unknown" if fault == "unknown_grant" else qualification.CAPTURE_ABI
+    approval.write_text(json.dumps(grant))
+    if fault in {"unknown_grant", "upgrade_prior"}:
+        with pytest.raises(ValueError):
+            qualification.qualify(backend, *scope)
+        assert len(daemon.started) == int(fault == "upgrade_prior")
+        if fault == "upgrade_prior":
+            assert qualification.qualify(backend, *scope, recover=True) == prior
+        return
+    if fault in {"sender_only", "wrong_capture"}:
+        controls["capture"] = None if fault == "sender_only" else "sender_only"
+        with pytest.raises(ValueError, match="requested capture ABI"):
+            qualification.qualify(backend, *scope)
+        result = qualification.qualify(backend, *scope, recover=True)
+        assert not result["library_observed"] and "capture_abi_exercised" not in result
+    else:
+        result = qualification.qualify(backend, *scope)
+        assert result["capture_abi_exercised"] == qualification.CAPTURE_ABI and result["library_observed"]
+        assert qualification.qualify(backend, *scope, recover=True) == result
+        if fault == "downgrade_prior":
+            del grant["required_capture"]
+            approval.write_text(json.dumps(grant))
+            with pytest.raises(ValueError, match="original approval"):
+                qualification.qualify(backend, *scope)
+    create, = [a for a in saved if a[:2] == ["container", "create"]]
+    assert json.loads(create[-1])["required_capture"] == qualification.CAPTURE_ABI
+    assert result["restored"] and not result["request_transport_verified"] and not result["observed_model_process"]
+    assert set(daemon.rows) == {vf["container_id"]} and len(daemon.removed) == 1
+
+
+@pytest.mark.parametrize("fault", ["none", "old_sender", "missing_end", "wrong_scope", "wrong_call", "unsigned_end",
+                                    "wrong_owner", "python_method", "nonempty_regions"])
+def test_guest_exercises_challenged_recorder_and_empty_native_receiver_query(fault):
+    tree = ast.parse(qualification.GUEST)
+    helpers = [f for f in tree.body if isinstance(f, ast.FunctionDef) and f.name in {"require", "exercise_capture"}]
+    expected_query = []
+    class TransferEngine:
+        def pilot_receiver_regions(self, room, rank, ranges):
+            assert [room, rank, ranges] == [211, 4, []]
+            expected_query.append(True)
+            return ["unexpected"] if fault == "nonempty_regions" else []
+    TransferEngine.__module__ = "elsewhere" if fault == "wrong_owner" else "mooncake.engine"
+    method = TransferEngine.pilot_receiver_regions
+    if fault == "old_sender":
+        del TransferEngine.pilot_receiver_regions
+    def begin(room, rank, component):
+        assert (room, rank, component) == (211, 4, 0)
+    def end(status):
+        assert status == -1
+        rows = [["begin", 17, 211, 4, 0], ["end", 17, -1]]
+        if fault == "wrong_scope":
+            rows[0][2] += 1
+        if fault == "wrong_call":
+            rows[1][1] += 1
+        if fault == "unsigned_end":
+            rows[1][2] = 2**64-1
+        return rows[:1] if fault == "missing_end" else rows
+    module = SimpleNamespace(__name__="mooncake.engine", TransferEngine=TransferEngine, pilot_rdma_begin=begin, pilot_rdma_end=end)
+    native = inspect if fault == "python_method" else SimpleNamespace(isbuiltin=lambda func: func is method)
+    context = {"json": json, "inspect": native}
+    exec(compile(ast.Module(helpers, type_ignores=[]), "<rdma-qualification-guest>", "exec"), context)
+    challenge = f"{211:016x}0c" + "0"*14
+    if fault == "none":
+        context["exercise_capture"](module, challenge)
+    else:
+        with pytest.raises(SystemExit):
+            context["exercise_capture"](module, challenge)
+    assert bool(expected_query) == (fault in {"none", "nonempty_regions"})
 
 
 @pytest.mark.parametrize("fault", ["approval", "old_profile", "wrong_library", "broader_devices", "start_lost", "create_lost", "unconfirmed_restore"])

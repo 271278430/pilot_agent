@@ -383,7 +383,18 @@ def test_unequal_tp_shard_routes_round_trip_without_admitting_execution(plan_cat
         if role != "router":
             assert args[args.index("--tp-size") + 1] == str(len(layout["roles"][role]["gpu_ids"]))
     assert not checked["ready_for_review"] and not checked["ready_for_execution"]
-    assert len(checked["issues"]) == 1 and "非等宽 TP" in checked["issues"][0]
+    crossing = len(prefill) == 2 and len(decode) == 3
+    assert len(checked["issues"]) == 1 + crossing and any("非等宽 TP" in issue for issue in checked["issues"])
+    connector = layout["connector"]
+    assert connector["status"] == ("incompatible" if crossing else "replicated" if max(len(prefill), len(decode)) > heads else "aligned")
+    if crossing:
+        assert connector["conflict"] == {"prefill_rank": 0, "decode_rank": 1, "required_heads": [4, 6], "source_heads": [4, 8], "destination_heads": [4, 8]}
+        assert "slices" not in connector and "错误的头范围" in checked["issues"][0]
+    else:
+        for (start, end, source, target), row in zip([(a, b, src, dst) for a, b, ranks, dst in routes for src in ranks], connector["slices"], strict=True):
+            assert (row["prefill_rank"], row["decode_rank"], row["elements"]) == (source, target, (end - start) * 16)
+            assert row["source_offset_elements"] == (start % max(1, heads // len(prefill))) * 16
+            assert row["destination_offset_elements"] == (start % max(1, heads // len(decode))) * 16
     draft = service.create(plan)
     assert service.get(draft["id"])["kv_shard_layout"] == layout
     assert service.create(plan) == draft and draft["kv_shard_sha256"] == digest([draft["plan_digest"], layout])
@@ -394,10 +405,39 @@ def test_unequal_tp_shard_routes_round_trip_without_admitting_execution(plan_cat
     option = service.readiness({"model_asset": "model-0"})["candidates"][0]
     assert not option["static_review_passed"] and option["kv_shard_layout"] == layout
     assert all("verify_unequal_tp_transfer" in role["next_checks"] for role in option["roles"])
+    assert all(("select_aligned_kv_shards" in role["next_checks"]) == crossing for role in option["roles"])
+    original = {k: v for k, v in layout.items() if k != "connector"}
+    with service.store.db() as db:
+        db.execute("BEGIN")
+        old = {**draft, "kv_shard_layout": original, "kv_shard_sha256": digest([draft["plan_digest"], original])}
+        db.execute("UPDATE pd_tasks SET data=? WHERE id=?", (json.dumps(old), draft["id"]))
+    assert service.inspect_for_agent({"task_id": draft["id"]})["kv_shard_layout"] == {**layout, "matches_saved_layout": True}
+    with service.store.db() as db:
+        db.execute("UPDATE pd_tasks SET data=? WHERE id=?", (json.dumps(draft), draft["id"]))
     images[1]["digest"] = "sha256:" + "b" * 64
     current = service.inspect_for_agent({"task_id": draft["id"]})["kv_shard_layout"]
     assert not current["matches_saved_layout"] and current["reason"] == "different_runtime" and current["saved_layout"] == layout
     assert "routes" not in current and service.get(draft["id"])["kv_shard_layout"] == layout
+
+
+def test_connector_head_dimension_requires_an_explicit_size_or_an_exact_quotient(plan_catalog):
+    from pilot_infra.pd_capacity import connector_head_slices
+
+    service, _, _, models, _ = plan_catalog
+    plan = asymmetric_catalog(plan_catalog, [1, 3], [2], heads=8)
+    layout = service.preflight(plan)["kv_shard_layout"]
+    def shape(config):
+        return connector_head_slices(8, layout["roles"], layout["routes"], config)
+    assert shape({"head_dim": 11})["head_dim"] == 11
+    assert shape({"head_dim": 11, "hidden_size": None, "num_attention_heads": 0})["head_dim"] == 11
+    assert shape({"hidden_size": 120, "num_attention_heads": 12})["head_dim"] == 10
+    assert shape({"head_dim": 4, "dtype": "float16", "torch_dtype": "bfloat16"})["declared_element_bytes"] is None
+    for values in ({}, {"hidden_size": None}, {"hidden_size": 10, "num_attention_heads": 3}, {"hidden_size": 16, "num_attention_heads": 0},
+                   {"head_dim": True}, {"head_dim": None, "hidden_size": 16, "num_attention_heads": 2}, {"head_dim": -1}):
+        assert shape(values)["reason"] == "verify_head_dimension"
+    for model in models:
+        model["manifest"]["config"]["hidden_size"] = None
+    assert service.preflight(plan)["kv_shard_layout"]["reason"] == "verify_full_kv_geometry"
 
 
 @pytest.mark.parametrize("change,reason", [

@@ -8,6 +8,7 @@ from .resource_assessment import gpu_occupancy_known, manifest_weight_bytes, mod
 from .store import digest
 
 UNEQUAL_TP_BLOCKER = "非等宽 TP 需要站点逐请求核验各层 KV 头的发送 rank、接收内容与 Decode 提交。"
+UNEQUAL_TP_CROSSING = "该 TP 组合需要跨 rank 拆头，原版 Mooncake 切片覆盖了错误的头范围。请改选分片边界可对齐的宽度。"
 
 
 def frozen_fractions(receipt, task_id, plan_digest):
@@ -102,6 +103,40 @@ def _head_ranges(width, heads):
     return [(rank // replicas * size, (rank // replicas + 1) * size) for rank in range(width)]
 
 
+def connector_head_slices(heads, roles, routes, config):
+    from .pd_site_prefill import ORIGINAL_SHA256
+
+    p, d = (len(roles[k]["gpu_ids"]) for k in ("prefill", "decode"))
+    result = {"connector_sha256": ORIGINAL_SHA256, "method": "send_kvcache_slice", "scope": "per_token_per_layer_per_k_or_v"}
+    dimension = config.get("head_dim")
+    if "head_dim" not in config:
+        hidden, query = config.get("hidden_size"), config.get("num_attention_heads")
+        if type(hidden) is int and hidden > 0 and type(query) is int and query > 0 and hidden % query == 0:
+            dimension = hidden // query
+    if type(dimension) is not int or not 1 <= dimension <= 65536:
+        return {**result, "status": "unavailable", "reason": "verify_head_dimension"}
+    declared = [config[k] for k in ("torch_dtype", "dtype") if k in config]
+    scalar_bytes = 2 if declared and all(v == declared[0] and v in ("bfloat16", "float16") for v in declared) else None
+    result.update(head_dim=dimension, declared_element_bytes=scalar_bytes)
+    a, b = max(1, heads // p), max(1, heads // d)
+    samples = []
+    for route in routes:
+        dst = route["decode_rank"]
+        dst_first = dst // max(1, d // heads) * b
+        for src in route["prefill_ranks"]:
+            src_first = src // max(1, p // heads) * a
+            src_offset, dst_offset, count = (0, src_first % b, a) if p > d else (dst_first % a, 0, b)
+            if (src_first + src_offset != route["head_start"] or dst_first + dst_offset != route["head_start"]
+                    or count != route["head_end"] - route["head_start"] or src_offset + count > a or dst_offset + count > b):
+                return {**result, "status": "incompatible", "reason": "slice_crosses_rank_boundary",
+                        "conflict": {"prefill_rank": src, "decode_rank": dst, "required_heads": [route["head_start"], route["head_end"]],
+                                     "source_heads": [src_first + src_offset, src_first + src_offset + count],
+                                     "destination_heads": [dst_first + dst_offset, dst_first + dst_offset + count]}}
+            samples.append({"prefill_rank": src, "decode_rank": dst, "source_offset_elements": src_offset * dimension,
+                            "destination_offset_elements": dst_offset * dimension, "elements": count * dimension})
+    return {**result, "status": "replicated" if max(p, d) > heads else "aligned", "slices": samples}
+
+
 def pd_kv_shard_layout(plan, models, images):
     if not plan.unequal_pd_widths:
         return None
@@ -160,7 +195,8 @@ def pd_kv_shard_layout(plan, models, images):
     return {**result, "status": "planned", "roles": roles, "model_manifest_sha256": manifests.pop(),
             "image_digest": image_digest, "environment_sha256": environment_digest,
             "architecture": config["architectures"][0], "sglang_version": "0.5.17",
-            "layer_start": 0, "layer_end": config["num_hidden_layers"], "kv_heads": heads, "routes": routes}
+            "layer_start": 0, "layer_end": config["num_hidden_layers"], "kv_heads": heads, "routes": routes,
+            "connector": connector_head_slices(heads, roles, routes, config)}
 
 
 def _device_budget(observation, gpu_ids, fraction):

@@ -5,7 +5,7 @@ import { mkdirSync, writeFileSync, existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import * as Intent from '../../../plugin/intent.mjs'
 export const name = 'pilot-policy'
-export const inject = ['agents', 'tools', 'llm', 'agentPresets', 'pilotWorkspace', 'tokenMeter', 'workingDirectory', 'subagents']
+export const inject = ['agents', 'tools', 'llm', 'agentPresets', 'pilotWorkspace', 'tokenMeter', 'workingDirectory', 'subagents', 'sessionQuery']
 export function auxiliaryMessageTokens(ctx,message,options){
   const images=(message.content??[]).filter(b=>b.type==='image')
   if(!images.length)return ctx.tokenMeter.estimateMessage(message)
@@ -35,22 +35,40 @@ export function apply(ctx, config) {
   })
   ctx.on('tools/pre-execute', async (exec, next) => {
     const infra = views.get(exec.agent?.id)?.task
-    const target = exec.name==='send_message' && ctx.agentPresets.composedPreset(exec.agent?.ctx)==='infra-lead'
-      ? ctx.agents.get(exec.arguments?.agent_id) : undefined
-    const continuing = target && ['infra-expert','repo-expert'].includes(ctx.agentPresets.composedPreset(target.ctx))
+    const continuing = exec.name==='send_message' && ctx.agentPresets.composedPreset(exec.agent?.ctx)==='infra-lead'
     if (!infra || (!['infra_specialist','repo_specialist'].includes(exec.name) && !continuing)) return next()
     if (delegating.has(exec.agent.id)) return {kind:'deny',reason:'Another expert admission is being settled; wait for its official result.'}
     delegating.set(exec.agent.id,exec.token)
+    let admitted=false
     try {
       const children = await ctx.subagents.listChildren(exec.agent.id,exec.signal)
-      if (children.some(child => {const live=ctx.agents.get(child.id);return live && live.status!=='idle' && child.id!==target?.id})) {
-        delegating.delete(exec.agent.id)
+      const targetId=continuing ? exec.arguments?.agent_id : undefined
+      if (continuing) {
+        const child=children.find(row=>row.id===targetId)
+        if (!child) return {kind:'deny',reason:'Only a direct expert of this task can be continued.'}
+        const live=ctx.agents.get(child.id)
+        let role
+        if (live) role=ctx.agentPresets.composedPreset(live.ctx)
+        else if (child.mode==='continuable') {
+          const saved=await ctx.sessionQuery.observeSession(child.id,{signal:exec.signal})
+          try {
+            if (saved.header.parentSession===exec.agent.id) role=saved.projections?.values.agentPreset
+          } finally { saved[Symbol.dispose]() }
+        }
+        const current=(await ctx.pilotWorkspace.ensure(exec.agent,exec.signal)).task
+        if (!['repo-expert','infra-expert'].includes(role)||current?.state.session_id!==ctx.pilotWorkspace.rootId(exec.agent)
+          ||current.state.status!=='running'||current.state.strategy.mode!=='multi'||!current.state.strategy.experts.includes(role))
+          return {kind:'deny',reason:'The current task has not admitted that expert for continuation.'}
+      }
+      if (children.some(child => {const live=ctx.agents.get(child.id);return live && live.status!=='idle' && child.id!==targetId})) {
         return {kind:'deny',reason:'One Infra expert is already active. Wait for official child completion before another expert.'}
       }
       const result = await next()
-      if (result.kind !== 'allow') delegating.delete(exec.agent.id)
+      admitted=result.kind==='allow'
       return result
-    } catch (error) { delegating.delete(exec.agent.id); throw error }
+    } finally {
+      if (!admitted && delegating.get(exec.agent.id)===exec.token) delegating.delete(exec.agent.id)
+    }
   })
   function family(agent) {
     if (!agent) throw new Error('Model request has no official Agent initiator')

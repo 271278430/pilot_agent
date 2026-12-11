@@ -255,7 +255,7 @@ def test_lost_reply_is_never_resubmitted_and_diagnostic_is_private(site, action)
 
 
 @pytest.mark.pilot_scenario("cross_node")
-@pytest.mark.parametrize("defect", ["none", "wrong_target", "missing_receiver", "missing_target"])
+@pytest.mark.parametrize("defect", ["none", "wrong_target", "missing_receiver", "missing_target", "model_both", "model_decode"])
 def test_rdma_checked_destination_survives_formal_collection_and_archive(site, defect):
     from pilot_infra.distributed_service import DistributedService
     from pilot_infra.pd_rdma_targets import _pilot_rdma_coverage
@@ -272,6 +272,8 @@ def test_rdma_checked_destination_survives_formal_collection_and_archive(site, d
             return
         report = reply["result"]
         if reply["scope"]["role"] == "decode":
+            if defect in {"model_both", "model_decode"}:
+                report["model_elf_sha256"] = "e" * 64
             for row in report["ranks"]:
                 size = row["received_content"]["kv_bytes"]
                 if defect != "missing_receiver":
@@ -279,6 +281,8 @@ def test_rdma_checked_destination_survives_formal_collection_and_archive(site, d
                                           "generation_sha256": "c" * 64}
             return
         source = report["diagnostic"]
+        if defect == "model_both":
+            source["model_elf_sha256"] = "f" * 64
         for row in source["ranks"]:
             call = target_call("a" * 64, row["transfer_source"]["kv_bytes"], room=source["route"]["bootstrap_room"], rank=row["rank"])
             row["rdma_calls"] = [[r for r in call if r[0] != "target" or defect != "missing_target"]]
@@ -291,6 +295,9 @@ def test_rdma_checked_destination_survives_formal_collection_and_archive(site, d
     if defect == "none":
         assert decision["matched_receiver_mr_ranks"] == [0]
         assert decision["missing_evidence"] == ["loaded_native_elf", "queue_vf_identity"]
+    elif defect in {"model_both", "model_decode"}:
+        assert decision["model_elf_roles"] == (["prefill", "decode"] if defect == "model_both" else ["decode"])
+        assert decision["missing_evidence"] == (["queue_vf_identity"] if defect == "model_both" else ["loaded_native_elf", "queue_vf_identity"])
     elif defect == "wrong_target":
         assert decision["reason"] == "rdma_target_mismatch"
     else:

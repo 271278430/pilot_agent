@@ -258,7 +258,7 @@ def test_online_allocation_follows_assigned_attempts_and_keeps_uncertain_outcome
         db.executemany("""
             INSERT INTO serving_requests(service_id,request_id,fingerprint,status,created,deadline,pid,attempt_id,task_id,ended,quality)
             VALUES('service',?,'fingerprint',?,1,30,7,?,?,?,?)
-            """, [("r1", "succeeded", "a1", task["id"], 10, 0), ("r2", "failed", "a2", task["id"], 11, None),
+            """, [("r1", "succeeded", "a1", task["id"], 10, 0), ("r2", "failed", "a2", task["id"], 11, 0),
                   ("r3", "running", "a3", task["id"], None, None), ("other", "succeeded", "a4", "elsewhere", 14, 1),
                   ("queued", "rejected", None, None, 15, None)])
         stats = allocation(service.store, db, task["id"])["online_requests"]
@@ -274,6 +274,46 @@ def test_online_allocation_follows_assigned_attempts_and_keeps_uncertain_outcome
         assert info["online_requests"] == {"assigned": 3, "succeeded": 2, "unsuccessful": 1, "unresolved": 0,
                                           "quality_checked": 2, "quality_passed": 1, "gpu_seconds_per_success": 60}
         assert info["cost"] is None and info["measured_requests"]["attempted"] == 0
+
+
+@pytest.mark.parametrize("defect", ["none", "missing_gpu", "lost_window", "overlap", "wrong_node", "legacy", "invalid_topology", "unreserved_call"])
+def test_two_node_allocation_rechecks_each_gpu_reservation(tmp_path, defect):
+    from pilot_infra.inference_optimization import serving_allocation
+    from pilot_infra.serving_control import ServingControl
+
+    infra = InfraService(tmp_path, spawn_jobs=False)
+    ServingControl(infra)
+    task = "a" * 32
+    nodes = [{"server_id": "first", "gpu_ids": [0]}, {"server_id": "second", "gpu_ids": [0]}]
+    frozen = {"task_id": task, "gpus": 2, "allocated_nodes": nodes}
+    with infra.store.db() as db:
+        for _ in range(2):
+            for node in nodes:
+                db.execute("INSERT INTO locks VALUES(?,?)", (node["server_id"] + ":gpu:0", task))
+            opened = serving_allocation(db, frozen)
+            assert opened["status"] == "open" and opened["gpu_seconds"] is None
+            db.execute("DELETE FROM locks WHERE task_id=?", (task,))
+        db.execute("UPDATE gpu_reservations SET acquired=10,released=20 WHERE rowid<=2")
+        db.execute("UPDATE gpu_reservations SET acquired=30,released=40 WHERE rowid>2")
+        if defect == "missing_gpu":
+            db.execute("DELETE FROM gpu_reservations WHERE resource='first:gpu:0'")
+        elif defect == "lost_window":
+            db.execute("DELETE FROM gpu_reservations WHERE rowid=3")
+        elif defect == "overlap":
+            db.execute("UPDATE gpu_reservations SET acquired=15 WHERE rowid=3")
+        elif defect == "wrong_node":
+            nodes[0]["server_id"] = "another"
+        elif defect == "legacy":
+            db.execute("UPDATE gpu_reservations SET acquired=NULL WHERE rowid=1")
+        elif defect == "invalid_topology":
+            frozen["allocated_nodes"] = None
+        elif defect == "unreserved_call":
+            db.execute("""INSERT INTO serving_requests(service_id,request_id,fingerprint,status,created,deadline,pid,attempt_id,task_id,started,ended)
+                          VALUES('chat','between','sample','succeeded',22,30,1,'first',?,22,23)""", (task,))
+        result = serving_allocation(db, frozen)
+    assert result["status"] == ("settled" if defect == "none" else "unmeasured")
+    assert result["gpu_seconds"] == (40 if defect == "none" else None)
+    assert result["online_requests"]["gpu_seconds_per_success"] is None
 
 
 def test_owner_reopens_delivered_deployment_and_online_fence(tmp_path, monkeypatch):

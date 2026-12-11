@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -32,12 +33,16 @@ def availability(guide, identity):
 
 
 def test_checkout_guide_uses_the_web_english_catalog(tmp_path, monkeypatch):
-    from pilot_infra.localization import english_catalog
+    from pilot_infra import architecture
+    from pilot_infra.localization import english_catalog, english_product_copy
 
     root = Path(__file__).resolve().parents[1]
     monkeypatch.chdir(tmp_path)
     web = json.loads((root / "harness/runtime/plugins/brand/en.json").read_text(encoding="utf-8"))
     assert english_catalog() == web
+    for source in (catalog(), architecture.catalog()):
+        translated = json.dumps(english_product_copy(source), ensure_ascii=False)
+        assert not re.search(r"[\u3400-\u9fff]", translated)
     assert current_guide(stub(tmp_path), locale="en")["title"] == web[catalog()["title"]]
 
 

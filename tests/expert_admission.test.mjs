@@ -7,10 +7,11 @@ import * as Intent from '../harness/plugin/intent.mjs'
 async function fixture() {
   const hooks=new Map(),agents=new Map(),root={id:'root',ctx:{},session:{header:{}},status:'running'}
   const task={id:'task',state:{status:'running',session_id:'root',strategy:{mode:'multi',experts:['infra-expert','repo-expert']}}}
-  let children=[],guard
+  let children=[],guard,observe
   agents.set('root',root)
   const ctx={on:(name,fn)=>{const rows=hooks.get(name)??[];rows.push(fn);hooks.set(name,rows)},effect:fn=>fn(),
     tools:{guard:fn=>{guard=fn}},agents:{get:id=>agents.get(id)},subagents:{listChildren:async()=>children},
+    sessionQuery:{observeSession:(id,options)=>observe(id,options)},
     agentPresets:{composedPreset:scope=>scope?.role??'infra-lead'},workingDirectory:{get:()=>'/approved'},
     pilotWorkspace:{rootId:()=> 'root',ensure:async()=>({task}),stepView:async()=>({task})}}
   const source=readFileSync(new URL('../harness/runtime/plugins/policy/index.mjs',import.meta.url),'utf8').replace(/^import .*$/gm,'').replaceAll('export ','')
@@ -21,7 +22,8 @@ async function fixture() {
   await hooks.get('agent/pre-step')[0]({agent:root,turn:1,messages:[]},async()=>({kind:'continue'}))
   const execute=(name,token={})=>({name,token,agent:root,arguments:{},signal:new AbortController().signal})
   const pre=hooks.get('tools/pre-execute')[0]
-  return {root,task,guard,pre,execute,agents,setChildren:value=>{children=value},result:exec=>{for(const hook of hooks.get('tools/result'))hook(exec,{isError:false})}}
+  return {root,task,guard,pre,execute,agents,setChildren:value=>{children=value},setObservation:fn=>{observe=fn},
+    result:exec=>{for(const hook of hooks.get('tools/result'))hook(exec,{isError:false})}}
 }
 
 test('actual active native child blocks another role, then permits sequential admission',async()=>{
@@ -64,4 +66,27 @@ test('continuation reuses an expert but cannot wake another while a sibling is a
   assert.equal((await f.pre(other,async()=>({kind:'allow'}))).kind,'deny')
   const same=f.execute('send_message');same.arguments={agent_id:'infra'}
   assert.equal((await f.pre(same,async()=>({kind:'allow'}))).kind,'allow');f.result(same)
+})
+
+test('cold expert continuation follows the saved role, live task and direct parent',async()=>{
+  const f=await fixture(), exec=f.execute('send_message')
+  exec.arguments={agent_id:'archived-child'}
+  let role='infra-expert',parent='root',queries=0,released=0,delivered=0
+  f.setObservation((id,options)=>{
+    assert.equal(id,exec.arguments.agent_id);assert.equal(options.signal,exec.signal);queries++
+    return {header:{parentSession:parent},projections:{values:{agentPreset:role}},[Symbol.dispose](){released++}}
+  })
+  const admit=()=>f.pre(exec,async()=>{delivered++;return {kind:'allow'}})
+  assert.equal((await admit()).kind,'deny');assert.equal(queries,0)
+  f.setChildren([{id:exec.arguments.agent_id,mode:'continuable'}])
+  assert.equal((await admit()).kind,'allow');f.result(exec)
+  f.task.state.strategy.experts=['repo-expert']
+  assert.equal((await admit()).kind,'deny')
+  role='repo-expert';parent='unrelated'
+  assert.equal((await admit()).kind,'deny')
+  parent='root';f.task.state.status='paused'
+  assert.equal((await admit()).kind,'deny')
+  f.task.state.status='running'
+  assert.equal((await admit()).kind,'allow');f.result(exec)
+  assert.equal(released,queries);assert.equal(delivered,2)
 })

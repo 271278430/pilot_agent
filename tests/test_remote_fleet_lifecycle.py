@@ -1601,6 +1601,41 @@ def test_legacy_node_pid_limit_requires_only_the_original_docker_check(tmp_path,
         assert "effective_pid_limit" not in result and "pid_limit" not in result["checks"]
 
 
+@pytest.mark.parametrize("defect", [None, "reset", "different_container", "different_root", "same_time"])
+def test_calibration_failure_preserves_only_bound_container_event_deltas(tmp_path, startup_node, monkeypatch, defect):
+    from pilot_infra.calibration_evidence import failure_log_summary
+
+    node = startup_node
+    row = json.loads(node.journal.read_text())
+    request = {**row["request"], "action": "calibrate"}
+    worker.atomic(node.journal, {**row, "request": request, "request_digest": worker.digest(request)})
+    record = {**node.receipt, "kind": "capacity_calibration"}
+    worker.atomic(worker.state_path(tmp_path, node.task), record)
+    for value in (2, 1 if defect == "reset" else 5):
+        (node.leaf / "pids.events.local").write_text(f"max {value}")
+        worker.archive_startup_cgroup(tmp_path, node.obj, record)
+    saved = json.loads(node.journal.read_text())
+    window = saved["startup_cgroup_v2"]
+    assert window["sample_count"] == 2
+    window["latest"]["observed_at"] = window["first"]["observed_at"] + (0 if defect == "same_time" else 1)
+    worker.atomic(node.journal, saved)
+    node.obj["State"].update(Status="exited", Running=False, ExitCode=1, OOMKilled=False)
+    monkeypatch.setattr(worker, "calibration_container", lambda obj, record, after_execution: obj["Id"] == record["container_id"])
+    monkeypatch.setattr(worker, "docker", lambda *a, **kw: SimpleNamespace(stdout="", stderr="ninja: build stopped: subcommand failed.", returncode=0))
+    descriptor = worker.calibration_failure_log(tmp_path, request, node.op, record)
+    archive = json.loads((tmp_path / "operations" / (node.op + ".failure")).read_bytes())
+    assert descriptor["sha256"] == worker.digest(archive)
+    binding = {"scope": {"machine_identity": request["machine_identity"], "boot_id": request["boot_id"], "root": str(tmp_path)},
+               "task_id": node.task, "operation_id": node.op, "request_sha256": worker.digest(request), "candidate_digest": record["candidate_digest"]}
+    if defect == "different_container":
+        archive["container_id"] = "a" * 64
+    if defect == "different_root":
+        binding["scope"]["root"] += "-other"
+    summary = failure_log_summary(archive, binding, worker.digest(archive))
+    assert summary["failure_layer"] == "compilation"
+    assert summary.get("cgroup_events") == (None if defect else {"pids.events.local.max": 3, "sample_count": 2})
+
+
 @pytest.mark.parametrize("status", ["completed", "failed"])
 def test_startup_cgroup_records_only_bound_samples_and_keeps_first_and_latest(tmp_path, startup_node, status):
     node = startup_node

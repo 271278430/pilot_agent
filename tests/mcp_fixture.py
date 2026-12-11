@@ -21,6 +21,12 @@ def fail() -> str:
 
 
 @server.tool()
+def close_transport() -> str:
+    """Close the isolated fixture process before returning a response."""
+    os._exit(23)
+
+
+@server.tool()
 def check_reference() -> str:
     """Check presence of a referenced variable without exposing its value."""
     return "present" if os.environ.get("PILOT_MCP_FIXTURE") else "missing"

@@ -14,12 +14,32 @@ from . import pd_site_docker as site
 from . import pd_site_rdma_holder as holder
 
 COMPONENT = "rdma-qualification"
+CAPTURE_ABI = "receiver_targets_v1"
 GUEST = """import hashlib, importlib, importlib.machinery, importlib.util, inspect, json, os, stat, sys
 from pathlib import Path
 p = json.loads(sys.argv[1])
 def require(value):
     if not value:
         raise SystemExit(2)
+
+def exercise_capture(module, challenge):
+    room = int(challenge[:16], 16) or 1
+    rank = int(challenge[16:18], 16) % 8
+    module.pilot_rdma_begin(room, rank, 0)
+    rows = module.pilot_rdma_end(-1)
+    require(type(rows) is list and len(rows) == 2 and type(rows[0]) is list and len(rows[0]) == 5)
+    call = rows[0][1]
+    require(type(call) is int and 0 < call < 2**64
+            and json.dumps(rows) == json.dumps([["begin", call, room, rank, 0], ["end", call, -1]]))
+    owner = getattr(module, "TransferEngine", None)
+    require(isinstance(owner, type) and owner.__module__ == module.__name__ and owner.__name__ == "TransferEngine")
+    engine = owner()
+    query = getattr(engine, "pilot_receiver_regions", None)
+    require(type(engine) is owner and getattr(query, "__self__", None) is engine
+            and inspect.isbuiltin(getattr(query, "__func__", query)))
+    regions = query(room, rank, [])
+    require(type(regions) is list and not regions)
+
 def verify_mapping(path, handle, before):
     with open("/proc/self/maps", "rb") as maps:
         rows = maps.read(4194305)
@@ -65,8 +85,13 @@ with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
     module = importlib.import_module(name)
     require(module.__file__ == str(path) and all(inspect.isbuiltin(getattr(module, key, None))
             for key in ("pilot_rdma_begin", "pilot_rdma_end")))
+    receipt = {"challenge":p["challenge"], "elf_sha256":p["elf_sha256"], "vf_count":len(p["verbs"])}
+    if "required_capture" in p:
+        require(p["required_capture"] == "receiver_targets_v1")
+        exercise_capture(module, p["challenge"])
+        receipt["capture_abi_exercised"] = p["required_capture"]
     verify_mapping(path, handle, before)
-print(json.dumps({"challenge":p["challenge"], "elf_sha256":p["elf_sha256"], "vf_count":len(p["verbs"])}), flush=True)
+print(json.dumps(receipt), flush=True)
 """
 
 
@@ -81,7 +106,9 @@ def _enrollment(state, task_id, plan_digest, run_id):
     task, grant = records.values()
     fields = {"task_id", "plan_digest", "run_id", "review_digest", "role", "holder_profile_sha256", "image_digest",
               "elf_sha256", "expires_at"}
-    if (type(grant) is not dict or set(grant) != fields or grant["task_id"] != task_id or grant["run_id"] != run_id
+    if (type(grant) is not dict or set(grant) not in (fields, fields | {"required_capture"})
+            or "required_capture" in grant and grant["required_capture"] != CAPTURE_ABI
+            or grant["task_id"] != task_id or grant["run_id"] != run_id
             or grant["plan_digest"] != plan_digest or grant["role"] not in {"prefill", "decode"}
             or not all(site._match(grant[k], site.HEX64) for k in ("review_digest", "holder_profile_sha256", "elf_sha256"))
             or not site._match(grant["image_digest"], "sha256:" + site.HEX64)
@@ -112,6 +139,10 @@ def _observation(backend, record, member=None):
     return result["runtime_sha256"]
 
 
+def _scope(grant):
+    return {key: value for key, value in grant.items() if key != "expires_at"}
+
+
 def _flags(record, vf):
     scope = record["scope"]
     options = ["container", "create", "--name", site._name(scope, COMPONENT), "--pull", "never", "--rm", "--read-only",
@@ -126,6 +157,8 @@ def _flags(record, vf):
         options += ["--label", key + "=" + value]
     params = {"verbs": verbs, "namespace": [vf["namespace"]["device"], vf["namespace"]["inode"]],
               "elf_sha256": scope["elf_sha256"], "challenge": record["claim"]}
+    if "required_capture" in scope:
+        params["required_capture"] = scope["required_capture"]
     return [*options, scope["image_digest"], "-I", "-S", "-B", "-c", worker.LEASE_SUPERVISOR, str(record["deadline"]),
             "python3", "-I", "-B", "-c", GUEST, json.dumps(params, sort_keys=True)]
 
@@ -146,6 +179,8 @@ def _receipt(record):
               "observed_model_process": False, "request_transport_verified": False}
     if record["observed"]:
         result["vf_count"] = record["vf_count"]
+        if record["scope"].get("required_capture") == record.get("capture_abi_exercised") == CAPTURE_ABI:
+            result["capture_abi_exercised"] = CAPTURE_ABI
     return result
 
 
@@ -168,7 +203,7 @@ def qualify(backend, task_id, plan_digest, run_id, *, recover=False):
             record = site._read(path)
             if (record["scope"]["task_id"] != task_id or record["scope"]["plan_digest"] != plan_digest
                     or record["scope"]["run_id"] != run_id or record["holder_id"] != holder_id
-                    or not recover and any(record["scope"][k] != grant[k] for k in record["scope"])):
+                    or not recover and not site._same(record["scope"], _scope(grant))):
                 raise ValueError("RDMA qualification journal differs from the original approval")
             if not record["restored"]:
                 _restore(backend, path, record)
@@ -183,7 +218,7 @@ def qualify(backend, task_id, plan_digest, run_id, *, recover=False):
         if (image.get("Os") != "linux" or image.get("Architecture") != "amd64"
                 or type(image.get("Config")) is not dict or image["Config"].get("Volumes")):
             raise ValueError("Qualification requires a pinned Linux x86_64 image without implicit mounts")
-        scope = {k: grant[k] for k in ("task_id", "run_id", "plan_digest", "review_digest", "role", "image_digest", "elf_sha256", "holder_profile_sha256")}
+        scope = _scope(grant)
         part = {"phase": "creating", "id": None}
         record = {"scope": scope, "holder_id": holder_id, "daemon": vf["daemon_id"], "claim": secrets.token_hex(16),
                   "components": {COMPONENT: part}, "observed": False, "restored": False,
@@ -206,9 +241,13 @@ def qualify(backend, task_id, plan_digest, run_id, *, recover=False):
                 raise ValueError("RDMA admission changed before process start")
             output = json.loads(backend.docker(["container", "start", "--attach", ident]))
             expected = {"challenge": record["claim"], "elf_sha256": scope["elf_sha256"], "vf_count": len(vf["verbs"])}
+            if "required_capture" in scope:
+                expected["capture_abi_exercised"] = scope["required_capture"]
             if not site._same(output, expected) or time.time() >= record["deadline"]:
-                raise ValueError("The isolated process did not confirm the approved library and VF")
+                raise ValueError("The isolated process did not confirm the approved library, VF and requested capture ABI")
             record.update(observed=True, vf_count=len(vf["verbs"]))
+            if "capture_abi_exercised" in expected:
+                record["capture_abi_exercised"] = expected["capture_abi_exercised"]
             worker.atomic(path, record, private=True)
         finally:
             _restore(backend, path, record)
@@ -219,7 +258,8 @@ def main(argv, *, recover=False):
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
         "Use the approved RDMA task in docker-approved, the VF holder in rdma-approved, and a root-owned "
         "rdma-runtime-approved/TASK_ID.json with task_id, plan_digest, run_id, review_digest, role, "
-        "holder_profile_sha256, image_digest, elf_sha256 and expires_at (within five minutes)."))
+        "holder_profile_sha256, image_digest, elf_sha256 and expires_at (within five minutes). "
+        "Set required_capture to receiver_targets_v1 to exercise the native recorder and the empty receiver query."))
     parser.add_argument("--state-dir", required=True, type=Path)
     parser.add_argument("--task-id", required=True)
     parser.add_argument("--plan-digest", required=True)

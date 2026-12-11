@@ -20,7 +20,7 @@ def distributed_preflight():
 
 
 @pytest.fixture
-def pair(online_pd, tmp_path, monkeypatch):
+def pair(online_pd, tmp_path, monkeypatch, request):
     _, _, _, _, task, gate, pd_arrivals = online_pd
     gate.update(prompt_tokens=2, finish_reason="stop")
     infra = InfraService(tmp_path, spawn_jobs=False)
@@ -28,7 +28,8 @@ def pair(online_pd, tmp_path, monkeypatch):
         ctl, deploy, _, output, single_arrivals, *_ = runtime
         ordinary = deploy(7)
         output[ordinary] = "4"
-        groups = [ctl.call("create", {"service_id": name, "task_id": tid}) for name, tid in (("single", ordinary), ("split", task["id"]))]
+        groups = [ctl.call("create", {"service_id": name, "task_id": tid, "policy": getattr(request, "param", {}) if name == "split" else {}})
+                  for name, tid in (("single", ordinary), ("split", task["id"]))]
         args = {"comparison_id": uuid.uuid4().hex, "single_service_id": "single", "single_revision": groups[0]["revision"],
                 "pd_service_id": "split", "pd_revision": groups[1]["revision"], "prompt": "Please give only four.", "expected_output": "4",
                 "max_tokens": 4}
@@ -75,10 +76,48 @@ def test_same_host_single_vs_pd_real_serving_calls_replay_and_archive(pair):
         met = sum(value <= 5000 for value in timed)
         assert report["summary"][side]["first_content_goodput"] == {
             "target_ms": 5000, "met": met, "measured": 2, "active_seconds": active, "requests_per_second": met / active}
+        timed_rows = [r["elapsed_ms"] for r in report["rows"] if r["side"] == side and r["phase"] == "measured"]
+        sample = report["summary"][side]["timed_evidence"]
+        assert (sample["planned"], sample["quality_matched"], sample["quality_checked"], sample["latency_samples"]) == (2, 2, 2, 2)
+        assert sample["host_e2e_p95_ms"] == max(timed_rows)
+        assert sample["delta_vs_single_ms"] == max(timed_rows) - report["summary"]["single"]["timed_evidence"]["host_e2e_p95_ms"]
+        assert report["summary"][side]["task_allocation"]["scope"] == "task_device_reservations"
+        gpus = 1 if side == "single" else 2
+        assert report["summary"][side]["timed_allocation"] == {
+            "scope": "host_timed_calls", "gpus": gpus, "successful": 2, "window_seconds": active,
+            "gpu_seconds": active * gpus, "gpu_seconds_per_success": active * gpus / 2}
     assert all(0 < r["first_content_ms"] <= r["elapsed_ms"] for r in report["rows"])
     assert all(r["finish_reason"] == "stop" and r["prompt_tokens"] == 2 and r["completion_tokens"] == 1 for r in report["rows"])
     assert "ttft" not in json.dumps(report) and "winner" not in report and args["prompt"] not in json.dumps(report)
     assert comp.call("compare-list", {})["comparisons"] == [{**key, "status": "measured", "single_service_id": "single", "pd_service_id": "split"}]
+    with pytest.raises(ValueError, match="next online"):
+        host("compare-step", {**key, "step": len(report["rows"])})
+    infra = comp.control.infra
+    session = infra.store.get(report["services"]["single"]["task_id"])["state"]["session_id"]
+    def agent_receipts(row):
+        query = {"service_id": row["service_id"], "request_id": row["request_id"]}
+        return infra.call_tool("serving_status", session, "infra-lead", query)["services"]
+    own, = agent_receipts(report["rows"][2])
+    assert own["receipt"]["comparison_id"] == key["comparison_id"] and own["receipt"]["comparison_step"] == 2
+    assert not agent_receipts(report["rows"][3])
+    with pytest.raises(ValueError, match="scope changed"):
+        comp.call("compare-get", key, [own["receipt"]["task_id"]])
+    with comp.store.db() as db:
+        db.execute("BEGIN")
+        db.execute("UPDATE serving_members SET snapshot=json_set(snapshot,'$.gpus',999) WHERE service_id='single'")
+        observed = comp.report(db, comp.find(db, key["comparison_id"]))
+        assert observed["status"] == "measured" and observed["summary"]["single"]["task_allocation"] is None
+        assert observed["summary"]["single"]["timed_evidence"] == report["summary"]["single"]["timed_evidence"]
+        assert observed["summary"]["pd"] == report["summary"]["pd"]
+        assert observed["summary"]["single"]["timed_allocation"] is None
+        db.rollback()
+        db.execute("BEGIN")
+        db.execute("UPDATE gpu_reservations SET acquired=(SELECT max(ended) FROM serving_comparison_steps) WHERE task_id=?",
+                   (report["services"]["pd"]["task_id"],))
+        observed = comp.report(db, comp.find(db, key["comparison_id"]))
+        assert observed["status"] == "measured" and observed["summary"]["pd"]["timed_allocation"] is None
+        assert observed["summary"]["single"]["timed_allocation"] == report["summary"]["single"]["timed_allocation"]
+        db.rollback()
     for statement in (
         "UPDATE serving_comparisons SET workload=json_set(workload,'$.prompt_sha256','different')",
         "UPDATE serving_comparisons SET workload=json_set(workload,'$.max_tokens',5)",
@@ -173,8 +212,8 @@ def test_three_approved_chat_topologies_share_host_timing_and_original_rank_rece
         group = control.call("create", {"service_id": "ray", "task_id": task["id"]})
         selected = {**args, "ray_service_id": "ray", "ray_revision": group["revision"], "first_content_slo_ms": 1}
         allowed = comp.scope("compare", selected)
-        def owner(action, values):
-            return control.infra.dispatch("serving-authorized", "", "owner", {"action": action, "input": values, "allowed_tasks": allowed})
+        def owner(action, values, scope=allowed):
+            return control.infra.dispatch("serving-authorized", "", "owner", {"action": action, "input": values, "allowed_tasks": scope})
         assert len(allowed) == 3
         with pytest.raises(ValueError, match="scope changed"):
             comp.call("compare", selected, comp.scope("compare", args))
@@ -228,13 +267,71 @@ def test_three_approved_chat_topologies_share_host_timing_and_original_rank_rece
                 assert invalid["status"] == "incomplete" and invalid["reason"] == "receipt_changed"
                 assert all(s["elapsed_ms_mean"] is s["first_content_ms_mean"] is None for s in invalid["summary"].values())
                 assert all(s["first_content_goodput"] is None for s in invalid["summary"].values())
+                assert all(s["timed_evidence"] is s["task_allocation"] is None for s in invalid["summary"].values())
                 db.rollback()
+        concurrent = {**selected, "comparison_id": uuid.uuid4().hex, "concurrency": 2}
+        batch_key = {"comparison_id": concurrent["comparison_id"]}
+        batch = owner("compare", concurrent)
+        for step in (0, 1, 2, 3, 5, 7):
+            assert batch["next_step"] == step, (batch["reason"], batch["rows"])
+            batch = owner("compare-step", {**batch_key, "step": step})
+        assert batch["status"] == "measured", batch["reason"]
+        assert all(1 <= s["batch"]["dispatch_peak"] <= s["batch"]["routing_limit"] for s in batch["summary"].values())
+        assert all(s["batch"]["client_peak"] <= 2 and s["batch"]["window_seconds"] > 0 for s in batch["summary"].values())
+        for side, stats in batch["summary"].items():
+            devices = 1 if side == "single" else 2
+            window = stats["batch"]["window_seconds"]
+            assert stats["timed_allocation"] == {"scope": "host_timed_batch", "gpus": devices, "successful": 2,
+                                                 "window_seconds": window, "gpu_seconds": window * devices,
+                                                 "gpu_seconds_per_success": window * devices / 2}
+        assert owner("compare-get", batch_key) == batch
+        pairs = {}
+        for absent in ("single", "pd"):
+            subset = {k: v for k, v in selected.items() if k not in (absent + "_service_id", absent + "_revision")}
+            selection = {"comparison_id": uuid.uuid4().hex}
+            subset.update(selection)
+            authorized = comp.scope("compare", subset)
+            assert set(authorized) == {p["task_id"] for side, p in record["services"].items() if side != absent}
+            for missing in ("ray_service_id", "ray_revision"):
+                with pytest.raises(ValueError, match="revision"):
+                    owner("compare", {k: v for k, v in subset.items() if k != missing}, authorized)
+            with pytest.raises(ValueError, match="at least two"):
+                owner("compare", {k: v for k, v in subset.items() if not k.startswith("ray_")}, authorized)
+            result = owner("compare", subset, authorized)
+            reference = "pd" if absent == "single" else "single"
+            assert list(result["services"]) == [reference, "ray"]
+            for n in range(6):
+                result = owner("compare-step", {**selection, "step": n}, authorized)
+            assert result["status"] == "measured" and owner("compare-get", selection, authorized) == result
+            for stats in result["summary"].values():
+                sample = stats["timed_evidence"]
+                baseline = result["summary"][reference]["timed_evidence"]["host_e2e_p95_ms"]
+                assert sample[f"delta_vs_{reference}_ms"] == sample["host_e2e_p95_ms"] - baseline
+                if reference == "pd":
+                    assert sample["delta_vs_single_ms"] is None
+                assert stats["timed_allocation"]["successful"] == 2
+            pairs[absent] = selection
         control.call("retire", {"service_id": "ray", "expected_revision": group["revision"], "request_id": "finished"})
         assert control.call("reconcile", {"service_id": "ray"})["lifecycle"] == "retired" and site.service.get(task["id"])["restored"]
         control.call("retire", {"service_id": "split", "expected_revision": selected["pd_revision"], "request_id": "finished-pd"})
         assert control.call("reconcile", {"service_id": "split"})["lifecycle"] == "retired"
-        assert owner("compare-get", key) == owner("compare-step", {**key, "step": 8}) == record
-        assert len(single) == sum(op == "serving_begin" for op, _, _ in pd) == sum(bool(body and body.get("stream")) for _, body in http[1]) == 3
+        archived = owner("compare-get", key)
+        assert owner("compare-step", {**key, "step": 8}) == archived
+        for side in ("pd", "ray"):
+            ledger = archived["summary"][side]["task_allocation"]
+            assert record["summary"][side]["task_allocation"]["status"] == "open"
+            successes = 12 if side == "ray" else 9
+            assert ledger["status"] == "settled" and ledger["online_requests"]["gpu_seconds_per_success"] == ledger["gpu_seconds"] / successes
+        for absent, selection in pairs.items():
+            restored = owner("compare-get", selection)
+            assert restored["status"] == "measured" and absent not in restored["services"]
+            assert restored["summary"]["ray"]["task_allocation"]["status"] == "settled"
+        for side in record["summary"]:
+            archived["summary"][side].pop("task_allocation")
+            record["summary"][side].pop("task_allocation")
+        assert archived == record
+        assert len(single) == sum(op == "serving_begin" for op, _, _ in pd) == 9
+        assert sum(bool(body and body.get("stream")) for _, body in http[1]) == 12
 
 
 def test_changed_definition_during_dispatch_prevents_later_replay(pair, monkeypatch):
@@ -302,6 +399,7 @@ def test_legacy_pair_without_first_content_evidence_can_resume_and_replay(pair, 
     assert all("first_content_ms" not in row for row in report["rows"])
     assert "first_content_slo_ms" not in report["workload"]
     assert all("first_content_goodput" not in s for s in report["summary"].values())
+    assert all(s["timed_evidence"]["planned"] == 2 and s["timed_evidence"]["latency_samples"] == 2 for s in report["summary"].values())
     assert comp.call("compare-get", key) == report and len(single) == sum(op == "serving_begin" for op, _, _ in pd) == 3
 
 
@@ -318,6 +416,50 @@ def test_first_content_target_fits_the_approved_request_window():
     for target in (True, 0, 1.5, "5", 1001, 20001):
         with pytest.raises(ValidationError):
             Prepare(**args, first_content_slo_ms=target)
+
+
+@pytest.mark.pilot_scenario("online_optimization")
+def test_twenty_timed_calls_replay_the_same_host_p95_and_denominators_in_owner_cli(pair, tmp_path, monkeypatch, capsys):
+    from pilot_host.business_cli import main
+    from pilot_infra.serving_comparison import Prepare
+
+    comp, args, _, _, _, single, pd = pair
+    args = {**args, "timed_calls_per_service": 20, "first_content_slo_ms": 500}
+    for n in (True, 1, 21, 2.5, "3"):
+        with pytest.raises(ValueError):
+            Prepare.model_validate({**args, "timed_calls_per_service": n})
+    allowed = comp.scope("compare", args)
+    key = {"comparison_id": args["comparison_id"]}
+    report = comp.call("compare", args, allowed)
+    assert report["workload"]["timed_calls_per_service"] == 20 and len(report["rows"]) == 42
+    with pytest.raises(ValueError, match="different inputs"):
+        comp.call("compare", {**args, "timed_calls_per_service": 19}, allowed)
+    with comp.store.db() as db:
+        db.execute("BEGIN")
+        db.execute("UPDATE serving_comparisons SET workload=json_set(workload,'$.timed_calls_per_service',19)")
+        assert comp.report(db, comp.find(db, key["comparison_id"]))["reason"] == "receipt_changed"
+        db.rollback()
+    for step in range(42):
+        report = comp.call("compare-step", {**key, "step": step}, allowed)
+        assert report["status"] == ("measured" if step == 41 else "ready"), (step, report["reason"])
+    assert [r["side"] for r in report["rows"]] == ["single", "pd"] + ["single", "pd", "pd", "single"] * 10
+    for side, summary in report["summary"].items():
+        source = sorted(r["elapsed_ms"] for r in report["rows"] if r["side"] == side and r["phase"] == "measured")
+        evidence = summary["timed_evidence"]
+        assert evidence["host_e2e_p95_ms"] == source[18] and evidence["latency_samples"] == 20
+        assert evidence["quality_matched"] == evidence["quality_checked"] == evidence["planned"] == summary["attempted"] == 20
+        assert summary["first_content_goodput"]["measured"] == 20
+    def owner(root, api, operation, payload, **options):
+        assert root == tmp_path and api == "pilot-infra-api" and operation == "serving-compare-get"
+        return comp.control.infra.dispatch(operation, "", "owner", payload)
+    monkeypatch.setattr("pilot_host.owner_rpc.owner_request", owner)
+    query = tmp_path / "comparison.json"
+    query.write_text(json.dumps(key))
+    main(["--root", str(tmp_path), "serving", "compare-get", "--file", str(query)])
+    assert json.loads(capsys.readouterr().out) == report
+    assert len(single) == sum(op == "serving_begin" for op, _, _ in pd) == 21
+    with pytest.raises(ValueError, match="Owner"):
+        comp.control.infra.dispatch("serving-compare-get", "", "infra-lead", key)
 
 
 def test_missing_or_out_of_window_host_first_sample_yields_no_averages(pair, monkeypatch):
@@ -434,7 +576,10 @@ def test_timed_failure_stays_in_the_denominator_and_missing_acceptance_stops_new
     output[ordinary] = "wrong"
     failed = comp.call("compare-step", {**key, "step": 2}, allowed)
     assert failed["reason"] == "quality_mismatch"
-    assert failed["summary"]["single"] == {"attempted": 1, "successful": 0, "elapsed_ms_mean": None, "first_content_ms_mean": None}
+    summary = failed["summary"]["single"]
+    assert (summary["attempted"], summary["successful"], summary["elapsed_ms_mean"], summary["first_content_ms_mean"]) == (1, 0, None, None)
+    assert summary["timed_evidence"] == {"planned": 2, "quality_checked": 1, "quality_matched": 0,
+                                        "latency_samples": 0, "host_e2e_p95_ms": None, "delta_vs_single_ms": None}
     assert failed["summary"]["pd"]["attempted"] == 0 and failed["rows"][2]["quality_passed"] is False
     new = {**args, "comparison_id": uuid.uuid4().hex}
     report = comp.call("compare", new, allowed)
@@ -442,6 +587,173 @@ def test_timed_failure_stays_in_the_denominator_and_missing_acceptance_stops_new
     comp.store.path(tid, f"jobs/{job}/result.json").write_bytes(b"{}")
     stopped = comp.call("compare-step", {"comparison_id": new["comparison_id"], "step": 0}, allowed)
     assert stopped["next_step"] is None and stopped["reason"] == "receipt_changed" and len(single) == 2
+
+
+def test_unconfirmed_timed_dispatch_does_not_count_as_a_reference_check(pair, monkeypatch):
+    comp, args, _, _, _, single, _ = pair
+    key = {"comparison_id": args["comparison_id"]}
+    allowed = comp.scope("compare", args)
+    comp.call("compare", args, allowed)
+    for n in range(2):
+        comp.call("compare-step", {**key, "step": n}, allowed)
+    def unavailable(*args, **kwargs):
+        raise ConnectionResetError()
+    monkeypatch.setattr(comp.control.requests, "generate", unavailable)
+    report = comp.call("compare-step", {**key, "step": 2}, allowed)
+    summary = report["summary"]["single"]
+    assert report["reason"] == "dispatch_unknown" and report["rows"][2]["status"] == "unknown"
+    assert summary["attempted"] == 1 and summary["successful"] == 0
+    assert summary["timed_evidence"] == {"planned": 2, "quality_checked": 0, "quality_matched": 0,
+                                        "latency_samples": 0, "host_e2e_p95_ms": None, "delta_vs_single_ms": None}
+    assert comp.call("compare-step", {**key, "step": 2}, allowed) == report and len(single) == 1
+
+
+@pytest.mark.pilot_scenario("online_optimization")
+@pytest.mark.parametrize("pair", [{"per_replica": 1}], indirect=True)
+def test_closed_loop_batch_replays_routing_overlap_and_wall_rates(pair, monkeypatch):
+    from pilot_infra import serving_transport
+
+    comp, args, _, _, _, single, pd = pair
+    args = {**args, "concurrency": 2, "timed_calls_per_service": 5, "first_content_slo_ms": 5000}
+    key = {"comparison_id": args["comparison_id"]}
+    allowed = comp.scope("compare", args)
+    report = comp.call("compare", args, allowed)
+    assert [r["side"] for r in report["rows"]] == ["single", "pd"] + ["single"] * 5 + ["pd"] * 5
+    for n in range(2):
+        report = comp.call("compare-step", {**key, "step": n}, allowed)
+    arrived = threading.Barrier(3)
+    resume = threading.Event()
+    generate = serving_transport.generate
+    def synchronized(endpoint, request, *params):
+        if request.request_id.rsplit("-", 1)[1] in {"2", "3"}:
+            arrived.wait(10)
+            if not resume.wait(10):
+                raise TimeoutError()
+        return generate(endpoint, request, *params)
+    monkeypatch.setattr(serving_transport, "generate", synchronized)
+    step = {**key, "step": 2}
+    with ThreadPoolExecutor() as pool:
+        active = pool.submit(comp.call, "compare-step", step, allowed)
+        try:
+            arrived.wait(10)
+            pending = comp.call("compare-step", step, allowed)
+            assert pending["status"] == "running" and pending["next_step"] is None
+            assert sum(r["status"] == "reserved" for r in pending["rows"]) == 3
+        finally:
+            resume.set()
+        next_step = active.result(10)
+    assert next_step["status"] == "ready" and next_step["next_step"] == 7
+    assert comp.call("compare-step", {**key, "step": 3}, allowed) == next_step
+    report = comp.call("compare-step", {**key, "step": 7}, allowed)
+    assert report["status"] == "measured", report["reason"]
+    for side, summary in report["summary"].items():
+        intervals = [r["batch_interval_ns"] for r in report["rows"] if r["side"] == side and r["phase"] == "measured"]
+        assert min(i[0] for i in intervals) == 0 and all(0 <= a <= c < d <= b for a, b, c, d in intervals)
+        duration = max(i[1] for i in intervals) / 1e9
+        batch = summary["batch"]
+        assert batch["client_peak"] == 2 and batch["client_target_fraction"] > 0
+        assert (batch["window_seconds"], batch["requests_per_second"], batch["completion_tokens_per_second"]) == (duration, 5 / duration, 5 / duration)
+        assert summary["first_content_goodput"]["active_seconds"] == duration
+    assert report["summary"]["single"]["batch"]["dispatch_peak"] == 2
+    assert report["summary"]["single"]["batch"]["delivery"] == "dispatch_overlap"
+    assert report["summary"]["pd"]["batch"]["routing_limit"] == 1 and report["summary"]["pd"]["batch"]["delivery"] == "router_serialized"
+    assert report["load_comparable"] is True and all(s["timed_evidence"]["delta_vs_single_ms"] is not None for s in report["summary"].values())
+    assert len(single) == sum(op == "serving_begin" for op, _, _ in pd) == 6
+    assert comp.call("compare-get", key, allowed) == comp.call("compare-step", {**key, "step": 7}, allowed) == report
+    with comp.store.db() as db:
+        db.execute("UPDATE serving_requests SET evidence=json_set(evidence,'$.host_forward_finished_ns',0) WHERE request_id=?", (report["rows"][2]["request_id"],))
+    corrupt = comp.call("compare-get", key, allowed)
+    assert corrupt["reason"] == "receipt_changed" and all(s["batch"] is None for s in corrupt["summary"].values())
+
+
+def test_an_underfilled_host_batch_preserves_each_service_but_withdraws_all_latency_deltas(pair, monkeypatch):
+    comp, args, *_ = pair
+    args = {**args, "concurrency": 2}
+    key = {"comparison_id": args["comparison_id"]}
+    allowed = comp.scope("compare", args)
+    for c in (0, 3, 5, 1.5, "2", True):
+        with pytest.raises(ValueError):
+            comp.call("compare", {**args, "concurrency": c}, allowed)
+    real, lock = comp.execute_step, threading.Lock()
+    def delayed(key, number, side, *args):
+        if side == "pd":
+            with lock:
+                return real(key, number, side, *args)
+        return real(key, number, side, *args)
+    monkeypatch.setattr(comp, "execute_step", delayed)
+    report = comp.call("compare", args, allowed)
+    for n in (0, 1, 2, 4):
+        report = comp.call("compare-step", {**key, "step": n}, allowed)
+    assert report["status"] == "measured" and report["load_comparable"] is False
+    assert report["summary"]["pd"]["batch"]["delivery"] == "host_below_target"
+    assert all(s["timed_evidence"]["host_e2e_p95_ms"] > 0 and s["timed_evidence"]["delta_vs_single_ms"] is None and
+               s["batch"]["requests_per_second"] > 0 for s in report["summary"].values())
+    assert comp.call("compare-get", key, allowed) == report
+
+
+@pytest.mark.parametrize("interrupt", ["cancel", "other"])
+def test_interrupted_batch_preserves_calls_and_never_publishes_or_replays_throughput(pair, monkeypatch, interrupt):
+    from pilot_infra import serving_transport
+    from pilot_infra.serving_control import Generate
+
+    comp, args, _, _, _, single, _ = pair
+    args = {**args, "concurrency": 2, "timed_calls_per_service": 5}
+    key = {"comparison_id": args["comparison_id"]}
+    allowed = comp.scope("compare", args)
+    comp.call("compare", args, allowed)
+    for n in (0, 1):
+        comp.call("compare-step", {**key, "step": n}, allowed)
+    entered, finish = threading.Event(), threading.Event()
+    real = serving_transport.generate
+    def hold(endpoint, request, *params):
+        if request.request_id.endswith("-2"):
+            entered.set()
+            if not finish.wait(10):
+                raise TimeoutError()
+        return real(endpoint, request, *params)
+    monkeypatch.setattr(serving_transport, "generate", hold)
+    step = {**key, "step": 2}
+    with ThreadPoolExecutor() as pool:
+        active = pool.submit(comp.call, "compare-step", step, allowed)
+        try:
+            assert entered.wait(10)
+            if interrupt == "cancel":
+                comp.control.call("cancel", {"service_id": "single", "request_id": f"cmp-{key['comparison_id']}-2"}, allowed_tasks=allowed)
+            else:
+                assert comp.control.requests.generate(Generate(service_id="split", request_id="foreign", prompt="other"), allowed)["status"] == "succeeded"
+        finally:
+            finish.set()
+        report = active.result(10)
+    assert report["status"] == "incomplete" and report["load_comparable"] is None and report["next_step"] is None
+    if interrupt == "cancel":
+        assert report["reason"] == "request_incomplete" and report["rows"][2]["status"] == "cancelled" and report["rows"][2]["request_reason"] == "owner_cancelled"
+        stats = report["summary"]["single"]
+        assert stats["attempted"] > stats["timed_evidence"]["quality_checked"]
+    else:
+        assert report["reason"] == "concurrent_traffic" and report["other_requests"]["pd"] == 1
+    assert all(s["batch"] is None and s["timed_evidence"]["host_e2e_p95_ms"] is None for s in report["summary"].values())
+    count = len(single)
+    assert comp.call("compare-step", step, allowed) == comp.call("compare-get", key, allowed) == report and len(single) == count
+
+
+def test_crashed_reserved_batch_is_closed_without_dispatch_and_releases_plaintext(pair):
+    comp, args, _, _, _, single, pd = pair
+    args = {**args, "concurrency": 2}
+    key = {"comparison_id": args["comparison_id"]}
+    allowed = comp.scope("compare", args)
+    comp.call("compare", args, allowed)
+    for n in (0, 1):
+        report = comp.call("compare-step", {**key, "step": n}, allowed)
+    with comp.store.db() as db:
+        for row in report["rows"][2:4]:
+            db.execute("INSERT INTO serving_comparison_steps(comparison_id,step,request_id,started,pid,process_start,sample) VALUES(?,?,?,1,-1,'gone',?)",
+                       (key["comparison_id"], row["step"], row["request_id"], json.dumps({"status": "reserved"})))
+    stopped = comp.call("compare-get", key, allowed)
+    assert stopped["reason"] == "dispatch_unknown" and all(r["status"] == "not_dispatched" for r in stopped["rows"][2:4])
+    assert comp.call("compare-step", {**key, "step": 2}, allowed) == comp.call("compare-get", key, allowed) == stopped
+    with comp.store.db() as db:
+        assert comp.find(db, key["comparison_id"])["inputs"] is None
+    assert len(single) == sum(op == "serving_begin" for op, _, _ in pd) == 1
 
 
 def test_listing_verifies_each_original_acceptance_once_and_bounds_replaced_files(pair, monkeypatch):

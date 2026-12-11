@@ -1,26 +1,29 @@
 /** Shared quota admission under real async-generator ordering; no model calls. */
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { apply } from '../harness/plugin/budget.mjs'
 
-function fixture(t, { max = 200, initial, estimate = () => 110, resolveBudget } = {}) {
+function fixture(t, { max = 200, initial, estimate = () => 110, resolveBudget, inputPrice = 0, outputPrice = 0 } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'pilot-budget-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const meterPath = join(root, 'meter.json'), checkpointPath = join(root, 'checkpoint.json'), hooks = {}
   writeFileSync(checkpointPath, '{}')
   if (initial) writeFileSync(meterPath, JSON.stringify({ steps: 0, calls: 0, input_tokens: 0, output_tokens: 0, cost: 0, estimated: false, stop_reason: null, ...initial }))
-  apply({ on: (name, hook) => { hooks[name] = hook } }, {
-    checkpointPath, meterPath, budget: { max_tokens: max, max_steps: 20, output_tokens: 10, max_cost: 5, input_price: 0, output_price: 0 },
+  const config = {
+    checkpointPath, meterPath, budget: { max_tokens: max, max_steps: 20, output_tokens: 10, max_cost: 5, input_price: inputPrice, output_price: outputPrice },
     measureRequest: options => ({ tokens: estimate(options), source: 'official_token_meter_usage' }),
     resolveBudget,
     errorFactory: (reason, detail) => Object.assign(new Error(reason), { code: 'PILOT_BUDGET_LIMIT', detail }),
-  })
+  }
+  const restore = () => apply({ on: (name, hook) => { hooks[name] = hook } }, config)
+  restore()
   return { stream: (next, options = {}) => hooks['llm/stream'](options, next),
     step: () => hooks['agent/pre-step']({ agent: {} }, () => 'continue'),
-    meter: () => JSON.parse(readFileSync(meterPath, 'utf8')) }
+    meter: () => JSON.parse(readFileSync(meterPath, 'utf8')), restore, config }
 }
 const usage = (input = 10, output = 10) => ({ type: 'usage', usage: { inputTokens: input, outputTokens: output } })
 const consume = async stream => { for await (const _ of stream) { /* Settle every chunk. */ } }
@@ -74,6 +77,46 @@ test('repeated cumulative usage chunks are not charged twice', async t => {
   await consume(f.stream(async function* () { yield usage(); yield usage(); yield usage(12, 15) }))
   assert.equal(f.meter().input_tokens, 12)
   assert.equal(f.meter().output_tokens, 15)
+})
+
+test('hard exits settle missing provider usage once and preserve previously reported usage', async t => {
+  const f = fixture(t, { inputPrice: 1, outputPrice: 2 })
+  const module = new URL('../harness/plugin/budget.mjs', import.meta.url).href
+  for (const reported of [false, true]) {
+    const program = `
+      import {apply} from ${JSON.stringify(module)}
+      const hooks = {}, config = ${JSON.stringify(f.config)}
+      config.measureRequest = () => ({tokens: 12, source: 'fixture'})
+      apply({on: (name, hook) => { hooks[name] = hook }}, config)
+      const provider = async function*(){
+        if (${reported}) yield {type: 'usage', usage: {inputTokens: 9, outputTokens: 3}}
+        process.exit(23)
+      }
+      for await (const chunk of hooks['llm/stream']({}, provider)) {}
+    `
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', program], {encoding: 'utf8', timeout: 10000})
+    assert.equal(child.status, 23, child.stderr)
+    assert.equal(Object.keys(f.meter().unreported_calls ?? {}).length, reported ? 0 : 1)
+    f.restore()
+    const settled = f.meter()
+    assert.deepEqual([settled.calls,settled.input_tokens,settled.output_tokens], reported ? [2,21,13] : [1,12,10])
+    assert.equal(settled.interrupted_calls_without_usage,1)
+    assert.equal(settled.cost, (settled.input_tokens + 2*settled.output_tokens)/1e6)
+    assert.equal(settled.estimated,true)
+    f.restore()
+    assert.deepEqual(f.meter(),settled)
+  }
+})
+
+test('provider timeout estimates the unsampled call and releases the next expert reservation', async t => {
+  const f = fixture(t, { max:35, estimate:()=>8, inputPrice:1, outputPrice:2 })
+  await assert.rejects(consume(f.stream(async function*(){ throw new Error('provider timeout') })),/provider timeout/)
+  assert.equal(f.meter().cost,28/1e6)
+  f.restore()
+  await consume(f.stream(async function*(){yield usage(6,1)}, {maxTokens:8}))
+  assert.equal(f.meter().calls,2)
+  assert.deepEqual([f.meter().input_tokens,f.meter().output_tokens],[14,11])
+  assert.equal(f.meter().interrupted_calls_without_usage,undefined)
 })
 
 test('a stopped reservation is re-evaluated on resume without erasing actual usage', async t => {

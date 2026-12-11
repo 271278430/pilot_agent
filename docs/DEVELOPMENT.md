@@ -23,7 +23,7 @@ node harness/runtime/session-repair-store.mjs --apply
 
 运行 `python scripts/full_project_check.py --scenarios` 可复跑部署选型、跨机请求与在线优化三个组合案例。加上 `--report-dir 新目录` 会保留 JUnit 逐项结果、汇总及日志。摘要按资源选型、跨节点部署和在线优化三组计数。任一组缺席、失败或跳过都会使组合验收返回非零状态。现场模型、GPU 和性能记录见[目标与验收计划](PLAN.md#已有证据和边界)。
 
-发布时使用 `python scripts/full_project_check.py --require-scenarios`。它运行全量检查，从同一次 pytest 的逐项结果核对三个组合案例，分别记录每组的通过、失败、报错和跳过数。项目、Agent、模型设置各自的 Python 和 Node 套件均须产生完整的计数。缺失或全跳过的套件会在同一份 `summary.json` 中列出。GitHub CI 也使用这个入口。
+发布时使用 `python scripts/full_project_check.py --require-scenarios`。它运行全量检查，从同一次 pytest 的逐项结果核对三个组合案例，分别记录每组的通过、失败、报错和跳过数。项目、Agent、模型设置各自的 Python 和 Node 套件均须产生完整的计数。缺失或全跳过的套件会在同一份 `summary.json` 中列出。GitHub CI 也使用这个入口。 报告的 `tests_passed` 汇总测试结果，`source_verified` 核对运行前后的提交及可发布文件内容。运行期间切换版本或结束时文件已变化，须在要发布的版本上重跑。未提交的工作区可按其内容摘要核验。指定的报告目录和 Git 忽略的本地文件不参与该摘要。
 
 - 评测覆盖模型供应商设置、对话选模与协议；不代表其他业务或真实供应商已验收。
 - 业务使用说明以 `src/pilot_infra/usage_guide.json` 为源，运行 `python scripts/update_usage_guide.py` 更新文档。

@@ -266,6 +266,54 @@ def test_site_result_is_recomputed_from_the_original_generation_and_both_receipt
     assert call("stop", task_id=task_id)["restored"] and lock_count(data) == 0
 
 
+def test_unequal_tp_archive_replays_request_binding_and_commits_without_inventing_head_delivery(host_site):
+    from pilot_infra.pd_site_collection import collection_digest
+    from pilot_infra.store import digest
+
+    call, domain, _, _ = host_site
+    tid = call("create", **plan())["id"]
+    reviewed = call("review", task_id=tid)
+    original = call("start", task_id=tid, expected_digest=reviewed["review_digest"])
+    assert call("stop", task_id=tid)["restored"]
+    raw = plan()
+    raw["request_id"] = "archive-with-unequal-widths"
+    node = next(n for n in raw["nodes"] if n["role"] == "decode")
+    node["gpu_ids"] = [*node["gpu_ids"], max(node["gpu_ids"])+1]
+    draft = call("create", **raw)
+    scope = copy.deepcopy(original["review"]["scope"])
+    scope["plan_digest"] = draft["plan_digest"]
+    next(n for n in scope["nodes"] if n["role"] == "decode")["gpu_ids"] = node["gpu_ids"]
+    text = json.dumps(original).replace(tid, draft["id"]).replace(original["plan_digest"], draft["plan_digest"])
+    archive = json.loads(text.replace(original["review"]["digest"], digest(scope)))
+    archive["plan"], archive["review"]["scope"] = draft["plan"], scope
+    collection = archive["site_collection"]
+    dst = collection["decode"]["receipt"]["ranks"]
+    dst.append({**dst[-1], "rank": len(dst), "gpu_id": node["gpu_ids"][-1]})
+    src = collection["prefill"]["receipt"]["diagnostic"]["ranks"]
+    def read():
+        archive["evidence"]["site_collection_sha256"] = collection_digest(collection)
+        with domain.store.db() as db:
+            db.execute("UPDATE pd_tasks SET data=? WHERE id=?", (json.dumps(archive), draft["id"]))
+        checked = call("inspect", task_id=draft["id"], run_id=archive["run_id"])["formal_run"]
+        assert checked["request_verified"] is False
+        return checked["transfer_verification"]
+    legacy = read()
+    assert legacy["reason"] == "unequal_head_slices_unconfirmed" and legacy["prefill_slice_calls"] == []
+    assert legacy["decode_committed_ranks"] == list(range(len(dst))) and "prefill_slice_call" in legacy["missing_evidence"]
+    for row in src:
+        row.update(head_slice_calls=2, complete_direct_kv=False, transfer_blocker="prefill_content_unverified")
+        for key in ("transfer_source", "destination_location_sha256", "reused_prefix", "chunk_count"):
+            row.pop(key, None)
+    detail = read()
+    assert detail["status"] == "unconfirmed" and detail["prefill_slice_calls"] == [{"rank": r["rank"], "calls": 2} for r in src]
+    assert detail["missing_evidence"] == ["source_target_head_ranges", "completed_slice_bytes", "received_slice_content"]
+    dst[-1]["bootstrap_room"] += 1
+    assert read() == {"status": "unconfirmed", "reason": "decode_unconfirmed", "role": "decode"}
+    dst[-1]["bootstrap_room"] -= 1
+    src[0]["head_slice_calls"] = True
+    assert read() == {"status": "unconfirmed", "reason": "observation_missing"}
+
+
 @pytest.mark.parametrize(("hybrid", "chunked", "cache"), [(False, False, None), (True, False, None),
                          (False, True, None), (True, True, None), (False, False, "hit"), (False, False, "miss"),
                          (False, False, "mismatch"), (True, False, "unsupported")])
@@ -778,7 +826,12 @@ def test_private_pd_online_traffic_drain_and_reopen(online_pd, tmp_path):
     replay = owner("generate", **args)
     assert replay["attempt_id"] == receipt["attempt_id"] and "text" not in replay and "2 + 2?" not in json.dumps(replay)
     assert sum(action == "serving_begin" for action, _, _ in events) == 1
-    assert owner("reconcile", service_id=sid)["lifecycle"] == "retired" and not lock_count(domain)
+    retired = owner("reconcile", service_id=sid)
+    assert retired["lifecycle"] == "retired" and not lock_count(domain)
+    ledger = retired["members"][0]["task_allocation"]
+    assert ledger["status"] == "settled" and ledger["intervals"] == sum(len(n["gpu_ids"]) for n in allocation)
+    assert ledger["online_requests"]["quality_passed"] == ledger["online_requests"]["assigned"] == 1
+    assert ledger["online_requests"]["gpu_seconds_per_success"] == ledger["gpu_seconds"] > 0
     stopped = domain.get(tid)
     assert stopped["run_id"] == task["run_id"] and all(v["restored"] for v in stopped["cleanup_receipts"].values())
 

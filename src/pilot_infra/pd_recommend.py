@@ -530,6 +530,8 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
                               images_by_node.get((n.server_id, n.image_asset))) for n in plan.nodes]
         if shards:
             for role in roles:
+                if shards.get("connector", {}).get("status") == "incompatible":
+                    role["next_checks"].append("select_aligned_kv_shards")
                 role["next_checks"].append("verify_unequal_tp_transfer")
         gaps = sum(len(n["next_checks"]) for n in roles)
         checked = not gaps and service.preflight(plan.model_dump())["ready_for_review"]

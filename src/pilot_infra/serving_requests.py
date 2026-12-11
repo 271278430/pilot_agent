@@ -176,6 +176,8 @@ class ServingRequests:
         evidence = {"deployment": target}
         if route is not None:
             evidence.update(comparison_id=route["comparison_id"], comparison_step=route["step"])
+            if route.get("batch"):
+                evidence["comparison_batch"] = True
         if "allocated_nodes" in frozen:
             evidence["max_tokens"] = output_limit
         db.execute("UPDATE serving_requests SET status='running',attempt_id=?,task_id=?,lane=?,revision=?,started=?,evidence=? "
@@ -300,14 +302,20 @@ class ServingRequests:
             with replicas.engine(frozen, verify_pd=False) as engine:
                 if distributed:
                     reason = "stream_interrupted"
+                    if evidence.get("comparison_batch"):
+                        evidence["host_forward_started_ns"] = time.perf_counter_ns()
                     text, sample = engine.generate(request, attempt, deadline, interrupted, progress, received)
                     evidence[domain + "_attempt_settled"] = True
                 else:
                     reason = "acceptance_denied"
                     profile = replicas.accepted_chat(frozen, engine)
                     reason = "stream_interrupted"
+                    if evidence.get("comparison_batch"):
+                        evidence["host_forward_started_ns"] = time.perf_counter_ns()
                     text, sample = serving_transport.generate(engine.endpoint(), request, attempt, deadline, interrupted,
                                                              progress, received, engine.candidate["serving"], profile)
+                if evidence.get("comparison_batch"):
+                    evidence["host_forward_finished_ns"] = time.perf_counter_ns()
                 evidence.update(sample)
                 reason = "identity_changed"
                 if not distributed:

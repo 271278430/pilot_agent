@@ -45,6 +45,22 @@ export function apply(ctx, config) {
     writeFileSync(meterPath + '.tmp', JSON.stringify(meter, null, 2))
     renameSync(meterPath + '.tmp', meterPath)
   }
+  const estimate = reservation => {
+    meter.input_tokens += reservation.input_tokens
+    meter.output_tokens += reservation.output_tokens
+    meter.cost += reservation.cost
+    meter.estimated = true
+  }
+  for (const reservation of Object.values(meter.unreported_calls ?? {})) {
+    estimate(reservation)
+    meter.interrupted_calls_without_usage = (meter.interrupted_calls_without_usage ?? 0) + 1
+  }
+  delete meter.unreported_calls
+  const clearReservation = call => {
+    if (!meter.unreported_calls) return
+    delete meter.unreported_calls[call]
+    if (!Object.keys(meter.unreported_calls).length) delete meter.unreported_calls
+  }
   const halt = (reason, detail) => {
     meter.stop_reason = reason
     meter.last_stop = { reason, time: Date.now(), used_tokens: meter.input_tokens + meter.output_tokens,
@@ -114,9 +130,12 @@ export function apply(ctx, config) {
         measurement: measured?.source ?? 'legacy_byte_bound' })
       throw failure()
     }
-    meter.calls++
+    const call = ++meter.calls
+    const reservation = {input_tokens: promptBound, output_tokens: outputBound, cost: reservedCost}
+    if (!config.aggregateMeterPath) (meter.unreported_calls ??= {})[call] = reservation
     if (measured) meter.last_reservation = { input_tokens: promptBound, output_tokens: outputBound,
       source: measured.source, used_tokens: meter.input_tokens + meter.output_tokens, pending_tokens: pendingTokens }
+    save()
     globalCharge({ calls: 1 })
     pendingTokens += promptBound + outputBound
     pendingCost += reservedCost
@@ -126,8 +145,10 @@ export function apply(ctx, config) {
     try {
     for await (const chunk of next()) {
       if (chunk.type === 'usage') {
-        usageSeen = true
         const u = chunk.usage
+        if (![u.inputTokens, u.outputTokens, u.cacheReadTokens ?? 0, u.cacheWriteTokens ?? 0].every(n => Number.isSafeInteger(n) && n >= 0))
+          throw new Error('Invalid provider usage')
+        usageSeen = true
         const input = u.inputTokens + (u.cacheReadTokens ?? 0) + (u.cacheWriteTokens ?? 0)
         const inputDelta = Math.max(0, input - chargedInput), outputDelta = Math.max(0, u.outputTokens - chargedOutput)
         chargedInput += inputDelta; chargedOutput += outputDelta
@@ -141,6 +162,7 @@ export function apply(ctx, config) {
         meter.output_tokens += outputDelta
         globalCharge({ input_tokens: inputDelta, output_tokens: outputDelta })
         meter.cost += (inputDelta * budget.input_price + outputDelta * budget.output_price) / 1e6
+        clearReservation(call)
         save()
         wake()
       }
@@ -148,11 +170,9 @@ export function apply(ctx, config) {
     }
     } finally {
     if (!usageSeen) {
-      meter.estimated = true
+      clearReservation(call)
+      estimate(reservation)
       globalCharge({ input_tokens: promptBound, output_tokens: outputBound, estimated: true })
-      meter.input_tokens += promptBound
-      meter.output_tokens += outputBound
-      meter.cost += reservedCost
       save()
     }
       pendingTokens -= remainingTokens

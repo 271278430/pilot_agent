@@ -146,7 +146,7 @@ export class PilotToolSystem extends Service{
             await this.ctx.pilotExecutionSandbox.call('seal',{id:client.spec.id},exec.signal)
             entry.projections.set(exec,{actual,secrets:client.secrets})
             const result=await actual.execute(args,exec);entry.last_call_result='passed';return scrub(result,client.secrets)
-          }catch(error){root.tainted=!client||exec.signal?.aborted||error.name!=='Error'||/disconnected|connection.*closed|invalid MCP result|timed out/i.test(error.message);entry.last_call_result='failed';throw new Error(scrub(String(error.message),Object.values(containerEnvironment(row))))}
+          }catch(error){root.tainted||=!client||exec.signal?.aborted||error.name!=='Error'||/disconnected|connection.*closed|invalid MCP result|timed out/i.test(error.message);entry.last_call_result='failed';throw new Error(scrub(String(error.message),Object.values(containerEnvironment(row))))}
         },projectContent:(exec,result)=>{const p=entry.projections.get(exec);entry.projections.delete(exec);return p?scrub(p.actual.projectContent?.(exec,result),p.secrets):undefined}},
           {when:async({agent,signal,modelSelection})=>{
             const workspace=this.ctx.pilotWorkspace

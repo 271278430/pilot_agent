@@ -63,6 +63,15 @@ def _baseline_fields(role):
     return fields
 
 
+def _pinned_fields(frozen, fields):
+    if "native_elf_sha256" in frozen:
+        value = frozen["native_elf_sha256"]
+        if not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value):
+            raise ValueError("Invalid prelaunch Mooncake ELF digest")
+        return fields | {"native_elf_sha256"}
+    return fields
+
+
 def _verified_baseline(raw, expected):
     if not isinstance(raw, bytes) or hashlib.sha256(raw).hexdigest() != expected:
         raise ValueError("Original observer baseline digest differs from its frozen enrollment")
@@ -72,7 +81,10 @@ def _verified_baseline(raw, expected):
 class PDObserverStore:
     """The site enrolls or fences locally. The probe RPC can only consume a live enrollment."""
 
-    def __init__(self, private_dir, *, initialize=False, clock=time.time, boot_id=_boot_id):
+    def __init__(self, private_dir, *, initialize=False, clock=time.time, boot_id=_boot_id, readonly=False):
+        self.readonly = readonly
+        if readonly and initialize:
+            raise ValueError("Read-only observer access cannot initialize a store")
         self.root = Path(private_dir).absolute()
         if self.root.resolve(strict=True) != self.root:
             raise ValueError("Observer state must use its original directory")
@@ -94,7 +106,8 @@ class PDObserverStore:
         _private(self.database)
         with self._db(creating=creating) as db:
             if not creating:
-                self._sampling_table(db)
+                if not readonly:
+                    self._sampling_table(db)
                 return
             db.executescript("""
                 CREATE TABLE store_identity(id TEXT PRIMARY KEY);
@@ -140,7 +153,7 @@ class PDObserverStore:
 
     @contextmanager
     def _db(self, *, write=False, creating=False):
-        db = sqlite3.connect(self.database.as_uri() + "?mode=rw", uri=True, timeout=10)
+        db = sqlite3.connect(self.database.as_uri() + ("?mode=ro" if self.readonly else "?mode=rw"), uri=True, timeout=10)
         db.row_factory = sqlite3.Row
         try:
             db.execute("PRAGMA synchronous=FULL")
@@ -173,7 +186,7 @@ class PDObserverStore:
         scope = frozen.get("scope") if isinstance(frozen, dict) else None
         _site_scope(scope)
         marker, model = frozen.get("acceptance_probe_id"), frozen.get("served_model_name")
-        if (set(frozen) != _baseline_fields(scope["role"]) or scope["task_id"] != task_id or scope["run_id"] != run_id
+        if (set(frozen) != _pinned_fields(frozen, _baseline_fields(scope["role"])) or scope["task_id"] != task_id or scope["run_id"] != run_id
                 or not isinstance(marker, str) or not re.fullmatch(r"[0-9a-f]{32}", marker)
                 or not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", model)
                 or not _valid_namespace(frozen["site_netns"]) or not isinstance(frozen["boot_id"], str)
@@ -292,7 +305,7 @@ class PDObserverStore:
         frozen = json.loads(_read(directory / (run_id + ".json"), 16384), object_pairs_hook=_unique)
         fields = {"scope", "acceptance_probe_id", "served_model_name", "router_port", "router_netns", "site_netns",
                   "router_identity", "router_watch", "lease_deadline", "boot_id", "baseline_sha256"}
-        if not isinstance(frozen, dict) or set(frozen) != fields:
+        if not isinstance(frozen, dict) or set(frozen) != _pinned_fields(frozen, fields):
             raise ValueError("Invalid trusted observer enrollment")
         scope = frozen["scope"]
         validate_probe_scope(scope)
@@ -321,7 +334,7 @@ class PDObserverStore:
                 raise ValueError("Original observer lease or boot is no longer current")
             row = db.execute("SELECT frozen,lifecycle,baseline FROM runs WHERE run_id=?", (run_id,)).fetchone()
             if row and row["lifecycle"] == "baselined":
-                binding = {k: frozen[k] for k in _baseline_fields("prefill")}
+                binding = {k: frozen[k] for k in _pinned_fields(frozen, _baseline_fields("prefill"))}
                 if row["frozen"] != _json(binding):
                     raise ValueError("Router enrollment differs from the frozen prelaunch baseline")
                 _verified_baseline(row["baseline"], frozen["baseline_sha256"])

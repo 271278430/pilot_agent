@@ -17,6 +17,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from .pd_site_decode import CANDIDATE, DECODE_PINS, collect_site_decode, read_engine_packet
+from .pd_site_model_elf import observe_model_elf
 from .pd_site_runtime import observe_runtime
 
 MAX_PACKETS = 9 * 512
@@ -227,6 +228,7 @@ class _SiteCapture:
                 raise ValueError("PD capture cannot bind the observed original engine")
             try:
                 self.frozen = copy.deepcopy(frozen)
+                self.start_elf = self._model_elf()
                 self.count = 0
                 self._drain(earlier=True)
                 if (not isinstance(frozen.get("gpu_ids"), list) or not 1 <= len(frozen["gpu_ids"]) <= 8
@@ -241,6 +243,14 @@ class _SiteCapture:
                 self.failed = True
                 self.close()
                 raise
+
+    def _model_elf(self):
+        if "native_elf_sha256" in self.frozen:
+            try:
+                return observe_model_elf(self.frozen)
+            except (OSError, ValueError):
+                return None
+        return None
 
     def _seal(self, frozen, marker):
         # Disable new attempts before waiting for any emitter already in its
@@ -268,8 +278,11 @@ class _SiteCapture:
             marks[slot] = {"attempts": int.from_bytes(page[8:16],"big"),
                            "lost": bool(page[1]), "busy": bool(page[2])}
         self.final_marks = marks
-        return {"scope": self.scope, "request_id": marker, "engine_identity": frozen["engine_identity"],
-                "complete": True, "packets": self.packets, "watermarks": marks}
+        result = {"scope": self.scope, "request_id": marker, "engine_identity": frozen["engine_identity"],
+                  "complete": True, "packets": self.packets, "watermarks": marks}
+        if self.start_elf and self._model_elf() == self.start_elf:
+            result["model_elf_sha256"] = self.start_elf
+        return result
 
     def close(self):
         with self.lock:

@@ -644,11 +644,21 @@ window.__ModuleLoader__.load({
         if(!layout||layout.basis!=='static')return null
         const range=(start,end)=>start===end-1?String(start):start+'–'+(end-1)
         const rank=(role,id)=>role+' '+id+' (GPU '+layout.roles[role].gpu_ids[id]+')'
+        const raw=layout.connector,connector=['aligned','replicated','incompatible','unavailable'].includes(raw?.status)?raw:null
+        const validRange=span=>Array.isArray(span)&&span.length===2&&span.every(Number.isSafeInteger)&&span[0]>=0&&span[0]<span[1]
+        const conflict=connector?.conflict,showConflict=conflict&&Number.isSafeInteger(conflict.prefill_rank)&&Number.isSafeInteger(conflict.decode_rank)&&
+          validRange(conflict.required_heads)&&validRange(conflict.source_heads)
         return h('details',null,h('summary',null,T('非等宽 TP 的 KV 分片规划')),
           layout.matches_saved_layout===false&&h('p',null,T('当前核验结果与保存草稿时的分片记录不同。')),
           layout.saved_layout&&h('details',null,h('summary',null,T('保存草稿时的分片记录')),shardDetails(layout.saved_layout)),
           layout.status!=='planned'?h('p',null,shardIssues[layout.reason]??T('核验模型缓存布局')):
           h('div',null,h('p',null,layout.architecture+' · '+T('适用层')+' '+range(layout.layer_start,layout.layer_end)),
+            connector&&h('p',null,T('Mooncake 头切片几何')+' · '+T(connector.status==='unavailable'?'需要核对模型每头的元素数':connector.status==='incompatible'?'原版连接器无法覆盖该头区间':connector.status==='replicated'?'存在副本，实际发送者和接收者需按请求确认':'源和目标的切片边界对齐'),
+              showConflict&&' · Prefill '+conflict.prefill_rank+' → Decode '+conflict.decode_rank+' · '+T('要求的头区间')+' '+range(...conflict.required_heads)+' · '+T('连接器源区间')+' '+range(...conflict.source_heads)),
+            Array.isArray(connector?.slices)&&connector.slices.every(s=>s&&['prefill_rank','decode_rank','source_offset_elements','destination_offset_elements','elements'].every(k=>Number.isSafeInteger(s[k])&&s[k]>=0))&&h('details',null,h('summary',null,T('每个 token、每层的单个 K 或 V 缓冲区')),
+              h('ul',null,...connector.slices.map(s=>h('li',{key:s.prefill_rank+'-'+s.decode_rank},'Prefill '+s.prefill_rank+' → Decode '+s.decode_rank+' · '+
+                T('源偏移 / 目标偏移 / 元素数')+' '+s.source_offset_elements+' / '+s.destination_offset_elements+' / '+s.elements+
+                (connector.declared_element_bytes?' · '+T('按模型声明类型估算的字节数')+' '+s.elements*connector.declared_element_bytes:''))))),
             h('p',null,T('每行覆盖 K 和 V。多个 Prefill rank 表示同一头的候选副本，实际发送者需按请求核验。')),
             h('ul',null,...layout.routes.map(row=>h('li',{key:row.decode_rank+'-'+row.head_start},'KV '+range(row.head_start,row.head_end)+' · '+
               row.prefill_ranks.map(id=>rank('prefill',id)).join(' / ')+' → '+rank('decode',row.decode_rank))))))
@@ -2144,7 +2154,7 @@ window.__ModuleLoader__.load({
           return savedDecision===report.evidence_sha256?h('p',{role:'status'},T('比较结论已保存。')):btn(T('保存比较结论'),save,saving)
         }
         const seedSteps=localizedMap({static_budget_below_weights:'当前静态比例与标称显存对应的预算低于权重参考值',review_peer_network:'核验两端通道、端口和传输隔离',review_runtime_limits:'核验引擎配额并发起静态预检',verify_matching_images:'核验两端镜像内容一致',verify_rank_capacity:'核对所选 TP 组的显存与模型容量'})
-        const label=key=>key==='verify_unequal_tp_transfer'?T('非等宽 TP 需要站点逐请求核验各层 KV 头的发送 rank、接收内容与 Decode 提交。'):
+        const label=key=>key==='select_aligned_kv_shards'?T('该 TP 组合需要跨 rank 拆头，原版 Mooncake 切片覆盖了错误的头范围。请改选分片边界可对齐的宽度。'):key==='verify_unequal_tp_transfer'?T('非等宽 TP 需要站点逐请求核验各层 KV 头的发送 rank、接收内容与 Decode 提交。'):
           pdPlanningSteps[key]??seedSteps[key]??capacityChecks[key]??prepActions[key]??additionalDeploymentChecks[key]??calibrationBlockers[key]??key
         const hasPDChecks=result&&!gpuCount&&(result.nodes?.length>0||result.candidates?.length>0||result.asset_proposal||
           result.prior_pd_transfers?.length>0||result.prior_transport_benchmarks?.length>0||result.prior_native_failures?.length>0||
@@ -2247,7 +2257,9 @@ window.__ModuleLoader__.load({
         observation_missing:'缺少本次请求的站点观察',
         rdma_request_evidence_missing:'缺少此请求在两端的 RDMA 传输证据',
         rdma_sender_unconfirmed:'发送端的原生写入及完成事件尚未核实',rdma_sender_mismatch:'原生发送字节与本次 KV 或状态不一致',
+        rdma_target_mismatch:'RDMA 实际写入范围与 Decode 注册的 KV 目标不符',
         unsupported_layout:'此布局尚无逐 rank 传输核验',
+        unequal_head_slices_unconfirmed:'两端已关联同一请求。每头的源和目标 rank、实际完成字节及接收内容仍待核验。',
         request_mismatch:'两端记录未关联到同一请求',
         rank_mismatch:'收发记录与预期 rank 布局不符',
         destination_mismatch:'发送目标页或状态槽与 Decode 实际分配不符',
@@ -2271,16 +2283,49 @@ window.__ModuleLoader__.load({
         const hit=tokens===0?T('本次请求未命中 Decode 前缀缓存'):T('Decode 复用前缀 token 数')+' '+tokens
         return ' · '+hit+' · '+T('每个 rank 复用页数')+' '+pages+' · '+T('各 rank 实际传输页数')+' '+transferred.join(' / ')
       }
+      const rdmaMissingEvidence=localizedMap({
+        loaded_native_elf:'模型进程实际加载的传输库',queue_vf_identity:'队列对与获批 VF 的绑定',
+        remote_write_range:'发送端实际写入范围',receiver_mr_generation:'Decode 接收内存的注册代次',
+        state_write_target:'附加状态的写入目标',auxiliary_write_target:'辅助数据的写入目标'})
+      function rdmaTransferProgress(value){
+        if(value?.status!=='unconfirmed'||value.reason!=='rdma_request_evidence_missing')return ''
+        const count=value.application_content_ranks
+        const ranks=key=>{
+          const list=value[key]
+          return Number.isSafeInteger(count)&&count>0&&count<=8&&Array.isArray(list)&&list.length<=count&&new Set(list).size===list.length&&
+            list.every(n=>Number.isSafeInteger(n)&&n>=0&&n<count)?list:[]
+        }
+        const receiver=ranks('receiver_mr_ranks'),sender=ranks('sender_kv_target_ranks'),matched=ranks('matched_receiver_mr_ranks')
+        const details=[]
+        const roles=value.model_elf_roles
+        if(Array.isArray(roles)&&roles.length>0&&roles.length<=2&&new Set(roles).size===roles.length&&
+          roles.every(role=>role==='prefill'||role==='decode')&&Array.isArray(value.missing_evidence)&&
+          value.missing_evidence.includes('loaded_native_elf')===(roles.length<2))
+          details.push(T('已核对模型进程传输库的角色')+' '+roles.map(role=>role==='prefill'?'Prefill':'Decode').join(' / '))
+        if(sender.length)details.push(T('已观察到 KV 写入目标的发送 rank')+' '+sender.join(', '))
+        if(receiver.length)details.push(T('已观察到内存注册的接收 rank')+' '+receiver.join(', '))
+        if(matched.length&&matched.every(n=>sender.includes(n)&&receiver.includes(n)))
+          details.push(T('写入范围与接收内存匹配的 rank')+' '+matched.join(', '))
+        if(Array.isArray(value.missing_evidence)&&value.missing_evidence.length){
+          const missing=new Set(value.missing_evidence.map(k=>typeof k==='string'&&Object.hasOwn(rdmaMissingEvidence,k)?
+            rdmaMissingEvidence[k]:T('其他待核查证据')))
+          details.push(T('仍需核对')+' '+[...missing].join(' / '))
+        }
+        return details.length?' · '+details.join(' · '):''
+      }
       function transferVerification(value,prefixEnabled){
         const verified=value?.status==='verified'
         const reason=value?.status==='unconfirmed'&&Object.hasOwn(transferReasons,value.reason)&&transferReasons[value.reason]
         const role=value?.role==='prefill'?'Prefill':value?.role==='decode'?'Decode':null
         return h('p',null,T(verified?'逐 rank 传输已核验':'逐 rank 传输待核验'),
           reason&&' · '+reason,role&&' · '+role,
+          reason&&value.reason==='unequal_head_slices_unconfirmed'&&Array.isArray(value.prefill_slice_calls)&&value.prefill_slice_calls.length>0&&value.prefill_slice_calls.every(r=>r&&Number.isInteger(r.rank)&&r.rank>=0&&r.rank<8&&Number.isSafeInteger(r.calls)&&r.calls>0&&r.calls<=8192)&&' · '+
+            T('进入头切片发送函数的 Prefill rank / 次数')+' '+value.prefill_slice_calls.map(r=>r.rank+' / '+r.calls).join(', '),
+          reason&&value.reason==='unequal_head_slices_unconfirmed'&&Array.isArray(value.decode_committed_ranks)&&value.decode_committed_ranks.length>0&&value.decode_committed_ranks.every((n,i)=>n===i)&&' · '+T('本请求已提交的 Decode rank')+' '+value.decode_committed_ranks.join(', '),
           Number.isSafeInteger(value?.rank)&&value.rank>=0&&' · Rank '+value.rank,
           Number.isSafeInteger(value?.verified_ranks)&&value.verified_ranks>=0&&' · '+T('已核验的 rank 数')+' '+value.verified_ranks,
           verified&&Array.isArray(value.chunks_per_rank)&&' · '+T('各 rank 传输段数')+' '+value.chunks_per_rank.join(' / '),
-          prefixReceipt(value,prefixEnabled))
+          rdmaTransferProgress(value),prefixReceipt(value,prefixEnabled))
       }
       function onlineRunScope(plan){
         if(plan?.pd_online_serving!==true&&plan?.ray_online_serving!==true)return null
@@ -2291,7 +2336,7 @@ window.__ModuleLoader__.load({
       }
       function formalPDRun(run,prefixEnabled){
         if(!run||!jobId(run.run_id))return null
-        const accepted=run.request_verified===true&&jobId(run.request_id)&&evidenceSha(run.evidence_sha256)
+        const accepted=run.request_verified===true&&run.transfer_verification?.status==='verified'&&jobId(run.request_id)&&evidenceSha(run.evidence_sha256)
         return h('section',{'aria-label':T('正式请求验收')},h('h4',null,T('正式请求验收')),
           h('p',null,T(accepted?'本次模型请求已通过验收':'本次模型请求待验收'),' · ',T(accepted?'请求编号':'运行编号'),' ',h('code',null,accepted?run.request_id:run.run_id)),
           transferVerification(run.transfer_verification,prefixEnabled),
@@ -3081,7 +3126,7 @@ window.__ModuleLoader__.load({
           error&&h('p',{role:'alert'},domainDiagnostic(error)))
       }
       const comparisonStatus=state=>T(({ready:'等待下一个请求',running:'执行中',measured:'对照已测量',incomplete:'对照未完成'})[state])
-      const comparisonReasons=localizedMap({pending:'尚未发送',not_dispatched:'发送前已停止',service_changed:'服务版本或基线副本已变化',dispatch_unknown:'发送结果待核实',
+      const comparisonReasons=localizedMap({pending:'尚未发送',reserved:'已登记，等待批次派发',batch_stopped:'批次已停止派发后续请求',not_dispatched:'发送前已停止',service_changed:'服务版本或基线副本已变化',dispatch_unknown:'发送结果待核实',
         receipt_changed:'已保存的请求回执发生变化',request_incomplete:'业务请求未完整结束',protocol_mismatch:'两边实际生成设置不一致',
         token_mismatch:'两边的实际 token 用量不一致',quality_mismatch:'输出未通过参考答案核对',finish_mismatch:'两边的生成结束原因不一致',
         concurrent_traffic:'计时窗口内还有其他业务请求',timing_unavailable:'缺少完整业务调用的计时'})
@@ -3099,44 +3144,128 @@ window.__ModuleLoader__.load({
         return !m.backend&&!m.allocated_nodes?'single':null
       }
       const comparisonName=side=>T(({single:'普通单机服务',pd:'PD 服务',ray:'Ray 服务'})[side])
+      const comparisonSides=['single','pd','ray']
+      function comparisonFields(services){
+        const fields={}
+        for(const side of comparisonSides){
+          const service=services[side]
+          if(!service)continue
+          fields[side+'_service_id']=service.service_id
+          if(service.revision!==undefined)fields[side+'_revision']=service.revision
+        }
+        return fields
+      }
       function matchesFirstContentGoodput(stats,target,measured,rows){
         if(target===undefined)return !Object.hasOwn(stats,'first_content_goodput')
         const result=stats.first_content_goodput
         if(!measured)return result===null
-        const met=rows.filter(r=>r.first_content_ms<=target).length,seconds=rows.reduce((sum,r)=>sum+r.elapsed_ms,0)/1000
+        const met=rows.filter(r=>r.first_content_ms<=target).length,seconds=stats.batch?.window_seconds??rows.reduce((sum,r)=>sum+r.elapsed_ms,0)/1000
         const close=(actual,expected)=>Number.isFinite(actual)&&Number.isFinite(expected)&&Math.abs(actual-expected)<=Math.abs(expected)*1e-9
-        return result?.target_ms===target&&rows.length===2&&result.measured===rows.length&&result.met===met&&seconds>0&&
+        return result?.target_ms===target&&result.measured===rows.length&&result.met===met&&seconds>0&&
           close(result.active_seconds,seconds)&&close(result.requests_per_second,met/seconds)
       }
+      function sampleP95(rows){
+        const times=rows.filter(r=>r.status==='succeeded'&&r.quality_passed===true&&!r.reason&&Number.isFinite(r.elapsed_ms)&&r.elapsed_ms>0)
+          .map(r=>r.elapsed_ms).sort((a,b)=>a-b)
+        return {count:times.length,p95:times[Math.ceil(.95*times.length)-1]}
+      }
+      const referenceChecked=r=>r.status==='succeeded'&&[null,'quality_mismatch','finish_mismatch','token_mismatch'].includes(r.reason)&&typeof r.quality_passed==='boolean'
+      function matchesTimedAllocation(stats,rows,measured){
+        const cost=stats.timed_allocation
+        if(cost==null)return true
+        const ledger=stats.task_allocation
+        if(!measured||!['open','settled'].includes(ledger?.status)||!Number.isSafeInteger(cost.gpus)||cost.gpus<1||
+           !Number.isSafeInteger(ledger.intervals)||ledger.intervals<cost.gpus||ledger.intervals%cost.gpus!==0||
+           cost.successful!==rows.length||cost.scope!==(stats.batch?'host_timed_batch':'host_timed_calls'))return false
+        const seconds=stats.batch?.window_seconds??rows.reduce((sum,r)=>sum+r.elapsed_ms,0)/1000
+        const close=(a,b)=>Number.isFinite(a)&&Number.isFinite(b)&&Math.abs(a-b)<=Math.abs(b)*1e-9
+        return seconds>0&&close(cost.window_seconds,seconds)&&close(cost.gpu_seconds,seconds*cost.gpus)&&
+          close(cost.gpu_seconds_per_success,cost.gpu_seconds/rows.length)
+      }
+      function matchesTimedEvidence(report,stats,rows,baseline,baseSide){
+        const evidence=stats.timed_evidence
+        if(evidence===undefined)return baseSide==='single'&&report.workload.timed_calls_per_service===undefined&&!(report.workload.concurrency>1)
+        if(report.reason==='receipt_changed')return evidence===null
+        if(!evidence||evidence.planned!==rows.length)return false
+        const attempted=rows.filter(r=>!['pending','reserved','not_dispatched'].includes(r.status))
+        const checked=attempted.filter(referenceChecked)
+        const sample=sampleP95(rows)
+        if(stats.attempted!==attempted.length||stats.successful!==rows.filter(r=>r.status==='succeeded'&&r.quality_passed===true&&!r.reason).length||
+          evidence.quality_checked!==checked.length||evidence.quality_matched!==checked.filter(r=>r.quality_passed&&r.reason!=='quality_mismatch').length||
+          evidence.latency_samples!==sample.count)return false
+        if(baseSide==='pd'?evidence.delta_vs_single_ms!==null:Object.hasOwn(evidence,'delta_vs_pd_ms'))return false
+        const relative=evidence['delta_vs_'+baseSide+'_ms']
+        if(report.status!=='measured')return evidence.host_e2e_p95_ms===null&&relative===null
+        const delta=sample.p95-baseline
+        return sample.count===rows.length&&evidence.host_e2e_p95_ms===sample.p95&&(report.load_comparable===false?relative===null:
+          Number.isFinite(relative)&&Math.abs(relative-delta)<=Math.max(1,Math.abs(delta))*1e-9)
+      }
+      function matchesBatch(stats,limit,requested,rows,measured){
+        if(requested===1)return stats.batch===undefined&&rows.every(r=>r.batch_interval_ns===undefined)
+        if(!Number.isSafeInteger(limit)||limit<1||limit>128)return false
+        for(const r of rows){
+          const span=r.batch_interval_ns
+          if(span===null&&!measured)continue
+          if(!Array.isArray(span)||span.length!==4||!span.every(v=>Number.isSafeInteger(v)&&v>=0))return false
+          const [start,end,sent,done]=span
+          if(start>sent||sent>=done||done>end||(end-start)/1e6!==r.elapsed_ms)return false
+        }
+        if(!measured)return stats.batch===null
+        const b=stats.batch,spans=rows.map(r=>r.batch_interval_ns),end=Math.max(...spans.map(s=>s[1]))
+        if(!b||b.routing_limit!==limit||b.requested!==requested||Math.min(...spans.map(s=>s[0]))!==0||end<=0)return false
+        function overlap(column){
+          const events=spans.flatMap(s=>[[s[column],1],[s[column+1],-1]]).sort((a,b)=>a[0]-b[0]||a[1]-b[1])
+          let active=0,peak=0,atTarget=0,previous=0
+          for(const [time,change] of events){if(active===requested)atTarget+=time-previous;active+=change;peak=Math.max(peak,active);previous=time}
+          return [peak,atTarget/end]
+        }
+        const [client,clientFraction]=overlap(0),[forward,forwardFraction]=overlap(2),seconds=end/1e9
+        const mode=client<requested?'host_below_target':forward===requested?'dispatch_overlap':limit===1&&forward===1?'router_serialized':'dispatch_below_target'
+        const close=(a,b)=>Number.isFinite(a)&&Number.isFinite(b)&&Math.abs(a-b)<=Math.max(1,Math.abs(b))*1e-9
+        return client<=requested&&forward<=Math.min(client,limit)&&b.client_peak===client&&b.dispatch_peak===forward&&b.delivery===mode&&
+          close(b.client_target_fraction,clientFraction)&&close(b.dispatch_target_fraction,forwardFraction)&&close(b.window_seconds,seconds)&&
+          close(b.requests_per_second,rows.length/seconds)&&close(b.completion_tokens_per_second,rows.reduce((sum,r)=>sum+r.completion_tokens,0)/seconds)
+      }
       function comparisonReceipt(value,id,scope){
-        const sides=value?.services?.ray?['single','pd','ray']:['single','pd']
-        const order=[...sides,...sides,...[...sides].reverse()]
+        const sides=comparisonSides.filter(side=>Object.hasOwn(value?.services??{},side))
+        const rounds=value?.workload?.timed_calls_per_service??2
+        const concurrency=value?.workload?.concurrency??1,order=[...sides]
+        if(Number.isInteger(rounds)&&rounds>=2&&rounds<=20){
+          if(concurrency>1)for(const side of sides)order.push(...Array(rounds).fill(side))
+          else for(let n=0;n<rounds;n++)order.push(...(n%2?[...sides].reverse():sides))
+        }
         const first=value?.first_content_scope==='host_first_nonempty_progress'
         const target=value?.workload?.first_content_slo_ms
         const duration=v=>Number.isFinite(v)&&v>=0
         const check=()=>{throw new Error(T('回执与当前操作不符'))}
         if(value?.comparison_id===id&&value.status==='incomplete'&&value.reason==='receipt_changed'&&value.next_step===null&&
-           Array.isArray(value.rows)&&!value.rows.length&&['single','pd'].every(side=>value.services?.[side]?.service_id===null&&
+           Array.isArray(value.rows)&&!value.rows.length&&sides.length>=2&&Object.keys(value.services).length===sides.length&&sides.every(side=>value.services?.[side]?.service_id===null&&
              value.other_requests?.[side]===null&&['attempted','successful','elapsed_ms_mean'].every(k=>value.summary?.[side]?.[k]===null)))
-          return {comparison_id:id,status:'incomplete',reason:'receipt_changed',services:{single:{service_id:null},pd:{service_id:null}}}
+          return {comparison_id:id,status:'incomplete',reason:'receipt_changed',services:Object.fromEntries(sides.map(s=>[s,{service_id:null}]))}
         if(!value||value.comparison_id!==id||!['ready','running','measured','incomplete'].includes(value.status)||
            value.timing_scope!=='host_serving_call_e2e'||value.traffic_scope!=='pilot_managed_services_during_calls'||!evidenceSha(value.model_manifest_sha256)||
            !evidenceSha(value.workload?.prompt_sha256)||!evidenceSha(value.workload?.expected_sha256)||
            !Number.isInteger(value.workload.max_tokens)||value.workload.max_tokens<1||value.workload.max_tokens>128||
            !Number.isInteger(value.workload.timeout_seconds)||value.workload.timeout_seconds<1||value.workload.timeout_seconds>20||
+           !Number.isSafeInteger(rounds)||rounds<2||rounds>20||value.workload.timed_calls_per_service===null||
+           !Number.isSafeInteger(concurrency)||concurrency<1||concurrency>Math.min(4,rounds)||value.workload.concurrency===null||
            target!==undefined&&(!first||!Number.isSafeInteger(target)||target<1||target>value.workload.timeout_seconds*1000)||
-           scope?.max_tokens!==undefined&&(scope.max_tokens!==value.workload.max_tokens||scope.timeout_seconds!==value.workload.timeout_seconds||scope.first_content_slo_ms!==target)||
+           scope?.max_tokens!==undefined&&(scope.max_tokens!==value.workload.max_tokens||scope.timeout_seconds!==value.workload.timeout_seconds||scope.first_content_slo_ms!==target||
+             scope.timed_calls_per_service!==value.workload.timed_calls_per_service||scope.concurrency!==value.workload.concurrency)||
            scope?.prompt_sha256&&['prompt_sha256','expected_sha256'].some(key=>scope[key]!==value.workload[key])||
-           Object.keys(value.services??{}).length!==sides.length||scope&&Boolean(scope.ray_service_id)!==sides.includes('ray')||
+           sides.length<2||[value.services,value.summary,value.other_requests].some(obj=>Object.keys(obj??{}).length!==sides.length)||
+           scope&&comparisonSides.some(side=>Object.hasOwn(scope,side+'_service_id')!==sides.includes(side)||
+             !sides.includes(side)&&Object.hasOwn(scope,side+'_revision'))||
            (sides.includes('ray')||value.first_content_scope!==undefined)&&!first||
            !Array.isArray(value.rows)||value.rows.length!==order.length||
-           !(value.status==='ready'?Number.isSafeInteger(value.next_step)&&value.next_step>=0&&value.next_step<order.length:value.next_step===null))check()
+           !(value.status==='ready'?Number.isSafeInteger(value.next_step)&&value.next_step>=0&&value.next_step<order.length&&
+             (concurrency===1||value.next_step<sides.length||(value.next_step-sides.length)%rounds===0):value.next_step===null))check()
         for(const side of sides){
           const s=value.services?.[side],stats=value.summary?.[side],other=value.other_requests?.[side]
           if(!s||typeof s.service_id!=='string'||!/^[a-zA-Z0-9_-]{1,64}$/.test(s.service_id)||!jobId(s.task_id)||!Number.isSafeInteger(s.revision)||
              !jobId(s.launch_id)||!jobId(s.test_id)||!evidenceSha(s.acceptance_sha256)||
              scope&&(scope[side+'_service_id']!==s.service_id||scope[side+'_revision']!==undefined&&scope[side+'_revision']!==s.revision)||
-             !stats||!Number.isSafeInteger(stats.attempted)||!Number.isSafeInteger(stats.successful)||stats.successful<0||stats.attempted>2||stats.successful>stats.attempted||
+             !stats||!Number.isSafeInteger(stats.attempted)||!Number.isSafeInteger(stats.successful)||stats.successful<0||stats.attempted>rounds||stats.successful>stats.attempted||
              !(stats.elapsed_ms_mean===null||Number.isFinite(stats.elapsed_ms_mean)&&stats.elapsed_ms_mean>=0)||
              first&&!(stats.first_content_ms_mean===null||duration(stats.first_content_ms_mean))||
              !Number.isSafeInteger(other)||other<0)check()
@@ -3146,45 +3275,85 @@ window.__ModuleLoader__.load({
           r.request_id!=='cmp-'+id+'-'+i||typeof r.status!=='string'||r.elapsed_ms!==null&&(!Number.isFinite(r.elapsed_ms)||r.elapsed_ms<0)||
           first&&r.first_content_ms!==null&&(!duration(r.first_content_ms)||!duration(r.elapsed_ms)||r.first_content_ms>r.elapsed_ms)||
           value.status==='measured'&&(r.status!=='succeeded'||r.quality_passed!==true||r.elapsed_ms===null||first&&r.first_content_ms===null||r.reason))||
-          value.status==='measured'&&(value.reason||sides.some(side=>value.summary[side].successful!==2||
+          value.status==='measured'&&(value.reason||sides.some(side=>value.summary[side].successful!==rounds||
             first&&(!duration(value.summary[side].first_content_ms_mean)||value.summary[side].first_content_ms_mean>value.summary[side].elapsed_ms_mean)||
             value.summary[side].elapsed_ms_mean===null||value.other_requests[side]!==0)))check()
+        const baseSide=sides[0],baseline=sampleP95(value.rows.filter(r=>r.phase==='measured'&&r.side===baseSide)).p95
+        const hasEvidence=value.summary[baseSide].timed_evidence!==undefined
         for(const side of sides){
           const timed=value.rows.filter(r=>r.side===side&&r.phase==='measured')
-          if(!matchesFirstContentGoodput(value.summary[side],target,value.status==='measured',timed))check()
+          const stats=value.summary[side]
+          if((stats.timed_evidence!==undefined)!==hasEvidence||!matchesBatch(stats,value.services[side].routing_limit,concurrency,timed,value.status==='measured')||
+            !matchesTimedAllocation(stats,timed,value.status==='measured')||!matchesFirstContentGoodput(stats,target,value.status==='measured',timed)||
+            !matchesTimedEvidence(value,stats,timed,baseline,baseSide))check()
+          if(value.status==='measured')for(const field of first?['elapsed_ms','first_content_ms']:['elapsed_ms']){
+            const mean=timed.reduce((sum,r)=>sum+r[field],0)/timed.length
+            if(Math.abs(stats[field+'_mean']-mean)>Math.max(1,mean)*1e-9)check()
+          }
         }
+        if(concurrency>1&&value.load_comparable!==(value.status==='measured'?sides.every(s=>value.summary[s].batch.client_peak===concurrency):null)||
+          concurrency===1&&value.load_comparable!==undefined)check()
         return value
       }
       function comparisonResult(report){
         const name=comparisonName
         if(report.reason==='receipt_changed')return h('p',{role:'status'},comparisonDetail(report.reason)+' · ',h('code',null,report.comparison_id))
+        const sides=comparisonSides.filter(s=>report.services[s]),baseSide=sides[0]
         return h('section',null,h('p',{role:'status'},comparisonStatus(report.status)+' · ',h('code',null,report.comparison_id)),
           report.reason&&h('p',{role:'status'},comparisonDetail(report.reason)),
+          report.workload.concurrency>1&&h('p',null,T('批次窗口从首个计时请求开始，到最后一个请求返回。预热单独记录，服务在试验前已启动。')),
+          report.load_comparable===false&&h('p',{role:'status'},T('有服务未达到请求并发。各端独立展示实测值，跨服务时延差值待复测。')),
           report.workload.first_content_slo_ms!==undefined&&h('p',null,T('首段内容目标')+' '+report.workload.first_content_slo_ms+' ms · '+
-            T('每秒达标请求数按同一 Host 串行完成该服务两次计时请求的总耗时计算。')),
-          ...Object.keys(report.services).map(side=>{
+            T(report.workload.concurrency>1?'每秒达标请求数使用该服务整批计时窗口。':'每秒达标请求数按同一 Host 串行完成该服务计时请求的总耗时计算。')),
+          ...sides.map(side=>{
             const stats=report.summary[side],service=report.services[side],goodput=stats.first_content_goodput
-            return h('p',{key:side},name(side)+' · '+service.service_id+' · '+T('服务版本')+' '+service.revision+' · '+
+            const evidence=stats.timed_evidence,batch=stats.batch
+            const delta=evidence?.['delta_vs_'+baseSide+'_ms']
+            return h('div',{key:side},h('p',null,name(side)+' · '+service.service_id+' · '+T('服务版本')+' '+service.revision+' · '+
               T('成功计时请求')+' '+stats.successful+' / '+stats.attempted+
               (report.status==='measured'&&Number.isFinite(stats.elapsed_ms_mean)?' · '+T('平均业务耗时')+' '+stats.elapsed_ms_mean.toFixed(1)+' ms':'')+
               (report.status==='measured'&&Number.isFinite(stats.first_content_ms_mean)?' · '+T('首段内容平均等待')+' '+stats.first_content_ms_mean.toFixed(1)+' ms':'')+
+              (evidence?' · '+T('已尝试 / 计划计时请求')+' '+stats.attempted+' / '+evidence.planned+
+                ' · '+T('答案匹配 / 已核对')+' '+evidence.quality_matched+' / '+evidence.quality_checked+
+                ' · '+T('有效完整回复计时')+' '+evidence.latency_samples:'')+
+              (evidence?.host_e2e_p95_ms!=null?' · '+T('Host 完整回复 P95')+' '+evidence.host_e2e_p95_ms.toFixed(1)+' ms'+
+                (side===baseSide||delta==null?'':' · '+T(baseSide==='single'?'相对单机 P95 差值':'相对 PD 的 P95 差值')+' '+(delta>0?'+':'')+delta.toFixed(1)+' ms'):'')+
               (goodput?' · '+T('首段内容达标请求')+' '+goodput.met+' / '+goodput.measured+' · '+T('每秒达标请求数')+' '+goodput.requests_per_second.toFixed(2):'')+
-              ' · '+T('同期经 Pilot 的其他请求')+' '+report.other_requests[side])
+              ' · '+T('同期经 Pilot 的其他请求')+' '+report.other_requests[side]),
+              report.workload.concurrency>1&&h('p',null,T('请求并发 / 路由上限')+' '+report.workload.concurrency+' / '+service.routing_limit),
+              batch&&h('p',null,T(({dispatch_overlap:'转发达到目标并发',router_serialized:'路由限为单流，请求排队',host_below_target:'Host 未达到目标并发',dispatch_below_target:'转发未达到目标并发'})[batch.delivery])+' · '+
+                T('Host / 转发峰值')+' '+batch.client_peak+' / '+batch.dispatch_peak+' · '+T('达到目标并发的时间占比（Host / 转发）')+' '+
+                (batch.client_target_fraction*100).toFixed(1)+'% / '+(batch.dispatch_target_fraction*100).toFixed(1)+'% · '+
+                T('批次时间')+' '+batch.window_seconds.toFixed(3)+' s · '+T('成功请求/秒')+' '+batch.requests_per_second.toFixed(2)+' · '+
+                T('输出 token/秒')+' '+batch.completion_tokens_per_second.toFixed(2)),
+              stats.timed_allocation&&h('p',null,T('计时窗口占卡（GPU·秒）')+' · '+measurementNumber(stats.timed_allocation.gpu_seconds)+
+                ' · '+T('预留 GPU 数')+' '+stats.timed_allocation.gpus+' · '+T('每个正确回复的计时 GPU·秒')+' '+measurementNumber(stats.timed_allocation.gpu_seconds_per_success)),
+              report.status==='measured'&&stats.timed_allocation===null&&h('p',null,T('计时窗口缺少完整的逐卡预留记录')),
+              stats.task_allocation&&taskAllocationView(stats.task_allocation))
           }),
+          report.summary[baseSide].timed_evidence&&h('p',null,T('P95 从每个服务的有效计时样本按最近秩取值。默认两条样本时取较慢的一条，预热单列。')),
           report.rows.length>0&&h('details',null,h('summary',null,T('逐请求核查')),h('ol',null,...report.rows.map(r=>
             h('li',{key:r.step},name(r.side)+' · '+T(r.phase==='warmup'?'预热':'计时样本')+' · '+comparisonDetail(r.status)+' · ',h('code',null,r.request_id),
               Number.isFinite(r.elapsed_ms)&&' · '+T('完整回复')+' '+r.elapsed_ms.toFixed(1)+' ms',
               Number.isFinite(r.first_content_ms)&&' · '+T('首段内容')+' '+r.first_content_ms.toFixed(1)+' ms',
               Number.isSafeInteger(r.prompt_tokens)&&Number.isSafeInteger(r.completion_tokens)&&' · '+T('输入 / 输出 token')+' '+r.prompt_tokens+' / '+r.completion_tokens,
-              r.quality_passed!==null&&' · '+referenceResult(r),r.reason&&' · '+comparisonDetail(r.reason))))),
+              r.quality_passed!==null&&' · '+(referenceChecked(r)?referenceResult({quality_passed:r.reason!=='quality_mismatch'&&r.quality_passed}):T('没有参考答案核对结果')),
+              r.request_reason&&' · '+operationState(r.request_reason),
+              r.reason&&' · '+comparisonDetail(r.reason))))),
           h('details',null,h('summary',null,T('查看原始对照回执')),h('pre',null,JSON.stringify(report,null,2))))
+      }
+      function comparisonHistoryIds(entry){
+        if(comparisonSides.some(side=>Object.hasOwn(entry,side+'_revision')&&
+          (!Object.hasOwn(entry,side+'_service_id')||!Number.isSafeInteger(entry[side+'_revision'])||entry[side+'_revision']<1)))return []
+        const ids=comparisonSides.filter(side=>Object.hasOwn(entry,side+'_service_id')).map(side=>entry[side+'_service_id'])
+        return ids.length>=2&&new Set(ids).size===ids.length&&ids.every(id=>typeof id==='string'&&/^[a-zA-Z0-9_-]{1,64}$/.test(id))?ids:[]
       }
       function OnlineServiceComparison({disabled}){
         useLocale()
         const [opened,setOpened]=useState(false),[services,setServices]=useState(null),[history,setHistory]=useState(null)
         const [single,setSingle]=useState(''),[pd,setPD]=useState(''),[ray,setRay]=useState(''),[prompt,setPrompt]=useState(''),[expected,setExpected]=useState('')
         const [limit,setLimit]=useState('8'),[timeout,setTimeoutInput]=useState('10'),[report,setReport]=useState(null),[selected,setSelected]=useState('')
-        const [targetInput,setTargetInput]=useState('')
+        const [targetInput,setTargetInput]=useState(''),[rounds,setRounds]=useState('2'),[load,setLoad]=useState('1')
         const [busy,setBusy]=useState(false),[error,setError]=useState('')
         const pending=useRef(false),generation=useRef(0),command=useRef(null)
         useEffect(()=>()=>{generation.current++},[])
@@ -3202,30 +3371,39 @@ window.__ModuleLoader__.load({
           if(groups.status==='fulfilled'&&Array.isArray(groups.value?.services))setServices(groups.value.services)
           if(archives.status==='fulfilled'&&Array.isArray(archives.value?.comparisons))
             setHistory(archives.value.comparisons.filter(r=>jobId(r?.comparison_id)).map(r=>
-              ['ready','running','measured','incomplete'].includes(r.status)&&[r.single_service_id,r.pd_service_id,...(r.ray_service_id===undefined?[]:[r.ray_service_id])].every(id=>
-                typeof id==='string'&&/^[a-zA-Z0-9_-]{1,64}$/.test(id))?r:
+              ['ready','running','measured','incomplete'].includes(r.status)&&comparisonHistoryIds(r).length?r:
                 {comparison_id:r.comparison_id,status:'incomplete',single_service_id:null,pd_service_id:null}))
           else throw archives.reason??new Error(T('回执与当前操作不符'))
           if(groups.status==='rejected'||!Array.isArray(groups.value?.services))throw groups.reason??new Error(T('回执与当前操作不符'))
         })}
-        const options=side=>(services??[]).filter(s=>comparisonSide(s)===side)
-        const ordinary=options('single').find(s=>s.service_id===single)
-        const compatiblePD=options('pd').filter(s=>!ordinary||s.model_digest===ordinary.model_digest)
-        const split=compatiblePD.find(s=>s.service_id===pd)
-        const compatibleRay=options('ray').filter(s=>ordinary&&s.model_digest===ordinary.model_digest)
-        const rayService=compatibleRay.find(s=>s.service_id===ray)
-        const selectedServices=[ordinary,split,rayService].filter(Boolean)
+        const choices={single:[],pd:[],ray:[]}
+        for(const service of services??[]){
+          const side=comparisonSide(service)
+          if(side&&evidenceSha(service.model_digest))choices[side].push(service)
+        }
+        const options=side=>choices[side]
+        const selectedIds={single,pd,ray},setSide={single:setSingle,pd:setPD,ray:setRay}
+        const selectedSides=comparisonSides.filter(side=>selectedIds[side])
+        const chosen=Object.fromEntries(selectedSides.map(side=>[side,options(side).find(s=>s.service_id===selectedIds[side])]))
+        const selectedServices=Object.values(chosen).filter(Boolean)
+        const availableSides=comparisonSides.filter(side=>options(side).length)
+        const models=availableSides.map(side=>new Set(options(side).map(s=>s.model_digest)))
+        const hasPair=models.some((group,i)=>[...group].some(model=>models.slice(i+1).some(other=>other.has(model))))
+        const compatible=side=>options(side).filter(s=>selectedSides.every(other=>other===side||!chosen[other]||chosen[other].model_digest===s.model_digest))
         const maxTokens=Math.min(128,...selectedServices.flatMap(s=>[s.policy?.max_output_tokens,s.members.find(m=>m.role==='baseline'&&m.phase==='ready')?.max_output_tokens]))
-        const tooLong=Array.from(prompt).length>2048||Array.from(expected).length>2048||ordinary&&split&&
+        const tooLong=Array.from(prompt).length>2048||Array.from(expected).length>2048||selectedServices.length>0&&
           new Blob([prompt]).size>Math.min(...selectedServices.map(s=>s.policy?.max_input_bytes))
         const maxTarget=Number.isInteger(+timeout)&&+timeout>=1&&+timeout<=20?+timeout*1000:null
         const validTarget=targetInput===''||Number.isInteger(+targetInput)&&+targetInput>=1&&+targetInput<=maxTarget
-        const valid=ordinary&&split&&(!ray||rayService)&&prompt.length&&expected.length&&!tooLong&&Number.isInteger(+limit)&&+limit>0&&
-          +limit<=maxTokens&&maxTarget!==null&&validTarget
+        const valid=selectedSides.length>=2&&selectedServices.length===selectedSides.length&&
+          selectedServices.every(s=>s.model_digest===selectedServices[0].model_digest)&&
+          prompt.length&&expected.length&&!tooLong&&Number.isInteger(+limit)&&+limit>0&&
+          +limit<=maxTokens&&maxTarget!==null&&validTarget&&Number.isInteger(+rounds)&&+rounds>=2&&+rounds<=20&&
+          Number.isInteger(+load)&&+load>=1&&+load<=Math.min(4,+rounds)
         function keep(row){
           setSelected(row.comparison_id);setReport(row)
           if(command.current?.id===row.comparison_id&&['measured','incomplete'].includes(row.status))command.current=null
-          const entry={...row.workload,comparison_id:row.comparison_id,single_service_id:row.services.single.service_id,pd_service_id:row.services.pd.service_id,...(row.services.ray?{ray_service_id:row.services.ray.service_id}:{}),status:row.status}
+          const entry={...row.workload,...comparisonFields(row.services),comparison_id:row.comparison_id,status:row.status}
           setHistory(previous=>previous?.some(r=>r.comparison_id===entry.comparison_id)?previous.map(r=>r.comparison_id===entry.comparison_id?entry:r):
             [entry,...(previous??[])].slice(0,20))
         }
@@ -3243,21 +3421,19 @@ window.__ModuleLoader__.load({
         async function advance(row,current){
           for(let count=0;current()&&row.status==='ready'&&count<row.rows.length;count++){
             const step=row.next_step,id=row.comparison_id
-            const scope={...row.workload,single_service_id:row.services.single.service_id,single_revision:row.services.single.revision,
-              pd_service_id:row.services.pd.service_id,pd_revision:row.services.pd.revision,
-              ...(row.services.ray?{ray_service_id:row.services.ray.service_id,ray_revision:row.services.ray.revision}:{})}
+            const scope={...row.workload,...comparisonFields(row.services)}
+            const jump=row.workload.concurrency>1&&row.rows[step].phase==='measured'?row.workload.timed_calls_per_service??2:1
             row=await submit('serving-compare-step',{comparison_id:id,step},id,scope,current)
             if(!current())return
-            if(row.status==='ready'&&row.next_step!==step+1)throw new Error(T('回执与当前操作不符'))
+            if(row.status==='ready'&&row.next_step!==step+jump)throw new Error(T('回执与当前操作不符'))
             keep(row)
           }
         }
         function start(){return act(async current=>{
           if(disabled||!valid)return
-          if(comparisonSide(ordinary)!=='single'||comparisonSide(split)!=='pd')throw new Error('The selected online service changed')
-          const args={single_service_id:single,single_revision:ordinary.revision,pd_service_id:pd,pd_revision:split.revision,
-            ...(rayService?{ray_service_id:rayService.service_id,ray_revision:rayService.revision}:{}),prompt,expected_output:expected,max_tokens:+limit,timeout_seconds:+timeout,
-            ...(targetInput===''?{}:{first_content_slo_ms:+targetInput})}
+          if(selectedSides.some(side=>comparisonSide(chosen[side])!==side))throw new Error('The selected online service changed')
+          const args={...comparisonFields(chosen),prompt,expected_output:expected,max_tokens:+limit,timeout_seconds:+timeout,
+            ...(targetInput===''?{}:{first_content_slo_ms:+targetInput}),...(+rounds===2?{}:{timed_calls_per_service:+rounds}),...(+load===1?{}:{concurrency:+load})}
           const key=JSON.stringify(args)
           const retry=command.current?.key===key
           if(!retry)command.current={key,id:crypto.randomUUID().replaceAll('-','')}
@@ -3283,31 +3459,35 @@ window.__ModuleLoader__.load({
           keep(row)
           if(run)await advance(row,current)
         })}
-        function choose(side,value,change){
-          return h('label',null,comparisonName(side),h('select',{value,disabled:busy,onChange:e=>change(e.target.value)},
-            h('option',{value:''},T(side==='ray'?'不参与对照':'请选择')),...(side==='single'?options(side):side==='pd'?compatiblePD:compatibleRay).map(s=>h('option',{value:s.service_id,key:s.service_id},s.service_id+' · '+T('服务版本')+' '+s.revision))))
+        function choose(side){
+          const choices=compatible(side),id=selectedIds[side]
+          return h('label',{key:side},comparisonName(side),h('select',{value:id,disabled:busy,onChange:e=>setSide[side](e.target.value)},
+            h('option',{value:''},T('不参与对照')),
+            id&&!choices.some(s=>s.service_id===id)&&h('option',{value:id,disabled:true},id+' · '+T('服务版本或基线副本已变化')),
+            ...choices.map(s=>h('option',{value:s.service_id,key:s.service_id},s.service_id+' · '+T('服务版本')+' '+s.revision))))
         }
         return h('details',{'aria-label':T('在线服务时延对照'),onToggle:e=>{if(e.currentTarget.open&&!opened){setOpened(true);refresh()}}},
           h('summary',null,T('在线服务时延对照')),opened&&h('div',null,
-            h('p',null,T('各服务使用相同的输入和参考答案，预热一次、计时两次。Pilot 记录首次看到非空回复和收到完整回复的耗时，含排队、传输和站点轮询。')),
+            h('p',null,T(+load>1?'各服务预热一次，再分别用固定数量的并发请求连续补位。Host 转发计时包含传输和站点轮询。服务启动耗时和引擎批处理需要独立测量。':'各服务使用相同的输入和参考答案，每端预热一次，再逐轮交替顺序调用。Host 计时包含排队、传输和站点轮询。')),
             btn(T('刷新服务与对照记录'),refresh,busy),error&&h('p',{role:'alert'},domainDiagnostic(error)),
-            services&&(options('single').length&&options('pd').length?h('div',null,h('div',{className:'infra-form-grid'},choose('single',ordinary?.service_id??'',id=>{setSingle(id);setPD('');setRay('')}),choose('pd',split?.service_id??'',setPD),
-              compatibleRay.length>0&&choose('ray',ray,setRay)),
-              ray&&!rayService&&btn(T('移除已失效的 Ray 选择'),()=>setRay(''),busy),
-              ordinary&&!compatiblePD.length&&h('p',null,T('当前没有使用同一模型的 PD 服务。')),
+            services&&(hasPair?h('div',null,h('div',{className:'infra-form-grid'},
+              ...comparisonSides.filter(side=>availableSides.includes(side)||selectedIds[side]).map(choose)),
               h('label',null,T('对照输入'),h('textarea',{value:prompt,disabled:busy,maxLength:4096,onChange:e=>setPrompt(e.target.value)})),
               h('label',null,T('参考输出（须完全一致）'),h('textarea',{value:expected,disabled:busy,maxLength:4096,onChange:e=>setExpected(e.target.value)})),
               tooLong&&h('p',{role:'status'},T('对照输入和参考输出各限 2048 字符，输入还须满足所选服务的字节上限。')),
               h('div',{className:'infra-form-grid'},h('label',null,T('本次请求输出 token 上限'),h('input',{type:'number',min:1,max:Number.isFinite(maxTokens)?maxTokens:128,step:1,value:limit,disabled:busy,onChange:e=>setLimit(e.target.value)})),
                 h('label',null,T('单个请求时限（秒）'),h('input',{type:'number',min:1,max:20,step:1,value:timeout,disabled:busy,onChange:e=>setTimeoutInput(e.target.value)})),
+                h('label',null,T('每个服务计时请求数'),h('input',{type:'number',min:2,max:20,step:1,value:rounds,disabled:busy,onChange:e=>setRounds(e.target.value)})),
+                h('label',null,T('每个服务并发请求数'),h('input',{type:'number',min:1,max:Math.max(1,Math.min(4,+rounds||1)),step:1,value:load,disabled:busy,onChange:e=>setLoad(e.target.value)})),
                 h('label',null,T('首段内容目标（毫秒，可留空）'),h('input',{type:'number',min:1,max:maxTarget??undefined,step:1,value:targetInput,disabled:busy,'aria-invalid':!validTarget,onChange:e=>setTargetInput(e.target.value)}))),
               !validTarget&&h('p',{role:'status'},T('首段内容目标须为正整数，且不能超过单个请求时限。')),
-              btn(T(rayService?'运行九次对照请求':'运行六次对照请求'),start,disabled||busy||!valid)):
-              h('p',null,T('普通服务和 PD 服务都需要恰好一个就绪的基线副本，且 PD 租约有效。'))),
+              btn(selectedSides.length<2?T('运行对照请求'):+rounds===2?T(selectedSides.length===3?'运行九次对照请求':'运行六次对照请求'):
+                (Number.isInteger(+rounds)&&+rounds>=2&&+rounds<=20?T('运行 {count} 次对照请求').replace('{count}',String(selectedSides.length*(1+ +rounds))):T('运行对照请求')),start,disabled||busy||!valid)):
+              h('p',null,T('至少需要两种拓扑使用同一模型。每个服务须有一个就绪的基线副本，跨机服务的租约须有效。'))),
             history?.length>0&&h('label',null,T('最近的对照记录'),h('select',{value:history.some(r=>r.comparison_id===selected)?selected:'',disabled:busy,onChange:e=>{
               if(e.target.value)read(e.target.value);else{setSelected('');setReport(null)}
             }},h('option',{value:''},T('请选择')),...history.map(r=>h('option',{key:r.comparison_id,value:r.comparison_id},
-              (r.single_service_id?[r.single_service_id,r.pd_service_id,r.ray_service_id].filter(Boolean).join(' / '):comparisonDetail('receipt_changed'))+' · '+comparisonStatus(r.status)+' · '+r.comparison_id)))),
+              (comparisonHistoryIds(r).join(' / ')||comparisonDetail('receipt_changed'))+' · '+comparisonStatus(r.status)+' · '+r.comparison_id)))),
             history?.length===0&&h('p',null,T('尚无业务时延对照记录。')),
             selected&&btn(T('读取当前对照回执'),()=>read(selected),busy),report&&comparisonResult(report),
             report?.status==='ready'&&btn(T('继续剩余对照请求'),()=>read(selected,true),busy||disabled)))
@@ -3389,6 +3569,20 @@ window.__ModuleLoader__.load({
             ...rows.map(r=>h('option',{key:r.task_id,value:r.task_id},r.title+' · '+r.task_id)))),
             btn(T('核对所选部署的当前实例'),()=>read(true),disabled||busy||!chosen)),error&&h('p',{role:'alert'},domainDiagnostic(error)))
       }
+      function taskAllocationView(ledger){
+        if(!ledger||ledger.scope!=='task_device_reservations'||!['settled','open','unmeasured'].includes(ledger.status))return null
+        const online=ledger.online_requests
+        if(!online||!['assigned','succeeded','unsuccessful','unresolved','quality_checked','quality_passed'].every(
+          key=>Number.isSafeInteger(online[key])&&online[key]>=0)||online.assigned!==online.succeeded+online.unsuccessful+online.unresolved||
+          online.quality_checked>online.succeeded||online.quality_passed>online.quality_checked)return null
+        const accounted=ledger.status==='settled'&&Number.isFinite(ledger.gpu_seconds)&&ledger.gpu_seconds>=0
+        const perRequest=online.gpu_seconds_per_success
+        return h('div',null,h('p',null,accounted?T('任务累计占卡（GPU·秒）')+' · '+measurementNumber(ledger.gpu_seconds):
+          ledger.status==='open'?T('GPU 预留尚未结算'):T('缺少完整的 GPU 预留记录')),
+          h('p',null,T('成功生成 / 已分配请求')+' · '+online.succeeded+' / '+online.assigned),
+          accounted&&online.succeeded>0&&online.unresolved===0&&perRequest===ledger.gpu_seconds/online.succeeded&&
+            h('p',null,T('每个成功在线请求分摊的任务 GPU·秒')+' · '+measurementNumber(perRequest)))
+      }
       function ServiceControlPanel({service,sessionId,tasks=[],distributedTarget,attachOnly=false,act,busy,disabled}){
         const [target,setTarget]=useState(''),[latency,setLatency]=useState(''),[firstToken,setFirstToken]=useState(''),[quality,setQuality]=useState(''),[samples,setSamples]=useState('8')
         const [accepted,setAccepted]=useState(null)
@@ -3432,6 +3626,8 @@ window.__ModuleLoader__.load({
           !attachOnly&&!retired&&btn(T('核对副本并推进发布'),()=>act('serving-reconcile',{service_id:id}),busy||disabled),
           retiring&&h('p',{role:'status'},T('正在排空本服务')),
           retired&&h('p',{role:'status'},T('服务已退役')),
+          !attachOnly&&service.members.some(m=>m.task_allocation)&&h('details',null,h('summary',null,T('任务占卡明细')),
+            ...service.members.filter(m=>m.task_allocation).map(m=>h('section',{key:m.task_id},h('code',null,m.task_id),taskAllocationView(m.task_allocation)))),
           !attachOnly&&h(ServingObservation,{key:id,service,sessionId}),
           !attachOnly&&['active','retained'].includes(release)&&btn(T('回切原基线'),()=>choose('rollback',{}),busy||disabled),
           ordinaryOpen&&h(OrdinaryCandidatePicker,{key:id+'/'+service.revision,service,disabled:busy||disabled,onTarget:value=>{setAccepted(value);setTarget(value?.task_id??'')}}),
@@ -3906,6 +4102,8 @@ window.__ModuleLoader__.load({
           musa_linker_resource_unavailable:'MUSA 设备链接器报告资源暂不可用',unclassified:'原因尚未确定'})
         const checkedFailure=failure?.status==='captured'&&evidenceSha(failure.sha256)&&typeof failure.oom_killed==='boolean'&&
           ['status','sha256','failure_layer','exit_code','oom_killed','container_state'].every(k=>failure[k]===receipt?.failure_log?.[k])
+        const events=checkedFailure&&failure.cgroup_events
+        const eventWindow=events&&Number.isSafeInteger(events.sample_count)&&events.sample_count>=2&&sameFields(events,receipt.failure_log.cgroup_events)
         const measured=recorded&&outcome.passed===true&&event?.status==='completed'&&event.evidence===path&&receipt?.passed===true&&receipt.cleanup_confirmed===true&&
           receipt.capacity_verified===false&&receipt.task_id===task.id&&candidate&&candidate.digest===receipt.candidate_digest&&
           receipt.model_manifest_sha256===candidate.model_manifest_digest&&receipt.image_digest===candidate.image_digest&&
@@ -3929,6 +4127,9 @@ window.__ModuleLoader__.load({
             (Number.isInteger(failure.exit_code)?' · '+T('容器退出码')+' '+failure.exit_code:'')+' · OOM '+(failure.oom_killed?T('是'):T('否'))),
           checkedFailure&&failure.failure_layer==='musa_linker_resource_unavailable'&&failure.next_check==='inspect_linker_threads_and_cgroup_events'&&
             receipt.failure_log.next_check===failure.next_check&&h('p',null,T('核对该版本工具链的链接线程设置，以及同次容器的 PID 和内存事件。')),
+          eventWindow&&h('p',null,T('同一容器采样期间的新增事件')+' · '+T('采样次数')+' '+events.sample_count,
+            ...['pids.events.local.max','memory.events.local.oom_kill'].filter(k=>Number.isSafeInteger(events[k])&&events[k]>=0)
+              .map(k=>' · '+k+' '+events[k])),
           failure&&!checkedFailure&&h('p',null,T('本次失败的诊断原件未能核实。')),
           measured&&h('div',null,h('p',null,T('固定负载测量已完成，部署容量仍待核验。')),
             calibrationMeasurementsView(receipt.observations,outcome.missing_measurements,plan.gpu_ids)),

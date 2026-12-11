@@ -121,7 +121,7 @@ def test_fixed_native_batches_reassemble_only_inside_enrolled_rank_socket(captur
 
 @pytest.mark.parametrize("defect", ["none", "short_request", "changed_source", "missing_target", "changed_state_slot",
                                     "changed_state_count", "state_bytes", "missing_tail", "early_state", "changed_rid",
-                                    "duplicate_expected", "old_pin", "unreviewed", "extra_summary_field"])
+                                    "duplicate_expected", "old_pin", "unreviewed", "extra_summary_field", "head_slice"])
 def test_source_receipt_binds_independent_request_buffers_to_the_acknowledged_final_batch(capture, defect):
     from pilot_infra.pd_site_prefill_capture import _observed_request, diagnostic_receipt
 
@@ -147,6 +147,11 @@ def test_source_receipt_binds_independent_request_buffers_to_the_acknowledged_fi
                 p["event"]["stop"] = 1
     elif defect == "changed_source":
         get("batch_return")["source_location_sha256"] = "9" * 64
+    elif defect == "head_slice":
+        get("batch_return")["kind"] = "slice"
+        packets.remove(next(p for p in rank if p["event"]["kind"] == "direct_return"))
+        for seq, packet in enumerate((p for p in packets if p["pid"] == frozen["rank_pids"][0]), 1):
+            packet["sequence"] = seq
     elif defect == "missing_target":
         del get("batch_return")["destination_location_sha256"]
     elif defect == "changed_state_slot":
@@ -177,6 +182,10 @@ def test_source_receipt_binds_independent_request_buffers_to_the_acknowledged_fi
               "request_id": marker, "engine_request_id": actual_rid, "engine_identity": frozen["engine_identity"],
               "diagnostic": result, "status": "observed"}
     rows = diagnostic_receipt(record)["diagnostic"]["ranks"]
+    if defect == "head_slice":
+        assert rows[0]["head_slice_calls"] == 1 and all(not rows[0].get(k) for k in ("transfer_source", "complete_direct_kv"))
+        assert "head_slice_calls" not in rows[1]
+        assert "head_slice_calls" not in diagnostic_receipt({**record, "producer_tail_verified": False})["diagnostic"]["ranks"][0]
     assert not result["formal_acceptance"]
     assert ("model_required_kv_layer_inventory" not in result["missing_evidence"]) == (defect == "none")
     for i, row in enumerate(rows):
@@ -614,9 +623,13 @@ def test_unreadable_terminal_metadata_preserves_result_exception_and_worker_cont
 
 @pytest.fixture(scope="module")
 def archived_prefill_sources():
+    if root := os.environ.get("PILOT_TEST_SGLANG_SOURCE_ROOT"):
+        from pilot_infra.pd_site_candidates import _local_path, _original
+
+        return {name: _original(_local_path(root), name, pin) for name, pin in pd.PREFILL_ORIGINAL.items()}
     archive = Path(__file__).resolve().parents[1] / "runs/pilot-infra/infra.sqlite3"
     if not archive.is_file():
-        pytest.skip("Owner's original SGLang source archive is not distributed")
+        pytest.skip("Supply the original sglang package directory via PILOT_TEST_SGLANG_SOURCE_ROOT or use the local source archive")
     with sqlite3.connect(archive.as_uri() + "?mode=ro", uri=True) as db:
         material = "7dec068c7ab13f2164bcaeff25d8a0613ccd7bf206064408d6b88cc15ab97da6"
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='pd_batch_contents'").fetchone():
@@ -635,6 +648,79 @@ def pinned_manager(archived_prefill_sources):
     assert hashlib.sha256(candidate.encode()).hexdigest() == pd.CANDIDATE_SHA256
     tree = ast.parse(candidate)
     return next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MooncakeKVManager")
+
+
+@pytest.mark.parametrize("p,d,heads", [(2, 4, 8), (4, 2, 8), (2, 3, 12), (3, 2, 12)])
+def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_neighbor_slots(archived_prefill_sources, p, d, heads):
+    import concurrent.futures
+    import textwrap
+
+    from pilot_infra.pd_capacity import connector_head_slices
+
+    class Scalar(int):
+        def reshape(self, *shape):
+            return self
+        def astype(self, dtype):
+            return self
+        def tolist(self):
+            return [int(self)]
+        def __add__(self, other):
+            return Scalar(int(self) + int(other))
+        __radd__ = __add__
+        def __mul__(self, other):
+            return Scalar(int(self) * int(other))
+        __rmul__ = __mul__
+
+    original = archived_prefill_sources[pd.CONNECTOR]
+    assert hashlib.sha256(original.encode()).hexdigest() == pd.ORIGINAL_SHA256
+    method, = [n for n in ast.walk(ast.parse(original)) if isinstance(n, ast.FunctionDef) and n.name == "send_kvcache_slice"]
+    namespace = {"concurrent": concurrent, "np": SimpleNamespace(arange=lambda n, dtype: Scalar(n-1), int64=int)}
+    exec("from __future__ import annotations\n" + textwrap.dedent(ast.get_source_segment(original, method)), namespace)
+    send = namespace[method.name]
+    roles = {key: {"gpu_ids": list(range(n))} for key, n in (("prefill", p), ("decode", d))}
+    src_heads, dst_heads, head_bytes = heads // p, heads // d, 4
+    src_width, dst_width = src_heads * head_bytes, dst_heads * head_bytes
+    memory = bytearray([255]) * 200000
+    expected = bytearray(memory)
+    def pointers(rank, base):
+        return [base + (4 * rank + i) * 512 for i in range(4)]
+    def content(buffer, first, count):
+        return bytes(32 * buffer + head for head in range(first, first + count) for _ in range(head_bytes))
+    for src in range(p):
+        for i, ptr in enumerate(pointers(src, 10000)):
+            memory[ptr + 2*src_width:ptr + 3*src_width] = content(i, src*src_heads, src_heads)
+    expected[:] = memory
+    for dst in range(d):
+        for i, ptr in enumerate(pointers(dst, 100000)):
+            expected[ptr + 3*dst_width:ptr + 4*dst_width] = content(i, dst*dst_heads, dst_heads)
+    calls, routes = [], []
+    def transfer(session, source, target, lengths):
+        assert len(source) == len(target) == len(lengths) == 1
+        a, b, size = source[0], target[0], lengths[0]
+        calls.append((session, a, b, size))
+        memory[b:b+size] = memory[a:a+size]
+        return 0
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        for dst in range(d):
+            for src in range(p):
+                start, end = max(src*src_heads, dst*dst_heads), min((src+1)*src_heads, (dst+1)*dst_heads)
+                if start >= end:
+                    continue
+                routes.append({"prefill_ranks": [src], "decode_rank": dst, "head_start": start, "head_end": end})
+                args = SimpleNamespace(engine_rank=src, total_kv_head_num=heads, kv_item_lens=[src_width]*4, kv_head_num=src_heads,
+                                       page_size=1, kv_data_ptrs=pointers(src, 10000))
+                manager = SimpleNamespace(kv_args=args, attn_tp_size=p, pp_size=1, engine=SimpleNamespace(batch_transfer_sync=transfer),
+                                          get_mha_kv_ptrs_with_pp=lambda a, b: (a[:2], a[2:], b[:2], b[2:], 2))
+                assert send(manager, (src, dst), Scalar(2), pointers(dst, 100000), Scalar(3), dst, d, dst_width, pool) == 0
+    report = connector_head_slices(heads, roles, routes, {"head_dim": 2, "hidden_size": 48, "num_attention_heads": 24, "dtype": "bfloat16"})
+    assert (memory == expected) == (report["status"] == "aligned") == (max(p,d) % min(p,d) == 0)
+    if report["status"] == "aligned":
+        wanted = {(s["prefill_rank"], s["decode_rank"]): s for s in report["slices"]}
+        for pair, a, b, size in calls:
+            row = wanted[pair]
+            assert (a-10000)%512 == 2*src_width + row["source_offset_elements"]*2
+            assert (b-100000)%512 == 3*dst_width + row["destination_offset_elements"]*2
+            assert size == row["elements"]*report["declared_element_bytes"]
 
 
 @pytest.mark.skipif(sys.platform != "linux" or getattr(os, "geteuid", lambda: 0)() == 0,

@@ -40,6 +40,7 @@ from .parallel_layout import ray_layout, verified_ray_layout
 from .pd_baseline_history import baseline_target, matching_baselines
 from .pd_capacity import (
     UNEQUAL_TP_BLOCKER,
+    UNEQUAL_TP_CROSSING,
     frozen_fractions,
     pd_capacity_advice,
     pd_kv_shard_layout,
@@ -272,6 +273,8 @@ class DistributedService:
         nodes, issues = [], []
         shards = pd_kv_shard_layout(plan, projected["models"], projected["images"])
         if shards:
+            if shards.get("connector", {}).get("status") == "incompatible":
+                issues.append(UNEQUAL_TP_CROSSING)
             issues.append(UNEQUAL_TP_BLOCKER)
         pd_commands = (render_commands(plan.model_dump()) if plan.mode == "sglang_pd"
                        and (plan.pd_parallel is None or plan.pd_runtime is not None) else None)
@@ -773,8 +776,9 @@ class DistributedService:
         if shards:
             saved = task.get("kv_shard_layout")
             valid_saved = task.get("kv_shard_sha256") == digest([task["plan_digest"], saved])
-            shards = {**shards, "matches_saved_layout": valid_saved and saved == shards,
-                      **({"saved_layout": saved} if valid_saved and saved != shards else {})}
+            matches = valid_saved and isinstance(saved, dict) and (saved == shards or
+                "connector" not in saved and saved == {k: v for k, v in shards.items() if k != "connector"})
+            shards = {**shards, "matches_saved_layout": matches, **({"saved_layout": saved} if valid_saved and not matches else {})}
         projected = {(a["server_id"], kind, a["id"]): a for kind, group in (("model", models), ("image", images)) for a in group}
         commands = (render_commands(task["plan"]) if plan.mode == "sglang_pd"
                     and (plan.pd_parallel is None or plan.pd_runtime is not None) else {})

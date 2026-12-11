@@ -499,7 +499,12 @@ def test_managed_ray_review_run_and_restore_through_normal_service(tmp_path, mon
             assert (directory / key["attempt"] / "disarmed.json").is_file() and not (directory / key["attempt"] / "arm.json").exists()
             assert ray_online.dispatch(directory, configs[(running["run_id"], server)], "disarm", key) == {"disarmed": True}
         control.call("retire", {"service_id": sid, "expected_revision": rolled["revision"], "request_id": "finished"})
-        assert control.call("reconcile", {"service_id": sid})["lifecycle"] == "retired"
+        retired = control.call("reconcile", {"service_id": sid})
+        assert retired["lifecycle"] == "retired"
+        ledger = next(m["task_allocation"] for m in retired["members"] if m["task_id"] == task_id)
+        assert ledger["status"] == "settled" and ledger["intervals"] == 2 and ledger["gpu_seconds"] > 0
+        online_counts = ledger["online_requests"]
+        assert online_counts["assigned"] == online_counts["succeeded"] + online_counts["unsuccessful"] + online_counts["unresolved"]
         for thread in streams:
             thread.join(3)
             assert not thread.is_alive()

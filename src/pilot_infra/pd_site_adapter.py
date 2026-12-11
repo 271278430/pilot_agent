@@ -520,8 +520,10 @@ class PDSiteAdapter(PDOnlineClient):
                     diagnostic = observed["diagnostic"]
                 else:
                     fields = {"route", "ranks", "engine_identity"}
-                    allowed = (fields, fields | {"aux_tcp_writes"}) if role == "decode" else (fields,)
-                    if (set(observed) not in allowed or not isinstance(observed["route"], dict)
+                    optional = {"aux_tcp_writes"} if role == "decode" else set()
+                    if role == "decode" and task["plan"].get("pd_transport", "rdma") == "rdma":
+                        optional.add("model_elf_sha256")
+                    if (set(observed) - optional != fields or not isinstance(observed["route"], dict)
                             or observed["route"].get("role") != role or not isinstance(observed["ranks"], list)
                             or not 1 <= len(observed["ranks"]) <= len(node["gpu_ids"])):
                         raise ValueError("PD 独立节点采集与本角色不匹配")

@@ -329,11 +329,14 @@ class ServingControl:
         return self.view(View(service_id=request.service_id), single=True, allowed=readable_tasks)
 
     @staticmethod
-    def member_view(member):
+    def member_view(db, member):
+        from .inference_optimization import serving_allocation
+
         frozen = json.loads(member["snapshot"])
         elapsed = max(0, time.time() - member["activated"]) if member["activated"] else 0
         return {**{k: member[k] for k in ("task_id", "role", "phase", "job_id", "reason")},
                 "input_protocol": input_protocol(frozen),
+                "task_allocation": serving_allocation(db, {**frozen, "task_id": member["task_id"]}),
                 **{k: frozen[k] for k in ("candidate_id", "max_output_tokens", "backend", "run_id",
                                            "allocated_nodes", "deadline", "max_concurrency") if k in frozen},
                 "gpu_seconds": round(member["gpu_seconds"] + elapsed * frozen["gpus"], 2)}
@@ -378,7 +381,7 @@ class ServingControl:
                 since = time.time() - policy.get("metrics_window_seconds", 3600)
                 view = {"service_id": sid, "revision": group["revision"], "lifecycle": group["lifecycle"],
                         "input_protocol": input_protocol(json.loads(members[0]["snapshot"])) if members else None,
-                        "members": [self.member_view(m) for m in members],
+                        "members": [self.member_view(db, m) for m in members],
                         "metrics": metrics(db, sid, task_id=filter_tasks, since=since),
                         "alerts_since": since, "alerts": self.requests.alerts(db, sid, filter_tasks, since)}
                 if request.task_id or scoped:

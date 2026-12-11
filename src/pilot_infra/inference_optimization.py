@@ -300,15 +300,102 @@ def repair_evidence(service, task, owner, candidate):
             "baseline_jobs": list(linked.values()), "evidence_events": list(linked)}
 
 
-def allocation(store, db, task_id, price=None):
-    rows = db.execute("SELECT resource,acquired,released FROM gpu_reservations WHERE task_id=?", (task_id,)).fetchall()
-    known = bool(rows) and all(row["acquired"] is not None and row["released"] is not None
-                               and row["released"] >= row["acquired"] for row in rows)
-    starts = [r["acquired"] for r in rows if r["acquired"] is not None]
+def device_reservations(db, task_id, expected=None):
+    rows = db.execute("SELECT resource,acquired,released FROM gpu_reservations WHERE task_id=? ORDER BY resource,acquired",
+                      (task_id,)).fetchall()
+    intervals = {}
+    active = set()
+    starts = []
+    seconds = 0.0
+    valid = bool(rows)
+    windows = []
+    for resource, acquired, released in rows:
+        if released is None:
+            active.add(resource)
+        history = intervals.setdefault(resource, [])
+        if (type(acquired) not in (float, int) or not math.isfinite(acquired) or acquired <= 0
+                or history and acquired < history[-1][1] or released is not None and
+                (type(released) not in (float, int) or not math.isfinite(released) or released < acquired)):
+            valid = False
+            continue
+        starts.append(acquired)
+        history.append((acquired, math.inf if released is None else released))
+        if released is not None:
+            seconds += released - acquired
+    locks = {r[0] for r in db.execute("SELECT resource FROM locks WHERE task_id=? AND resource GLOB '*:gpu:[0-9]*'", (task_id,))}
     first = db.execute("SELECT min(json_extract(data,'$.started_epoch')) FROM operations WHERE task_id=?", (task_id,)).fetchone()[0]
-    if first is not None and starts and first + .001 < min(starts):
-        known = False
-    seconds = sum(row["released"] - row["acquired"] for row in rows) if known else None
+    if not active and first is not None and (type(first) not in (float, int) or not math.isfinite(first) or not starts or first + .001 < min(starts)):
+        valid = False
+    if expected is not None:
+        if not expected or set(intervals) != expected or active and active != expected:
+            valid = False
+        elif len({len(history) for history in intervals.values()}) != 1:
+            valid = False
+        elif valid:
+            for generation in zip(*intervals.values(), strict=True):
+                start, end = max(start for start, _ in generation), min(end for _, end in generation)
+                if start > end:
+                    valid = False
+                    break
+                windows.append((start, end))
+            if valid and windows and not active:
+                invalid_call = db.execute("""
+                    SELECT 1 FROM serving_requests WHERE task_id=? AND attempt_id IS NOT NULL AND status='succeeded'
+                    AND (started IS NULL OR ended IS NULL OR ended<started OR NOT EXISTS (
+                        SELECT 1 FROM json_each(?) WHERE json_extract(value,'$[0]')<=started+.001
+                            AND json_extract(value,'$[1]')>=ended-.001
+                    )) LIMIT 1
+                    """, (task_id, json.dumps(windows))).fetchone()
+                valid = not invalid_call
+    status = "unmeasured" if not valid or active != locks or not math.isfinite(seconds) else "open" if active else "settled"
+    usage = {"scope": "task_device_reservations", "status": status, "intervals": len(rows),
+             "gpu_seconds": seconds if status == "settled" else None}
+    return usage, windows if status != "unmeasured" else []
+
+
+def online_allocation(db, task_id, seconds):
+    online = dict(db.execute("""
+        SELECT count(*) AS assigned,
+               count(CASE WHEN status='succeeded' AND ended IS NOT NULL THEN 1 END) AS succeeded,
+               count(CASE WHEN status IN ('cancelled','expired','failed') AND ended IS NOT NULL THEN 1 END) AS unsuccessful,
+               count(CASE WHEN status='succeeded' AND ended IS NOT NULL THEN quality END) AS quality_checked,
+               count(CASE WHEN status='succeeded' AND ended IS NOT NULL AND quality=1 THEN 1 END) AS quality_passed
+        FROM serving_requests WHERE task_id=? AND attempt_id IS NOT NULL
+        """, (task_id,)).fetchone())
+    online["unresolved"] = online["assigned"] - online["succeeded"] - online["unsuccessful"]
+    online["gpu_seconds_per_success"] = (seconds / online["succeeded"]
+                                         if seconds is not None and not online["unresolved"] and online["succeeded"] else None)
+    return online
+
+
+def serving_reservations(db, frozen):
+    nodes = frozen.get("allocated_nodes", [{"server_id": frozen.get("machine_id"), "gpu_ids": frozen.get("gpu_ids", [])}])
+    resources = []
+    if isinstance(nodes, list):
+        for node in nodes:
+            if (not isinstance(node, dict) or not isinstance(node.get("server_id"), str) or not node["server_id"]
+                    or not isinstance(node.get("gpu_ids"), list) or not node["gpu_ids"]
+                    or any(type(gpu) is not int or gpu < 0 for gpu in node["gpu_ids"])):
+                resources.clear()
+                break
+            resources.extend(f"{node['server_id']}:gpu:{gpu}" for gpu in node["gpu_ids"])
+    expected = set(resources)
+    if type(frozen.get("gpus")) is not int or not len(expected) == len(resources) == frozen["gpus"]:
+        expected.clear()
+    result, windows = device_reservations(db, frozen["task_id"], expected)
+    result["online_requests"] = online_allocation(db, frozen["task_id"], result["gpu_seconds"])
+    return result, len(expected), windows
+
+
+def serving_allocation(db, frozen):
+    usage, _, _ = serving_reservations(db, frozen)
+    return usage
+
+
+def allocation(store, db, task_id, price=None):
+    usage, _ = device_reservations(db, task_id)
+    seconds = usage["gpu_seconds"]
+    known = usage["status"] == "settled"
     totals = {"attempted": 0, "successful": 0, "failed": 0}
     seen = set()
     count_known = True
@@ -329,18 +416,8 @@ def allocation(store, db, task_id, price=None):
     success = totals["successful"] if count_known and known else 0
     online = None
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='serving_requests'").fetchone():
-        online = dict(db.execute("""
-            SELECT count(*) AS assigned,
-                   count(CASE WHEN status='succeeded' AND ended IS NOT NULL THEN 1 END) AS succeeded,
-                   count(CASE WHEN status IN ('cancelled','expired','failed') AND ended IS NOT NULL THEN 1 END) AS unsuccessful,
-                   count(CASE WHEN status='unknown' OR ended IS NULL THEN 1 END) AS unresolved,
-                   count(quality) AS quality_checked, count(CASE WHEN quality=1 THEN 1 END) AS quality_passed
-            FROM serving_requests WHERE task_id=? AND attempt_id IS NOT NULL
-            """, (task_id,)).fetchone())
-        settled_online = online["assigned"] == online["succeeded"] + online["unsuccessful"]
-        online["gpu_seconds_per_success"] = seconds / online["succeeded"] if known and settled_online and online["succeeded"] else None
-    return {"scope": "task_device_reservations", "status": "settled" if known else "open" if any(r["released"] is None for r in rows) else "unmeasured",
-            "gpu_seconds": seconds, "intervals": len(rows), "gpu_hour_price": price,
+        online = online_allocation(db, task_id, seconds)
+    return {**usage, "gpu_hour_price": price,
             "measured_requests": totals if known and count_known else None, "online_requests": online,
             "gpu_seconds_per_success": seconds / success if success else None,
             "cost": seconds / 3600 * price if known and price is not None else None}

@@ -260,7 +260,7 @@ def test_restoration_uses_original_before_and_independently_sampled_after(site, 
 
 @pytest.mark.parametrize("case", ["ok", "published", "private_path", "tail_drop", "interrupted", "close_window", "source_drift",
                                   "bad_claim", "corrupted_result", "no_commit", "lost", "wrong_generation",
-                                  "content", "old_content_pin"])
+                                  "content", "old_content_pin", "model_elf", "elf_changed"])
 def test_decode_baseline_reserves_channel_and_ready_arms_original_capture(site, capture, monkeypatch, case):
     root, _, _, _, _ = site
     collect, binding, window, _ = capture
@@ -272,6 +272,11 @@ def test_decode_baseline_reserves_channel_and_ready_arms_original_capture(site, 
     service = observer(root)
     frozen = {**binding, "site_netns": [2, 5], "boot_id": BOOT, "served_model_name": "fixture",
               "baseline_sha256": hashlib.sha256(BASELINE).hexdigest()}
+    if case in ("model_elf", "elf_changed"):
+        frozen["native_elf_sha256"] = "7" * 64
+        binding["loaded_sources"] = pd_site_observer.DECODE_RDMA
+        observations = iter(["7" * 64, ("7" if case == "model_elf" else "8") * 64])
+        monkeypatch.setattr(pd_site_capture, "observe_model_elf", lambda _: next(observations))
     (root / "captures").mkdir(mode=0o700)
     config = {"writer_gid": None}
     public = root.parent / "channels"
@@ -357,6 +362,8 @@ def test_decode_baseline_reserves_channel_and_ready_arms_original_capture(site, 
             assert not (recording.folder / "result.json").exists()
         else:
             result = service.handle(collect)
+            if case in ("model_elf", "elf_changed"):
+                assert result.get("model_elf_sha256") == ("7" * 64 if case == "model_elf" else None)
             assert result["route"]["observed_marker"] == binding["acceptance_probe_id"]
             assert [rank["gpu_id"] for rank in result["ranks"]] == [7, 5]
             if case in ("content", "old_content_pin"):
@@ -389,7 +396,7 @@ def test_decode_baseline_reserves_channel_and_ready_arms_original_capture(site, 
                 row = json.loads(path.read_text())
                 row["source_sha256"] = LEGACY_CANDIDATE
                 publish(path, row)
-            if case in {"ok", "published", "content"}:
+            if case in {"ok", "published", "content", "model_elf", "elf_changed"}:
                 assert reopened.handle(collect) == result
                 with pytest.raises(ValueError):
                     reopened.handle({**collect, "body": {**collect["body"], "request_id": "a" * 32}})

@@ -284,6 +284,16 @@ def test_calibration_failure_archive_is_private_bound_and_independent_of_cleanup
             archive.update(exit_code=247, stderr=log_tail(WEIGHT_LOADER_STDERR))
         if mode == "musa_linker":
             archive.update(exit_code=247, stdout=log_tail(LINKER_OUTPUT))
+            container = archive["container_id"]
+            archive["cgroup_window"] = {
+                "binding": {"container_id": container, "started_at": archive["started_at"], "path": "/docker/" + container,
+                            "init_pid": 2, "init_start_ticks": 3, "device": 4, "inode": 5},
+                "labels": {"pilot.node.root": digest(binding["scope"]["root"]), "pilot.infra.task": tid,
+                           "pilot.infra.launch": binding["operation_id"], "pilot.infra.candidate": binding["candidate_digest"]},
+                "boot_id": binding["scope"]["boot_id"], "sample_count": 3,
+                "first": {"observed_at": 10, "counters": {"pids.events.local": {"max": 2}, "memory.events.local": {"oom_kill": 0}}},
+                "latest": {"observed_at": 15, "counters": {"pids.events.local": {"max": 4}, "memory.events.local": {"oom_kill": 0}}},
+            }
         if mode == "unknown_recovery":
             archive.update(container_state="dead", exit_code=137, oom_killed=True)
             tail = ("测" * 5462).encode()[-16384:]
@@ -358,6 +368,7 @@ def test_calibration_failure_archive_is_private_bound_and_independent_of_cleanup
             assert view["task"]["state"]["outcome"]["failure_log"] == summary
             if mode == "musa_linker":
                 assert summary["next_check"] == "inspect_linker_threads_and_cgroup_events"
+                assert summary["cgroup_events"] == {"sample_count": 3, "pids.events.local.max": 2, "memory.events.local.oom_kill": 0}
                 assert not {"start", "resume", "recover"}.intersection(view["actions"])
             assert service.store.get(tid)["state"]["outcome"]["failure_log"] == material["failure_log"]
             assert hashlib.sha256(original.read_bytes()).hexdigest() == expected["evidence_sha256"]

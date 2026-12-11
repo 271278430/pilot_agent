@@ -101,6 +101,11 @@ class SitePrefillCapture(_SiteCapture):
                     raise TimeoutError("Prefill diagnostic expired")
                 private.update(status="observed", engine_request_id=rid,
                                packets_sha256=hashlib.sha256(raw).hexdigest(), diagnostic=diagnostic)
+                if "model_elf_sha256" in window:
+                    if (self.sources != RDMA_SOURCES or window["model_elf_sha256"] != self.frozen.get("native_elf_sha256")
+                            or not isinstance(window["model_elf_sha256"], str) or not re.fullmatch("[0-9a-f]{64}", window["model_elf_sha256"])):
+                        raise ValueError("Prefill process evidence differs from the prelaunch library pin")
+                    private["model_elf_sha256"] = window["model_elf_sha256"]
             except (ValueError, TimeoutError, KeyError, TypeError, OSError):
                 private["status"] = "unconfirmed"
             finally:
@@ -134,9 +139,15 @@ def diagnostic_receipt(record):
                 item.update({k: row[k] for k in ("transfer_source", "destination_location_sha256", "transfer_blocker", "chunk_count", "reused_prefix") if k in row})
             if pins == RDMA_SOURCES:
                 item["rdma_calls"] = row["rdma_calls"]
+            elif pins == PREFILL_CANDIDATE and record.get("status") == "observed":
+                calls = sum(chunk.get("events", []).count("slice") for chunk in row.get("chunks", []))
+                if 0 < calls <= 8192:
+                    item["head_slice_calls"] = calls
     return {"engine_identity": record["engine_identity"], "diagnostic": {
         "schema": 1, "scope": record["scope"], "status": record["status"], "request_id": record["request_id"],
         "producer_tail_verified": record["producer_tail_verified"], "diagnostic_sha256": diagnostic_digest(record),
         "route": ({"marker_source": "user", "observed_marker": record["request_id"], "path": "/v1/chat/completions",
                    "bootstrap_room": diagnostic["bootstrap_room"]} if diagnostic else None),
-        "engine_request_id": record.get("engine_request_id"), "ranks": rows}}
+        "engine_request_id": record.get("engine_request_id"), "ranks": rows,
+        **({"model_elf_sha256": record["model_elf_sha256"]} if pins == RDMA_SOURCES and record.get("status") == "observed"
+           and "model_elf_sha256" in record else {})}}

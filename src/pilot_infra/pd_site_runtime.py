@@ -7,7 +7,7 @@ import re
 import select
 import sys
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 
@@ -62,8 +62,8 @@ def _inspect(proc, watch, netns):
     return {"container_id": container_id, "runtime_sha256": hashlib.sha256(material).hexdigest()}
 
 
-def observe_runtime(watch, netns):
-    """Use host PID/cgroup visibility; no Docker socket, credentials or process mutation."""
+@contextmanager
+def runtime_watch(watch, netns):
     validate_watch(watch)
     if (not hasattr(os, "pidfd_open") or not isinstance(netns, list) or len(netns) != 2
             or any(type(v) is not int or v <= 0 for v in netns)):
@@ -74,10 +74,17 @@ def observe_runtime(watch, netns):
             handle = os.pidfd_open(pid)
             stack.callback(os.close, handle)
             live.register(handle, select.POLLIN)
-        result = _inspect(Path("/proc"), watch, netns)
-        if live.poll(0):
-            raise ValueError("PD role process exited while its generation was being observed")
-        return result
+        def current():
+            result = _inspect(Path("/proc"), watch, netns)
+            if live.poll(0):
+                raise ValueError("PD role process exited while its generation was being observed")
+            return result
+        yield current
+
+
+def observe_runtime(watch, netns):
+    with runtime_watch(watch, netns) as current:
+        return current()
 
 
 def _loopback_endpoints(port):

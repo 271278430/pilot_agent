@@ -712,6 +712,10 @@ def test_retire_last_replica_drains_inflight_and_archives_receipt(serving):
     job(stop)
     retired = call(ServingControl(ctl.infra), "reconcile")
     assert retired["lifecycle"] == "retired" and retired["history"][0]["detail"]["cleanup_confirmed"]
+    ledger = retired["members"][0]["task_allocation"]
+    assert ledger["status"] == "settled" and ledger["intervals"] == 1
+    assert ledger["online_requests"]["assigned"] == ledger["online_requests"]["succeeded"] == 1
+    assert ledger["online_requests"]["gpu_seconds_per_success"] == ledger["gpu_seconds"] > 0
     assert ctl.scope("retire", {"service_id": "chat", **args}) == [task]
     assert call(ctl, "retire", **args)["lifecycle"] == "retired" and not ctl.maintenance_candidates()
 

@@ -19,6 +19,7 @@ from .pd_site_capture import MAX_PACKETS, SiteDecodeCapture
 from .pd_site_content import valid_content, valid_reuse
 from .pd_site_decode import AUX_PINS, AUX_SOURCES, CANDIDATE, CONTENT_PINS, DECODE_PINS
 from .pd_site_decode import RDMA_SOURCES as DECODE_RDMA
+from .pd_site_model_elf import observe_model_elf
 from .pd_site_observer_store import PDObserverStore, _private, _read, _site_scope
 from .pd_site_prefill import (
     CONNECTOR,
@@ -112,8 +113,8 @@ def _check_inventory(result, scope, body):
 class PDSiteObserver:
     """Expose independent observations and close a window for its original Host run."""
 
-    def __init__(self, state_dir, *, await_baseline=False):
-        self.store = PDObserverStore(state_dir)
+    def __init__(self, state_dir, *, await_baseline=False, readonly=False):
+        self.store = PDObserverStore(state_dir, readonly=readonly)
         self.await_baseline = await_baseline
         self.root = self.store.root
         self._captures = {}
@@ -220,7 +221,7 @@ class PDSiteObserver:
             result[name] = report
         return result
 
-    def _arm_engine(self, scope, frozen, info):
+    def _engine_binding(self, scope, frozen, info):
         source = info.get("capture")
         fields = {"route_pid", "rank_pids", "engine_uid", "parallel", "loaded_sources"}
         prefill = scope["role"] == "prefill"
@@ -255,6 +256,14 @@ class PDSiteObserver:
                 or type(source["parallel"]) is not dict or any(type(v) is not int for v in source["parallel"].values())
                 or source["parallel"] != {"tp": len(pids), "dp": 1, "pp": 1}):
             raise ValueError("Incomplete or unsupported PD producer map")
+        if "native_elf_sha256" in frozen:
+            if source["loaded_sources"] != (RDMA_SOURCES if prefill else DECODE_RDMA):
+                raise ValueError("Native library enrollment requires the RDMA sources")
+            binding["native_elf_sha256"] = frozen["native_elf_sha256"]
+        return binding
+
+    def _arm_engine(self, scope, frozen, info):
+        binding = self._engine_binding(scope, frozen, info)
         with self._lock:
             capture = self._captures.get(scope["run_id"])
             if capture is None or capture.closed or capture.failed:
@@ -263,6 +272,31 @@ class PDSiteObserver:
                 capture.arm(binding)
             elif capture.frozen != binding:
                 raise ValueError("PD producer enrollment changed during this run")
+
+    def check_model_elf(self, task_id, run_id):
+        directory = self.store._enrollment_dir(task_id, run_id)
+        scope = _read_json(directory / (run_id + ".before.json"))["scope"]
+        if scope.get("task_id") != task_id or scope.get("run_id") != run_id:
+            raise ValueError("Foreign model observation")
+        def binding():
+            record = self._record(scope)
+            first = next(event for event in record["events"] if event["kind"] == "baseline_recorded")
+            sample = self._sample(directory / (run_id + ".readiness.json"), scope, since=first["recorded_at"])
+            info = sample["components"]["engine"]
+            if (info.get("state") != "ready" or info.get("health_status") != 200
+                    or info.get("image_digest") != scope["image_digest"] or info.get("model_digest") != scope["model_digest"]
+                    or not _gpu_ids(info.get("gpu_ids")) or not isinstance(info.get("identity"), dict)
+                    or set(info["identity"]) != {"container_id", "runtime_sha256"} or not all(_sha(v) for v in info["identity"].values())):
+                raise ValueError("Original ready model observation is required")
+            return self._engine_binding(scope, record["enrollment"], info)
+        original = binding()
+        digest = observe_model_elf(original)
+        if binding() != original:
+            raise ValueError("Model enrollment changed during inspection")
+        return {"scope": "model_process_snapshot", "run_id": run_id, "review_digest": scope["review_digest"],
+                "role": scope["role"], "runtime_sha256": original["engine_identity"]["runtime_sha256"],
+                "status": "matched", "elf_sha256": digest, "rank_count": len(original["rank_pids"]),
+                "request_transport_verified": False}
 
     def _original_capture(self, scope, body, frozen):
         marker = frozen["acceptance_probe_id"]
@@ -292,6 +326,8 @@ class PDSiteObserver:
         if (type(summary) is not dict or type(result) is not dict
                 or summary.get("scope") != scope or summary.get("request_id") != marker
                 or summary.get("source_sha256") not in DECODE_PINS
+                or "model_elf_sha256" in result and (summary["source_sha256"] != DECODE_RDMA
+                    or not _sha(result["model_elf_sha256"]) or result["model_elf_sha256"] != frozen.get("native_elf_sha256"))
                 or ("aux_tcp_writes" in result) != (summary["source_sha256"] in AUX_PINS)
                 or not _sha(summary.get("packets_sha256"))
                 or summary.get("result_sha256") != observation_digest(result)
@@ -329,6 +365,8 @@ class PDSiteObserver:
                 or record.get("request_id") != frozen["acceptance_probe_id"]
                 or record.get("engine_identity") != body["engine_identity"] or record.get("formal_acceptance") is not False
                 or record.get("status") not in ("observed", "unconfirmed")
+                or "model_elf_sha256" in record and (record.get("source_sha256") != RDMA_SOURCES
+                    or not _sha(record["model_elf_sha256"]) or record["model_elf_sha256"] != frozen.get("native_elf_sha256"))
                 or record.get("source_sha256") not in (PREFILL_CANDIDATE, RDMA_SOURCES, FULL_TRANSFER_SOURCES, SINGLE_CHUNK_SOURCES, PRE_CONTENT_SOURCES)
                 or type(seal) is not dict or not _gpu_ids(seal.get("gpu_ids")) or seal["gpu_ids"] != gpus
                 or seal.get("diagnostic_sha256") != observation_digest(record)):
