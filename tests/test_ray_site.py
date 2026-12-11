@@ -277,6 +277,27 @@ def managed_ray_site(tmp_path, monkeypatch, loopback_vllm, online=True, *, chat=
                            streams=streams, loss=loss, calls_by_network=calls_by_network, commands_by_network=commands_by_network)
 
 
+def test_ray_draft_uses_each_selected_card_driver_and_budget(tmp_path, monkeypatch, loopback_vllm):
+    site = managed_ray_site(tmp_path, monkeypatch, loopback_vllm)
+    for index, (obs, image) in enumerate(zip(site.observations.values(), site.images, strict=True)):
+        image["stack_recipe"]["minimum_driver"] = "535.1.0"
+        gpu = obs["gpus"][0]
+        gpu.update(name=f"fixture-{index}", driver=("535.1", "536.2")[index], total_mib=(32768, 40960)[index])
+        obs["gpus"].insert(0, {**gpu, "index": 11, "uuid": f"GPU-00000000-0000-0000-0001-{index:012d}", "driver": "400"})
+    task = site.service.create(site.raw)
+    def choices():
+        advice = site.service.readiness({"model_asset": "model-0", "context_length": 512})["deployment_advice"]
+        return [r for r in [advice["preferred"], *advice["alternatives"]] if r and r["topology"] == "vllm_ray"]
+    assert site.service.preflight(site.raw)["ready_for_review"] and choices()[0]["source_task_id"] == task["id"]
+    selected = site.observations["node-1"]["gpus"][1]
+    selected["free_mib"] = 4096
+    assert not site.service.preflight(site.raw)["ready_for_review"] and not choices()
+    selected.update(free_mib=30000, driver="535.0")
+    site.observations["node-1"]["gpus"][0]["driver"] = "550"
+    checked = site.service.preflight(site.raw)
+    assert not checked["ready_for_review"] and any("驱动" in issue for issue in checked["issues"]) and not choices()
+
+
 @pytest.mark.pilot_scenario("cross_node")
 @pytest.mark.parametrize("online", [False, True])
 def test_managed_ray_review_run_and_restore_through_normal_service(tmp_path, monkeypatch, loopback_vllm, online, record_property):

@@ -17,7 +17,7 @@ from .resource_assessment import (
     suggested_host_limits,
     workspace_disk,
 )
-from .stack_catalog import select_stacks
+from .stack_catalog import device_groups, select_stacks, supported_devices
 from .store import digest
 
 
@@ -90,19 +90,16 @@ def _gpu_group(image, devices, requirements, ranks, tensor_ranks=None):
     # its weakest rank, then the lowest sufficient fraction and stable card IDs.
     best = None
     for fraction in sorted({lo for lo, _, _ in ranges}):
-        compatible = {}
-        for lo, hi, gpu in ranges:
-            if lo <= fraction <= hi:
-                compatible.setdefault(gpu.get("name"), []).append(gpu)
-        for group in compatible.values():
+        compatible = [gpu for lo, hi, gpu in ranges if lo <= fraction <= hi]
+        for priority, group in device_groups(compatible):
             if len(group) < ranks:
                 continue
             chosen = sorted(group, key=lambda g: (-g["free_mib"], g["index"]))[:ranks]
             ids = sorted(g["index"] for g in chosen)
-            comparison = (-chosen[-1]["free_mib"], fraction, ids)
+            comparison = (priority if ranks > 1 else 0, -chosen[-1]["free_mib"], fraction, ids)
             if best is None or comparison < best:
                 best = comparison
-    return (-best[0], best[1], best[2]) if best else None
+    return (-best[1], best[2], best[3]) if best else None
 
 
 def _compatible_image(image, observation, config, manifest_digest):
@@ -293,14 +290,14 @@ def single_node_candidates(request, server, row, observation, executor, matches,
         return [], {"verify_host_limits"}, []
     if policy.get("max_pid_limit") is not None and policy["max_pid_limit"] < 512:
         limits["pid_limit"] = policy["max_pid_limit"]
-    verified = [i for i in images if i["server_id"] == server["id"]
-                and _compatible_image(i, observation, config, model["manifest"]["digest"])]
+    eligible = [g for g in observation["gpus"] if g["index"] in row["idle_authorized_gpu_ids"]
+                and g.get("platform") == observation["accelerator_platform"]]
+    verified = [(i, devices) for i in images if i["server_id"] == server["id"] and (devices := supported_devices(i, eligible))
+                and _compatible_image(i, {**observation, "gpus": devices}, config, model["manifest"]["digest"])]
     if not verified:
         return [], {"verify_serving_image"}, []
-    devices = [g for g in observation["gpus"] if g["index"] in row["idle_authorized_gpu_ids"]
-               and g.get("platform") == observation["accelerator_platform"]]
     results, calibrations = [], []
-    for image in verified:
+    for image, devices in verified:
         try:
             input_tokens, output_tokens = target_tokens(context, image["engine"], **request.workload_selection)
         except ValueError:

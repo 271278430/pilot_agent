@@ -5,6 +5,7 @@ import math
 import re
 from pathlib import Path
 
+from .stack_catalog import supported_devices
 from .store import digest
 
 GIB = 1024**3
@@ -290,7 +291,7 @@ def assess(server, observation, assets, model_id=None, context=4096, concurrency
                 ],
             }
         )
-    engines = []
+    engines, image_devices = [], {}
     for image in assets["images"]:
         if image.get("server_id") and image["server_id"] != server["id"]:
             continue
@@ -302,6 +303,8 @@ def assess(server, observation, assets, model_id=None, context=4096, concurrency
             "vllm",
         }
         compatible = platform in {"cuda", "musa"} and platform == observation.get("accelerator_platform") and runtime
+        image_devices[image["id"]] = {g["index"] for g in supported_devices(image, devices, observation.get("accelerator_platform"))}
+        compatible = compatible and bool(image_devices[image["id"]])
         engines.append(
             {
                 "id": image["id"],
@@ -313,7 +316,7 @@ def assess(server, observation, assets, model_id=None, context=4096, concurrency
                 "engine": image.get("engine", "sglang"),
                 "reason": "匹配当前设备平台的登记配方"
                 if compatible
-                else "平台不匹配或未知；不能直接执行",
+                else "平台、驱动或引擎未满足已登记配方",
             }
         )
     engines.sort(key=lambda e: not e["compatible"])
@@ -355,7 +358,7 @@ def assess(server, observation, assets, model_id=None, context=4096, concurrency
         )
     limits = suggested_host_limits(policy, cpu, memory, selected_disk)
     serving = None
-    suggested_ids = [gpu["index"] for gpu in feasible[:1]]
+    suggested_ids = []
     suggested_image = None
     compatible = [item for item in engines if item["compatible"]]
     if compatible and feasible:
@@ -363,6 +366,8 @@ def assess(server, observation, assets, model_id=None, context=4096, concurrency
         for gpu in feasible:
             choices = []
             for item in compatible:
+                if gpu["index"] not in image_devices[item["id"]]:
+                    continue
                 bounds = suggested_fraction_bounds(item["engine"], static, gpu["free_mib"], gpu["total_mib"])
                 if bounds:
                     choices.append((item["id"], *bounds))

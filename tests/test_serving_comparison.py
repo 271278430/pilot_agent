@@ -38,6 +38,7 @@ def pair(online_pd, tmp_path, monkeypatch):
 @pytest.mark.pilot_scenario("online_optimization")
 def test_same_host_single_vs_pd_real_serving_calls_replay_and_archive(pair):
     comp, args, _, _, _, single, pd = pair
+    args = {**args, "first_content_slo_ms": 5000}
     key = {"comparison_id": args["comparison_id"]}
     allowed = comp.scope("compare", args)
     assert len(allowed) == 2
@@ -47,7 +48,11 @@ def test_same_host_single_vs_pd_real_serving_calls_replay_and_archive(pair):
         return comp.control.infra.dispatch("serving-authorized", "", "owner", {"action": action, "input": data, "allowed_tasks": allowed})
     report = host("compare", args)
     assert report["status"] == "ready" and report["next_step"] == 0 and not single
+    assert report["workload"]["first_content_slo_ms"] == 5000
+    assert all(s["first_content_goodput"] is None for s in report["summary"].values())
     assert comp.call("compare", args, allowed) == report
+    with pytest.raises(ValueError, match="different inputs"):
+        comp.call("compare", {**args, "first_content_slo_ms": 1}, allowed)
     with pytest.raises(ValueError, match="different inputs"):
         comp.call("compare", {**args, "prompt": "changed"}, allowed)
     with pytest.raises(ValueError, match="next online"):
@@ -66,6 +71,10 @@ def test_same_host_single_vs_pd_real_serving_calls_replay_and_archive(pair):
         assert report["summary"][side]["elapsed_ms_mean"] > 0 and report["other_requests"][side] == 0
         timed = [r["first_content_ms"] for r in report["rows"] if r["side"] == side and r["phase"] == "measured"]
         assert report["summary"][side]["first_content_ms_mean"] == sum(timed) / 2
+        active = sum(r["elapsed_ms"] for r in report["rows"] if r["side"] == side and r["phase"] == "measured") / 1000
+        met = sum(value <= 5000 for value in timed)
+        assert report["summary"][side]["first_content_goodput"] == {
+            "target_ms": 5000, "met": met, "measured": 2, "active_seconds": active, "requests_per_second": met / active}
     assert all(0 < r["first_content_ms"] <= r["elapsed_ms"] for r in report["rows"])
     assert all(r["finish_reason"] == "stop" and r["prompt_tokens"] == 2 and r["completion_tokens"] == 1 for r in report["rows"])
     assert "ttft" not in json.dumps(report) and "winner" not in report and args["prompt"] not in json.dumps(report)
@@ -73,14 +82,18 @@ def test_same_host_single_vs_pd_real_serving_calls_replay_and_archive(pair):
     for statement in (
         "UPDATE serving_comparisons SET workload=json_set(workload,'$.prompt_sha256','different')",
         "UPDATE serving_comparisons SET workload=json_set(workload,'$.max_tokens',5)",
+        "UPDATE serving_comparisons SET workload=json_set(workload,'$.first_content_slo_ms',1)",
         "UPDATE serving_comparisons SET pins=json_set(pins,'$.single.alias','other')",
         "UPDATE serving_comparisons SET pins=json_set(pins,'$.single.snapshot_sha256','other')",
         "UPDATE serving_requests SET fingerprint='other' WHERE service_id='single'",
         "UPDATE serving_requests SET evidence=json_set(evidence,'$.host_first_content_ns',0) WHERE service_id='single'",
         "UPDATE serving_requests SET evidence='[' WHERE service_id='single'",
         "UPDATE serving_comparisons SET outcome='{}'",
+        "UPDATE pd_tasks SET data=json_remove(data,'$.site_collection.decode.receipt.ranks')",
         "UPDATE serving_comparison_steps SET timing='[' WHERE step=4",
         "UPDATE serving_comparison_steps SET sample='[]' WHERE step=5",
+        "UPDATE serving_comparison_steps SET sample=json_set(sample,'$.prompt_tokens',json_array(1)) WHERE step=5",
+        "UPDATE serving_comparison_steps SET sample=json_set(sample,'$.status',json_object()) WHERE step=5",
         "UPDATE serving_comparison_steps SET elapsed_ms='wrong' WHERE step=1",
         "UPDATE serving_comparison_steps SET started=started-1 WHERE step=1",
         "UPDATE serving_comparison_steps SET ended=ended+1 WHERE step=2",
@@ -92,6 +105,7 @@ def test_same_host_single_vs_pd_real_serving_calls_replay_and_archive(pair):
             assert changed["status"] == "incomplete" and changed["next_step"] is None, statement
             assert all(s["elapsed_ms_mean"] is None for s in changed["summary"].values())
             assert all(s.get("first_content_ms_mean") is None for s in changed["summary"].values())
+            assert all(s.get("first_content_goodput") is None for s in changed["summary"].values())
             db.rollback()
     with comp.store.db() as db:
         assert db.execute("SELECT inputs FROM serving_comparisons").fetchone()[0] is None
@@ -157,7 +171,7 @@ def test_three_approved_chat_topologies_share_host_timing_and_original_rank_rece
         patch.setattr(DistributedService, "ray_service", lambda service, t:
                       ray if service.select_site_adapter and t["id"] == task["id"] else site_lookup(service, t))
         group = control.call("create", {"service_id": "ray", "task_id": task["id"]})
-        selected = {**args, "ray_service_id": "ray", "ray_revision": group["revision"]}
+        selected = {**args, "ray_service_id": "ray", "ray_revision": group["revision"], "first_content_slo_ms": 1}
         allowed = comp.scope("compare", selected)
         def owner(action, values):
             return control.infra.dispatch("serving-authorized", "", "owner", {"action": action, "input": values, "allowed_tasks": allowed})
@@ -188,6 +202,12 @@ def test_three_approved_chat_topologies_share_host_timing_and_original_rank_rece
             assert owner("compare-step", step) == record
         assert record["status"] == "measured" and record["other_requests"] == dict.fromkeys(order, 0)
         assert all(s["successful"] == s["attempted"] == 2 and 0 < s["first_content_ms_mean"] <= s["elapsed_ms_mean"] for s in record["summary"].values())
+        for side, summary in record["summary"].items():
+            measured = [r for r in record["rows"] if r["side"] == side and r["phase"] == "measured"]
+            met = sum(r["first_content_ms"] <= 1 for r in measured)
+            active = sum(r["elapsed_ms"] for r in measured) / 1000
+            assert summary["first_content_goodput"] == {"target_ms": 1, "met": met, "measured": 2,
+                                                       "active_seconds": active, "requests_per_second": met / active}
         assert owner("compare-get", key) == record and comp.call("compare-list", {})["comparisons"][0]["ray_service_id"] == "ray"
         streamed = [(p, body) for p, body in http[1] if body and body.get("stream")]
         assert len(single) == sum(op == "serving_begin" for op, _, _ in pd) == len(streamed) == 3
@@ -197,11 +217,24 @@ def test_three_approved_chat_topologies_share_host_timing_and_original_rank_rece
                 receipt = control.requests.receipt(control.requests.lookup(db, "ray", row["request_id"]))
                 assert {r["rank"] for r in receipt["ray_workers"]} == {0, 1}
                 assert all(r["engine_request_id"] == "chatcmpl-" + receipt["attempt_id"] for r in receipt["ray_workers"])
-            db.execute("UPDATE serving_requests SET evidence=json_set(evidence,'$.ray_workers[1].rank',0) WHERE service_id='ray'")
-        invalid = owner("compare-get", key)
-        assert invalid["reason"] == "receipt_changed" and invalid["summary"]["ray"]["first_content_ms_mean"] is None
+            for statement in (
+                "UPDATE serving_requests SET evidence=json_set(evidence,'$.ray_workers[1].rank',0) WHERE service_id='ray'",
+                "UPDATE pd_tasks SET data=json_set(data,'$.ray_containers',json_object()) WHERE id=(SELECT task_id FROM serving_members WHERE service_id='ray')",
+                "UPDATE pd_tasks SET data=json_remove(data,'$.site_collection.decode.receipt.ranks') WHERE id=(SELECT task_id FROM serving_members WHERE service_id='split')",
+            ):
+                db.execute("BEGIN")
+                db.execute(statement)
+                invalid = comp.report(db, comp.find(db, key["comparison_id"]))
+                assert invalid["status"] == "incomplete" and invalid["reason"] == "receipt_changed"
+                assert all(s["elapsed_ms_mean"] is s["first_content_ms_mean"] is None for s in invalid["summary"].values())
+                assert all(s["first_content_goodput"] is None for s in invalid["summary"].values())
+                db.rollback()
         control.call("retire", {"service_id": "ray", "expected_revision": group["revision"], "request_id": "finished"})
         assert control.call("reconcile", {"service_id": "ray"})["lifecycle"] == "retired" and site.service.get(task["id"])["restored"]
+        control.call("retire", {"service_id": "split", "expected_revision": selected["pd_revision"], "request_id": "finished-pd"})
+        assert control.call("reconcile", {"service_id": "split"})["lifecycle"] == "retired"
+        assert owner("compare-get", key) == owner("compare-step", {**key, "step": 8}) == record
+        assert len(single) == sum(op == "serving_begin" for op, _, _ in pd) == sum(bool(body and body.get("stream")) for _, body in http[1]) == 3
 
 
 def test_changed_definition_during_dispatch_prevents_later_replay(pair, monkeypatch):
@@ -220,6 +253,22 @@ def test_changed_definition_during_dispatch_prevents_later_replay(pair, monkeypa
     report = comp.call("compare-step", step, allowed)
     assert report["reason"] == report["rows"][0]["reason"] == "receipt_changed" and report["next_step"] is None
     assert comp.call("compare-step", step, allowed) == report and len(single) == 1
+
+
+def test_lost_pd_acceptance_stops_even_the_first_single_warmup(pair):
+    comp, args, _, _, _, single, pd = pair
+    key = {"comparison_id": args["comparison_id"]}
+    allowed = comp.scope("compare", args)
+    prepared = comp.call("compare", args, allowed)
+    with comp.store.db() as db:
+        db.execute("UPDATE pd_tasks SET data=json_remove(data,'$.site_readiness') WHERE id=?",
+                   (prepared["services"]["pd"]["task_id"],))
+    step = {**key, "step": 0}
+    blocked = comp.call("compare-step", step, allowed)
+    assert blocked["status"] == "incomplete" and blocked["reason"] == "receipt_changed" and blocked["next_step"] is None
+    assert comp.call("compare-get", key, allowed) == comp.call("compare-step", step, allowed) == blocked
+    assert all(row["status"] == "pending" for row in blocked["rows"])
+    assert not single and not any(op == "serving_begin" for op, _, _ in pd)
 
 
 def test_legacy_pair_without_first_content_evidence_can_resume_and_replay(pair, monkeypatch):
@@ -251,7 +300,24 @@ def test_legacy_pair_without_first_content_evidence_can_resume_and_replay(pair, 
         report = comp.call("compare-step", {**key, "step": n}, allowed)
     assert report["status"] == "measured" and "first_content_scope" not in report
     assert all("first_content_ms" not in row for row in report["rows"])
+    assert "first_content_slo_ms" not in report["workload"]
+    assert all("first_content_goodput" not in s for s in report["summary"].values())
     assert comp.call("compare-get", key) == report and len(single) == sum(op == "serving_begin" for op, _, _ in pd) == 3
+
+
+def test_first_content_target_fits_the_approved_request_window():
+    from pydantic import ValidationError
+
+    from pilot_infra.serving_comparison import Prepare
+
+    args = {"comparison_id": "f" * 32, "single_service_id": "single", "pd_service_id": "split",
+            "single_revision": 1, "pd_revision": 1, "prompt": "2+2", "expected_output": "4", "max_tokens": 4,
+            "timeout_seconds": 1}
+    for target in (1, 1000):
+        assert Prepare(**args, first_content_slo_ms=target).first_content_slo_ms == target
+    for target in (True, 0, 1.5, "5", 1001, 20001):
+        with pytest.raises(ValidationError):
+            Prepare(**args, first_content_slo_ms=target)
 
 
 def test_missing_or_out_of_window_host_first_sample_yields_no_averages(pair, monkeypatch):

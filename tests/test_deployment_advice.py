@@ -372,6 +372,38 @@ def test_tensor_parallel_uses_only_eligible_ranks_and_requires_a_compatible_stac
     assert missing["preferred"] is None and "verify_rank_capacity" in missing["blocking_checks"]
 
 
+@pytest.mark.parametrize("different", [{"name": "other"}, {"driver": "536.1"}, {"total_mib": 81920}])
+def test_resource_matched_tp_and_pd_select_compatible_authorized_cards(fleet, different):
+    service, servers, observations, models, images = fleet
+    for server, obs, model, image in zip(servers.values(), observations.values(), models, images, strict=True):
+        server["policy"]["approvable_gpu_ids"] = [2, 4, 6, 7]
+        obs["gpus"] = [{"index": i, "uuid": f"gpu-{i}", "name": "fixture", "platform": "musa", "driver": "535.1",
+                        "total_mib": 65536, "free_mib": free} for i, free in [(0, 65000), (2, 54000), (4, 54500), (6, 53000), (7, 65537)]]
+        obs["gpus"][0]["driver"] = "400"
+        obs["gpus"][2].update(different)
+        obs["gpus"][3]["driver"] = "535.1.0"
+        model["manifest"]["files"][0]["bytes"] = 52 * 1024**3
+        image["stack_recipe"]["minimum_driver"] = "535.1.0"
+    query = {"model_asset": "model-0", "server_ids": ["node-0"], "single_node_gpu_count": 2}
+    for obs in (None, *observations.values()):
+        if obs:
+            obs["gpus"].reverse()
+        choice = service.readiness(query)["deployment_advice"]["preferred"]
+        assert choice["proposal_template"]["plan"]["gpu_ids"] == [2, 6]
+        request = pair_adoption(service)
+        assert [node["gpu_ids"] for node in request["plan"]["nodes"]] == [[2, 6], [2, 6]]
+    for server in servers.values():
+        server["policy"]["approvable_gpu_ids"] = [2, 4]
+    assert service.readiness(query)["deployment_advice"]["preferred"]["nodes"][0]["gpu_ids"] == [2, 4]
+    request = pair_adoption(service)
+    draft = service.adopt(request)
+    assert service.preflight(draft["plan"])["ready_for_review"]
+    next(g for g in observations["node-0"]["gpus"] if g["index"] == 4)["driver"] = "535"
+    assert service.readiness(query)["deployment_advice"]["preferred"] is None
+    checked = service.preflight(draft["plan"])
+    assert not checked["ready_for_review"] and any("驱动" in issue for issue in checked["issues"])
+
+
 @pytest.mark.parametrize(("change", "check"), [
     ("stale", "refresh_observation"), ("policy", "review_policy"), ("foreign_image", "verify_serving_image"),
     ("busy_unknown", "refresh_observation"), ("context", "check_context_limit"),

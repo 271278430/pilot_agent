@@ -31,6 +31,7 @@ from .resource_contracts import (
 )
 from .resource_registry import ResourceRegistry, ResourceVault
 from .resource_transport import ConnectionFailure, ResourceTransport
+from .stack_catalog import check_selected_devices
 from .store import deployment_assets, digest
 
 RESOURCE_READ = {"resource_catalog", "resource_observe", "resource_assess", "resource_review"}
@@ -582,6 +583,7 @@ class ResourceService:
                 raise ValueError("节点执行器版本需更新；先在空闲状态重新核验并准备")
             root = executor["root"]
         check_gpu_occupancy(observation, plan["gpu_ids"], allow_shared=server["policy"].get("gpu_sharing") == "shared")
+        check_selected_devices(observation, plan["gpu_ids"], assets["image"])
         check_capacity(observation, plan, limits, assets["model"], root, assets["image"].get("engine", "sglang"))
 
     def recheck(self, value):

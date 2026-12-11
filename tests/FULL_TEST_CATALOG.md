@@ -34,7 +34,7 @@ Python 测试脚本：147；Node 测试脚本：24；辅助脚本：11。
 - [test_delivery_analysis.py](test_delivery_analysis.py)：2 个测试定义；Ensure the evidence report cannot hide failures or overstate certainty.
 - [test_delivery_engine_assets.py](test_delivery_engine_assets.py)：2 个测试定义；Model version evidence covers the tokenizer assets actually used by inference.
 - [test_delivery_terminal.py](test_delivery_terminal.py)：2 个测试定义
-- [test_deployment_advice.py](test_deployment_advice.py)：41 个测试定义；Exercise the normal fleet selection entry point and its hand-off to resource review.
+- [test_deployment_advice.py](test_deployment_advice.py)：42 个测试定义；Exercise the normal fleet selection entry point and its hand-off to resource review.
 - [test_deployment_knowledge.py](test_deployment_knowledge.py)：17 个测试定义
 - [test_deployment_scope.py](test_deployment_scope.py)：10 个测试定义；Release manifests must reject user/model/private paths before SSH access.
 - [test_directory_readmes.py](test_directory_readmes.py)：4 个测试定义；Directory inventories and Git exclusions must follow the published tree.
@@ -137,19 +137,19 @@ Python 测试脚本：147；Node 测试脚本：24；辅助脚本：11。
 - [test_project_snapshot.py](test_project_snapshot.py)：4 个测试定义
 - [test_projects.py](test_projects.py)：14 个测试定义；Project admission, persistent identity and actual model-selection boundaries.
 - [test_publication_check.py](test_publication_check.py)：8 个测试定义；The publication guard detects private paths and credential patterns.
-- [test_ray_site.py](test_ray_site.py)：8 个测试定义
+- [test_ray_site.py](test_ray_site.py)：9 个测试定义
 - [test_rdma_topology.py](test_rdma_topology.py)：8 个测试定义
 - [test_recovery.py](test_recovery.py)：5 个测试定义
 - [test_registration_retirement.py](test_registration_retirement.py)：9 个测试定义
 - [test_remote_fleet_lifecycle.py](test_remote_fleet_lifecycle.py)：45 个测试定义；Lifecycle effects are owned, bounded and recoverable; scripted GPU reads.
 - [test_request_intent_host.py](test_request_intent_host.py)：3 个测试定义；Adversarial scripted model over the installed native tool admission pipeline.
-- [test_resource_authority.py](test_resource_authority.py)：46 个测试定义；Behavioral authorization and machine decisions, without real GPU effects.
+- [test_resource_authority.py](test_resource_authority.py)：47 个测试定义；Behavioral authorization and machine decisions, without real GPU effects.
 - [test_resource_official_approval.py](test_resource_official_approval.py)：1 个测试定义；Real installed Harness turn/approval/preset integration; scripted model, no GPU.
 - [test_resource_paths.py](test_resource_paths.py)：2 个测试定义
 - [test_resource_probe_stream.py](test_resource_probe_stream.py)：1 个测试定义；A remote exit status is not a promise that stdout has reached EOF.
 - [test_retrieval.py](test_retrieval.py)：4 个测试定义
 - [test_runtime_python.py](test_runtime_python.py)：2 个测试定义
-- [test_serving_comparison.py](test_serving_comparison.py)：11 个测试定义
+- [test_serving_comparison.py](test_serving_comparison.py)：13 个测试定义
 - [test_serving_control.py](test_serving_control.py)：19 个测试定义
 - [test_ssh_setup_recovery.py](test_ssh_setup_recovery.py)：9 个测试定义；Retry only a transient failure before yielding the registered SSH connection.
 - [test_storage.py](test_storage.py)：5 个测试定义

@@ -1,18 +1,49 @@
 """Evidence-labelled hard filtering; a vendor label never proves execution."""
 
+import math
 import re
 
 
 def version(value):
-    parts = re.findall(r"\d+", value or "")
-    return tuple(int(x) for x in parts[:4]) if parts else None
+    parts = re.findall(r"\d+", value) if isinstance(value, str) else []
+    return tuple(int(x) for x in (parts + ["0"] * 4)[:4]) if parts else None
+
+
+def device_groups(devices):
+    groups = {}
+    for gpu in devices:
+        name, driver, total = gpu.get("name"), version(gpu.get("driver")), gpu.get("total_mib")
+        if isinstance(name, str) and name and driver and type(total) in (int, float) and math.isfinite(total) and total > 0:
+            groups.setdefault((name, driver, total), []).append(gpu)
+    for cards in groups.values():
+        yield 0, cards
+    if devices and not any(len(cards) == len(devices) for cards in groups.values()):
+        yield 1, devices
+
+
+def supported_devices(image, devices, observed_platform=None):
+    stack = image.get("stack_recipe") or {}
+    platform = image.get("platform") or stack.get("platform")
+    if stack.get("platform") and stack["platform"] != platform:
+        return []
+    minimum = stack.get("minimum_driver")
+    required = version(minimum)
+    return [g for g in devices if (not platform or g.get("platform", observed_platform) == platform)
+            and (not minimum or required and (version(g.get("driver")) or ()) >= required)]
+
+
+def check_selected_devices(observation, ids, image):
+    selected = [g for g in observation.get("gpus", []) if g.get("index") in ids]
+    if (len(selected) != len(ids) or {g["index"] for g in selected} != set(ids)
+            or len(supported_devices(image, selected)) != len(ids)):
+        raise ValueError("所选 GPU 的观测、平台或驱动未满足镜像配方")
 
 
 def select_stacks(recipes, observation, model_config, capabilities=()):
     result = []
     platform = observation.get("accelerator_platform")
     architecture = observation.get("identity", {}).get("architecture")
-    driver = next((g.get("driver") for g in observation.get("gpus", []) if g.get("driver")), None)
+    drivers = [version(g.get("driver")) for g in observation.get("gpus", []) if g.get("platform", platform) == platform]
     for record in recipes:
         recipe = record.get("recipe", record)
         reasons, unknown = [], []
@@ -34,11 +65,12 @@ def select_stacks(recipes, observation, model_config, capabilities=()):
         if missing:
             reasons.append("配方未声明能力：" + "、".join(sorted(missing)))
         if recipe.get("minimum_driver"):
-            actual, minimum = version(driver), version(recipe["minimum_driver"])
-            if actual is None or minimum is None:
-                unknown.append("驱动版本未核验")
-            elif actual < minimum:
-                reasons.append("驱动低于配方最低要求")
+            minimum = version(recipe["minimum_driver"])
+            if not minimum or not any(actual and actual >= minimum for actual in drivers):
+                if not drivers or None in drivers or minimum is None:
+                    unknown.append("驱动版本未核验")
+                else:
+                    reasons.append("驱动低于配方最低要求")
         related = [
             r
             for r in record.get("runtime_receipts", [])

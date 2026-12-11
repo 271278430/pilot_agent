@@ -84,6 +84,7 @@ window.__ModuleLoader__.load({
       ['The accepted chat generation settings differ','两边已验收的聊天生成设置不同。'],
       ['The accepted model manifests differ','两边已验收的模型清单不同。'],
       ['The comparison timing host could not be verified','无法核验本次业务计时的 Host 身份。'],
+      ['The first-content target exceeds the request timeout','首段内容目标须为正整数，且不能超过单个请求时限。'],
       ['The selected online service changed','所选在线服务已变化，请刷新后重选。'],
       ['Advance the next online comparison step','请读取原对照回执并从下一步继续。'],
       ['Unknown online comparison operation','无法识别该在线对照操作。'],
@@ -3076,10 +3077,20 @@ window.__ModuleLoader__.load({
         return !m.backend&&!m.allocated_nodes?'single':null
       }
       const comparisonName=side=>T(({single:'普通单机服务',pd:'PD 服务',ray:'Ray 服务'})[side])
+      function matchesFirstContentGoodput(stats,target,measured,rows){
+        if(target===undefined)return !Object.hasOwn(stats,'first_content_goodput')
+        const result=stats.first_content_goodput
+        if(!measured)return result===null
+        const met=rows.filter(r=>r.first_content_ms<=target).length,seconds=rows.reduce((sum,r)=>sum+r.elapsed_ms,0)/1000
+        const close=(actual,expected)=>Number.isFinite(actual)&&Number.isFinite(expected)&&Math.abs(actual-expected)<=Math.abs(expected)*1e-9
+        return result?.target_ms===target&&rows.length===2&&result.measured===rows.length&&result.met===met&&seconds>0&&
+          close(result.active_seconds,seconds)&&close(result.requests_per_second,met/seconds)
+      }
       function comparisonReceipt(value,id,scope){
         const sides=value?.services?.ray?['single','pd','ray']:['single','pd']
         const order=[...sides,...sides,...[...sides].reverse()]
         const first=value?.first_content_scope==='host_first_nonempty_progress'
+        const target=value?.workload?.first_content_slo_ms
         const duration=v=>Number.isFinite(v)&&v>=0
         const check=()=>{throw new Error(T('回执与当前操作不符'))}
         if(value?.comparison_id===id&&value.status==='incomplete'&&value.reason==='receipt_changed'&&value.next_step===null&&
@@ -3091,7 +3102,8 @@ window.__ModuleLoader__.load({
            !evidenceSha(value.workload?.prompt_sha256)||!evidenceSha(value.workload?.expected_sha256)||
            !Number.isInteger(value.workload.max_tokens)||value.workload.max_tokens<1||value.workload.max_tokens>128||
            !Number.isInteger(value.workload.timeout_seconds)||value.workload.timeout_seconds<1||value.workload.timeout_seconds>20||
-           scope?.max_tokens!==undefined&&(scope.max_tokens!==value.workload.max_tokens||scope.timeout_seconds!==value.workload.timeout_seconds)||
+           target!==undefined&&(!first||!Number.isSafeInteger(target)||target<1||target>value.workload.timeout_seconds*1000)||
+           scope?.max_tokens!==undefined&&(scope.max_tokens!==value.workload.max_tokens||scope.timeout_seconds!==value.workload.timeout_seconds||scope.first_content_slo_ms!==target)||
            scope?.prompt_sha256&&['prompt_sha256','expected_sha256'].some(key=>scope[key]!==value.workload[key])||
            Object.keys(value.services??{}).length!==sides.length||scope&&Boolean(scope.ray_service_id)!==sides.includes('ray')||
            (sides.includes('ray')||value.first_content_scope!==undefined)&&!first||
@@ -3115,6 +3127,10 @@ window.__ModuleLoader__.load({
           value.status==='measured'&&(value.reason||sides.some(side=>value.summary[side].successful!==2||
             first&&(!duration(value.summary[side].first_content_ms_mean)||value.summary[side].first_content_ms_mean>value.summary[side].elapsed_ms_mean)||
             value.summary[side].elapsed_ms_mean===null||value.other_requests[side]!==0)))check()
+        for(const side of sides){
+          const timed=value.rows.filter(r=>r.side===side&&r.phase==='measured')
+          if(!matchesFirstContentGoodput(value.summary[side],target,value.status==='measured',timed))check()
+        }
         return value
       }
       function comparisonResult(report){
@@ -3122,12 +3138,15 @@ window.__ModuleLoader__.load({
         if(report.reason==='receipt_changed')return h('p',{role:'status'},comparisonDetail(report.reason)+' · ',h('code',null,report.comparison_id))
         return h('section',null,h('p',{role:'status'},comparisonStatus(report.status)+' · ',h('code',null,report.comparison_id)),
           report.reason&&h('p',{role:'status'},comparisonDetail(report.reason)),
+          report.workload.first_content_slo_ms!==undefined&&h('p',null,T('首段内容目标')+' '+report.workload.first_content_slo_ms+' ms · '+
+            T('每秒达标请求数按同一 Host 串行完成该服务两次计时请求的总耗时计算。')),
           ...Object.keys(report.services).map(side=>{
-            const stats=report.summary[side],service=report.services[side]
+            const stats=report.summary[side],service=report.services[side],goodput=stats.first_content_goodput
             return h('p',{key:side},name(side)+' · '+service.service_id+' · '+T('服务版本')+' '+service.revision+' · '+
               T('成功计时请求')+' '+stats.successful+' / '+stats.attempted+
               (report.status==='measured'&&Number.isFinite(stats.elapsed_ms_mean)?' · '+T('平均业务耗时')+' '+stats.elapsed_ms_mean.toFixed(1)+' ms':'')+
               (report.status==='measured'&&Number.isFinite(stats.first_content_ms_mean)?' · '+T('首段内容平均等待')+' '+stats.first_content_ms_mean.toFixed(1)+' ms':'')+
+              (goodput?' · '+T('首段内容达标请求')+' '+goodput.met+' / '+goodput.measured+' · '+T('每秒达标请求数')+' '+goodput.requests_per_second.toFixed(2):'')+
               ' · '+T('同期经 Pilot 的其他请求')+' '+report.other_requests[side])
           }),
           report.rows.length>0&&h('details',null,h('summary',null,T('逐请求核查')),h('ol',null,...report.rows.map(r=>
@@ -3143,6 +3162,7 @@ window.__ModuleLoader__.load({
         const [opened,setOpened]=useState(false),[services,setServices]=useState(null),[history,setHistory]=useState(null)
         const [single,setSingle]=useState(''),[pd,setPD]=useState(''),[ray,setRay]=useState(''),[prompt,setPrompt]=useState(''),[expected,setExpected]=useState('')
         const [limit,setLimit]=useState('8'),[timeout,setTimeoutInput]=useState('10'),[report,setReport]=useState(null),[selected,setSelected]=useState('')
+        const [targetInput,setTargetInput]=useState('')
         const [busy,setBusy]=useState(false),[error,setError]=useState('')
         const pending=useRef(false),generation=useRef(0),command=useRef(null)
         useEffect(()=>()=>{generation.current++},[])
@@ -3176,12 +3196,14 @@ window.__ModuleLoader__.load({
         const maxTokens=Math.min(128,...selectedServices.flatMap(s=>[s.policy?.max_output_tokens,s.members.find(m=>m.role==='baseline'&&m.phase==='ready')?.max_output_tokens]))
         const tooLong=Array.from(prompt).length>2048||Array.from(expected).length>2048||ordinary&&split&&
           new Blob([prompt]).size>Math.min(...selectedServices.map(s=>s.policy?.max_input_bytes))
+        const maxTarget=Number.isInteger(+timeout)&&+timeout>=1&&+timeout<=20?+timeout*1000:null
+        const validTarget=targetInput===''||Number.isInteger(+targetInput)&&+targetInput>=1&&+targetInput<=maxTarget
         const valid=ordinary&&split&&(!ray||rayService)&&prompt.length&&expected.length&&!tooLong&&Number.isInteger(+limit)&&+limit>0&&
-          +limit<=maxTokens&&Number.isInteger(+timeout)&&+timeout>=1&&+timeout<=20
+          +limit<=maxTokens&&maxTarget!==null&&validTarget
         function keep(row){
           setSelected(row.comparison_id);setReport(row)
           if(command.current?.id===row.comparison_id&&['measured','incomplete'].includes(row.status))command.current=null
-          const entry={comparison_id:row.comparison_id,single_service_id:row.services.single.service_id,pd_service_id:row.services.pd.service_id,...(row.services.ray?{ray_service_id:row.services.ray.service_id}:{}),status:row.status}
+          const entry={...row.workload,comparison_id:row.comparison_id,single_service_id:row.services.single.service_id,pd_service_id:row.services.pd.service_id,...(row.services.ray?{ray_service_id:row.services.ray.service_id}:{}),status:row.status}
           setHistory(previous=>previous?.some(r=>r.comparison_id===entry.comparison_id)?previous.map(r=>r.comparison_id===entry.comparison_id?entry:r):
             [entry,...(previous??[])].slice(0,20))
         }
@@ -3212,7 +3234,8 @@ window.__ModuleLoader__.load({
           if(disabled||!valid)return
           if(comparisonSide(ordinary)!=='single'||comparisonSide(split)!=='pd')throw new Error('The selected online service changed')
           const args={single_service_id:single,single_revision:ordinary.revision,pd_service_id:pd,pd_revision:split.revision,
-            ...(rayService?{ray_service_id:rayService.service_id,ray_revision:rayService.revision}:{}),prompt,expected_output:expected,max_tokens:+limit,timeout_seconds:+timeout}
+            ...(rayService?{ray_service_id:rayService.service_id,ray_revision:rayService.revision}:{}),prompt,expected_output:expected,max_tokens:+limit,timeout_seconds:+timeout,
+            ...(targetInput===''?{}:{first_content_slo_ms:+targetInput})}
           const key=JSON.stringify(args)
           const retry=command.current?.key===key
           if(!retry)command.current={key,id:crypto.randomUUID().replaceAll('-','')}
@@ -3254,7 +3277,9 @@ window.__ModuleLoader__.load({
               h('label',null,T('参考输出（须完全一致）'),h('textarea',{value:expected,disabled:busy,maxLength:4096,onChange:e=>setExpected(e.target.value)})),
               tooLong&&h('p',{role:'status'},T('对照输入和参考输出各限 2048 字符，输入还须满足所选服务的字节上限。')),
               h('div',{className:'infra-form-grid'},h('label',null,T('本次请求输出 token 上限'),h('input',{type:'number',min:1,max:Number.isFinite(maxTokens)?maxTokens:128,step:1,value:limit,disabled:busy,onChange:e=>setLimit(e.target.value)})),
-                h('label',null,T('单个请求时限（秒）'),h('input',{type:'number',min:1,max:20,step:1,value:timeout,disabled:busy,onChange:e=>setTimeoutInput(e.target.value)}))),
+                h('label',null,T('单个请求时限（秒）'),h('input',{type:'number',min:1,max:20,step:1,value:timeout,disabled:busy,onChange:e=>setTimeoutInput(e.target.value)})),
+                h('label',null,T('首段内容目标（毫秒，可留空）'),h('input',{type:'number',min:1,max:maxTarget??undefined,step:1,value:targetInput,disabled:busy,'aria-invalid':!validTarget,onChange:e=>setTargetInput(e.target.value)}))),
+              !validTarget&&h('p',{role:'status'},T('首段内容目标须为正整数，且不能超过单个请求时限。')),
               btn(T(rayService?'运行九次对照请求':'运行六次对照请求'),start,disabled||busy||!valid)):
               h('p',null,T('普通服务和 PD 服务都需要恰好一个就绪的基线副本，且 PD 租约有效。'))),
             history?.length>0&&h('label',null,T('最近的对照记录'),h('select',{value:history.some(r=>r.comparison_id===selected)?selected:'',disabled:busy,onChange:e=>{
@@ -3438,7 +3463,9 @@ window.__ModuleLoader__.load({
       function currentOnlineTarget(task,receipt){
         return receipt&&onlineLeaseOpen(task)&&receipt.task_id===task.id&&receipt.run_id===task.run_id&&receipt.deadline===task.deadline&&
           (receipt.backend===task.execution_backend||receipt.backend===undefined&&task.execution_backend==='pd_site_v1')&&
-          (task.execution_backend==='vllm_ray_cuda_v1'?receipt.input_protocol==='openai_text_completion_v1':
+          (task.execution_backend==='vllm_ray_cuda_v1'?
+            (task.plan.ray_online_protocol===undefined&&receipt.input_protocol==='openai_text_completion_v1')||
+            (task.plan.ray_online_protocol==='ray-chat-sse-v1'&&receipt.input_protocol==='openai_chat_messages_v1'):
             (receipt.input_protocol??'openai_chat_messages_v1')==='openai_chat_messages_v1')&&
           evidenceSha(receipt.model_digest)&&Number.isSafeInteger(receipt.max_concurrency)&&receipt.max_concurrency===task.plan.max_concurrency&&
           Number.isSafeInteger(receipt.max_output_tokens)&&receipt.max_output_tokens===task.plan.max_new_tokens&&matchesDistributedAllocation(task,receipt)

@@ -28,7 +28,7 @@ from .resource_assessment import (
     suggested_host_limits,
     workspace_disk,
 )
-from .stack_catalog import select_stacks
+from .stack_catalog import check_selected_devices, device_groups, select_stacks, supported_devices
 from .store import digest
 
 
@@ -89,7 +89,10 @@ def _node_inventory(service, server, executor, model_assets, images, signature, 
                     import_checks.update(issues)
                     continue
                 try:
-                    candidates = select_stacks([stack], observation, config, ("pd",))
+                    cards = supported_devices(image, [g for g in observation["gpus"] if g["index"] in policy["approvable_gpu_ids"]])
+                    if not cards:
+                        continue
+                    candidates = select_stacks([stack], {**observation, "gpus": cards}, config, ("pd",))
                 except (KeyError, TypeError, ValueError):
                     continue
                 if not candidates[0]["matched"]:
@@ -135,6 +138,11 @@ def _role_checks(plan, node, inventory, observation, server, executor, evidence,
         idle = inventory["idle_authorized_gpu_ids"]
         if idle is not None and not set(node.gpu_ids) <= set(idle):
             steps.append("check_selected_gpus")
+        if image:
+            try:
+                check_selected_devices(observation, node.gpu_ids, image)
+            except ValueError:
+                steps.append("check_selected_gpus")
         if not _available(observation.get("cpu", {}).get("affinity_cores"), node.limits.cpu_cores):
             steps.append("verify_cpu_capacity")
         if not _available(observation.get("memory", {}).get("available_bytes"), node.limits.memory_gib * GIB):
@@ -161,6 +169,28 @@ def _role_checks(plan, node, inventory, observation, server, executor, evidence,
             **({"attention_layout": layout} if layout else {})}
 
 
+def _pd_groups(image, idle, requirements, context, concurrency, obs, limits, model, root):
+    best = {}
+    for priority, group in device_groups(supported_devices(image, idle)):
+        cards = sorted(group, key=lambda g: (-g["free_mib"], g["index"]))
+        limit = min(len(cards), 8) if "tensor_parallel" in image["stack_recipe"]["capabilities"] else 1
+        for tp in range(1, limit + 1):
+            ids = sorted(g["index"] for g in cards[:tp])
+            lowest = cards[tp - 1]["free_mib"]
+            try:
+                fraction = max(0.18, math.ceil(1000 * rank_static_mib(requirements, tp) / lowest) / 1000)
+                seed = {"gpu_ids": ids, "serving": {"context_length": context, "mem_fraction_static": fraction},
+                        "workload": {"concurrency": [concurrency]}}
+                check_capacity(obs, seed, limits, model, root, "sglang")
+            except ValueError:
+                continue
+            choice = (priority if tp > 1 else 0, -lowest, ids, fraction)
+            if tp not in best or choice < best[tp]:
+                best[tp] = choice
+    for tp, (_, negative_free, ids, fraction) in best.items():
+        yield tp, ids, fraction, -negative_free
+
+
 def _seed_roles(request, inventory, observations, servers, executors, matches, images):
     """Choose an equal-TP pair and common static fraction using observed free memory on every rank."""
     context, concurrency = request.effective_context, request.concurrency or 1
@@ -171,6 +201,7 @@ def _seed_roles(request, inventory, observations, servers, executors, matches, i
     if request.workload_selection and output > 256:
         return None, ["distributed_output_limit"]
     viable = {}
+    images_by_id = {image["id"]: image for image in images}
     findings = set()
     node_limits = {}
     for node_id, row in inventory.items():
@@ -192,36 +223,27 @@ def _seed_roles(request, inventory, observations, servers, executors, matches, i
         if request.pd_transport == "rdma" and not any(h.get("state")=="4: ACTIVE" for h in (servers[node_id].get("last_node_check") or {}).get("rdma_hcas", [])):
             findings.add("review_peer_network")
             continue
-        free = {g["index"]: g.get("free_mib") for g in obs["gpus"]}
-        ids = sorted((i for i in row["idle_authorized_gpu_ids"] if _available(free.get(i), 0)), key=lambda i: (-free[i], i))
+        idle = [g for g in obs["gpus"] if g["index"] in row["idle_authorized_gpu_ids"]
+                and _available(g.get("free_mib"), 1) and _available(g.get("total_mib"), g["free_mib"])]
         disk = workspace_disk(obs.get("disks") or [], executor["root"])
         limits = suggested_host_limits(policy, obs.get("cpu") or {}, obs.get("memory") or {}, disk)
         if not limits:
             findings.add("verify_host_limits")
             continue
         node_limits[node_id] = limits
-        for tp in range(1, min(len(ids), 8)+1):
-            gpu_ids = sorted(ids[:tp])
-            lowest = min(free[gpu] for gpu in gpu_ids)
-            if lowest <= 0:
-                continue
-            try:
-                fraction = max(0.18, math.ceil(1000 * rank_static_mib(requirements, tp) / lowest) / 1000)
-                seed = {"gpu_ids": gpu_ids, "serving": {"context_length": context, "mem_fraction_static": fraction},
-                        "workload": {"concurrency": [concurrency]}}
-                check_capacity(obs, seed, limits, model, executor["root"], "sglang")
-            except ValueError:
-                continue
-            viable[node_id, tp] = ({"server_id": node_id, "model_asset": asset, "gpu_ids": gpu_ids}, fraction, lowest)
+        for image_id in row["registered_pd_image_ids"]:
+            image = images_by_id[image_id]
+            for tp, ids, fraction, lowest in _pd_groups(image, idle, requirements, context, concurrency, obs, limits, model, executor["root"]):
+                role = {"server_id": node_id, "model_asset": asset, "gpu_ids": ids}
+                viable.setdefault((node_id, tp), {})[image_id] = (role, fraction, lowest)
         if not any(key[0] == node_id for key in viable):
             findings.add("verify_rank_capacity")
-    images_by_id = {image["id"]: image for image in images}
     musa_ssh_nodes = {node for node, observation in observations.items()
                       if (observation or {}).get("accelerator_platform") == "musa"
                       and servers[node]["connection"]["transport"] in {"ssh", "ssh_chain", "existing_tunnel"}}
     fallback = None
     for tp in range(1, 9):
-        nodes = sorted((k for k, size in viable if size == tp), key=lambda k: (-viable[k, tp][2], k))
+        nodes = sorted((k for k, size in viable if size == tp), key=lambda k: (-max(opt[2] for opt in viable[k, tp].values()), k))
         for left, right in combinations(nodes, 2):
             musa_tcp_pair = left in musa_ssh_nodes and right in musa_ssh_nodes
             if fallback and not musa_tcp_pair:
@@ -229,17 +251,13 @@ def _seed_roles(request, inventory, observations, servers, executors, matches, i
             if executors[left].get("node_identity") == executors[right].get("node_identity"):
                 findings.add("verify_node")
                 continue
-            p, p_fraction, p_free = viable[left,tp]
-            d, d_fraction, d_free = viable[right,tp]
-            fraction = max(p_fraction, d_fraction)
-            if min(p_free, d_free) * (1 - fraction) < 2048:
-                findings.add("verify_rank_capacity")
-                continue
-            for a in inventory[left]["registered_pd_image_ids"]:
-                for b in inventory[right]["registered_pd_image_ids"]:
-                    pair = [images_by_id[a], images_by_id[b]]
-                    if tp > 1 and any("tensor_parallel" not in i["stack_recipe"]["capabilities"] for i in pair):
+            for a, (p, p_fraction, p_free) in viable[left, tp].items():
+                for b, (d, d_fraction, d_free) in viable[right, tp].items():
+                    fraction = max(p_fraction, d_fraction)
+                    if min(p_free, d_free) * (1 - fraction) < 2048:
+                        findings.add("verify_rank_capacity")
                         continue
+                    pair = [images_by_id[a], images_by_id[b]]
                     if pair[0].get("platform") != pair[1].get("platform"):
                         continue
                     ids = [i.get("digest") for i in pair]
@@ -320,7 +338,7 @@ def _owner_drafts(db, request, matches, mode="sglang_pd"):
     return drafts, False
 
 
-def _ray_advice(service, drafts, matches, images, observations, executors, locks):
+def _ray_advice(service, drafts, matches, images, inventory, observations, executors, locks):
     if not drafts and sum((obs or {}).get("accelerator_platform") == "cuda" for obs in observations.values()) < 2:
         return [], set()
     from .ray_site import native_cuda_image
@@ -363,6 +381,9 @@ def _ray_advice(service, drafts, matches, images, observations, executors, locks
         if (not config or (observations.get(server) or {}).get("accelerator_platform") != "cuda" or not native_cuda_image(image)
                 or config.get("model_type") not in recipe.get("model_types", []) or "tensor_parallel" not in recipe.get("capabilities", [])
                 or not isinstance(quantization, dict) or quantization.get("quant_method", "none") not in recipe.get("quantizations", ["none"])):
+            continue
+        allowed = inventory[server]["idle_authorized_gpu_ids"] or []
+        if not supported_devices(image, [gpu for gpu in observations[server]["gpus"] if gpu["index"] in allowed]):
             continue
         identity = executors[server].get("node_identity")
         if re.fullmatch(r"[a-f0-9]{64}", str(identity)) and re.fullmatch(r"sha256:[a-f0-9]{64}", str(image.get("digest"))):
@@ -574,7 +595,7 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
     if has_peer_model and request.output_tokens and request.output_tokens > 256:
         blocked.add("distributed_output_limit")
     elif not request.pd_transport and has_peer_model:
-        ray_options, ray_checks = _ray_advice(service, ray_drafts, matches, images_by_node, observations, executors, locks)
+        ray_options, ray_checks = _ray_advice(service, ray_drafts, matches, images_by_node, inventory, observations, executors, locks)
         options.extend(ray_options)
         blocked.update(ray_checks)
     for node_id, row in inventory.items():

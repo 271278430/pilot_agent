@@ -432,6 +432,49 @@ def test_observation_all_devices_does_not_grant_other_cards(tmp_path):
     assert not infra.store.list()
 
 
+def test_selected_gpu_drivers_hold_through_assessment_approval_and_launch(tmp_path, monkeypatch):
+    from tests.test_pilot_infra import FakeEngine
+
+    infra, resources, observation = fixture(tmp_path)
+    path = tmp_path / ".local/infra-assets.json"
+    catalog = json.loads(path.read_text())
+    image = catalog["images"][0]
+    image["stack_recipe"] = {"minimum_driver": "535.1.0", "attention_backends": ["triton", "torch_native"]}
+    path.write_text(json.dumps(catalog))
+    server = resources.registry.get("a100-server")
+    resources.registry.policy({"server_id": server["id"], "expected_revision": server["revision"],
+                               "policy": {**server["policy"], "approvable_gpu_ids": [2, 4, 6]}})
+    for gpu in observation["gpus"]:
+        gpu["driver"] = "535.0"
+    observation["gpus"][2].update(driver="535.1", free_mib=60000)
+    observation["gpus"][4].update(name="another model", driver="540", total_mib=73728, free_mib=59000)
+    def refresh():
+        resources.observe({"server_id": server["id"]})
+    refresh()
+    advice = resources.assessment({"server_id": server["id"], "model_asset": "fixture"})
+    assert advice["recommendation_ready"] and advice["suggested_gpu_ids"] == [2]
+    with pytest.raises(ValueError, match="驱动"):
+        proposal(resources, plan=plan(gpu_ids=[2, 6]))
+    value = proposal(resources, plan=plan(gpu_ids=[2, 4]))
+    observation["gpus"][4]["driver"] = None
+    refresh()
+    with pytest.raises(ValueError, match="驱动"):
+        resources.decide({**target(value), "decision": "allowed-once"}, owner=True)
+    observation["gpus"][4]["driver"] = "540"
+    refresh()
+    task = start(infra, approved(resources, value))
+    candidate = infra.candidate(task, {"request_id": "select-ranks", "serving": task["plan"]["serving"], "reason": "review selected cards"})
+    job = infra.submit(task, "launch", candidate["id"])
+    observation["gpus"][4]["driver"] = "535.0"
+    monkeypatch.setattr(ResourceTransport, "observe", lambda self, _: observation)
+    class Engine(FakeEngine):
+        def launch(self, cancelled):
+            pytest.fail("Changed rank reached launch")
+    Engine.image = image
+    result = run(tmp_path, job["job_id"], Engine)
+    assert not result["passed"] and "驱动" in str(result)
+
+
 def test_capacity_recommendation_stays_within_policy_and_reports_whole_host_pressure(tmp_path):
     _, resources, observation = fixture(tmp_path)
     observation['disks'].append({'mount': '/tmp', 'total_bytes': 1000, 'available_bytes': 1})

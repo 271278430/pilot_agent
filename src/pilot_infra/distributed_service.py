@@ -54,6 +54,7 @@ from .resource_assessment import (
     model_requirements,
 )
 from .resource_registry import ResourceRegistry
+from .stack_catalog import check_selected_devices
 from .store import digest
 
 FORMAL_EXECUTOR_UNAVAILABLE = "本站 PD 执行器尚未接入。正式启动和独立验收需要登记两端的控制与观察服务。"
@@ -373,6 +374,11 @@ class DistributedService:
                               and m.get("server_id") == node.server_id), None)
                 image = next((i for i in projected["images"] if i["id"] == node.image_asset
                               and i.get("server_id") == node.server_id), None)
+                if current and image:
+                    try:
+                        check_selected_devices(current, node.gpu_ids, image)
+                    except ValueError as exc:
+                        problems.append(str(exc))
                 if plan.ray_site:
                     from .ray_site import site_issues
 

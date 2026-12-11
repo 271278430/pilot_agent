@@ -15,6 +15,7 @@ from .fleet_worker import ADAPTER_RUNNER, validate_adapter_options
 from .process_engine import engine_for
 from .service import InfraService
 from .service_profile import ProfileRecoveryRequired
+from .stack_catalog import check_selected_devices
 
 
 def compact(result):
@@ -263,15 +264,19 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
             },
             candidate,
         )
+        action = job["action"]
+        image = getattr(engine, "image", {})
+        driver_check = action in {"launch", "rollback"} and (image.get("stack_recipe") or {}).get("minimum_driver")
         probe = (
             service.resources.transport.observe(
                 service.resources.registry.get(owner["plan"]["machine_id"])
             )
-            if getattr(engine, "image", {}).get("server_id")
+            if image.get("server_id") or driver_check
             else machine_probe()
         )
         atomic_json(directory / "probe.json", probe)
-        action = job["action"]
+        if driver_check:
+            check_selected_devices(probe, owner["plan"]["gpu_ids"], image)
         if action == "stop":
             if job["data"].get("serving_generation"):
                 observed = engine.verify_identity(ready=False)

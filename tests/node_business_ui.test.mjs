@@ -89,16 +89,29 @@ function onlineServicePair(includeRay=false){
    task_id:String(i+1).repeat(32),max_output_tokens:8,...(i?{backend:i===2?'vllm_ray_cuda_v1':'pd_site_v1',deadline:Date.now()/1000+60}:{})}]}))
  const services=Object.fromEntries(sides.map((side,i)=>[side,{service_id:pair[i].service_id,revision:i+1,task_id:pair[i].members[0].task_id,
    acceptance_sha256:String(i+1).repeat(64),launch_id:String(i+3).repeat(32),test_id:String(i+5).repeat(32)}]))
- function result(id,count){
+ function result(id,count,target){
    const rows=[...sides,...sides,...[...sides].reverse()].map((side,step)=>({side,step,phase:step<sides.length?'warmup':'measured',
      ...(includeRay?{first_content_ms:step<count?3:null}:{}),
      service_id:services[side].service_id,request_id:'cmp-'+id+'-'+step,status:step<count?'succeeded':'pending',
      elapsed_ms:step<count?10:null,quality_passed:step<count?true:null,prompt_tokens:step<count?4:null,completion_tokens:step<count?2:null,reason:null}))
-   const stats=side=>{const n=rows.filter(r=>r.side===side&&r.phase==='measured'&&r.status==='succeeded').length
-     return {attempted:n,successful:n,elapsed_ms_mean:n?10:null,...(includeRay?{first_content_ms_mean:n?3:null}:{})}}
+   if(target!==undefined)for(const r of rows){
+     r.first_content_ms=null
+     if(r.step>=count)continue
+     r.elapsed_ms=r.phase==='warmup'?400:r.step<2*sides.length?10:30
+     r.first_content_ms=r.phase==='warmup'?1:r.side==='pd'?8:r.side==='ray'||r.step<2*sides.length?3:8
+   }
+   const complete=count===rows.length,first=includeRay||target!==undefined
+   const stats=side=>{
+     const timed=rows.filter(r=>r.side===side&&r.phase==='measured'&&r.status==='succeeded'),n=timed.length
+     const elapsed=timed.reduce((sum,r)=>sum+r.elapsed_ms,0),met=timed.filter(r=>r.first_content_ms<=target).length
+     return {attempted:n,successful:n,elapsed_ms_mean:complete?elapsed/n:null,
+       ...(first?{first_content_ms_mean:complete?timed.reduce((sum,r)=>sum+r.first_content_ms,0)/n:null}:{}),
+       ...(target!==undefined?{first_content_goodput:complete?{target_ms:target,met,measured:n,active_seconds:elapsed/1000,requests_per_second:met/(elapsed/1000)}:null}:{})}
+   }
    return {comparison_id:id,status:count===rows.length?'measured':'ready',reason:null,next_step:count===rows.length?null:count,timing_scope:'host_serving_call_e2e',
-     ...(includeRay?{first_content_scope:'host_first_nonempty_progress'}:{}),
-     traffic_scope:'pilot_managed_services_during_calls',model_manifest_sha256:'a'.repeat(64),workload:{prompt_sha256:'b'.repeat(64),expected_sha256:'c'.repeat(64),max_tokens:4,timeout_seconds:10},services,rows,
+     ...(first?{first_content_scope:'host_first_nonempty_progress'}:{}),
+     traffic_scope:'pilot_managed_services_during_calls',model_manifest_sha256:'a'.repeat(64),workload:{prompt_sha256:'b'.repeat(64),expected_sha256:'c'.repeat(64),max_tokens:4,timeout_seconds:10,
+       ...(target!==undefined?{first_content_slo_ms:target}:{})},services,rows,
      summary:Object.fromEntries(sides.map(s=>[s,stats(s)])),other_requests:Object.fromEntries(sides.map(s=>[s,0]))}
  }
  return {pair,result}
@@ -133,6 +146,7 @@ test('Owner compares two compatible ready services once and reads the archived E
      prompt:'test',expected_output:'ok',max_tokens:4,timeout_seconds:10})
    assert.deepEqual(ui.calls.filter(c=>c.op==='serving-compare-step').map(c=>({...c.payload})),[0,1,2,3,4,5].map(step=>({comparison_id:id,step})))
    assert.ok(text(ui.render()).includes(tr('平均业务耗时')+' 10.0 ms'))
+   assert.ok(!text(ui.render()).includes(tr('首段内容达标请求')))
    await button('读取当前对照回执').props.onClick()
    assert.equal(ui.calls.at(-1).op,'serving-compare-get');assert.equal(ui.calls.filter(c=>c.op==='serving-compare-step').length,6)
    assert.ok(text(ui.render()).includes(tr('对照已测量')))
@@ -163,6 +177,56 @@ test('approved Ray chat joins nine calls and first-content timings are checked w
    assert.equal(button('运行六次对照请求'),undefined)
  }
 })
+test('an optional first-content target measures each service against its own two serial calls in both languages',async()=>{
+ for(const language of ['zh','en'])for(const ray of [false,true]){
+   const {pair,result}=onlineServicePair(ray),steps=pair.length*3,tr=k=>language==='zh'?k:english[k]
+   const goal='首段内容目标（毫秒，可留空）',start=ray?'运行九次对照请求':'运行六次对照请求'
+   let target,corrupt
+   const ui=fixture((op,args)=>{
+     if(op==='serving-list')return {ok:true,value:{services:pair}}
+     if(op==='serving-compare-list')return {ok:true,value:{comparisons:[]}}
+     if(op==='serving-compare')target=args.first_content_slo_ms
+     const row=result(args.comparison_id,op==='serving-compare'?0:op==='serving-compare-get'?steps:args.step+1,target)
+     corrupt?.(row)
+     return {ok:true,value:row}
+   },'OnlineServiceComparison',{},language)
+   const tree=()=>nodes(ui.render()),button=k=>tree().find(n=>n.type==='button'&&text(n)===tr(k))
+   const field=k=>tree().find(n=>n.type==='label'&&n.children[0]===tr(k)).children[1]
+   const change=(k,value)=>field(k).props.onChange({target:{value}})
+   ui.render().props.onToggle({currentTarget:{open:true}});await settle()
+   change('普通单机服务','single-service');change('PD 服务','pd-service');if(ray)change('Ray 服务','ray-service')
+   change('对照输入','test');change('参考输出（须完全一致）','ok');change('本次请求输出 token 上限','4')
+   change('单个请求时限（秒）','1');assert.equal(field(goal).props.max,1000)
+   for(const value of ['1','1000','']){change(goal,value);assert.equal(button(start).props.disabled,false)}
+   for(const value of ['0','1.5','1001']){
+     change(goal,value);assert.equal(field(goal).props['aria-invalid'],true);assert.equal(button(start).props.disabled,true)
+     await button(start).props.onClick()
+   }
+   assert.ok(!ui.calls.some(c=>c.op==='serving-compare'))
+   change('单个请求时限（秒）','10');change(goal,'3');await button(start).props.onClick()
+   assert.equal(target,3);assert.equal(ui.calls.filter(c=>c.op==='serving-compare-step').length,steps)
+   const read=()=>button('读取当前对照回执').props.onClick()
+   await read()
+   assert.ok(text(ui.render()).includes(tr('首段内容目标')+' 3 ms'))
+   assert.ok(text(ui.render()).includes(tr('每秒达标请求数按同一 Host 串行完成该服务两次计时请求的总耗时计算。')))
+   for(const [label,met] of [['普通单机服务',1],['PD 服务',0],...(ray?[['Ray 服务',2]]:[])]){
+     const line=text(tree().find(n=>n.type==='p'&&text(n).startsWith(tr(label)+' · ')))
+     assert.ok(line.includes(tr('首段内容达标请求')+' '+met+' / 2'));assert.ok(line.includes(tr('每秒达标请求数')+' '+(25*met).toFixed(2)))
+   }
+   for(const damage of [r=>{r.workload.first_content_slo_ms=2},r=>{delete r.workload.first_content_slo_ms},r=>{delete r.first_content_scope},
+     r=>{r.summary.single.first_content_goodput.target_ms=4},r=>{r.summary.single.first_content_goodput.met=2},
+     r=>{r.summary.single.first_content_goodput.measured=3},r=>{r.summary.single.first_content_goodput.active_seconds=.4},
+     r=>{r.summary.single.first_content_goodput.requests_per_second=100},r=>{delete r.summary.single.first_content_goodput},
+     r=>{r.status='incomplete';r.reason='concurrent_traffic'}]){
+     corrupt=damage;await read()
+     assert.ok(text(ui.render()).includes(tr('回执与当前操作不符')));assert.ok(!text(ui.render()).includes(tr('首段内容达标请求')))
+   }
+   corrupt=r=>{r.status='incomplete';r.reason='concurrent_traffic';for(const s of Object.values(r.summary))s.first_content_goodput=null}
+   await read();assert.ok(text(ui.render()).includes(tr('计时窗口内还有其他业务请求')))
+   assert.ok(!text(ui.render()).includes(tr('首段内容达标请求')));assert.equal(ui.calls.filter(c=>c.op==='serving-compare-step').length,steps)
+ }
+})
+
 test('a lost step response resumes the same comparison without repeating a request',async()=>{
  const {pair,result}=onlineServicePair();let count=0
  const ui=fixture((op,p)=>{
@@ -2665,30 +2729,50 @@ test('a PD standby enrollment pins the reviewed draft and service revision and r
 })
 
 test('online Ray enrollment requires the reviewed two CUDA ranks, input protocol and current run',async()=>{
- for(const lang of ['zh','en']){
+ for(const lang of ['zh','en'])for(const chat of [false,true]){
   const {task,target,group}=onlinePDCase(),tr=k=>lang==='en'?english[k]:k
+  const chatInput='openai_chat_messages_v1',textInput='openai_text_completion_v1'
   task.execution_backend='vllm_ray_cuda_v1'
-  task.plan={...task.plan,mode:'vllm_ray',pd_online_serving:false,ray_site:{network_id:'a'.repeat(25)},ray_online_serving:true}
-  task.plan.nodes=task.plan.nodes.map((n,i)=>({...n,role:i?'worker':'head',gpu_ids:[i]}))
-  target.backend=task.execution_backend;target.allocated_nodes=task.plan.nodes;target.input_protocol='openai_text_completion_v1'
-  let mismatch=true
+  task.plan={mode:'vllm_ray',max_new_tokens:24,max_concurrency:3,ray_site:{network_id:'a'.repeat(25)},ray_online_serving:true,
+   ...(chat?{ray_online_protocol:'ray-chat-sse-v1'}:{}),nodes:task.plan.nodes.map((n,i)=>({...n,role:i?'worker':'head',gpu_ids:[i]}))}
+  target.backend=task.execution_backend;target.allocated_nodes=task.plan.nodes;target.input_protocol=chat?chatInput:textInput
+  const groups=[group,{...group,service_id:'chat-input',input_protocol:chatInput},{...group,service_id:'raw-input',input_protocol:textInput}]
+  let observed
   const ui=fixture(async(op,args)=>{
-   if(op==='serving-list')return {ok:true,value:{services:[group,{...group,service_id:'raw-input',input_protocol:'openai_text_completion_v1'}]}}
+   if(op==='serving-list')return {ok:true,value:{services:groups}}
+   if(op==='serving-create'){
+    assert.deepEqual({...args.policy},{max_concurrency:3,per_replica:3,max_output_tokens:24,max_gpus:2})
+    assert.equal(args.task_id,task.id);assert.equal(args.service_id,'bound-ray')
+    groups.push({...group,service_id:args.service_id,input_protocol:target.input_protocol,members:[{...target,role:'baseline',phase:'ready'}]})
+    return {ok:true,value:{}}
+   }
    assert.equal(op,'distributed-online-target');assert.equal(args.task_id,task.id)
-   return {ok:true,value:mismatch?{...target,backend:'pd_site_v1'}:target}
+   return {ok:true,value:observed}
   },'DistributedOnlineOperations',{task},lang)
   const tree=()=>nodes(ui.render()),button=k=>tree().find(n=>n.type==='button'&&text(n)===tr(k))
   tree()[0].props.onToggle({currentTarget:{open:true}});await settle()
-  await button('核对当前 Ray 接流资格').props.onClick()
-  assert.equal(button('绑定已验收部署'),undefined)
-  mismatch=false;await button('核对当前 Ray 接流资格').props.onClick()
+  for(const mismatch of [{backend:'pd_site_v1'},{run_id:'9'.repeat(32)},{input_protocol:chat?textInput:chatInput},
+   {input_protocol:undefined},{allocated_nodes:[target.allocated_nodes[0],{...target.allocated_nodes[1],gpu_ids:[4]}]}]){
+   observed={...target,...mismatch};await button('核对当前 Ray 接流资格').props.onClick()
+   assert.equal(button('绑定已验收部署'),undefined);assert.ok(tree().some(n=>n.props?.role==='alert'))
+  }
+  observed=target;await button('核对当前 Ray 接流资格').props.onClick()
   assert.match(text(ui.render()),/head · left · GPU 0.*worker · right · GPU 1/)
   assert.ok(text(ui.render()).includes(tr('每个 Ray 运行最多登记 4096 次尝试，含撤回。用满后须排空并启动新运行。')))
   assert.ok(button('绑定已验收部署'))
-  const compatible=tree().find(n=>n.type==='select')
-  assert.deepEqual(nodes(compatible).filter(n=>n.type==='option').map(n=>n.props.value),['','raw-input'])
   task.status='recovered'
   assert.equal(button('绑定已验收部署'),undefined)
+  task.status='running'
+  const compatible=tree().find(n=>n.type==='select')
+  assert.deepEqual(nodes(compatible).filter(n=>n.type==='option').map(n=>n.props.value),chat?['','existing','chat-input']:['','raw-input'])
+  compatible.props.onChange({target:{value:chat?'chat-input':'raw-input'}})
+  assert.equal(tree().find(n=>n.type?.name==='ServiceControlPanel'&&n.props.attachOnly).props.distributedTarget.input_protocol,target.input_protocol)
+  const name=nodes(tree().find(n=>n.type==='label'&&text(n).startsWith(tr('在线服务名称')))).find(n=>n.type==='input')
+  name.props.onChange({target:{value:'bound-ray'}})
+  assert.equal(button('绑定已验收部署').props.disabled,false)
+  await button('绑定已验收部署').props.onClick()
+  assert.equal(tree().find(n=>n.type?.name==='ServiceControlPanel'&&!n.props.attachOnly).props.service.service_id,'bound-ray')
+  assert.equal(ui.calls.filter(c=>c.op==='serving-create').length,1)
  }
 })
 

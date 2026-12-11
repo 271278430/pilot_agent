@@ -21,7 +21,8 @@ from .store import digest
 SIDES = ("single", "pd")
 BACKENDS = {"single": None, "pd": "pd_site_v1", "ray": "vllm_ray_cuda_v1"}
 FIRST_CONTENT_SCOPE = "host_first_nonempty_progress"
-SAMPLE_FIELDS = ("status", "attempt_id", "prompt_tokens", "completion_tokens", "finish_reason", "quality_passed")
+SAMPLE_FIELDS = {"status": str, "attempt_id": str, "prompt_tokens": int, "completion_tokens": int,
+                 "finish_reason": str, "quality_passed": bool}
 WORKLOAD_FIELDS = ("prompt_sha256", "expected_sha256", "max_tokens", "timeout_seconds")
 RANK_FIELDS = ("server_id", "rank", "gpu_id", "bundle_index")
 
@@ -41,6 +42,7 @@ class Prepare(Selection):
     expected_output: str = Field(min_length=1, max_length=2048)
     max_tokens: int = Field(ge=1, le=128)
     timeout_seconds: int = Field(default=10, ge=1, le=20)
+    first_content_slo_ms: int | None = Field(default=None, ge=1, le=20000)
 
     @model_validator(mode="after")
     def selected_services(self):
@@ -49,6 +51,8 @@ class Prepare(Selection):
         services = self.services()
         if len(set(services.values())) != len(services):
             raise ValueError("Select distinct services for each topology")
+        if self.first_content_slo_ms is not None and self.first_content_slo_ms > self.timeout_seconds * 1000:
+            raise ValueError("The first-content target exceeds the request timeout")
         return self
 
     def services(self):
@@ -82,8 +86,7 @@ def step_order(pins):
 
 def definition_sha(key, fingerprint, pins, workload):
     fields = {k: workload[k] for k in (*WORKLOAD_FIELDS, "client_sha256")}
-    if "first_content_scope" in workload:
-        fields["first_content_scope"] = workload["first_content_scope"]
+    fields.update({k: workload[k] for k in ("first_content_scope", "first_content_slo_ms") if k in workload})
     return digest([key, fingerprint, pins, fields, step_order(pins)])
 
 
@@ -93,6 +96,10 @@ def read_definition(saved):
         if (type(pins) is dict and set(pins) in (set(SIDES), set(BACKENDS)) and type(workload) is dict
                 and workload.get("first_content_scope", FIRST_CONTENT_SCOPE) == FIRST_CONTENT_SCOPE
                 and ("ray" not in pins or "first_content_scope" in workload)
+                and ("first_content_slo_ms" not in workload or "first_content_scope" in workload
+                     and type(workload.get("timeout_seconds")) is int and 1 <= workload["timeout_seconds"] <= 20
+                     and type(workload["first_content_slo_ms"]) is int
+                     and 1 <= workload["first_content_slo_ms"] <= workload["timeout_seconds"] * 1000)
                 and workload.get("definition_sha256") == definition_sha(saved["id"], saved["fingerprint"], pins, workload)):
             return pins, workload
     except (KeyError, TypeError, ValueError):
@@ -109,7 +116,8 @@ def inputs_match(saved, pins, workload):
         prompt, expected = values
         selection = {s + "_" + k: p[k] for s, p in pins.items() for k in ("service_id", "revision")}
         spec = Prepare(comparison_id=saved["id"], **selection, prompt=prompt, expected_output=expected,
-                       max_tokens=workload["max_tokens"], timeout_seconds=workload["timeout_seconds"])
+                       max_tokens=workload["max_tokens"], timeout_seconds=workload["timeout_seconds"],
+                       first_content_slo_ms=workload.get("first_content_slo_ms"))
         return (digest(spec.model_dump(exclude_none=True)) == saved["fingerprint"] and sha(prompt) == workload["prompt_sha256"]
                 and sha(expected) == workload["expected_sha256"])
     except (KeyError, TypeError, ValueError):
@@ -208,6 +216,8 @@ class ServingComparison:
             raise ValueError("Online comparison task scope changed")
 
     def original_acceptances(self, db, pins, checked):
+        from .distributed_service import DistributedService
+
         single = pins["single"]
         try:
             job = db.execute("SELECT data,status FROM operations WHERE id=?", (single["test_id"],)).fetchone()
@@ -226,11 +236,20 @@ class ServingComparison:
                 return False
             for side in pins.keys() - {"single"}:
                 pin = pins[side]
-                row = db.execute("SELECT json_extract(data,'$.evidence') FROM pd_tasks WHERE id=?", (pin["task_id"],)).fetchone()
-                if not row or not row[0] or digest(json.loads(row[0])) != pin["acceptance_sha256"]:
+                source = (side, pin["task_id"], pin["candidate_digest"], pin["launch_id"], pin["test_id"], pin["acceptance_sha256"])
+                if source not in checked:
+                    checked[source] = False
+                    row = db.execute("SELECT data FROM pd_tasks WHERE id=?", (pin["task_id"],)).fetchone()
+                    task = stored_json(row[0], dict) if row else None
+                    if (task and task.get("id") == pin["task_id"] and task.get("execution_backend") == BACKENDS[side]
+                            and task.get("run_id") == pin["launch_id"] and task.get("acceptance_probe_id") == pin["test_id"]
+                            and (task.get("review") or {}).get("digest") == pin["candidate_digest"]
+                            and digest(task.get("evidence")) == pin["acceptance_sha256"]):
+                        checked[source] = DistributedService.verified_evidence(task, task["evidence"])
+                if not checked[source]:
                     return False
             return True
-        except (ValueError, OSError, TypeError, KeyError):
+        except (ValueError, OSError, TypeError, KeyError, AttributeError, IndexError, RecursionError, OverflowError):
             return False
 
     def prepare(self, spec, allowed):
@@ -284,6 +303,8 @@ class ServingComparison:
             raise ValueError("The accepted model manifests differ")
         workload = {"prompt_sha256": sha(spec.prompt), "expected_sha256": sha(spec.expected_output),
                     "max_tokens": spec.max_tokens, "timeout_seconds": spec.timeout_seconds, "first_content_scope": FIRST_CONTENT_SCOPE}
+        if spec.first_content_slo_ms is not None:
+            workload["first_content_slo_ms"] = spec.first_content_slo_ms
         origin = timing_origin(self.store.root, "local")
         if not origin:
             raise ValueError("The comparison timing host could not be verified")
@@ -436,7 +457,8 @@ class ServingComparison:
                 elif step["ended"] is not None and (step["ended"] < step["started"] or not finite(elapsed) or elapsed <= 0):
                     fault = "timing_unavailable"
                 sample = stored_json(step["sample"], dict) if step["sample"] is not None else receipt
-                if sample is None:
+                if (sample is None or "status" in sample and type(sample["status"]) is not str
+                        or any(sample.get(k) is not None and type(sample[k]) is not kind for k, kind in SAMPLE_FIELDS.items())):
                     sample, fault = {}, "receipt_changed"
                 if step["ended"] is not None:
                     clock = stored_json(step["timing"], list)
@@ -491,12 +513,23 @@ class ServingComparison:
                              "elapsed_ms_mean": sum(r["elapsed_ms"] for r in successful) / len(successful) if status == "measured" else None}
             if has_first:
                 summary[side]["first_content_ms_mean"] = sum(r["first_content_ms"] for r in successful) / len(successful) if status == "measured" else None
+            if "first_content_slo_ms" in workload:
+                summary[side]["first_content_goodput"] = None
+                if status == "measured":
+                    target = workload["first_content_slo_ms"]
+                    met = sum(r["first_content_ms"] <= target for r in timed)
+                    seconds = sum(r["elapsed_ms"] for r in timed) / 1000
+                    summary[side]["first_content_goodput"] = {
+                        "target_ms": target, "met": met, "measured": len(timed), "active_seconds": seconds,
+                        "requests_per_second": met / seconds,
+                    }
         return {"comparison_id": key, "status": status, "reason": reason, "next_step": len(steps) if status == "ready" else None,
                 "timing_scope": "host_serving_call_e2e", "traffic_scope": "pilot_managed_services_during_calls",
                 **({"first_content_scope": FIRST_CONTENT_SCOPE} if has_first else {}),
                 "model_manifest_sha256": pins["pd"]["model"], "services": {s: {k: pins[s][k] for k in (
                     "service_id", "revision", "task_id", "launch_id", "test_id", "acceptance_sha256")} for s in pins},
-                "workload": {k: workload.get(k) for k in WORKLOAD_FIELDS}, "rows": rows, "summary": summary, "other_requests": others}
+                "workload": {k: workload[k] for k in (*WORKLOAD_FIELDS, "first_content_slo_ms") if k in workload},
+                "rows": rows, "summary": summary, "other_requests": others}
 
     def call(self, action, args, allowed_tasks=None):
         if action == "compare":
