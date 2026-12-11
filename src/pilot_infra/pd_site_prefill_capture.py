@@ -11,6 +11,7 @@ from .pd_site_decode import verify_sender_watermarks
 from .pd_site_prefill import (
     FULL_TRANSFER_SOURCES,
     PREFILL_CANDIDATE,
+    RDMA_SOURCES,
     SINGLE_CHUNK_SOURCES,
     _sequence_contiguous,
     inspect_site_prefill,
@@ -65,6 +66,13 @@ class SitePrefillCapture(_SiteCapture):
     sources = PREFILL_CANDIDATE
     counters = True
 
+    def arm(self, frozen):
+        with self.lock:
+            if self.frozen is not None or frozen.get("loaded_sources") not in (PREFILL_CANDIDATE, RDMA_SOURCES):
+                raise ValueError("Original Prefill source generation is unavailable")
+            self.sources = dict(frozen["loaded_sources"])
+            super().arm(frozen)
+
     def collect_diagnostic(self, request):
         """Verify all enrolled sender slots independently before correlating the request."""
         with self.lock:
@@ -117,13 +125,15 @@ def diagnostic_receipt(record):
     fields = ("rank", "gpu_id", "complete_direct_kv", "reviewed_state_slots_covered", "observed_sync_aux", "aux_tcp_sends")
     rows = [{k: row[k] for k in fields} for row in diagnostic.get("rank_diagnostics", [])]
     pins = record.get("source_sha256")
-    if pins in (PREFILL_CANDIDATE, FULL_TRANSFER_SOURCES, SINGLE_CHUNK_SOURCES) and record.get("producer_tail_verified") is True:
+    if pins in (PREFILL_CANDIDATE, RDMA_SOURCES, FULL_TRANSFER_SOURCES, SINGLE_CHUNK_SOURCES) and record.get("producer_tail_verified") is True:
         for item, row in zip(rows, diagnostic.get("rank_diagnostics", []), strict=True):
             if (pins == SINGLE_CHUNK_SOURCES and ("chunk_count" in row or len(row.get("chunks", [])) > 1)
-                    or pins != PREFILL_CANDIDATE and "reused_prefix" in row):
+                    or pins not in (PREFILL_CANDIDATE, RDMA_SOURCES) and "reused_prefix" in row):
                 item["transfer_blocker"] = "prefill_content_unverified"
             else:
                 item.update({k: row[k] for k in ("transfer_source", "destination_location_sha256", "transfer_blocker", "chunk_count", "reused_prefix") if k in row})
+            if pins == RDMA_SOURCES:
+                item["rdma_calls"] = row["rdma_calls"]
     return {"engine_identity": record["engine_identity"], "diagnostic": {
         "schema": 1, "scope": record["scope"], "status": record["status"], "request_id": record["request_id"],
         "producer_tail_verified": record["producer_tail_verified"], "diagnostic_sha256": diagnostic_digest(record),

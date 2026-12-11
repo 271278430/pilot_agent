@@ -182,6 +182,8 @@ class RecommendationEvidence(Contract):
     model_manifest_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     image_digest: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
     observation_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    input_tokens: int | None = Field(default=None, strict=True, ge=16, le=16384)
+    output_tokens: int | None = Field(default=None, strict=True, ge=8, le=512)
     model_revision: int | None = Field(default=None, strict=True, ge=1)
     image_revision: int | None = Field(default=None, strict=True, ge=1)
     executor_binding_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
@@ -200,6 +202,10 @@ class ResourceProposal(Contract):
     def reviewed_scope(self):
         if self.plan.kind not in {"deploy_verify", "capacity_calibration"} or self.plan.authorization_id:
             raise ValueError("Resource review creates a new deployment, never imports a grant")
+        evidence = self.recommendation_evidence
+        if evidence and (evidence.input_tokens is not None or evidence.output_tokens is not None):
+            if self.plan.workload.input_lengths != [evidence.input_tokens] or self.plan.workload.max_new_tokens != evidence.output_tokens:
+                raise ValueError("推荐依据中的输入长度和输出上限与已选负载不一致")
         failure = self.recommendation_evidence and self.recommendation_evidence.calibration_failure
         if failure and self.plan.kind != "capacity_calibration":
             raise ValueError("A calibration failure can only authorize a separate calibration review")

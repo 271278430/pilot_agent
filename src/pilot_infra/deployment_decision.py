@@ -14,6 +14,8 @@ from .deployment_comparison import (
 )
 from .store import digest
 
+LAYOUT_FIELDS = ("topology", "parallel", "layout_sha256", "rank_evidence_sha256")
+
 
 def site_measurement(run, objective):
     conditions, _devices, cases, _, _ = run
@@ -27,32 +29,52 @@ def site_measurement(run, objective):
             "gpu_seconds_per_success": case["gpu_seconds_per_success"], "value": metric}
 
 
-def attach_layout_comparison(advice, runs):
+def attach_layout_comparison(advice, runs, *, server_ids=()):
     options = [o for o in (advice["preferred"], *advice["alternatives"]) if o]
-    eligible = [o for o in options if o["topology"] in ("single_gpu", "single_node_tp") and o.get("proposal_template")]
+    eligible = [o for o in options if len(o["nodes"]) == 1 and o.get("proposal_template") and
+                (o["topology"] in ("single_gpu", "single_node_tp") or o.get("rank_capture_available"))]
     calibration = advice.get("calibration") or {}
     targets = [t for t in calibration.get("targets", []) if t.get("proposal_template")]
     site = len({o["nodes"][0]["server_id"] for o in eligible} | {t["server_id"] for t in targets}) > 1
-    engine = advice.get("comparison_engine") or (None if site else "sglang")
+    if site:
+        eligible = [o for o in eligible if o["topology"] in ("single_gpu", "single_node_tp")]
+    engine = advice.get("comparison_engine")
+    if not engine and not site:
+        engines = {o["engine"] for o in eligible} | {t["engine"] for t in targets}
+        engine = "vllm" if engines == {"vllm"} else "sglang"
     if engine:
         eligible = [o for o in eligible if o["engine"] == engine]
         targets = [t for t in targets if t.get("engine") == engine]
-    layouts = [o["nodes"][0] for o in eligible] + targets
-    keys = {(n["server_id"], n["model_asset"], n["image_asset"], tuple(n["gpu_ids"])) for n in layouts}
-    if len(keys) < 2 or (engine == "vllm" and len({k[0] for k in keys}) < 2):
+    def placement(node, layout):
+        return (node["server_id"], node["model_asset"], node["image_asset"], tuple(node["gpu_ids"]), layout)
+
+    distinct = {placement(o["nodes"][0], o.get("layout_sha256")): o for o in eligible}
+    eligible = list(distinct.values())
+    keys = distinct.keys() | {placement(t, None) for t in targets}
+    if len(keys) < 2:
         return
     protocol = advice["experiment_protocol"]
-    measured = [(o, o["observed_baseline"]) for o in eligible if (o.get("observed_baseline") or {}).get("job_id") in runs]
+    measured = [(o, obs) for o in eligible if (obs := o.get("observed_baseline") or {}).get("job_id") in runs
+                and o.get("layout_sha256") == obs.get("layout_sha256")]
     report = {"status": "awaiting_tests", "reason": "awaiting_tests", "objective": advice["objective"],
               "metric": protocol["metric"], "ttft_slo_ms": protocol["ttft_slo_ms"],
               "model_asset": advice["model_asset"], "context_length": advice["context_length"],
+              **{k: advice[k] for k in ("input_tokens", "output_tokens", "single_node_gpu_count") if k in advice},
               "concurrency": advice["concurrency"], "total_layouts": len(keys), "tested_layouts": len(measured)}
     advice["layout_comparison"] = report
+    if advice.get("single_node_gpu_count"):
+        report["selected_server_ids"] = sorted(server_ids)
     site = len({k[0] for k in keys}) > 1
     if advice.get("comparison_engine"):
         report["comparison_engine"] = advice["comparison_engine"]
     if site:
         report.update(comparison_scope="across_servers", server_ids=sorted({k[0] for k in keys}), comparison_engine=advice.get("comparison_engine"))
+    elif engine == "vllm":
+        report["comparison_scope"] = "within_server"
+    unavailable = sorted({o["topology"] for o in options if o.get("rank_capture_available") is False})
+    if unavailable:
+        report["unmeasured_topologies"] = unavailable
+    check_origin = site or engine == "vllm"
     if (calibration.get("target_count", 0) > len(calibration.get("targets", []))
             or advice["alternatives_total"] > len(advice["alternatives"])):
         report.update(status="not_comparable", reason="candidate_limit")
@@ -70,7 +92,7 @@ def attach_layout_comparison(advice, runs):
         return
     for (_, left), (_, right) in combinations(measured, 2):
         first, second = runs[left["job_id"]], runs[right["job_id"]]
-        reason = placement_difference(first, second) if site else layout_difference(first, second, compare_recipes=True)
+        reason = placement_difference(first, second) if check_origin else layout_difference(first, second, compare_recipes=True)
         if reason:
             report.update(status="not_comparable", reason=reason)
             return
@@ -81,8 +103,10 @@ def attach_layout_comparison(advice, runs):
         value = case["ttft_goodput"]["requests_per_second"] if metric == "ttft_goodput.requests_per_second" else case[metric]
         row = {k: observed[k] for k in ("server_id", "gpu_ids", "job_id", "task_id", "evidence_sha256",
                                          "launch_job_id", "launch_evidence_sha256", "ttft_target_met", "model_manifest_sha256", "image_digest")}
+        if "parallel" in observed:
+            row.update({k: observed[k] for k in LAYOUT_FIELDS})
         node, = option["nodes"]
-        if site:
+        if check_origin:
             run = runs[observed["job_id"]]
             sample = run[0]["comparison"]
             row.update(site_measurement(run, report["objective"]))
@@ -94,7 +118,7 @@ def attach_layout_comparison(advice, runs):
         if observed.get("calibration"):
             row["calibration"] = observed["calibration"]
         results.append(row)
-    results.sort(key=lambda r: (r["server_id"], len(r["gpu_ids"]), r["gpu_ids"]))
+    results.sort(key=lambda r: (r["server_id"], len(r["gpu_ids"]), r["gpu_ids"], r.get("layout_sha256", "")))
     eligible_results = [r for r in results if r["ttft_target_met"] is not False]
     report.update(status="measured", results=results, winner=None, reason="slo_unmet")
     if eligible_results:
@@ -113,11 +137,26 @@ def attach_layout_comparison(advice, runs):
 def sources_verified(service, db, report):
     try:
         site_runs = []
+        if report.get("single_node_gpu_count") is not None:
+            selected = report["selected_server_ids"]
+            if (type(report["single_node_gpu_count"]) is not int or not 1 <= report["single_node_gpu_count"] <= 8
+                    or not isinstance(selected, list) or selected != sorted(set(selected))
+                    or any(r["server_id"] not in selected for r in report["results"])):
+                return False
         for result in report["results"]:
             summary = {"job_id": result["job_id"]}
-            site = report.get("comparison_scope") == "across_servers"
-            run = load_run(service, db, summary, max_bytes=2 << 20, placement=site)
-            if site:
+            check_origin = report.get("comparison_scope") in {"across_servers", "within_server"}
+            run = load_run(service, db, summary, max_bytes=2 << 20, placement=check_origin)
+            workload = run[0]["settings"][1]
+            if (workload["input_lengths"] != [result["input_tokens"]] or workload["max_new_tokens"] != result["output_tokens"]
+                    or any(report[k] != result[k] for k in ("input_tokens", "output_tokens") if k in report)):
+                return False
+            if (any(result.get(k) != summary.get(k) for k in LAYOUT_FIELDS) or result["server_id"] != run[0]["node"][0]
+                    or result["gpu_ids"] != list(run[1]) or result["mem_fraction_static"] != run[0]["settings"][0]["mem_fraction_static"]
+                    or report.get("single_node_gpu_count") not in (None, len(run[1]))
+                    or (result["model_manifest_sha256"], result["image_digest"]) != run[0]["assets"][:2]):
+                return False
+            if check_origin:
                 observed = site_measurement(run, report["objective"])
                 origin = run[0]["comparison"]["origin"] or {}
                 if (any(result.get(k) != v for k, v in observed.items()) or report.get("transport") != origin.get("transport")
@@ -159,13 +198,21 @@ def shared_decision(service, session, request, manifest, server_ids):
               AND json_extract(d.report,'$.concurrency')=? AND json_extract(d.report,'$.objective')=?
               AND json_extract(d.report,'$.ttft_slo_ms') IS ? AND json_extract(d.report,'$.results[0].model_manifest_sha256')=?
               AND json_extract(d.report,'$.comparison_engine') IS ?
-              AND (SELECT count(DISTINCT json_extract(value,'$.server_id')) FROM json_each(d.report,'$.results'))=?
+              AND json_extract(d.report,'$.single_node_gpu_count') IS ?
+              AND NOT EXISTS (SELECT 1 FROM json_each(d.report,'$.results')
+                  WHERE json_extract(value,'$.output_tokens') IS NOT ?
+                     OR json_extract(value,'$.input_tokens') IS NOT coalesce(?,min(1024,? -
+                         CASE WHEN coalesce(json_extract(value,'$.engine'),'sglang')='sglang' THEN 2 ELSE 0 END)))
+              AND (json_extract(d.report,'$.selected_server_ids')=json(?) OR
+                  (json_type(d.report,'$.selected_server_ids') IS NULL AND
+                   (SELECT count(DISTINCT json_extract(value,'$.server_id')) FROM json_each(d.report,'$.results'))=?))
               AND NOT EXISTS (SELECT 1 FROM json_each(d.report,'$.results')
                   WHERE json_extract(value,'$.server_id') NOT IN (SELECT value FROM json_each(?)))
               AND json_extract(t.state,'$.session_id')=s.session_id
-            ORDER BY d.rowid DESC LIMIT 1""", (session, request.model_asset, request.context_length or 1024, request.concurrency or 1,
-                                              request.objective, request.ttft_slo_ms, manifest, request.comparison_engine,
-                                              len(server_ids), json.dumps(server_ids))).fetchone()
+            ORDER BY d.rowid DESC LIMIT 1""", (session, request.model_asset, request.effective_context, request.concurrency or 1,
+                                              request.objective, request.ttft_slo_ms, manifest, request.comparison_engine, request.single_node_gpu_count,
+                                              request.output_tokens or 48, request.input_tokens, request.effective_context - (request.output_tokens or 48),
+                                              json.dumps(sorted(server_ids)), len(server_ids), json.dumps(server_ids))).fetchone()
         if not row:
             return None
         try:
@@ -174,14 +221,16 @@ def shared_decision(service, session, request, manifest, server_ids):
             return {"id": row["id"], "basis": "owner_shared_archive", "source_status": "changed_or_missing"}
         report = saved["report"]
         value = {"id": saved["id"], "created": saved["created"], "objective": report["objective"], "metric": report["metric"],
+                 **{k: report[k] for k in ("input_tokens", "output_tokens", "single_node_gpu_count") if k in report},
                  "tested_layouts": report["tested_layouts"], "basis": "owner_shared_archive"}
-        if report.get("comparison_scope") == "across_servers":
-            value.update(comparison_scope="across_servers", timing_scope=report["timing_scope"], cost_scope=report["cost_scope"])
+        if report.get("comparison_scope") in {"across_servers", "within_server"}:
+            value.update(comparison_scope=report["comparison_scope"], timing_scope=report["timing_scope"], cost_scope=report["cost_scope"])
         if not sources_verified(service, db, report):
             return {**value, "source_status": "changed_or_missing"}
         winner = report["winner"]
         return {**value, "source_status": "verified", "reason": report["reason"],
-                "winner": {k: winner[k] for k in ("server_id", "gpu_ids", "job_id", "value", "attempted", "successful")} if winner else None}
+                "winner": {k: winner[k] for k in ("server_id", "gpu_ids", "job_id", "value", "attempted", "successful", *LAYOUT_FIELDS)
+                           if k in winner} if winner else None}
 
 
 def layout_decisions(service, action, args, session=""):

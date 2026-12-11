@@ -3,8 +3,21 @@ import re
 from itertools import accumulate, pairwise
 from pathlib import Path
 
+from .contracts import ParallelLayout
 from .distributed_preparation import missing_help_flags
 from .fleet_worker import parallel_args
+from .store import digest
+
+
+def layout_reference(settings, geometry):
+    layout = ParallelLayout.model_validate(settings).model_dump()
+    modes = [name for name, enabled in (("pp", layout["pipeline_parallel_size"] > 1),
+             ("pcp", layout["prefill_context_parallel_size"] > 1), ("dcp", layout["decode_context_parallel_size"] > 1),
+             ("ep", layout["enable_expert_parallel"])) if enabled]
+    topology = "single_gpu" if geometry["world_size"] == 1 else "single_node_tp"
+    if modes:
+        topology = "single_node_" + (modes[0] if len(modes) == 1 else "mixed")
+    return {"parallel": layout, "topology": topology, "layout_sha256": digest({"parallel": layout, "geometry": geometry})}
 
 
 def candidate_layouts(ranks, config, context):

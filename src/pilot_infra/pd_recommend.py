@@ -8,6 +8,7 @@ from itertools import combinations
 from pydantic import ValidationError
 
 from .asset_service import validated_runtime_fingerprint
+from .contracts import target_tokens
 from .deployment_advice import advice_result, image_import_checks, pd_option, single_node_candidates
 from .deployment_knowledge import lookup
 from .distributed_contracts import DistributedPlan
@@ -162,7 +163,13 @@ def _role_checks(plan, node, inventory, observation, server, executor, evidence,
 
 def _seed_roles(request, inventory, observations, servers, executors, matches, images):
     """Choose an equal-TP pair and common static fraction using observed free memory on every rank."""
-    context, concurrency = request.context_length or 1024, request.concurrency or 1
+    context, concurrency = request.effective_context, request.concurrency or 1
+    try:
+        _, output = target_tokens(context, "sglang", **request.workload_selection)
+    except ValueError:
+        return None, ["workload_context_exceeded"]
+    if request.workload_selection and output > 256:
+        return None, ["distributed_output_limit"]
     viable = {}
     findings = set()
     node_limits = {}
@@ -247,6 +254,7 @@ def _seed_roles(request, inventory, observations, servers, executors, matches, i
                     backend = pd_site_check(transport, (i.get("platform") for i in pair))
                     suggestion = {"basis": "registered_asset_estimate", "tensor_ranks_per_node": tp, "context_length": context,
                             "max_concurrency": concurrency, "mem_fraction_static": fraction,
+                            **({"max_new_tokens": output, **request.workload_selection} if request.workload_selection else {}),
                             "limits_per_node": {k: min(node_limits[left][k], node_limits[right][k]) for k in node_limits[left]},
                             "requested_transport": request.pd_transport, "proposed_transport": transport,
                             "roles": [{**p, "role": "prefill", "image_asset": a},
@@ -269,7 +277,13 @@ def adoption_digest(proposal, query, nodes):
 
 def _owner_drafts(db, request, matches, mode="sglang_pd"):
     """Filter by exact asset identities before loading and ranking a bounded set of distinct recipes."""
+    if request.single_node_gpu_count:
+        return [], False
     selected = json.dumps(list(matches))
+    try:
+        _, output = target_tokens(request.effective_context, "sglang" if mode == "sglang_pd" else "vllm", **request.workload_selection)
+    except ValueError:
+        return [], False
     rows = db.execute("""
         SELECT id, json_extract(data,'$.plan'), json_extract(data,'$.plan_digest') FROM pd_tasks
         WHERE json_extract(data,'$.status')='draft' AND json_extract(data,'$.plan.mode')=?
@@ -279,9 +293,11 @@ def _owner_drafts(db, request, matches, mode="sglang_pd"):
           AND json_extract(data,'$.plan.nodes[1].model_asset') IN (SELECT value FROM json_each(?))
           AND (? IS NULL OR coalesce(json_extract(data,'$.plan.pd_transport'),'rdma')=?)
           AND coalesce(json_extract(data,'$.plan.context_length'),4096)>=?
+          AND coalesce(json_extract(data,'$.plan.max_new_tokens'),32)>=?
           AND coalesce(json_extract(data,'$.plan.max_concurrency'),2)>=?
         ORDER BY rowid DESC""", (mode, mode, selected, selected, request.pd_transport, request.pd_transport,
-                                  request.context_length or (1024 if mode == "vllm_ray" else 0), request.concurrency or 0))
+                                  request.effective_context if request.workload_selection or mode == "vllm_ray" else request.context_length or 0,
+                                  output if request.workload_selection else 0, request.concurrency or 0))
     seen, drafts = set(), []
     for index, (task_id, raw, checksum) in enumerate(rows):
         if index == 1000:
@@ -382,9 +398,10 @@ def _deployment_knowledge(service, advice, servers, model_digest=None, images=()
         knowledge = lookup(db, model_digest=model_digest, images=images, servers=nodes)
     available_images = {(image["server_id"], image["id"]) for image in images}
     matched = []
-    if baseline_targets:
+    if baseline_targets and advice.get("input_tokens") is None and advice.get("output_tokens") is None:
         with service.store.db() as db:
-            matched = matching_baselines(db, baseline_targets, context_length=advice["context_length"], concurrency=advice["concurrency"])
+            matched = matching_baselines(db, baseline_targets, context_length=advice["context_length"], concurrency=advice["concurrency"],
+                                         gpu_count=advice.get("single_node_gpu_count"))
     knowledge["performance"] = performance_experience(service, matched, platforms)
     for item in knowledge["performance"]:
         item["current_image_prepared"] = (item["server_id"], item["image_asset"]) in available_images
@@ -452,26 +469,27 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
     pending = {a["asset_id"] for a in registered_assets if a.get("operation_id")}
     images = [i for i in images if i["id"] not in pending]
     images_by_node = {(image["server_id"], image["id"]): image for image in images}
+    has_peer_model = not request.single_node_gpu_count and len({m["server_id"] for m in matches.values()}) >= 2
     with service.store.db() as db:
         locks = {key for (key,) in db.execute("SELECT resource FROM locks")}
         drafts, result["scan_truncated"] = _owner_drafts(db, request, matches)
         ray_drafts, ray_scan_truncated = [], False
-        if not request.pd_transport and len({m["server_id"] for m in matches.values()}) >= 2:
+        if not request.pd_transport and has_peer_model:
             ray_drafts, ray_scan_truncated = _owner_drafts(db, request, matches, "vllm_ray")
-        failures = _native_trial_history(db, model_digest, matches, request.pd_transport)
+        failures = [] if request.single_node_gpu_count else _native_trial_history(db, model_digest, matches, request.pd_transport)
         if failures:
             result["prior_native_failures"] = failures
         targets = [baseline_target(registered[m["server_id"]], key, model_digest, image)
                    for key, m in matches.items() for image in registered_assets
                    if image["kind"] == "image" and image["server_id"] == m["server_id"]]
-        baselines = matching_baselines(db, targets)
+        baselines = matching_baselines(db, targets, gpu_count=request.single_node_gpu_count)
         if baselines:
             result["prior_single_node_baselines"] = baselines
         namespace = digest(str(service.root))
-        transfers, requests = _paired_transfer_history(db, targets, model_digest, request.pd_transport, namespace)
+        transfers, requests = ([], []) if request.single_node_gpu_count else _paired_transfer_history(db, targets, model_digest, request.pd_transport, namespace)
         if transfers:
             result["prior_pd_transfers"] = transfers
-        if request.pd_transport in (None, "ssh_tcp"):
+        if not request.single_node_gpu_count and request.pd_transport in (None, "ssh_tcp"):
             from .pd_transport_benchmark import previous_benchmarks
 
             benchmarks = previous_benchmarks(db, targets, namespace)
@@ -523,7 +541,6 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
             if settings := frozen_fractions(receipt, task_id, plan_digest):
                 candidate["last_frozen_memory_fractions"] = settings
                 break
-    has_peer_model = len({m["server_id"] for m in matches.values()}) >= 2
     result["next_checks"] = ["inspect_saved_plan"] if candidates else ["verify_peer_model"]
     if has_peer_model and not any(c["static_review_passed"] and (request.pd_transport or c["backend_check"] == "review_musa_tcp_site") for c in candidates):
         proposal, steps = _seed_roles(request, inventory, observations, registered, executors, matches, images)
@@ -551,10 +568,12 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
         result["next_checks"] = ["inspect_saved_plan"] if candidates else []
         result["next_checks"].extend(["compose_pair_draft"] if proposal else steps)
     current_model = next((model for model in matches.values() if model["basis"] == "current"), None)
-    capacity = hybrid_capacity(current_model, request.context_length or 1024, request.concurrency or 1)
+    capacity = hybrid_capacity(current_model, request.effective_context, request.concurrency or 1)
     options, exploratory, blocked, calibration = [], [], set(), []
     ray_checks = set()
-    if not request.pd_transport and has_peer_model:
+    if has_peer_model and request.output_tokens and request.output_tokens > 256:
+        blocked.add("distributed_output_limit")
+    elif not request.pd_transport and has_peer_model:
         ray_options, ray_checks = _ray_advice(service, ray_drafts, matches, images_by_node, observations, executors, locks)
         options.extend(ray_options)
         blocked.update(ray_checks)
@@ -565,7 +584,7 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
         calibration.extend(measurements)
         blocked.update(checks)
     for draft in candidates:
-        if (draft["static_review_passed"] and draft["context_length"] >= (request.context_length or 1024)
+        if (draft["static_review_passed"] and draft["context_length"] >= request.effective_context
                 and draft["max_concurrency"] >= (request.concurrency or 1)):
             target = options if draft["backend_check"] == "review_musa_tcp_site" else exploratory
             target.append(pd_option(draft["roles"], "reviewed_draft", source_task_id=draft["source_task_id"],
@@ -580,6 +599,10 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
         exploratory.append(pd_option(roles, "capacity_estimate", pd_transport=proposal["proposed_transport"],
                                      required_checks=proposal["next_checks"]))
         blocked.update(proposal["next_checks"])
+    if request.workload_selection:
+        for option in (*options, *exploratory):
+            if option["topology"] in {"prefill_decode", "vllm_ray"}:
+                option["required_checks"] = [*option["required_checks"], "measure_distributed_workload"]
     if not registered:
         blocked.add("register_server")
     measurement_plan = _calibration(service, calibration, targets, executors, images_by_node, namespace) if capacity else None
@@ -609,6 +632,16 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
                         owner=owner, session_id=session_id)
     advice["knowledge"] = _deployment_knowledge(service, advice, registered, model_digest, images, observations, targets if baselines else ())
     result["deployment_advice"] = advice
+    if request.single_node_gpu_count:
+        result["next_checks"] = advice["blocking_checks"]
+    if request.workload_selection:
+        for group in ("prior_single_node_baselines", "prior_pd_transfers", "prior_native_failures", "prior_transport_benchmarks"):
+            for item in result.get(group, []):
+                item["workload_match"] = "unverified"
+        for candidate in result["candidates"]:
+            if path := candidate.get("transport_advice"):
+                path["workload_match"] = "unverified"
+                path.pop("workload_observation_ids", None)
     return result
 
 

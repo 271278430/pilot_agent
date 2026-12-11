@@ -1,3 +1,8 @@
+import hashlib
+import math
+import re
+
+
 class GenerationStream:
     def __init__(self, native=False, model=None):
         self.native, self.model = native, model
@@ -59,3 +64,40 @@ class GenerationStream:
         usage.update(counters)
         self.output, self.usage, self.finish = text, usage, finish or self.finish
         return changed
+
+    def accept_chat(self, item):
+        if not isinstance(item, dict) or item.get("object", "chat.completion.chunk") != "chat.completion.chunk":
+            raise ValueError("Expected an OpenAI chat stream")
+        choices = item.get("choices", [])
+        if not isinstance(choices, list) or any(not isinstance(c, dict) or "text" in c or "message" in c for c in choices):
+            raise ValueError("Expected incremental chat content")
+        return self.accept(item)
+
+    def completed_chat_usage(self, limit):
+        usage = self.usage
+        if any(type(usage.get(k)) is not int or usage[k] <= 0 for k in ("prompt_tokens", "completion_tokens")):
+            return False
+        total = usage["prompt_tokens"] + usage["completion_tokens"]
+        return usage["completion_tokens"] <= limit and (
+            "total_tokens" not in usage or type(usage["total_tokens"]) is int and usage["total_tokens"] == total)
+
+
+def matches_protocol(value, expected):
+    return (type(value) is dict and value == expected
+            and all(type(value[key]) is type(item) for key, item in expected.items()))
+
+
+def valid_serving_sample(value, text, max_tokens, *, complete=False):
+    fields = {"output_chars", "output_sha256", "content_chunks", "ttft_ms", "tpot_estimate_ms", "prompt_tokens", "completion_tokens"}
+    return (type(value) is dict and set(value) - {"generation_protocol", "finish_reason"} == fields
+            and ("finish_reason" not in value or value["finish_reason"] in ("stop", "length"))
+            and type(value["output_chars"]) is int and 0 <= value["output_chars"] <= 65536
+            and type(value["output_sha256"]) is str and re.fullmatch("[a-f0-9]{64}", value["output_sha256"])
+            and (text is None or type(text) is str and value["output_chars"] == len(text) and value["output_sha256"] == hashlib.sha256(text.encode()).hexdigest())
+            and type(value["content_chunks"]) is int and 0 <= value["content_chunks"] <= min(4096, value["output_chars"])
+            and bool(value["output_chars"]) == bool(value["content_chunks"]) == (value["ttft_ms"] is not None)
+            and all(v is None or type(v) in (int, float) and math.isfinite(v) and 0 <= v <= 300000
+                    for v in (value["ttft_ms"], value["tpot_estimate_ms"]))
+            and all(v is None or type(v) is int and v >= 0 for v in (value["prompt_tokens"], value["completion_tokens"]))
+            and (not complete or value["output_chars"] and value["prompt_tokens"] and value["completion_tokens"])
+            and (value["completion_tokens"] is None or value["completion_tokens"] <= max_tokens))

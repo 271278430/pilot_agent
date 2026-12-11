@@ -304,3 +304,16 @@ def test_full_suite_checks_product_scenarios_without_repeating_their_workloads(t
     summary = full_project_check.scenario_summary(tmp_path)
     assert summary["counts"]["tests"] == 3 and summary["passed"] is passed
     assert summary["counts"]["passed"] == (2 if outcome else 3)
+    assert summary["group_counts"]["online_optimization"]["passed"] == 1
+    assert summary["group_counts"]["resource_selection"]["passed"] == int(passed)
+    assert summary["group_counts"]["resource_selection"]["skipped"] == int(outcome == "<skipped/>")
+
+
+@pytest.mark.parametrize(("counts", "complete"), [
+    (None, False), ({"tests": 0, "passed": 0, "skipped": 0}, False),
+    ({"tests": 4, "pass": 0, "skipped": 4}, False), ({"tests": 3, "passed": 1, "skipped": 1}, False),
+    ({"tests": 4, "pass": 3, "skipped": 1, "fail": 1}, False),
+    ({"tests": 4, "pass": 3, "skipped": 1}, True), ({"tests": 2, "passed": 2, "skipped": 0}, True),
+])
+def test_release_requires_complete_measurements_from_every_test_suite(counts, complete):
+    assert full_project_check.completed_suite(counts) is complete

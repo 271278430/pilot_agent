@@ -172,8 +172,8 @@ def node_counts(log: Path) -> dict | None:
 
 
 def scenario_summary(report: Path) -> dict:
-    groups = dict.fromkeys(("resource_selection", "cross_node", "online_optimization"), 0)
     counts = dict.fromkeys(("tests", "passed", "failures", "errors", "skipped"), 0)
+    group_counts = {name: counts.copy() for name in ("resource_selection", "cross_node", "online_optimization")}
     xml = report / "pytest.xml"
     if xml.is_file():
         for case in ET.parse(xml).iter("testcase"):
@@ -181,12 +181,15 @@ def scenario_summary(report: Path) -> dict:
             if not markers:
                 continue
             counts["tests"] += 1
-            if len(markers) == 1 and markers[0].get("value") in groups:
-                groups[markers[0].get("value")] += 1
             status = next((key for tag, key in (("error", "errors"), ("failure", "failures"), ("skipped", "skipped"))
                            if case.find(tag) is not None), "passed")
             counts[status] += 1
-    return {"groups": groups, "counts": counts, "scope": "local_host_browser_and_simulated_accelerators",
+            group = group_counts.get(markers[0].get("value")) if len(markers) == 1 else None
+            if group is not None:
+                group["tests"] += 1
+                group[status] += 1
+    groups = {name: group["tests"] for name, group in group_counts.items()}
+    return {"groups": groups, "group_counts": group_counts, "counts": counts, "scope": "local_host_browser_and_simulated_accelerators",
             "passed": all(groups.values()) and sum(groups.values()) == counts["tests"] == counts["passed"]}
 
 
@@ -220,6 +223,14 @@ def scenario_run(report: Path) -> int:
     if not all(scenarios["groups"].values()):
         print("Missing scenario groups:", ", ".join(group for group, selected in scenarios["groups"].items() if not selected))
     return 0 if complete else 1
+
+
+def completed_suite(counts):
+    if not counts or any(type(value) is not int or value < 0 for value in counts.values()):
+        return False
+    passed = counts.get("passed", counts.get("pass", 0))
+    return (passed > 0 and not any(counts.get(key) for key in ("fail", "failures", "errors"))
+            and passed + counts["skipped"] == counts["tests"])
 
 
 def full_run(report: Path, require_scenarios=False) -> int:
@@ -289,7 +300,11 @@ def full_run(report: Path, require_scenarios=False) -> int:
         result["counts"] = pytest_counts(report, junit)
         save(result)
     state["source_at_finish"] = source_revision(ROOT)
-    state["passed"] = all(stage["exit_code"] == 0 for stage in state["stages"]) and (not require_scenarios or state["scenarios"]["passed"])
+    incomplete = [stage["stage"] for stage in state["stages"] if "counts" in stage and not completed_suite(stage["counts"])]
+    state["incomplete_test_suites"] = incomplete
+    state["passed"] = all(stage["exit_code"] == 0 for stage in state["stages"]) and (not require_scenarios or (state["scenarios"]["passed"] and not incomplete))
+    if require_scenarios and incomplete:
+        print("Incomplete test suite results:", ", ".join(incomplete))
     if require_scenarios and not state["scenarios"]["passed"]:
         print("Required product scenarios are incomplete. See the scenario groups and counts in summary.json.")
     (report / "summary.json").write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

@@ -131,6 +131,32 @@ def test_rdma_namespace_evidence_distinguishes_device_assignment_and_routes(faul
     assert check_capture(row, pins, local, peer)[key] is False
 
 
+@pytest.mark.parametrize("second_route,expected", [("valid", "verified"), ("old", "unobserved"),
+    ("missing", "unobserved"), ("wrong_link", "mismatch"), ("no_gid", "mismatch"), ("gateway", "mismatch")])
+def test_peer_route_checks_every_reviewed_vf(second_route, expected):
+    from pilot_infra.rdma_site import check_capture
+
+    local, peer, other = "192.0.2.1", "192.0.2.2", "192.0.2.11"
+    pins, record = rdma_namespace_example(local, peer, 1)
+    ns = record["namespace"]
+    pin = {"pci": "0000:41:01.1", "port": 1}
+    pins["hcas"]["mlx5_1"] = pin
+    ns["hcas"]["mlx5_1"] = {**ns["hcas"]["mlx5_0"], **pin, "vf_indices": [2],
+        "verbs": [{"name": "uverbs1", "sysfs": "231:193", "character_device": "231:193"}],
+        "gids": [] if second_route == "no_gid" else [{"type": "RoCE v2", "netdev": "vf1", "gid": "::ffff:" + other}]}
+    ns["links"].append({**ns["links"][0], "ifname": "mlx5_1", "netdev": "vf1"})
+    ns["interfaces"].append({"name": "vf1", "pci": pin["pci"], "addresses": [other]})
+    if second_route != "old":
+        row = {"dev": "vf0" if second_route == "wrong_link" else "vf1", "prefsrc": other, "dst": peer}
+        if second_route == "gateway":
+            row["gateway"] = "192.0.2.3"
+        ns["bound_routes"] = {"vf0": ns["route"], "vf1": [] if second_route == "missing" else [row]}
+    routes = []
+    checks = check_capture(record, pins, local, peer, vf_routes=routes)
+    assert checks["peer_route"] is (expected == "verified")
+    assert routes == [{"hca": "mlx5_0", "port": 1, "status": "verified"}, {"hca": "mlx5_1", "port": 1, "status": expected}]
+
+
 def test_pd_rdma_live_and_offline_site_review_share_originals_and_never_authorize_model_io(tmp_path, monkeypatch, capsys):
     from pilot_host.business_cli import main
     from pilot_infra.distributed_service import DistributedService
@@ -173,6 +199,7 @@ def test_pd_rdma_live_and_offline_site_review_share_originals_and_never_authoriz
     service.assets.transport = SimpleNamespace(observe_files=observe)
     result = run("rdma_site")
     assert sorted(calls) == ["node-0", "node-1"] and all(row["status"] == "verified" for row in result["nodes"])
+    assert all(row["vf_routes"] == [{"hca": "mlx5_0", "port": 1, "status": "verified"}] for row in result["nodes"])
     assert not result["ready_for_execution"] and not result["request_transport_verified"]
     assert not any(secret in json.dumps(result) for secret in ("assigned-vf", "10.0.0.", "0000:41:", "fingerprint"))
     assert run("rdma_record") == {**result, "scope": "rdma_record"} and len(calls) == 2
@@ -181,6 +208,7 @@ def test_pd_rdma_live_and_offline_site_review_share_originals_and_never_authoriz
     archived = cli("rdma-record")
     assert archived["nodes"][0]["status"] == "verified"
     assert archived["nodes"][1]["status"] == "registration_changed" and archived["nodes"][1]["checks"] == {}
+    assert "vf_routes" not in archived["nodes"][1]
     assert archived["observed_at"] == result["observed_at"] and len(calls) == 2
     with pytest.raises(ValueError, match="another session"):
         service.probe({"task_id": task["id"], "check": "rdma_record"}, session_id="other-root")

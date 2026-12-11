@@ -10,7 +10,7 @@ from .fleet_transport import FleetTransport
 from .node_authority import require_operation
 from .resource_assessment import check_gpu_occupancy
 from .resource_registry import ResourceRegistry
-from .software_templates import RMS_TEMPLATES
+from .software_templates import OPERATOR_TEMPLATES
 
 
 class RegisteredWorkbench:
@@ -72,7 +72,7 @@ class RegisteredWorkbench:
         selected = []
         if ids:
             observed = self.transport.transport.observe(current)
-            share = current['policy'].get('gpu_sharing') == 'shared' and self.profile.get('template') not in RMS_TEMPLATES
+            share = current['policy'].get('gpu_sharing') == 'shared' and self.profile.get('template') not in OPERATOR_TEMPLATES
             check_gpu_occupancy(
                 observed, ids, allow_shared=share
             )

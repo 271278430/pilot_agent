@@ -11,9 +11,9 @@ from pilot_infra.build_worker import RUNNER, perform
 from pilot_infra.software_templates import RMS_NATIVE_SEED, material
 
 
-def candidate(bf16_shape=None):
+def candidate(bf16_shape=None, template=None):
     files = {"kernel.py": "a" * 64}
-    template = "rmsnorm_bf16_cuda" if bf16_shape is not None else "rmsnorm_torch"
+    template = template or ("rmsnorm_bf16_cuda" if bf16_shape is not None else "rmsnorm_torch")
     spec = material(template, "/usr/bin/python3", bf16_shape)
     checks = {name: hashlib.sha256(value.encode()).hexdigest() for name, value in {
         "verify.py": spec["checks"]["verify.py"], "runner.py": RUNNER,
@@ -37,6 +37,12 @@ def candidate(bf16_shape=None):
                      compute_capability=[8, 0], device="Native BF16 fixture", benchmark_dtype="torch.bfloat16", benchmark_shape=list(bf16_shape),
                      cases=[{"shape": list(shape), "layout": layout, "eps": eps, "dtype": "torch.bfloat16",
                              "max_scaled_error": .003, "tolerance": 1/128} for shape, layout, eps in rows])
+    if template == "swiglu_bf16_cuda":
+        shapes = list(dict.fromkeys(((1, 16), (17, 272), (256, 1024), tuple(bf16_shape))))
+        proof.update(protocol="pilot-swiglu-cuda-bf16-v1", sglang_version="0.5.17", native_operator="sgl_kernel::silu_and_mul",
+                     native_output_index=0, cases=[{"shape": list(shape), "case": label, "dtype": "torch.bfloat16",
+                     "output_shape": [shape[0], shape[1] // 2], "reference_error": .002, "max_scaled_error": .003, "tolerance": 1/128}
+                     for shape, label in [*((s, "random") for s in shapes), ((1, 16), "signed_extremes")]])
     run = {"candidate_id": "c1", "source_manifest": files, "frozen_source_unchanged": True,
            "checks_manifest": checks, "checks_unchanged": True, "status": "completed", "passed": True,
            "steps": [{"stage": "operator_validation", "exit_code": 0}], "gpu_execution": True,
@@ -54,6 +60,52 @@ def test_native_candidate_and_verifier_are_packaged_and_compile():
     assert spec["files"]["kernel.py"] == RMS_NATIVE_SEED
     compile(spec["files"]["kernel.py"], "kernel.py", "exec")
     compile(spec["checks"]["verify.py"], "verify.py", "exec")
+
+
+@pytest.mark.parametrize("field,value", [("protocol", "pilot-rmsnorm-cuda-bf16-v1"), ("sglang_version", "0.5.18"),
+    ("native_output_index", True), ("native_operator", "aten::silu"), ("native_bf16", False), ("reference_dtype", "torch.float16"),
+    ("output_shape", [17, 272]), ("reference_error", .1), ("max_scaled_error", float("nan")), ("case", "random")])
+def test_fused_gate_requires_packed_reference_and_original_native_operator(field, value):
+    task = candidate([64, 2048], "swiglu_bf16_cuda")
+    proof = task["results"][0]["business_evidence"]
+    assert build_validation(task)["operator_performance"] == "improved"
+    if field in proof:
+        proof[field] = value
+    else:
+        proof["cases"][-1][field] = value
+    assert build_validation(task)["gpu_numerical"] == "not_validated"
+
+
+def test_swiglu_comparison_binds_the_native_kernel_to_the_workbench_image():
+    from pilot_infra.software_templates import swiglu_image
+
+    image = {"engine": "sglang", "platform": "cuda", "environment": {"packages": {"sglang": "0.5.17"}}}
+    assert swiglu_image(image)
+    assert not swiglu_image({**image, "engine": "vllm"}) and not swiglu_image({**image, "platform": "musa"})
+    env = image["environment"]
+    env["runtime_packages_sha256"] = "e" * 64
+    assert not swiglu_image(image)
+    loaded = {"schema": 1, "package": {"source": "image", "sha256": "f" * 64}, "gelu_and_mul": True,
+              "native_modules": [{"name": "sgl_kernel.common_ops", "source": "image", "sha256": "a" * 64}]}
+    env["cli_diagnostics"] = {"sglang_model_class_import": {"loaded_kernel": loaded}}
+    assert swiglu_image(image)
+    loaded["native_modules"][0]["source"] = "pilot_packages"
+    assert not swiglu_image(image)
+
+
+@pytest.mark.parametrize("native,version,devices", [(False, "0.5.17", 1), (True, "0.5.18", 1), (True, "0.5.17", 0)])
+def test_swiglu_verifier_rejects_an_unmatched_runtime_before_benchmarking(monkeypatch, native, version, devices):
+    import sys
+    from types import SimpleNamespace
+
+    from pilot_infra import swiglu_bf16_check
+
+    cuda = SimpleNamespace(get_device_capability=lambda: (8, 0), device_count=lambda: devices,
+                           is_bf16_supported=lambda *, including_emulated: native and not including_emulated)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(version=SimpleNamespace(cuda="12.4", hip=None), cuda=cuda))
+    monkeypatch.setattr(swiglu_bf16_check, "version", lambda _: version)
+    with pytest.raises(RuntimeError):
+        swiglu_bf16_check.verify(64, 2048)
 
 
 @pytest.mark.parametrize("field,value", [

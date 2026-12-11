@@ -198,10 +198,10 @@ def _role_limits(node, component):
     return nano, memory, shm, disk - shm
 
 
-def _restricted(row):
+def _restricted(row, *, require_auto_remove=True):
     host = row["HostConfig"]
     return (host.get("Privileged") is False and host.get("ReadonlyRootfs") is True
-            and host.get("AutoRemove") is True and host.get("CapDrop") == ["ALL"]
+            and type(host.get("AutoRemove")) is bool and (host["AutoRemove"] or not require_auto_remove) and host.get("CapDrop") == ["ALL"]
             and set(host.get("SecurityOpt") or ()) in ({"no-new-privileges"}, {"no-new-privileges:true"})
             and (host.get("RestartPolicy") or {}).get("Name") in {"no", ""}
             and host.get("PidMode") in {"", None} and host.get("IpcMode") in {"private", ""}
@@ -622,7 +622,8 @@ class PDSiteDocker:
         if "image_python_path" in expected and not worker.validate_image_python_path(expected["image_python_path"]):
             raise ValueError("Invalid enrolled image Python path")
         node, = [n for n in plan["nodes"] if n["role"] == scope["role"] and n["server_id"] == scope["server_id"]]
-        if (profile.get("schema") != 1 or scope["role"] not in {"prefill", "decode"}
+        if (profile.get("schema") != 1 or profile.get("purpose", "model_deployment") != "model_deployment"
+                or scope["role"] not in {"prefill", "decode"}
                 or plan["mode"] != "sglang_pd" or plan["pd_transport"] != "ssh_tcp"
                 or worker.digest(plan) != scope["plan_digest"] or not _same(expected, recipe)
                 or not _same(expected["node"], node) or expected["model_path"] != profile["model_path"]

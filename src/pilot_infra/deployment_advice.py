@@ -3,10 +3,11 @@
 import math
 import re
 
-from .contracts import Workload
+from .contracts import Workload, target_tokens
 from .distributed_preparation import runtime_preparation
+from .fleet_worker import layout_observer_available
 from .node_authority import allowed_operations
-from .parallel_layout import candidate_layouts, single_layout
+from .parallel_layout import candidate_layouts, layout_reference, single_layout
 from .resource_assessment import (
     check_capacity,
     hybrid_capacity,
@@ -52,9 +53,10 @@ def advice_result(request, candidates=(), checks=(), exploratory=(), *, hybrid_c
     metric = {"resource_efficiency": "gpu_seconds_per_success",
               "latency": "ttft_p95_ms", "throughput": "ttft_goodput.requests_per_second"}[request.objective]
     return {
-        "model_asset": request.model_asset, "objective": request.objective, "context_length": request.context_length or 1024,
+        "model_asset": request.model_asset, "objective": request.objective, "context_length": request.effective_context, **request.workload_selection,
         "concurrency": request.concurrency or 1, "preferred": preferred, "alternatives": alternatives,
         **({"comparison_engine": request.comparison_engine} if request.comparison_engine else {}),
+        **({"single_node_gpu_count": request.single_node_gpu_count} if request.single_node_gpu_count else {}),
         "alternatives_total": len(others), "status": "baseline_available" if preferred else "needs_evidence",
         "blocking_checks": [] if preferred else sorted(set(checks)),
         "next_experiment": experiment,
@@ -146,7 +148,13 @@ def calibration_static_mib(model, capacity, ranks):
     return rank_static_mib(known, ranks)
 
 
-def _calibration_targets(image, model, asset, observation, devices, capacity, executor, limits):
+def workload_evidence(context, engine, length, output):
+    if (length, output) == target_tokens(context, engine):
+        return {}
+    return {"input_tokens": length, "output_tokens": output}
+
+
+def _calibration_targets(image, model, asset, observation, devices, capacity, executor, limits, selection):
     groups = {}
     for gpu in devices:
         free, total = gpu.get("free_mib"), gpu.get("total_mib")
@@ -170,15 +178,15 @@ def _calibration_targets(image, model, asset, observation, devices, capacity, ex
                            and _compatible_image(image, {**observation, "gpus": group[:ranks]}, model["manifest"]["config"], model["manifest"]["digest"]))
                 choices.append((*choice, fraction if bounded else None))
     binding = calibration_binding(executor)
-    return [_calibration_target(image, model, asset, observation, capacity, binding, limits, ids, fraction)
+    return [_calibration_target(image, model, asset, observation, capacity, binding, limits, ids, fraction, selection)
             for _, _, ids, fraction in sorted(choices)]
 
 
-def _calibration_target(image, model, asset, observation, capacity, binding, limits, ids, fraction):
+def _calibration_target(image, model, asset, observation, capacity, binding, limits, ids, fraction, selection):
     target = {"server_id": model["server_id"], "model_asset": asset, "model_manifest_sha256": model["manifest"]["digest"],
             "image_asset": image["id"], "image_digest": image["digest"], "engine": image["engine"],
             "gpu_ids": ids, "observation_digest": observation["digest"],
-            "context_length": capacity["context_length"], "concurrency": capacity["concurrency"]}
+            "context_length": capacity["context_length"], "concurrency": capacity["concurrency"], **selection}
     if not binding:
         return {**target, "review_blocker": "verify_calibration_executor"}
     if type(model.get("revision")) is not int or model["revision"] < 1:
@@ -188,6 +196,7 @@ def _calibration_target(image, model, asset, observation, capacity, binding, lim
     if fraction is None:
         return {**target, "review_blocker": "verify_rank_capacity"}
     context = capacity["context_length"]
+    workload = Workload.calibration(context, capacity["concurrency"], **selection)
     target["proposal_template"] = {
         "plan": {
             "title": "Hybrid attention capacity calibration",
@@ -195,13 +204,14 @@ def _calibration_target(image, model, asset, observation, capacity, binding, lim
             "kind": "capacity_calibration", "strategy": "single", "performance_required": False,
             "machine_id": model["server_id"], "gpu_ids": ids, "model_asset": asset, "image_asset": image["id"],
             "deadline_seconds": limits["duration_seconds"],
-            "serving": {"context_length": context, "mem_fraction_static": fraction, "max_new_tokens": 48,
+            "serving": {"context_length": context, "mem_fraction_static": fraction, "max_new_tokens": workload.max_new_tokens,
                         "attention_backend": image["stack_recipe"]["attention_backends"][0]},
-            "workload": Workload.calibration(context, capacity["concurrency"]).model_dump(),
+            "workload": workload.model_dump(),
         },
         "limits": limits, "reason": "Collect runtime evidence for the unknown memory footprint in one isolated batch.",
         "recommendation_evidence": {"model_manifest_sha256": target["model_manifest_sha256"], "image_digest": image["digest"],
             "observation_digest": observation["digest"], "executor_binding_sha256": binding,
+            **workload_evidence(context, image["engine"], workload.input_lengths[0], workload.max_new_tokens),
             "model_revision": model["revision"], "image_revision": image["fleet_asset_revision"]},
     }
     return target
@@ -269,7 +279,7 @@ def single_node_candidates(request, server, row, observation, executor, matches,
     asset = request.model_asset if request.model_asset in current else min(current)
     model = matches[asset]
     config = model["manifest"]["config"]
-    context, concurrency = request.context_length or 1024, request.concurrency or 1
+    context, concurrency = request.effective_context, request.concurrency or 1
     if context > 32768:
         return [], {"check_context_limit"}, []
     requirements = model_requirements(model, context, concurrency)
@@ -291,25 +301,32 @@ def single_node_candidates(request, server, row, observation, executor, matches,
                and g.get("platform") == observation["accelerator_platform"]]
     results, calibrations = [], []
     for image in verified:
+        try:
+            input_tokens, output_tokens = target_tokens(context, image["engine"], **request.workload_selection)
+        except ValueError:
+            gaps.add("workload_context_exceeded")
+            continue
         issues = image_import_checks(image, model, require_collector=bool(capacity))
         if issues:
             gaps.update(issues)
             continue
         if capacity:
             remote = executor if server["connection"]["transport"] in {"ssh", "ssh_chain", "existing_tunnel"} else None
-            targets = _calibration_targets(image, model, asset, observation, devices, capacity, remote, limits)
+            targets = _calibration_targets(image, model, asset, observation, devices, capacity, remote, limits, request.workload_selection)
+            if request.single_node_gpu_count:
+                targets = [t for t in targets if len(t["gpu_ids"]) == request.single_node_gpu_count]
             calibrations.extend(targets)
             gaps.add("measure_state_pool" if targets else "verify_rank_capacity")
             continue
         stack = image["stack_recipe"]
-        output_tokens = 48
         context_headroom = 2 if image["engine"] == "sglang" else 0
-        input_tokens = min(1024, context - output_tokens - context_headroom)
         reason = "Measure a resource-matched baseline."
         if context_headroom:
             reason += " The SGLang baseline leaves at least 2 context tokens free for its fixed-length generation test."
         max_ranks = min(len(devices), 8) if "tensor_parallel" in stack["capabilities"] else 1
-        layouts = ((ranks, topology, layout) for ranks in range(1, max_ranks + 1)
+        observe_ranks = image["environment"].get("cli_checks", {}).get("vllm_server_help") is True and layout_observer_available(
+            image, {"parallel": {"tensor_parallel_size": 1}, "disable_cuda_graph": True})
+        layouts = ((ranks, topology, layout) for ranks in range(1, max_ranks + 1) if request.single_node_gpu_count in (None, ranks)
                    for topology, layout in candidate_layouts(ranks, config, context)
                    if layout is None or (image["engine"] == "vllm" and image.get("environment", {}).get("cli_checks", {}).get("vllm_server_help") is True))
         for ranks, topology, layout in layouts:
@@ -324,6 +341,7 @@ def single_node_candidates(request, server, row, observation, executor, matches,
                 "image_asset": image["id"],
                 "deadline_seconds": limits["duration_seconds"],
                 "serving": {"context_length": context, "mem_fraction_static": fraction,
+                            **({"max_new_tokens": output_tokens} if request.output_tokens is not None else {}),
                             "attention_backend": stack["attention_backends"][0]},
                 "workload": {"concurrency": [concurrency], "input_lengths": [input_tokens],
                              "requests_per_case": max(4, concurrency), "max_new_tokens": output_tokens},
@@ -332,13 +350,26 @@ def single_node_candidates(request, server, row, observation, executor, matches,
                 plan["ttft_slo_ms"] = request.ttft_slo_ms
             if layout:
                 plan["serving"]["parallel"] = layout
+            elif observe_ranks:
+                plan["serving"]["parallel"] = {"tensor_parallel_size": ranks}
             try:
                 geometry = single_layout(plan, model, image)
+            except ValueError:
+                if layout:
+                    continue
+                plan["serving"].pop("parallel", None)
+                geometry = None
+            reference = {}
+            if geometry:
+                reference = layout_reference(plan["serving"]["parallel"], geometry)
+                plan["serving"]["parallel"] = reference["parallel"]
+                reference.update(parallel_layout=geometry, rank_capture_available=observe_ranks and reference["parallel"]["prefill_context_parallel_size"] == 1)
+            try:
                 check_capacity(observation, plan, limits, model, root, image["engine"])
             except ValueError:
                 continue
             evidence = {"model_manifest_sha256": model["manifest"]["digest"], "image_digest": image["digest"],
-                        "observation_digest": observation["digest"]}
+                        "observation_digest": observation["digest"], **workload_evidence(context, image["engine"], input_tokens, output_tokens)}
             if model.get("revision") is not None:
                 evidence["model_revision"] = model["revision"]
             if image.get("fleet_asset_revision") is not None:
@@ -348,12 +379,22 @@ def single_node_candidates(request, server, row, observation, executor, matches,
                 "nodes": [{"server_id": server["id"], "gpu_ids": ids, "model_asset": asset,
                            "image_asset": image["id"], "role": "serve"}],
                 "basis": "capacity_estimate", "tensor_parallel_size": tensor_ranks, "total_gpus": ranks,
-                **({"parallel_layout": geometry} if geometry else {}),
+                **reference,
                 "mem_fraction_static": fraction, "min_free_mib": min_free,
                 "memory_parameter": "--mem-fraction-static" if image["engine"] == "sglang" else "--gpu-memory-utilization",
                 "proposal_template": {"plan": plan, "limits": limits, "reason": reason,
                                       "recommendation_evidence": evidence},
             })
+    groups = {}
+    for option in results:
+        if option.get("rank_capture_available"):
+            node, = option["nodes"]
+            groups.setdefault((node["image_asset"], tuple(node["gpu_ids"])), []).append(option)
+    for options in groups.values():
+        fraction = max(option["mem_fraction_static"] for option in options)
+        for option in options:
+            option["mem_fraction_static"] = fraction
+            option["proposal_template"]["plan"]["serving"]["mem_fraction_static"] = fraction
     return results, set() if results else (gaps or {"verify_rank_capacity"}), calibrations
 
 

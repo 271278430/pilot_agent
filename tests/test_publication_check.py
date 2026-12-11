@@ -153,6 +153,26 @@ def test_outgoing_history_checks_intermediate_commits_and_paths(tmp_path, monkey
     assert check_publication.main() == 0
 
 
+@pytest.mark.parametrize("restricted_field", ["author", "committer", None])
+def test_publication_can_check_both_git_identity_addresses_without_printing_them(tmp_path, monkeypatch, capsys, restricted_field):
+    private = "private-person@example.invalid"
+    for field in ("author", "committer"):
+        monkeypatch.setenv("GIT_" + field.upper() + "_NAME", "Fixture")
+        monkeypatch.setenv("GIT_" + field.upper() + "_EMAIL",
+                           private if field == restricted_field else "42+fixture@users.noreply.github.com")
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "public.txt").write_text("fixture", encoding="utf-8")
+    subprocess.run(["git", "add", "public.txt"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"], cwd=tmp_path, check=True)
+    monkeypatch.setattr(check_publication, "ROOT", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["check_publication.py", "--history", "HEAD", "--github-noreply"])
+    assert check_publication.main() == int(restricted_field is not None)
+    output = capsys.readouterr().out
+    assert private not in output
+    if restricted_field:
+        assert f"<commit {restricted_field}>" in output
+
+
 def test_archivable_index_bytes_and_private_names_are_checked_without_disclosure(tmp_path, monkeypatch, capsys):
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     alias = "owned-" + "fixture-node"

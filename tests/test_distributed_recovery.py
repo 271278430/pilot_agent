@@ -163,11 +163,11 @@ def test_foreign_or_ambiguous_receipt_does_not_certify_cleanup(field):
 
 @pytest.mark.parametrize("failed_fence", [None, "node-1"])
 def test_coordinator_fences_both_nodes_before_settlement(tmp_path, monkeypatch, failed_fence):
-    from tests.test_distributed_planning import Adapter, lock_count, plan, preflight_fixture
+    from tests.test_distributed_planning import Adapter, lock_count, preflight_fixture, tcp_plan
 
-    service, *_ = preflight_fixture(tmp_path, monkeypatch)
+    service, *_ = preflight_fixture(tmp_path, monkeypatch, transport="ssh")
     service.adapter = Adapter()
-    task = service.create(plan())
+    task = service.create(tcp_plan())
     review = service.review(task["id"])
     assert service.start(task["id"], review["review_digest"])["status"] == "running"
     calls = []
@@ -202,14 +202,14 @@ def test_coordinator_fences_both_nodes_before_settlement(tmp_path, monkeypatch, 
 @pytest.mark.parametrize("crash", [False, True], ids=["link-loss", "host-exit"])
 def test_new_host_settles_nodes_that_are_never_online_together(tmp_path, monkeypatch, crash):
     from pilot_infra.distributed_service import DistributedService
-    from tests.test_distributed_planning import Adapter, lock_count, plan, preflight_fixture
+    from tests.test_distributed_planning import Adapter, lock_count, preflight_fixture, tcp_plan
 
     class HostExit(BaseException):
         pass
 
-    service, *_ = preflight_fixture(tmp_path, monkeypatch)
+    service, *_ = preflight_fixture(tmp_path, monkeypatch, transport="ssh")
     launcher = service.adapter = Adapter()
-    task = service.create(plan())
+    task = service.create(tcp_plan())
     review = service.review(task["id"])
     running = service.start(task["id"], review["review_digest"])
     calls = []
@@ -259,7 +259,7 @@ def test_new_host_settles_nodes_that_are_never_online_together(tmp_path, monkeyp
 
 @pytest.mark.parametrize("changed", ["task_id", "run_id", "server_id", "review_digest", "restored", "fenced", "legacy"])
 def test_retry_rechecks_missing_ambiguous_or_foreign_cleanup_checkpoint(tmp_path, monkeypatch, changed):
-    from tests.test_distributed_planning import Adapter, lock_count, plan, preflight_fixture
+    from tests.test_distributed_planning import Adapter, lock_count, preflight_fixture, tcp_plan
 
     class Partial(Adapter):
         def fence_and_stop(self, current, node):
@@ -268,9 +268,9 @@ def test_retry_rechecks_missing_ambiguous_or_foreign_cleanup_checkpoint(tmp_path
                 raise TimeoutError("node offline")
             return result
 
-    service, *_ = preflight_fixture(tmp_path, monkeypatch)
+    service, *_ = preflight_fixture(tmp_path, monkeypatch, transport="ssh")
     service.adapter = Partial()
-    task = service.create(plan())
+    task = service.create(tcp_plan())
     review = service.review(task["id"])
     service.start(task["id"], review["review_digest"])
     incomplete = service.stop(task["id"])
@@ -287,7 +287,7 @@ def test_retry_rechecks_missing_ambiguous_or_foreign_cleanup_checkpoint(tmp_path
 
 
 def test_takeover_supersedes_a_delayed_cleanup_receipt(tmp_path, monkeypatch):
-    from tests.test_distributed_planning import Adapter, lock_count, plan, preflight_fixture
+    from tests.test_distributed_planning import Adapter, lock_count, preflight_fixture, tcp_plan
 
     entered, release = threading.Event(), threading.Event()
 
@@ -299,9 +299,9 @@ def test_takeover_supersedes_a_delayed_cleanup_receipt(tmp_path, monkeypatch):
                 assert release.wait(10)
             return result
 
-    service, *_ = preflight_fixture(tmp_path, monkeypatch)
+    service, *_ = preflight_fixture(tmp_path, monkeypatch, transport="ssh")
     adapter = service.adapter = Delayed()
-    task = service.create(plan())
+    task = service.create(tcp_plan())
     review = service.review(task["id"])
     service.start(task["id"], review["review_digest"])
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -319,7 +319,7 @@ def test_takeover_supersedes_a_delayed_cleanup_receipt(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("defect", ["missing", "digest", "wrong-baseline", "remaining", "ambiguous-count"])
 def test_site_restoration_keeps_sanitized_observations_and_requires_all_nodes(tmp_path, monkeypatch, defect):
-    from tests.test_distributed_planning import Adapter, lock_count, plan, preflight_fixture
+    from tests.test_distributed_planning import Adapter, lock_count, preflight_fixture, tcp_plan
 
     counts = dict.fromkeys(["containers", "processes", "listeners", "workspaces", "leases"], 0)
 
@@ -341,9 +341,9 @@ def test_site_restoration_keeps_sanitized_observations_and_requires_all_nodes(tm
                     result["remaining"]["leases"] = False
             return result
 
-    service, *_ = preflight_fixture(tmp_path, monkeypatch)
+    service, *_ = preflight_fixture(tmp_path, monkeypatch, transport="ssh")
     service.adapter = Adapter()
-    task = service.create(plan())
+    task = service.create(tcp_plan())
     review = service.review(task["id"])
     running = service.start(task["id"], review["review_digest"])
     running["execution_backend"] = "pd_site_v1"

@@ -27,7 +27,7 @@
     </g>
     <g fill="#afc2d3" font-size="14">
       <text x="62" y="250">会话选模 · 部署目标 · 负载</text><text x="314" y="250">上下文 · 业务工具 · 任务恢复</text>
-      <text x="620" y="250">登记设备 · 已有资产 · 固定租约</text><text x="926" y="250">请求台账 · 灰度门槛 · 排空归还</text>
+      <text x="620" y="250">登记设备 · 已有资产 · 固定租约</text><text x="926" y="250">按需冷启动 · 灰度 · 排空归还</text>
     </g>
     <g fill="none" stroke="#76b8b9" stroke-width="2" marker-end="url(#arrow)">
       <path d="M252 218 H285"/><path d="M558 218 H591"/>
@@ -42,7 +42,7 @@
       <text x="314" y="365">Infra / Repo 专家</text><text x="620" y="365">节点 Worker / 容器</text><text x="926" y="365">独立验收</text>
     </g>
     <g fill="#9fb5c8" font-size="13">
-      <text x="314" y="390">资源诊断 · 热点分析 · 候选源码</text><text x="620" y="390">单机 / 跨机 · 固定镜像与算子</text><text x="926" y="390">请求归属 · 质量与性能 · 原件</text>
+      <text x="314" y="390">资源诊断 · 热点分析 · 候选源码</text><text x="620" y="390">单机 / PD / Ray · 冻结制品</text><text x="926" y="390">请求归属 · 质量与性能 · 原件</text>
     </g>
     <rect x="42" y="447" width="1116" height="1" fill="#36536b"/>
     <text x="42" y="477" fill="#9fb8ca" font-size="14">双机 PD 在独立验收中核对同一请求的 KV 收发和 Decode 提交。明确获准接流的运行，可在原租约内发布并核查两端恢复。</text>

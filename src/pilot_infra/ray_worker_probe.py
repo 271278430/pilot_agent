@@ -1,6 +1,7 @@
 import ctypes
 import json
 import os
+import re
 import time
 import uuid
 from pathlib import Path
@@ -37,8 +38,36 @@ class PilotWorker(Worker):
                               "placement_group_id": placement.id.hex(), "bundle_index": bundles[0], "pid": os.getpid()}
         original = self.model_runner.execute_model
         target = Path("/runtime/forward-" + str(self.rank) + ".json")
-        rid = "cmpl-" + self.pilot_binding["request_id"] + "-0"
         captured = False
+        online = Path("/runtime/online")
+        serving = online.is_dir()
+        version = json.loads(Path("/runtime/online.json").read_text())["version"] if serving else "ray-sse-v1"
+        if version not in ("ray-sse-v1", "ray-chat-sse-v1"):
+            raise ValueError("Unsupported Ray online protocol")
+        chat = version == "ray-chat-sse-v1"
+        pattern = re.compile(r"chatcmpl-([a-f0-9]{32})" if chat else r"cmpl-([a-f0-9]{32})-0")
+        rid = ("chatcmpl-" + self.pilot_binding["request_id"] if chat else "cmpl-" + self.pilot_binding["request_id"] + "-0")
+
+        def online_event(request, event, **details):
+            matched = pattern.fullmatch(request)
+            if not matched:
+                return
+            directory = online / matched[1]
+            target = directory / (event + ".json")
+            if target.exists():
+                return
+            try:
+                arm = json.loads((directory / "arm.json").read_bytes())
+            except FileNotFoundError:
+                return
+            if arm.get("attempt") != matched[1] or not re.fullmatch("[a-f0-9]{64}", arm.get("wire_sha256", "")):
+                return
+            torch.cuda.synchronize()
+            row = {**self.pilot_binding, "request_id": matched[1], "engine_request_id": request, "completed_at_ns": time.time_ns(),
+                   **({"event": "request_finished", "wire_sha256": arm["wire_sha256"]} if event == "finished" else {"event": "model_forward"}), **details}
+            pending = target.with_suffix(".tmp")
+            pending.write_text(json.dumps(row))
+            pending.replace(target)
 
         def forward(scheduler_output, *args, **kwargs):
             nonlocal captured
@@ -53,6 +82,15 @@ class PilotWorker(Worker):
                     json.dump(row, stream)
                 temp.replace(target)
                 captured = True
+            if serving:
+                for request, count in scheduler_output.num_scheduled_tokens.items():
+                    if type(count) is int and count > 0:
+                        online_event(request, "forward", scheduled_tokens=count)
+                finished = getattr(scheduler_output, "finished_req_ids", None)
+                if isinstance(finished, (set, frozenset)):
+                    for request in finished.difference(scheduler_output.num_scheduled_tokens):
+                        if type(request) is str:
+                            online_event(request, "finished")
             return output
 
         self.model_runner.execute_model = forward

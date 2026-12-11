@@ -19,6 +19,10 @@ def registered(db, task_id):
 
 
 def snapshot(task):
+    if task.get("execution_backend") == "vllm_ray_cuda_v1":
+        from .serving_ray import snapshot as ray_snapshot
+
+        return ray_snapshot(task)
     from .distributed_service import DistributedService
 
     plan, evidence = task["plan"], task.get("evidence")
@@ -60,6 +64,23 @@ def validate_current(db, frozen):
     return task
 
 
+def check_node_authority(service, task):
+    from .distributed_contracts import DistributedNode
+    from .distributed_service import authority_for_node
+
+    if not callable(getattr(service.adapter, "_binding", None)):
+        raise ValueError("The registered PD site is unavailable")
+    rows = {r["server_id"]: r for r in task["review"]["scope"]["nodes"]}
+    for node in task["plan"]["nodes"]:
+        row = rows[node["server_id"]]
+        server, binding = service.adapter._binding(node, row)
+        grant = authority_for_node(server, DistributedNode.model_validate(node))
+        if (binding != row.get("pd_site_binding") or server["policy_revision"] != row["policy_revision"]
+                or not grant["enabled"] or grant["mode"] != "review" or grant["missing_gpu_ids"]
+                or grant["missing_operations"] or grant["missing_port_roles"] or grant["insufficient_limits"]):
+            raise ValueError("Original PD site permission or resource grant changed")
+
+
 class PDReplica:
     def __init__(self, distributed, task, frozen):
         self.service, self.task, self.frozen = distributed, task, frozen
@@ -67,20 +88,9 @@ class PDReplica:
             raise ValueError("The registered PD site does not support online inference")
 
     def authority(self):
-        from .distributed_contracts import DistributedNode
-        from .distributed_service import authority_for_node
-
         with self.service.store.db() as db:
             self.task = validate_current(db, self.frozen)
-        rows = {r["server_id"]: r for r in self.task["review"]["scope"]["nodes"]}
-        for node in self.task["plan"]["nodes"]:
-            row = rows[node["server_id"]]
-            server, binding = self.service.adapter._binding(node, row)
-            grant = authority_for_node(server, DistributedNode.model_validate(node))
-            if (binding != row.get("pd_site_binding") or server["policy_revision"] != row["policy_revision"]
-                    or not grant["enabled"] or grant["mode"] != "review" or grant["missing_gpu_ids"]
-                    or grant["missing_operations"] or grant["missing_port_roles"] or grant["insufficient_limits"]):
-                raise ValueError("Original PD site permission or resource grant changed")
+        check_node_authority(self.service, self.task)
 
     def identity(self):
         if self.service.adapter.online_identity(self.task) != self.frozen["site_generations"]:
@@ -133,19 +143,21 @@ def restored(task, frozen):
                 or receipt.get("server_id") != key or receipt.get("review_digest") != frozen["digest"]
                 or receipt.get("fenced") is not True or receipt.get("restored") is not True):
             return False
-        node_restoration(task, key, receipt, required=True)
+        node_restoration(task, key, receipt, required=frozen["backend"] == "pd_site_v1")
     return True
 
 
 def retire(service, member, frozen):
     task = service.get(member["task_id"])
+    if frozen["backend"] == "vllm_ray_cuda_v1":
+        service = service.ray_service(task) or service
     if task.get("run_id") != frozen["run_id"] or (task.get("review") or {}).get("digest") != frozen["digest"]:
         raise ValueError("Cannot retire a different PD generation")
     if task["status"] not in {"stopped", "failed"}:
         ticket = uuid.uuid4().hex
         try:
             task = service._stop(task, failed=bool(task.get("error") or task.get("stop_failed")),
-                                 recovering=task["status"] in {"stopping", "unknown"}, serving_member=(member["service_id"], ticket))
+                                 recovering=task["status"] in {"starting", "stopping", "unknown"}, serving_member=(member["service_id"], ticket))
         finally:
             with service.store.db() as db:
                 db.execute("UPDATE pd_tasks SET data=json_remove(data,'$.serving_stop_worker') WHERE id=? "

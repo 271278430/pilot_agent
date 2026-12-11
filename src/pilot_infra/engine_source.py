@@ -20,11 +20,21 @@ from .contracts import EngineReview, EngineSourcePatch, EngineSourceRead, Engine
 from .store import deployment_assets, digest
 
 
+def artifact_path(path):
+    if os.name != "nt":
+        return path
+    absolute = os.path.abspath(path)
+    if absolute.startswith(("\\\\?\\", "\\\\.\\")):
+        return path
+    return Path("\\\\?\\UNC\\" + absolute[2:] if absolute.startswith("\\\\") else "\\\\?\\" + absolute)
+
+
 def file_sha(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return hashlib.sha256(artifact_path(path).read_bytes()).hexdigest()
 
 
 def file_manifest(base):
+    base = artifact_path(base)
     if base.is_symlink() or not base.is_dir():
         raise ValueError("Engine source directory unavailable or symlinked")
     files = {}
@@ -328,7 +338,7 @@ class EngineSource:
             raise ValueError(
                 "Source editing unavailable while a Job runs or in readonly experiments"
             )
-        self.recipe(task)
+        recipe = self.recipe(task)
         if not fnmatch.fnmatchcase(request.path, "sglang/srt/*.py"):
             raise ValueError("Recipe admits only existing sglang/srt Python engine files")
         path = self.source_path(task, request.path)
@@ -336,12 +346,21 @@ class EngineSource:
             raise ValueError("Engine source version conflict")
         with path.open(encoding="utf-8", newline="") as stream:
             original = stream.read()
-        before, after = request.old_text, request.new_text
-        if "\r\n" in original and "\n" not in original.replace("\r\n", ""):
-            before, after = (text.replace("\r\n", "\n").replace("\n", "\r\n") for text in (before, after))
-        if original.count(before) != 1:
-            raise ValueError("Engine patch must match exactly one fragment")
-        changed = original.replace(before, after, 1)
+        if request.swiglu_benchmark_shape is not None:
+            from .software_templates import swiglu_image, swiglu_module
+
+            image = self.recipe_image(task, recipe)
+            if (recipe.get("version") != "0.5.17" or not swiglu_image(image)
+                    or file_sha(Path(recipe["source_root"]) / request.path) != request.expected_sha256):
+                raise ValueError("The SwiGLU patch requires the unmodified registered SGLang 0.5.17 CUDA source")
+            changed = swiglu_module(original, request.swiglu_benchmark_shape)
+        else:
+            before, after = request.old_text, request.new_text
+            if "\r\n" in original and "\n" not in original.replace("\r\n", ""):
+                before, after = (text.replace("\r\n", "\n").replace("\n", "\r\n") for text in (before, after))
+            if original.count(before) != 1:
+                raise ValueError("Engine patch must match exactly one fragment")
+            changed = original.replace(before, after, 1)
         if len(changed.encode()) > 400000:
             raise ValueError("Engine patch exceeds file budget")
         path.write_bytes(changed.encode("utf-8"))
@@ -432,7 +451,7 @@ class EngineSource:
             or value["source_digest"] != candidate["engine_source"]["source_digest"]
         ):
             raise ValueError("Engine artifact belongs to another source candidate")
-        base = self.store.path(task["id"], f"candidates/{candidate['id']}")
+        base = artifact_path(self.store.path(task["id"], f"candidates/{candidate['id']}"))
         for key in ("wheel", "runtime"):
             target = base / value[key]
             if target.is_symlink() or not target.resolve().is_relative_to(base.resolve()):

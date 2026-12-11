@@ -33,27 +33,39 @@ def test_registered_engine_emits_benchmark_origin_from_the_checked_command(tmp_p
         assert "measurement_origin" not in result
 
 
-@pytest.mark.parametrize(("engines", "defect", "reason"), [
-    pytest.param(("sglang", "sglang"), None, None, marks=pytest.mark.pilot_scenario("resource_selection")),
-    pytest.param(("vllm", "vllm"), None, None, marks=pytest.mark.pilot_scenario("resource_selection")),
-    (("sglang", "vllm"), None, "engine_protocol_mismatch"),
-    (("sglang", "sglang"), "missing", "measurement_origin_missing"),
-    (("sglang", "sglang"), "client", "measurement_origin_mismatch"),
-    (("sglang", "sglang"), "route", "measurement_origin_mismatch"),
-    (("sglang", "sglang"), "warmup", "workload_mismatch"),
-    (("sglang", "sglang"), "machine", "device_mismatch")])
-def test_cross_server_measurements_use_one_client_and_engine_and_archive_exact_scope(tmp_path, monkeypatch, capsys, engines, defect, reason):
+@pytest.mark.parametrize(("engines", "defect", "reason", "on_one_node"), [
+    pytest.param(("sglang", "sglang"), None, None, False, marks=pytest.mark.pilot_scenario("resource_selection")),
+    pytest.param(("vllm", "vllm"), None, None, False, marks=pytest.mark.pilot_scenario("resource_selection")),
+    (("sglang", "vllm"), None, "engine_protocol_mismatch", False),
+    (("sglang", "sglang"), "missing", "measurement_origin_missing", False),
+    (("sglang", "sglang"), "client", "measurement_origin_mismatch", False),
+    (("sglang", "sglang"), "route", "measurement_origin_mismatch", False),
+    (("sglang", "sglang"), "warmup", "workload_mismatch", False),
+    (("sglang", "sglang"), "machine", "device_mismatch", False),
+    pytest.param(("vllm", "vllm"), None, None, True, marks=pytest.mark.pilot_scenario("resource_selection")),
+    (("vllm", "vllm"), "client", "measurement_origin_mismatch", True),
+    pytest.param(("vllm", "vllm"), "ranked", None, True, marks=pytest.mark.pilot_scenario("resource_selection")),
+    (("vllm", "vllm"), "ranked-long", None, True),
+    pytest.param(("vllm", "vllm"), "ranked-four", None, True, marks=pytest.mark.pilot_scenario("resource_selection")),
+    (("vllm", "vllm"), "ranked-missing", "awaiting_tests", True),
+])
+def test_measured_placements_use_one_client_and_engine_and_archive_exact_scope(tmp_path, monkeypatch, capsys, engines, defect, reason, on_one_node):
     from types import SimpleNamespace
 
     from pilot_infra import benchmark
+    from pilot_infra.deployment_decision import LAYOUT_FIELDS, sources_verified
     from pilot_infra.engine import VLLMEngine
     from pilot_infra.remote_engine import timing_origin
     from pilot_infra.store import digest
+    from tests.test_parallel_layout import image as parallel_image
+    from tests.test_parallel_layout import record_layout_probe
     from tests.test_pd_runtime_recipe import make_plan_catalog
 
     domain, servers, observations, models, images = make_plan_catalog(tmp_path, monkeypatch)
     monkeypatch.setattr("pilot_infra.distributed_service.DistributedService", lambda _: domain)
     query = {"model_asset": "model-0", "server_ids": list(servers), "context_length": 512, "concurrency": 2, "objective": "latency"}
+    if on_one_node and not defect:
+        query.update(input_tokens=192, output_tokens=72)
     if engines[0] == engines[1]:
         query["comparison_engine"] = engines[0]
     files = [{"path": "model.safetensors", "bytes": 1024**3, "sha256": "a"*64},
@@ -77,9 +89,36 @@ def test_cross_server_measurements_use_one_client_and_engine_and_archive_exact_s
         env = image["environment"]
         env.update(packages={engine: "1.0", "torch": "1.0"}, modules={engine: True, "torch": True}, cli_checks={}, probe_profile="standard")
         env.pop("probe_model", None)
+    if on_one_node:
+        query["server_ids"] = ["node-0"]
+        servers["node-0"]["policy"]["approvable_gpu_ids"] = [0, 1]
+        observations["node-0"]["gpus"].append({**observations["node-0"]["gpus"][0], "index": 1, "uuid": "GPU-second-card"})
+    ranked = (defect or "").startswith("ranked")
+    if ranked:
+        env = images[0]["environment"]
+        env.update(parallel_image()["environment"])
+        env["packages"]["vllm"] = "0.10.2"
+        env["cli_diagnostics"]["vllm_server_help"]["available_flags"].append("--worker-cls")
+        if defect == "ranked-four":
+            cards = observations["node-0"]["gpus"]
+            cards.extend({**cards[0], "index": i} for i in range(2, 8))
+            servers["node-0"]["policy"]["approvable_gpu_ids"] = list(range(8))
+            query.update(single_node_gpu_count=4, context_length=8192)
+        for gpu in observations["node-0"]["gpus"]:
+            gpu["uuid"] = "GPU-" + str(UUID(int=gpu["index"] + 1))
+        if defect == "ranked-long":
+            query["context_length"] = 8192
+            models[0]["manifest"]["config"]["num_local_experts"] = 8
     def advice(**kwargs):
         return domain.readiness(query, **kwargs)["deployment_advice"]
     initial = advice(owner=True)
+    if defect == "ranked-four":
+        broad = domain.readiness({k: v for k, v in query.items() if k != "single_node_gpu_count"}, owner=True)
+        assert broad["deployment_advice"]["layout_comparison"]["reason"] == "candidate_limit"
+        selected = domain.readiness({**query, "server_ids": list(servers)}, owner=True)
+        assert not selected["candidates"] and not selected.get("asset_proposal")
+        assert initial["single_node_gpu_count"] == 4 and initial["alternatives_total"] == len(initial["alternatives"])
+        assert all(len(o["nodes"]) == 1 and len(o["nodes"][0]["gpu_ids"]) == 4 for o in [initial["preferred"], *initial["alternatives"]])
     origin = timing_origin(tmp_path, "ssh")
     assert origin and origin == timing_origin(tmp_path, "ssh") and origin["client_sha256"] != timing_origin(tmp_path / "other", "ssh")["client_sha256"]
 
@@ -90,7 +129,7 @@ def test_cross_server_measurements_use_one_client_and_engine_and_archive_exact_s
         def samples(plan, result, launch):
             result["measurement_origin"] = {**origin, "dtype": "bfloat16"}
             case, = result["cases"]
-            if i:
+            if i or on_one_node and len(plan["gpu_ids"]) > 1:
                 for row in case["rows"]:
                     row["ttft_ms"] *= 0.5
                 if defect == "client":
@@ -115,20 +154,67 @@ def test_cross_server_measurements_use_one_client_and_engine_and_archive_exact_s
             if not (i and defect == "warmup"):
                 case["warmup_payload_digests"] = [digest(benchmark.payload(base, length, workload, f"{case['concurrency']}:warmup-{j}",
                                                   benchmark.model_vocabulary(model))) for j in range(2)]
+            if ranked and not (defect == "ranked-missing" and option["topology"] == "single_node_pp"):
+                record_layout_probe(plan, option["parallel_layout"], result, launch)
+                if option["topology"] == "single_node_pp":
+                    for row in case["rows"]:
+                        row["ttft_ms"] *= .5
         record_tp_test(domain.infra, option["nodes"][0]["gpu_ids"], placement={"template": option["proposal_template"], "model": model,
                        "image": image, "observation": observations[key], "boot_id": "boot-"+key}, transform_result=samples)
     for option in (initial["preferred"], *initial["alternatives"]):
-        if option["topology"] == "single_gpu":
+        if option["topology"] == "single_gpu" or on_one_node and option["topology"] == "single_node_tp" or ranked and option.get("rank_capture_available"):
             record_option(option)
+            if ranked and option["topology"] == "single_node_pp":
+                for _ in range(4):
+                    record_option(option)
+    if ranked:
+        with domain.store.db() as db:
+            for row in db.execute("SELECT id,plan FROM tasks"):
+                plan = json.loads(row["plan"])
+                db.execute("UPDATE tasks SET plan=? WHERE id=?", (json.dumps(plan, sort_keys=True), row["id"]))
     final = advice(owner=True)
     report = final["layout_comparison"]
-    assert report["comparison_scope"] == "across_servers" and report["reason"] == reason, [
+    scope = "within_server" if on_one_node else "across_servers"
+    assert report["comparison_scope"] == scope and report["reason"] == reason, [
         (option["topology"], (option.get("observed_baseline") or {}).get("status"), (option.get("observed_baseline") or {}).get("reason"))
         for option in [final["preferred"], *final["alternatives"]]]
     if reason:
-        assert report["status"] == "not_comparable" and "evidence_sha256" not in report
+        if ranked:
+            missing = next(o for o in (final["preferred"], *final["alternatives"]) if o["topology"] == "single_node_pp")
+            assert missing["observed_baseline"]["reason"] == "parallel_execution_unverified"
+            assert report["tested_layouts"] == report["total_layouts"] - 1 and report["status"] == "awaiting_tests"
+        else:
+            assert report["status"] == "not_comparable"
+        assert "evidence_sha256" not in report
         return
-    assert report["winner"]["server_id"] == "node-1" and report["winner"]["peak_client_concurrency"] == 2
+    if ranked:
+        eligible = [o for o in (final["preferred"], *final["alternatives"]) if o.get("rank_capture_available")]
+        types = {"single_gpu", "single_node_tp", "single_node_pp"}
+        if defect == "ranked-long":
+            types.update({"single_node_ep", "single_node_dcp"})
+            assert report["unmeasured_topologies"] == ["single_node_pcp"]
+        if defect == "ranked-four":
+            types = {"single_node_tp", "single_node_pp", "single_node_dcp"}
+            assert report["single_node_gpu_count"] == 4 and report["unmeasured_topologies"] == ["single_node_mixed", "single_node_pcp"]
+            assert report["winner"]["parallel"]["pipeline_parallel_size"] == report["winner"]["parallel"]["tensor_parallel_size"] == 2
+        assert len(eligible) == report["tested_layouts"] == len(types)
+        assert {o["topology"] for o in eligible} == types
+        assert report["winner"]["topology"] == "single_node_pp"
+        for option in eligible:
+            observed = option["observed_baseline"]
+            row = next(r for r in report["results"] if r["job_id"] == observed["job_id"])
+            assert option["layout_sha256"] == row["layout_sha256"] and option["proposal_template"]["plan"]["serving"]["parallel"] == row["parallel"]
+            assert all(row[k] == observed[k] for k in LAYOUT_FIELDS)
+        altered = deepcopy(report)
+        altered["results"][0]["rank_evidence_sha256"] = "0"*64
+        with domain.store.db() as db:
+            assert not sources_verified(domain, db, altered)
+    expected_node = "node-0" if on_one_node else "node-1"
+    if on_one_node:
+        assert report["winner"]["gpu_ids"] == list(range(query.get("single_node_gpu_count", 2)))
+        automatic = domain.readiness({k: v for k, v in query.items() if k != "comparison_engine"}, owner=True)["deployment_advice"]
+        assert automatic["layout_comparison"]["winner"] == report["winner"]
+    assert report["winner"]["server_id"] == expected_node and report["winner"]["peak_client_concurrency"] == 2
     assert report["cost_scope"] == "timed_gpu_seconds_only" and report["timing_scope"] == "host_client_end_to_end"
     assert origin["client_sha256"] not in json.dumps(report)
     dispatch = domain.infra.dispatch
@@ -138,14 +224,35 @@ def test_cross_server_measurements_use_one_client_and_engine_and_archive_exact_s
     domain.store.bind(session, report["results"][0]["task_id"])
     dispatch("layout-decision-share", session, "owner", {"id": saved["id"]})
     shared = domain.infra.call_tool("distributed_readiness", session, "infra-lead", query)["deployment_advice"]["shared_layout_decision"]
-    assert shared["winner"]["server_id"] == "node-1" and shared["comparison_scope"] == "across_servers"
+    assert shared["winner"]["server_id"] == expected_node and shared["comparison_scope"] == scope
+    if ranked:
+        assert all(shared["winner"][k] == report["winner"][k] for k in LAYOUT_FIELDS)
+    if defect == "ranked-four":
+        assert shared["single_node_gpu_count"] == 4
+        assert "shared_layout_decision" not in domain.readiness({**query, "single_node_gpu_count": 2}, session_id=session)["deployment_advice"]
+        assert "shared_layout_decision" not in domain.readiness({k: v for k, v in query.items() if k != "single_node_gpu_count"},
+                                                              session_id=session)["deployment_advice"]
+        broader = {**query, "server_ids": list(servers)}
+        broader_report = domain.readiness(broader, owner=True)["deployment_advice"]["layout_comparison"]
+        assert broader_report["selected_server_ids"] == sorted(servers) and broader_report["evidence_sha256"] != saved["id"]
+        assert "shared_layout_decision" not in domain.readiness(broader, session_id=session)["deployment_advice"]
+        other = dispatch("layout-decision-save", "", "owner", {"query": broader, "expected_sha256": broader_report["evidence_sha256"]})
+        dispatch("layout-decision-share", session, "owner", {"id": other["id"]})
+        assert domain.readiness(broader, session_id=session)["deployment_advice"]["shared_layout_decision"]["id"] == other["id"]
+        assert advice(session_id=session)["shared_layout_decision"]["id"] == saved["id"]
     assert "results" not in shared and "image_asset" not in shared["winner"]
-    assert "shared_layout_decision" not in domain.readiness({**query, "server_ids": ["node-0"]}, session_id=session)["deployment_advice"]
+    observed_shape = {"input_tokens": report["results"][0]["input_tokens"], "output_tokens": report["results"][0]["output_tokens"]}
+    assert "shared_layout_decision" in domain.readiness({**query, **observed_shape}, session_id=session)["deployment_advice"]
+    for field in observed_shape:
+        different = {**query, **observed_shape, field: observed_shape[field] - 1}
+        assert "shared_layout_decision" not in domain.readiness(different, session_id=session)["deployment_advice"]
+    assert "shared_layout_decision" not in domain.readiness({**query, "server_ids": ["node-1"]}, session_id=session)["deployment_advice"]
     assert "shared_layout_decision" not in advice(session_id="unrelated")
     from pilot_host.business_cli import main
 
-    main(["--root", str(tmp_path), "distributed", "recommend", "--server-id", "node-1", "--server-id", "node-0",
-          "--model-asset", "model-0", "--comparison-engine", engines[0], "--context-length", "512", "--concurrency", "2", "--objective", "latency"])
+    main(["--root", str(tmp_path), "distributed", "recommend", *[arg for server in query["server_ids"] for arg in ("--server-id", server)],
+          "--model-asset", "model-0", "--comparison-engine", engines[0], "--context-length", str(query["context_length"]), "--concurrency", "2", "--objective", "latency",
+          *[arg for field in ("input_tokens", "output_tokens", "single_node_gpu_count") if field in query for arg in ("--" + field.replace("_", "-"), str(query[field]))]])
     assert json.loads(capsys.readouterr().out)["deployment_advice"]["layout_comparison"]["evidence_sha256"] == saved["id"]
     target = report["winner"]
     domain.store.path(target["task_id"], f"jobs/{target['job_id']}/result.json").write_text("{}")

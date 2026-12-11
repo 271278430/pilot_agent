@@ -23,7 +23,7 @@ node harness/runtime/session-repair-store.mjs --apply
 
 运行 `python scripts/full_project_check.py --scenarios` 可复跑部署选型、跨机请求与在线优化三个组合案例。加上 `--report-dir 新目录` 会保留 JUnit 逐项结果、汇总及日志。摘要按资源选型、跨节点部署和在线优化三组计数。任一组缺席、失败或跳过都会使组合验收返回非零状态。现场模型、GPU 和性能记录见[目标与验收计划](PLAN.md#已有证据和边界)。
 
-发布时使用 `python scripts/full_project_check.py --require-scenarios`。它运行全量检查，从同一次 pytest 的逐项结果核对三个组合案例，三组计数及状态写入同一份 `summary.json`。GitHub CI 也使用这个入口。
+发布时使用 `python scripts/full_project_check.py --require-scenarios`。它运行全量检查，从同一次 pytest 的逐项结果核对三个组合案例，分别记录每组的通过、失败、报错和跳过数。项目、Agent、模型设置各自的 Python 和 Node 套件均须产生完整的计数。缺失或全跳过的套件会在同一份 `summary.json` 中列出。GitHub CI 也使用这个入口。
 
 - 评测覆盖模型供应商设置、对话选模与协议；不代表其他业务或真实供应商已验收。
 - 业务使用说明以 `src/pilot_infra/usage_guide.json` 为源，运行 `python scripts/update_usage_guide.py` 更新文档。
@@ -35,6 +35,8 @@ node harness/runtime/session-repair-store.mjs --apply
 Linux CI 会用 `tests/sandbox_mcp_fixture.py` 构建测试镜像，将完整本机镜像 ID 传给 `PILOT_TEST_MCP_IMAGE`。该用例通过原生 MCP 验证两个会话的工作区隔离、只读输入、环境变量、网络限制和取消清理。普通开发机没有配置测试镜像时，这项会标为跳过。
 
 将本轮文件暂存后，用 `python scripts/check_publication.py` 检查索引与工作区。创建提交后再运行 `python scripts/check_publication.py --history origin/main..HEAD`，同时核对本地待推送的提交、文件名和中途删除的内容。首次审计整个仓库时使用 `--history`。
+
+要以 GitHub 的隐私邮箱发布，可在本仓库配置 Git 的 `user.email`，再运行 `python scripts/check_publication.py --history origin/main..HEAD --github-noreply`。它会逐条检查待推送提交的作者与提交者，包括后来被覆盖的旧提交，输出只标明受影响的提交与字段。
 
 ## 从两个部署任务复核 TP 对照
 

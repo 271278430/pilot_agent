@@ -24,6 +24,7 @@ from pilot_apps.service import AppService
 from pilot_apps.store import AppStore
 from pilot_collab.conversations import ConversationStore
 from pilot_collab.store import Database, clean
+from pilot_infra.localization import public_error
 from pilot_projects.contracts import (
     ProjectConfirm,
     ProjectPolicyRequest,
@@ -312,15 +313,11 @@ class HostDomain:
                 )
                 request = ApplicationCreate(request_id=args.get("request_id"), plan=plan)
             except ValidationError as exc:
-                fields = "; ".join(
-                    f"{'.'.join(map(str, error['loc'])) or 'plan'}: {error['msg']}"
-                    for error in exc.errors(include_url=False, include_input=False)[:6]
-                )
                 raise ValueError(
                     "Invalid pilot_plan. "
-                    + fields
+                    + public_error(exc, locale="en", limit=6)
                     + ". Correct these fields before retrying; do not repeat unchanged arguments."
-                ) from exc
+                ) from None
             project = self.project(session_id)
             if project and plan.project_id != project.id:
                 raise ValueError(
@@ -357,15 +354,11 @@ class HostDomain:
                     args = {**args, "plan": ApplicationPlan.model_validate_json(args["plan"])}
                 request = ApplicationPlanRevision.model_validate(args)
             except ValidationError as exc:
-                fields = "; ".join(
-                    f"{'.'.join(map(str, e['loc']))}: {e['msg']}"
-                    for e in exc.errors(include_url=False, include_input=False)[:6]
-                )
                 raise ValueError(
                     "Invalid pilot_revise_plan. "
-                    + fields
+                    + public_error(exc, locale="en", limit=6)
                     + ". Read current status and correct these fields."
-                ) from exc
+                ) from None
 
             def validate(updated):
                 if updated.project_id:
@@ -610,7 +603,7 @@ def read_worker(root):
                 result = HostDomain(root).call(**request)
             reply = {"id": request_id, "ok": True, "value": clean(result)}
         except Exception as exc:
-            reply = {"id": request_id, "ok": False, "error": str(exc)[:1500]}
+            reply = {"id": request_id, "ok": False, "error": public_error(exc)[:1500]}
         print(json.dumps(reply, ensure_ascii=False), flush=True)
 
 
@@ -625,7 +618,7 @@ def main():
             result = HostDomain(sys.argv[1]).call(**request)
         reply = {"ok": True, "value": clean(result)}
     except Exception as exc:
-        reply = {"ok": False, "error": str(exc)[:1500]}
+        reply = {"ok": False, "error": public_error(exc)[:1500]}
     print(json.dumps(reply, ensure_ascii=False))
 
 

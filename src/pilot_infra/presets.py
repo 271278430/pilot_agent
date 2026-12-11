@@ -78,8 +78,10 @@ DESCRIPTIONS = {
     "optimization_advance": "Advance the same approved experiment by one step. Inspect original Jobs after interruption. A gain requires matched measurements and independent quality checks.",
     "distributed_readiness": (
         "Resolve the model with asset_catalog. Compare the fleet or selected server_ids for the requested "
-        "context_length, concurrency and objective. Set ttft_slo_ms for timely requests per second or "
+        "context_length, concurrency and objective. Set input_tokens and output_tokens for the requested token lengths; "
+        "the context can be inferred from these lengths. Set ttft_slo_ms for timely requests per second or "
         "pd_transport to filter PD. Set comparison_engine and select the server_ids to compare measured placements on the same engine. "
+        "Set single_node_gpu_count for single-node layouts using exactly that many GPUs. "
         "For comparisons across servers, report client end-to-end latency and timed GPU-seconds. Read deployment_advice for the baseline, alternatives, blockers and "
         "one experiment at the same workload. For hybrid models, calibration identifies measurement "
         "targets, an optional reviewed Job template, phase-end measurements and missing evidence. Startup slots alone cannot establish capacity. Cite applicable "
@@ -94,7 +96,7 @@ DESCRIPTIONS = {
     "engine_source_prepare": "Copy the approved SGLang Python engine recipe into this running deployment task. Does not mutate the installed engine or start GPU work.",
     "engine_source_read": "Read bounded lines and current file SHA256 from the prepared task engine package.",
     "engine_source_search": "Search a literal fragment in the prepared SGLang Python package; bounded matches only.",
-    "engine_source_patch": "Replace exactly one existing sglang/srt Python source fragment using its current SHA256; no shell, tests, model, launcher or dependency edits.",
+    "engine_source_patch": "Patch one permitted source fragment using its current SHA256. For a verified CUDA BF16 SwiGLU hotspot, pass swiglu_benchmark_shape instead of text to adapt the original SGLang 0.5.17 activation module at that packed shape. Freeze, build and submit it for review.",
     "engine_build": "Build a frozen candidate into a standard wheel and install offline in a pinned nonprivileged CPU sandbox. Bounded persistent Job; ends turn. Actual GPU loading still requires exact artifact approval.",
     "engine_request_approval": "Request official native Owner approval for the exact built source/wheel/install identity. expected_digest MUST be the candidate review_digest from engine_source_status, NOT candidate.digest or source_digest. Model cannot supply decisions; stale or unavailable approval cannot execute.",
     "engine_rollback": "Reload a different historical engine candidate that previously passed independent acceptance, then run the frozen acceptance protocol again. Persistent Job; ends turn. Does not reuse old pass results.",
@@ -126,7 +128,7 @@ DESCRIPTIONS = {
     "workbench_patch": "Replace one exact unique source fragment using the whole-file expected SHA256. Use for large engine files; preserves all other text and rejects stale or ambiguous patches.",
     "workbench_write": "Edit Python/C/C++/MUSA source in the owned working copy with expected SHA256. Trusted checks and host code are outside the guest mount.",
     "workbench_freeze": "Freeze the working source as a new immutable candidate; lead commits candidates.",
-    "workbench_run": "Run the frozen candidate on its approved devices. Keep shapes and precision fixed, verify numerical agreement, then time the same workload. For an initial RMSNorm gain, repeat the same candidate in a fresh operation and inspect operator_retest. Service gains require a measured inference workload. Inspect an unknown operation before retrying.",
+    "workbench_run": "Run the frozen candidate on its approved devices. Keep shapes and precision fixed, verify numerical agreement, then time the same workload. Repeat an initial operator gain in a fresh operation and inspect operator_retest. For CUDA BF16 SwiGLU use the matching registered activation module and compare against the original fused operator. Service gains require a measured inference workload. Inspect an unknown operation before retrying.",
     "workbench_cleanup": "Remove only the owned workbench directory and containers with matching task labels; preserve local evidence and shared services.",
     "status": "Current InfraTask, actions, registered candidates, Job and evidence event IDs. Session idle is not task completion.",
     "assets": "Registered whole machines, execution quotas, immutable models/images and availability. Hardware discovery never grants execution permission.",

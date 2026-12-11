@@ -611,6 +611,7 @@ def perform(action, root, task_id, args):
                     "pilot-rmsnorm-cuda-v1",
                     "pilot-rmsnorm-cuda-v2",
                     "pilot-rmsnorm-cuda-bf16-v1",
+                    "pilot-swiglu-cuda-bf16-v1",
                     "pilot-rmsnorm-musa-v1",
                     "pilot-cpu-profile-v1",
                     "pilot-gpu-profile-v1",

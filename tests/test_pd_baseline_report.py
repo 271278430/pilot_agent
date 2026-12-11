@@ -349,9 +349,9 @@ def test_matching_load_keeps_older_experiment_when_latest_runs_do_not_qualify(tm
         if newer == "unwarmed_batches":
             db.executemany("UPDATE pd_runner_batches SET warm_ok=0 WHERE id=?", [(run,) for run in newer_ids])
 
-    def recommend(context, concurrency):
+    def recommend(context, concurrency, **tokens):
         return service.readiness({"model_asset": "model-0", "server_ids": ["node-0"],
-                                  "context_length": context, "concurrency": concurrency})
+                                  "context_length": context, "concurrency": concurrency, **tokens})
 
     result = recommend(*workload)
     assert [row["run_id"] for row in result["prior_single_node_baselines"]] == newer_ids[::-1]
@@ -359,6 +359,10 @@ def test_matching_load_keeps_older_experiment_when_latest_runs_do_not_qualify(tm
     assert (observation["baseline_run_id"], observation["candidate_run_id"]) == (items[0][1], items[1][1])
     assert observation["requests_per_setting"] == 2
     assert recommend(2048, 2)["deployment_advice"]["knowledge"]["performance"] == []
+    selected = recommend(*workload, input_tokens=3072, output_tokens=256)
+    assert selected["deployment_advice"]["knowledge"]["performance"] == []
+    assert [row["run_id"] for row in selected["prior_single_node_baselines"]] == newer_ids[::-1]
+    assert all(row["workload_match"] == "unverified" for row in selected["prior_single_node_baselines"])
 
 
 @pytest.mark.parametrize("case", [

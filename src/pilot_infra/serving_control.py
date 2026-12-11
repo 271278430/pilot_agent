@@ -5,8 +5,8 @@ from typing import Annotated
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from . import serving_pd
-from .serving_replicas import ServingReplicas
+from . import serving_pd, serving_pd_standby
+from .serving_replicas import ServingReplicas, distributed_target, input_protocol
 from .serving_requests import ServingRequests, metrics
 from .store import digest
 
@@ -76,6 +76,7 @@ class CandidatePin(Contract):
 class Scale(Change):
     task_ids: list[TaskID] = Field(min_length=1, max_length=32)
     standby_task_ids: list[TaskID] = Field(default_factory=list, max_length=32)
+    standby_pd_reviews: dict[TaskID, Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]] = Field(default_factory=dict, max_length=32)
     expected_candidate: CandidatePin | None = None
 
     @model_validator(mode="after")
@@ -83,6 +84,8 @@ class Scale(Change):
         task_ids = self.task_ids + self.standby_task_ids
         if len(task_ids) != len(set(task_ids)):
             raise ValueError("Replica tasks must be distinct")
+        if not self.standby_pd_reviews.keys() <= set(self.standby_task_ids):
+            raise ValueError("PD standby approval must identify one of the selected cold tasks")
         return self
 
 
@@ -184,8 +187,11 @@ class ServingControl:
     def task_scope(self, task_id):
         with self.infra.store.db() as db:
             if serving_pd.registered(db, task_id):
-                row = db.execute("SELECT json_extract(data,'$.session_id') FROM pd_tasks WHERE id=?", (task_id,)).fetchone()
-                return {"kind": "distributed_pd", "task_id": task_id, "session_id": row[0]}
+                row = db.execute("SELECT json_extract(data,'$.session_id'),json_extract(data,'$.plan.mode') FROM pd_tasks WHERE id=?", (task_id,)).fetchone()
+                cold = db.execute("SELECT 1 FROM serving_members WHERE task_id=? AND phase='cold' "
+                                  "AND json_type(snapshot,'$.standby_review_revision')='integer'", (task_id,)).fetchone()
+                return {"kind": "distributed_pd" if row[1] == "sglang_pd" else "distributed_ray", "task_id": task_id, "session_id": row[0],
+                        **({"pd_standby": True} if cold else {})}
         return {"task_id": task_id, "session_id": self.infra.store.get(task_id)["state"].get("session_id")}
 
     def ordinary_targets(self, args, *, verify):
@@ -201,9 +207,13 @@ class ServingControl:
                 baselines = [json.loads(m["snapshot"]) for m in members if m["role"] == "baseline" and m["phase"] == "ready"]
                 if (group["revision"] != query.expected_revision or group["lifecycle"] != "active"
                         or json.loads(group["release"]).get("state") in {"active", "retained"}
-                        or not any(b.get("backend") == "pd_site_v1" and b["deadline"] > time.time() for b in baselines)):
+                        or not any(distributed_target(b) and b["deadline"] > time.time() for b in baselines)):
                     raise ValueError("The PD baseline or service revision changed")
                 model = baselines[0]["model"]
+                protocol = input_protocol(baselines[0])
+                result = {"service_id": query.service_id, "revision": group["revision"], "model_digest": model, "input_protocol": protocol}
+                if protocol != "openai_chat_messages_v1":
+                    return {**result, "candidates": []}
                 counted = [json.loads(m["snapshot"]) for m in members if m["role"] != "standby" or m["phase"] != "cold"]
                 policy = json.loads(group["policy"])
                 room = policy["max_gpus"] - sum(m["gpus"] for m in counted) if len(counted) < policy["max_replicas"] else 0
@@ -225,8 +235,7 @@ class ServingControl:
                     AND NOT EXISTS(SELECT 1 FROM serving_members m WHERE m.task_id=t.id AND m.phase!='released')
                     AND (? IS NULL OR t.id=?) ORDER BY t.created DESC,t.id
                     """, (time.time(), model, room, query.task_id, query.task_id))
-                return {"service_id": query.service_id, "revision": group["revision"], "model_digest": model,
-                        "candidates": [dict(row) for row in rows]}
+                return {**result, "candidates": [{**dict(row), "input_protocol": protocol} for row in rows]}
 
         listed = read()
         if not verify:
@@ -243,7 +252,7 @@ class ServingControl:
             deadline, pin = self.candidate_pin(db, frozen)
         if deadline != row["deadline"]:
             raise ValueError("The selected deployment changed after acceptance")
-        return {**{k: listed[k] for k in ("service_id", "revision", "model_digest")}, **row,
+        return {**{k: listed[k] for k in ("service_id", "revision", "model_digest", "input_protocol")}, **row,
                 "launch_id": frozen["launch_id"], "sha256": pin}
 
     @staticmethod
@@ -324,6 +333,7 @@ class ServingControl:
         frozen = json.loads(member["snapshot"])
         elapsed = max(0, time.time() - member["activated"]) if member["activated"] else 0
         return {**{k: member[k] for k in ("task_id", "role", "phase", "job_id", "reason")},
+                "input_protocol": input_protocol(frozen),
                 **{k: frozen[k] for k in ("candidate_id", "max_output_tokens", "backend", "run_id",
                                            "allocated_nodes", "deadline", "max_concurrency") if k in frozen},
                 "gpu_seconds": round(member["gpu_seconds"] + elapsed * frozen["gpus"], 2)}
@@ -367,6 +377,7 @@ class ServingControl:
                 policy = json.loads(group["policy"])
                 since = time.time() - policy.get("metrics_window_seconds", 3600)
                 view = {"service_id": sid, "revision": group["revision"], "lifecycle": group["lifecycle"],
+                        "input_protocol": input_protocol(json.loads(members[0]["snapshot"])) if members else None,
                         "members": [self.member_view(m) for m in members],
                         "metrics": metrics(db, sid, task_id=filter_tasks, since=since),
                         "alerts_since": since, "alerts": self.requests.alerts(db, sid, filter_tasks, since)}
@@ -414,7 +425,9 @@ class ServingControl:
     @staticmethod
     def attach(db, sid, frozen, role, *, elastic=0):
         ready = bool(frozen.get("test_id"))
-        if frozen.get("backend") == "pd_site_v1":
+        if "standby_review_revision" in frozen:
+            serving_pd_standby.validate_draft(db, frozen, time.time())
+        elif distributed_target(frozen):
             serving_pd.validate_current(db, frozen)
         else:
             ServingControl.validate_single(db, frozen, ready)
@@ -461,6 +474,9 @@ class ServingControl:
         omitted = {"expected_candidate"} if "expected_candidate" not in fields else set()
         if fields.get("max_ttft_p95_ms") is None:
             fields.pop("max_ttft_p95_ms", None)
+        if not fields.get("standby_pd_reviews"):
+            fields.pop("standby_pd_reviews", None)
+            omitted.add("standby_pd_reviews")
         sid, fingerprint = request.service_id, digest([action, fields])
 
         def current(db):
@@ -485,7 +501,20 @@ class ServingControl:
         newcomers = {}
         if action == "scale":
             for tid in request.task_ids + request.standby_task_ids:
-                if tid not in existing:
+                if tid in request.standby_pd_reviews:
+                    if tid in existing:
+                        if json.loads(existing[tid]["snapshot"]).get("standby_pin") != request.standby_pd_reviews[tid]:
+                            raise ValueError("The approval differs from the existing PD standby")
+                    else:
+                        query = CandidateLookup(service_id=sid, task_id=tid, expected_revision=request.expected_revision)
+                        target = serving_pd_standby.target(self, query, None)
+                        distributed = self.replicas.distributed
+                        cold = serving_pd_standby.freeze(distributed.get(tid), distributed.clock())
+                        pin = serving_pd_standby.approval_pin(sid, request.expected_revision, cold)
+                        if target["standby_pin"] != pin or pin != request.standby_pd_reviews[tid]:
+                            raise ValueError("The PD standby review changed")
+                        newcomers[tid] = {**cold, "standby_pin": pin}
+                elif tid not in existing:
                     newcomers[tid] = self.replicas.freeze(tid, allow_cold=True)
         elif action == "release":
             if request.candidate_task_id in existing:
@@ -508,6 +537,9 @@ class ServingControl:
                                            (sid, group["origin"])).fetchone()[0])
             if any(snapshot["model"] != origin.get("model") for snapshot in newcomers.values()):
                 raise ValueError("Replicas must serve the same immutable model weights")
+            if action in {"scale", "release"} and any(input_protocol(s) != input_protocol(origin) for s in (
+                    *newcomers.values(), *(json.loads(m["snapshot"]) for m in members))):
+                raise ValueError("Replicas must use the same input protocol for serving and canary comparisons")
             if action == "retire":
                 stamp = time.time()
                 if release.get("state") in {"active","retained"}:
@@ -583,12 +615,15 @@ class ServingControl:
                                (sid, release["candidate_task_id"])).fetchone()
         release_ids = [release["candidate_task_id"], *release["baseline_task_ids"]]
         if (candidate["phase"] == "released" and not db.execute(
-                "SELECT 1 FROM serving_members WHERE service_id=? AND phase!='released'", (sid,)).fetchone()
-                and db.execute("SELECT 1 FROM serving_members WHERE service_id=? AND task_id IN (SELECT value FROM json_each(?)) "
-                               "AND json_extract(snapshot,'$.backend')='pd_site_v1' AND json_extract(snapshot,'$.deadline')<=?",
-                               (sid, json.dumps(release_ids), time.time())).fetchone()):
+                "SELECT 1 FROM serving_members WHERE service_id=? AND phase!='released'", (sid,)).fetchone()):
+            expired = db.execute("SELECT json_extract(snapshot,'$.backend') FROM serving_members WHERE service_id=? AND task_id IN (SELECT value FROM json_each(?)) "
+                                 "AND json_extract(snapshot,'$.backend') IN ('pd_site_v1','vllm_ray_cuda_v1') AND json_extract(snapshot,'$.deadline')<=? LIMIT 1",
+                                 (sid, json.dumps(release_ids), time.time())).fetchone()
+        else:
+            expired = None
+        if expired:
             release.pop("rollback_pending", None)
-            release.update(state="expired", percent=0, reason="pd_lease_expired")
+            release.update(state="expired", percent=0, reason="ray_lease_expired" if expired[0] == "vllm_ray_cuda_v1" else "pd_lease_expired")
             db.execute("UPDATE serving_services SET release=? WHERE service_id=?", (json.dumps(release), sid))
             self.record(db, sid, "release_expired", {"reason": release["reason"]})
             return
@@ -721,18 +756,19 @@ class ServingControl:
 
     def update_member(self, member, *, phase, reason=None, snapshot=None):
         frozen = snapshot or json.loads(member["snapshot"])
-        if phase == "released" and member["elastic"]:
+        if phase == "released" and member["elastic"] and not distributed_target(frozen):
             frozen = {k: v for k, v in frozen.items() if k not in {"launch_id", "test_id", "container_id", "started_at"}}
             phase, role = "cold", "standby"
         else:
             role = member["role"]
         with self.infra.store.db() as db:
-            if phase == "ready" and member["phase"] in {"unhealthy", "uncertain"} and frozen.get("backend") == "pd_site_v1":
+            if phase == "ready" and distributed_target(frozen):
                 db.execute("BEGIN IMMEDIATE")
                 serving_pd.validate_current(db, frozen)
-                if db.execute("SELECT 1 FROM serving_requests WHERE service_id=? AND task_id=? AND status!='running' "
-                              "AND json_extract(evidence,'$.deployment.run_id')=? AND json_extract(evidence,'$.pd_dispatch_intent')=1 "
-                              "AND COALESCE(json_extract(evidence,'$.pd_attempt_settled'),0)=0",
+                if member["phase"] in {"unhealthy", "uncertain"} and db.execute("SELECT 1 FROM serving_requests WHERE service_id=? AND task_id=? AND status!='running' "
+                              "AND json_extract(evidence,'$.deployment.run_id')=? AND (json_extract(evidence,'$.pd_dispatch_intent')=1 "
+                              "AND COALESCE(json_extract(evidence,'$.pd_attempt_settled'),0)=0 OR json_extract(evidence,'$.ray_dispatch_intent')=1 "
+                              "AND COALESCE(json_extract(evidence,'$.ray_attempt_settled'),0)=0)",
                               (member["service_id"], member["task_id"], frozen["run_id"])).fetchone():
                     return
             timestamp = time.time()
@@ -790,6 +826,9 @@ class ServingControl:
 
     def step(self, member):
         phase, role, sid = member["phase"], member["role"], member["service_id"]
+        if phase != "released" and "standby_review_revision" in (standby := json.loads(member["snapshot"])):
+            serving_pd_standby.step(self, member, standby)
+            return
         if member["job_id"]:
             self.settle(member)
             return
@@ -797,7 +836,7 @@ class ServingControl:
             return
         try:
             frozen = json.loads(member["snapshot"])
-            if frozen.get("backend") == "pd_site_v1":
+            if distributed_target(frozen):
                 if role == "drain" or phase == "cleanup":
                     confirmed = serving_pd.retire(self.replicas.distributed, member, frozen)
                     if confirmed is True:
@@ -805,7 +844,7 @@ class ServingControl:
                     elif confirmed is False:
                         self.update_member(member, phase="uncertain", reason="stop_unconfirmed")
                 elif time.time() >= frozen["deadline"]:
-                    self.update_member(member, phase="cleanup", reason="pd_lease_expired")
+                    self.update_member(member, phase="cleanup", reason="ray_lease_expired" if frozen["backend"] == "vllm_ray_cuda_v1" else "pd_lease_expired")
                 else:
                     with self.replicas.engine(frozen) as engine:
                         if phase == "unhealthy":

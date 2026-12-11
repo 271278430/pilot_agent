@@ -223,12 +223,14 @@ def test_device_partition_must_be_explicit_and_consistent(change):
         correlate(probe, prefill, decode, groups)
 
 
-def parallel_receipts():
+def parallel_receipts(*, transport="ssh_tcp"):
     from pilot_infra.store import digest
-    from tests.test_distributed_planning import _fixture_pd_manifest, simulated_evidence
+    from tests.test_distributed_planning import _fixture_pd_manifest, simulated_evidence, tcp_plan
     from tests.test_pd_runtime_recipe import runtime_plan
 
-    plan = runtime_plan()
+    plan = {**runtime_plan(), "pd_transport": transport}
+    if transport == "ssh_tcp":
+        tcp_plan(plan)
     plan["pd_parallel"].update(dp_size=2, ep_size=2)
     plan_hash = digest(plan)
     rows = []

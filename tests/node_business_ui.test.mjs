@@ -11,7 +11,7 @@ const english=JSON.parse(readFileSync(new URL('../harness/runtime/plugins/brand/
 function fixture(handler,component,props={},language,timing={}){
  const values=[],effects=[],cleanups=[],calls=[],downloads=[],timers=new Set(),storage=new Map();let cursor=0,plugin,components,subscriptions=0,previousSubscriptions
  const React={createElement:(type,props,...children)=>({type,props:props??{},children}),useState:initial=>{const i=cursor++;if(!(i in values))values[i]=initial;return [values[i],v=>{values[i]=typeof v==='function'?v(values[i]):v}]},useRef:initial=>{const i=cursor++;return values[i]??={current:initial}},useEffect:(fn,deps)=>{const i=cursor++;if(!values[i]||deps.some((v,j)=>v!==values[i][j])){values[i]=deps;effects.push(()=>{cleanups[i]?.();cleanups[i]=fn()})}},useSyncExternalStore:(_subscribe,read)=>{subscriptions++;return read()}}
-const code=readFileSync(new URL('../harness/runtime/plugins/infra-domain/client.js',import.meta.url),'utf8').replace('function BuildWorkbench(', 'window.capture({PairDraftAdoption,OnlineRequest,OrdinaryCandidatePicker,PDOnlineOperations,ServiceControlPanel,ServingObservation,RankActivity,WorkloadEfficiency,comparisonDetails,SoftwareRecipeForm,ServiceProfileEvidence,DockerControl,AssetWorkbench,NetworkWorkbench,DistributedWorkbench,DistributedPreparation,DistributedLiveProbe,PDSiteCheck,PDRecommendation,SavedLayoutDecisions,PairRetestPreview,ProfileResults,BuildWorkbench,Resources,CalibrationTask,Body});function BuildWorkbench(')
+const code=readFileSync(new URL('../harness/runtime/plugins/infra-domain/client.js',import.meta.url),'utf8').replace('function BuildWorkbench(', 'window.capture({OnlineServiceComparison,PDStandbyEnrollment,PairDraftAdoption,OnlineRequest,OrdinaryCandidatePicker,DistributedOnlineOperations,ServiceControlPanel,ServingObservation,RankActivity,WorkloadEfficiency,comparisonDetails,SoftwareRecipeForm,ServiceProfileEvidence,DockerControl,AssetWorkbench,NetworkWorkbench,DistributedWorkbench,DistributedPreparation,DistributedLiveProbe,PDSiteCheck,PDRecommendation,SavedLayoutDecisions,PairRetestPreview,ProfileResults,BuildWorkbench,Resources,CalibrationTask,Body});function BuildWorkbench(')
  vm.runInNewContext(code,{window:{__pilotEnglish:english,__ModuleLoader__:{load:p=>{plugin=p}},capture:v=>{components=v}},localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},document:{addEventListener(){},removeEventListener(){},createElement:()=>({remove(){},click(){downloads.push({filename:this.download,href:this.href,blob:resolveObjectURL(this.href)})}}),head:{append(){}}},crypto:globalThis.crypto,setInterval:fn=>{timers.add(fn);return fn},clearInterval:fn=>timers.delete(fn),setTimeout:fn=>fn(),clearTimeout(){},atob:globalThis.atob,structuredClone,Uint8Array,Date,Blob,URL,...timing})
  plugin.factory(()=>React).apply({locale:language?{getSnapshot:()=>({active:language}),subscribe:()=>()=>{}}:undefined,effect:fn=>fn(),slots:{inject:(_s,fn)=>fn(),register(){}},sidebarRightTabs:{register(){}},uiConversation:{events:{register(){}}},connection:{rpc:{call:async(_p,op,payload)=>{calls.push({op,payload});return handler(op,payload)}}}})
  return {calls,downloads,tick:()=>{for(const fn of timers)fn()},render:()=>{
@@ -80,6 +80,168 @@ test('asset download progress separates arriving bytes from verified files and h
   assert.doesNotMatch(text(raw),/downloaded_bytes|expected_bytes/)
   operation.node.progress={scanned_bytes:9,expected_bytes:10}
   for(const content of areas())for(const match of [received,verified,total,legacy])assert.ok(!content.includes(match))
+ }
+})
+function onlineServicePair(includeRay=false){
+ const sides=includeRay?['single','pd','ray']:['single','pd']
+ const pair=sides.map((side,i)=>({service_id:side+'-service',revision:i+1,lifecycle:'active',model_digest:'a'.repeat(64),
+   input_protocol:'openai_chat_messages_v1',policy:{max_input_bytes:12,max_output_tokens:16},members:[{role:'baseline',phase:'ready',
+   task_id:String(i+1).repeat(32),max_output_tokens:8,...(i?{backend:i===2?'vllm_ray_cuda_v1':'pd_site_v1',deadline:Date.now()/1000+60}:{})}]}))
+ const services=Object.fromEntries(sides.map((side,i)=>[side,{service_id:pair[i].service_id,revision:i+1,task_id:pair[i].members[0].task_id,
+   acceptance_sha256:String(i+1).repeat(64),launch_id:String(i+3).repeat(32),test_id:String(i+5).repeat(32)}]))
+ function result(id,count){
+   const rows=[...sides,...sides,...[...sides].reverse()].map((side,step)=>({side,step,phase:step<sides.length?'warmup':'measured',
+     ...(includeRay?{first_content_ms:step<count?3:null}:{}),
+     service_id:services[side].service_id,request_id:'cmp-'+id+'-'+step,status:step<count?'succeeded':'pending',
+     elapsed_ms:step<count?10:null,quality_passed:step<count?true:null,prompt_tokens:step<count?4:null,completion_tokens:step<count?2:null,reason:null}))
+   const stats=side=>{const n=rows.filter(r=>r.side===side&&r.phase==='measured'&&r.status==='succeeded').length
+     return {attempted:n,successful:n,elapsed_ms_mean:n?10:null,...(includeRay?{first_content_ms_mean:n?3:null}:{})}}
+   return {comparison_id:id,status:count===rows.length?'measured':'ready',reason:null,next_step:count===rows.length?null:count,timing_scope:'host_serving_call_e2e',
+     ...(includeRay?{first_content_scope:'host_first_nonempty_progress'}:{}),
+     traffic_scope:'pilot_managed_services_during_calls',model_manifest_sha256:'a'.repeat(64),workload:{prompt_sha256:'b'.repeat(64),expected_sha256:'c'.repeat(64),max_tokens:4,timeout_seconds:10},services,rows,
+     summary:Object.fromEntries(sides.map(s=>[s,stats(s)])),other_requests:Object.fromEntries(sides.map(s=>[s,0]))}
+ }
+ return {pair,result}
+}
+test('Owner compares two compatible ready services once and reads the archived E2E report without dispatch',async()=>{
+ for(const language of ['zh','en']){
+   const {pair,result}=onlineServicePair(),tr=label=>language==='zh'?label:english[label]
+   const ray=structuredClone(pair[1]);ray.service_id='ray';ray.members[0].backend='vllm_ray_cuda_v1'
+   const expired=structuredClone(pair[1]);expired.service_id='expired';expired.members[0].deadline=1
+   const wrong=structuredClone(pair[1]);wrong.service_id='wrong';wrong.model_digest='d'.repeat(64)
+   const multiple=structuredClone(pair[0]);multiple.service_id='multiple';multiple.members.push({...multiple.members[0],task_id:'3'.repeat(32)})
+   pair[0].members.unshift({...pair[0].members[0],task_id:'4'.repeat(32),phase:'cold',role:'standby',max_output_tokens:1})
+   const ui=fixture((op,p)=>{
+     if(op==='serving-list')return {ok:true,value:{services:[...pair,ray,expired,wrong,multiple]}}
+     if(op==='serving-compare-list')return {ok:true,value:{comparisons:[]}}
+     return {ok:true,value:result(p.comparison_id,op==='serving-compare'?0:op==='serving-compare-get'?6:p.step+1)}
+   },'OnlineServiceComparison',{},language)
+   const tree=()=>nodes(ui.render()),field=label=>tree().find(n=>n.type==='label'&&n.children[0]===tr(label))?.children[1]
+   const button=label=>tree().find(n=>n.type==='button'&&text(n)===tr(label)),change=(node,value)=>node.props.onChange({target:{value}})
+   assert.equal(ui.calls.length,0);ui.render().props.onToggle({currentTarget:{open:true}});await settle()
+   change(field('普通单机服务'),'single-service')
+   assert.deepEqual(nodes(field('PD 服务')).filter(n=>n.type==='option').map(n=>n.props.value),['','pd-service'])
+   assert.deepEqual(nodes(field('普通单机服务')).filter(n=>n.type==='option').map(n=>n.props.value),['','single-service'])
+   change(field('PD 服务'),'pd-service');change(field('对照输入'),'这是超过限额的');change(field('参考输出（须完全一致）'),'ok')
+   assert.equal(button('运行六次对照请求').props.disabled,true)
+   change(field('对照输入'),'test');change(field('本次请求输出 token 上限'),'9');assert.equal(button('运行六次对照请求').props.disabled,true)
+   change(field('本次请求输出 token 上限'),'4')
+   const start=button('运行六次对照请求');await Promise.all([start.props.onClick(),start.props.onClick()])
+   const create=ui.calls.find(c=>c.op==='serving-compare').payload,id=create.comparison_id
+   assert.match(id,/^[a-f0-9]{32}$/)
+   assert.deepEqual({...create},{comparison_id:id,single_service_id:'single-service',single_revision:1,pd_service_id:'pd-service',pd_revision:2,
+     prompt:'test',expected_output:'ok',max_tokens:4,timeout_seconds:10})
+   assert.deepEqual(ui.calls.filter(c=>c.op==='serving-compare-step').map(c=>({...c.payload})),[0,1,2,3,4,5].map(step=>({comparison_id:id,step})))
+   assert.ok(text(ui.render()).includes(tr('平均业务耗时')+' 10.0 ms'))
+   await button('读取当前对照回执').props.onClick()
+   assert.equal(ui.calls.at(-1).op,'serving-compare-get');assert.equal(ui.calls.filter(c=>c.op==='serving-compare-step').length,6)
+   assert.ok(text(ui.render()).includes(tr('对照已测量')))
+ }
+})
+test('approved Ray chat joins nine calls and first-content timings are checked when reopened',async()=>{
+ for(const language of ['zh','en']){
+   const {pair,result}=onlineServicePair(true),tr=k=>language==='zh'?k:english[k]
+   let changed=false
+   const ui=fixture((op,p)=>{
+     if(op==='serving-list')return {ok:true,value:{services:pair}}
+     if(op==='serving-compare-list')return {ok:true,value:{comparisons:[]}}
+     const row=result(p.comparison_id,op==='serving-compare'?0:op==='serving-compare-get'?9:p.step+1)
+     if(changed)row.rows[8].first_content_ms=11
+     return {ok:true,value:row}
+   },'OnlineServiceComparison',{},language)
+   const tree=()=>nodes(ui.render()),field=k=>tree().find(n=>n.type==='label'&&n.children[0]===tr(k))?.children[1]
+   const button=k=>tree().find(n=>n.type==='button'&&text(n)===tr(k)),change=(k,v)=>field(k).props.onChange({target:{value:v}})
+   ui.render().props.onToggle({currentTarget:{open:true}});await settle()
+   change('普通单机服务','single-service');change('PD 服务','pd-service');change('Ray 服务','ray-service')
+   change('对照输入','test');change('参考输出（须完全一致）','ok');change('本次请求输出 token 上限','4')
+   await button('运行九次对照请求').props.onClick()
+   assert.equal(ui.calls.find(c=>c.op==='serving-compare').payload.ray_revision,3)
+   assert.deepEqual(ui.calls.filter(c=>c.op==='serving-compare-step').map(c=>c.payload.step),[0,1,2,3,4,5,6,7,8])
+   assert.ok(text(ui.render()).includes(tr('首段内容平均等待')+' 3.0 ms'))
+   changed=true;await button('读取当前对照回执').props.onClick()
+   assert.ok(text(ui.render()).includes(tr('回执与当前操作不符')))
+   assert.equal(button('运行六次对照请求'),undefined)
+ }
+})
+test('a lost step response resumes the same comparison without repeating a request',async()=>{
+ const {pair,result}=onlineServicePair();let count=0
+ const ui=fixture((op,p)=>{
+   if(op==='serving-list')return {ok:true,value:{services:pair}}
+   if(op==='serving-compare-list')return {ok:true,value:{comparisons:[]}}
+   if(op==='serving-compare-step'){assert.equal(p.step,count);count++
+     if(count===1)throw new Error('response lost')}
+   return {ok:true,value:result(p.comparison_id,count)}
+ },'OnlineServiceComparison',{},'zh')
+ ui.render().props.onToggle({currentTarget:{open:true}});await settle()
+ for(const [label,value] of [['普通单机服务','single-service'],['PD 服务','pd-service'],['对照输入','test'],['参考输出（须完全一致）','ok'],['本次请求输出 token 上限','4']])
+   nodes(ui.render()).find(n=>n.type==='label'&&n.children[0]===label).children[1].props.onChange({target:{value}})
+ const run=()=>nodes(ui.render()).find(n=>n.type==='button'&&text(n)==='运行六次对照请求').props.onClick()
+ await run();assert.ok(text(ui.render()).includes('response lost'));assert.equal(ui.calls.at(-1).op,'serving-compare-get');await run()
+ const creates=ui.calls.filter(c=>c.op==='serving-compare').map(c=>c.payload.comparison_id)
+ assert.equal(creates.length,1);assert.ok(ui.calls.filter(c=>c.op==='serving-compare-get').every(c=>c.payload.comparison_id===creates[0]))
+ assert.deepEqual(ui.calls.filter(c=>c.op==='serving-compare-step').map(c=>c.payload.step),[0,1,2,3,4,5])
+ assert.ok(text(ui.render()).includes('对照已测量'))
+})
+test('archive recovery checks the original pair, resumes at the saved step and stops at incomplete evidence',async()=>{
+ const {result}=onlineServicePair(),id='c'.repeat(32),entry={comparison_id:id,single_service_id:'single-service',pd_service_id:'pd-service',status:'ready'}
+ let mismatch=true
+ const ui=fixture((op,p)=>{
+   if(op==='serving-list')return {ok:true,value:{services:[]}}
+   if(op==='serving-compare-list')return {ok:true,value:{comparisons:[entry]}}
+   const report=result(id,4)
+   if(op==='serving-compare-get'&&mismatch)report.services={...report.services,pd:{...report.services.pd,service_id:'other'}}
+   if(op==='serving-compare-step')Object.assign(report,{status:'incomplete',reason:'concurrent_traffic',next_step:null})
+   return {ok:true,value:report}
+ },'OnlineServiceComparison',{},'zh')
+ const tree=()=>nodes(ui.render()),button=label=>tree().find(n=>n.type==='button'&&text(n)===label)
+ ui.render().props.onToggle({currentTarget:{open:true}});await settle()
+ assert.equal(button('运行六次对照请求'),undefined)
+ tree().find(n=>n.type==='select').props.onChange({target:{value:id}});await settle()
+ assert.ok(text(ui.render()).includes('回执与当前操作不符'));assert.equal(button('继续剩余对照请求'),undefined)
+ mismatch=false;await button('读取当前对照回执').props.onClick();await button('继续剩余对照请求').props.onClick()
+ assert.deepEqual(ui.calls.filter(c=>c.op==='serving-compare-step').map(c=>c.payload.step),[4])
+ assert.ok(text(ui.render()).includes('计时窗口内还有其他业务请求'));assert.ok(!text(ui.render()).includes('平均业务耗时'))
+ assert.equal(button('继续剩余对照请求'),undefined)
+})
+test('rejected comparison creation and a refused recovery read never dispatch a request',async()=>{
+ const {pair}=onlineServicePair()
+ const ui=fixture(op=>{
+   if(op==='serving-list')return {ok:true,value:{services:pair}}
+   if(op==='serving-compare-list')return {ok:true,value:{comparisons:[]}}
+   return {ok:false,error:{message:op==='serving-compare'?'Review the original tasks for all selected services before comparing':'Online comparison task scope changed'}}
+ },'OnlineServiceComparison',{},'zh')
+ ui.render().props.onToggle({currentTarget:{open:true}});await settle()
+ for(const [label,value] of [['普通单机服务','single-service'],['PD 服务','pd-service'],['对照输入','test'],['参考输出（须完全一致）','ok']])
+   nodes(ui.render()).find(n=>n.type==='label'&&n.children[0]===label).children[1].props.onChange({target:{value}})
+ const button=label=>nodes(ui.render()).find(n=>n.type==='button'&&text(n)===label)
+ await button('运行六次对照请求').props.onClick()
+ assert.ok(text(ui.render()).includes('请先审阅所选服务各自的原任务。'))
+ await button('运行六次对照请求').props.onClick();await button('读取当前对照回执').props.onClick()
+ assert.ok(text(ui.render()).includes('对照涉及的任务范围已变化，请刷新所选服务。'))
+ assert.deepEqual(ui.calls.slice(2).map(c=>c.op),['serving-compare','serving-compare-get','serving-compare-get','serving-compare-get'])
+ assert.equal(button('继续剩余对照请求'),undefined)
+})
+test('a damaged comparison keeps healthy history available and exposes only its verified ID and reason',async()=>{
+ for(const language of ['zh','en']){
+   const {result}=onlineServicePair(),bad='b'.repeat(32),good='c'.repeat(32),tr=s=>language==='zh'?s:english[s]
+   const archived=[{comparison_id:bad,status:'incomplete',single_service_id:null,pd_service_id:null},
+     {comparison_id:good,status:'measured',single_service_id:'single-service',pd_service_id:'pd-service'}]
+   const metrics={attempted:null,successful:null,elapsed_ms_mean:null}
+   const damaged={comparison_id:bad,status:'incomplete',reason:'receipt_changed',next_step:null,rows:[],
+     services:{single:{service_id:null},pd:{service_id:null}},summary:{single:metrics,pd:metrics},other_requests:{single:null,pd:null},note:'unverified-fields'}
+   const ui=fixture((op,p)=>({ok:true,value:op==='serving-list'?{services:[]}:op==='serving-compare-list'?{comparisons:archived}:
+     p.comparison_id===bad?damaged:result(good,6)}),'OnlineServiceComparison',{},language)
+   ui.render().props.onToggle({currentTarget:{open:true}});await settle()
+   const tree=()=>nodes(ui.render()),select=()=>tree().find(n=>n.type==='select')
+   const options=nodes(select()).filter(n=>n.type==='option')
+   assert.deepEqual(options.map(n=>n.props.value),['',bad,good]);assert.ok(!text(select()).includes('null'))
+   select().props.onChange({target:{value:bad}});await settle()
+   assert.ok(text(ui.render()).includes(tr('已保存的请求回执发生变化')))
+   assert.ok(!text(ui.render()).includes('unverified-fields'));assert.ok(!text(ui.render()).includes(tr('成功计时请求')))
+   assert.ok(!tree().some(n=>n.type==='button'&&text(n)===tr('继续剩余对照请求')))
+   select().props.onChange({target:{value:good}});await settle()
+   assert.ok(text(ui.render()).includes(tr('平均业务耗时')+' 10.0 ms'))
+   assert.deepEqual(ui.calls.slice(2).map(c=>c.op),['serving-compare-get','serving-compare-get'])
  }
 })
 test('online generation respects the ready replica, UTF-8 budget and edited output limit',async()=>{
@@ -160,6 +322,18 @@ test('PD owner registration verifies the scoped reply, versions changes, and con
   assert.deepEqual({...ui.calls.at(-1).payload},{server_id:'node-a',server_revision:7,expected_version:empty.version,control_uid:103,observer_uid:104})
   finish({ok:true,value:ready});await send
   assert.equal(save().props.disabled,true)
+  const pins={name:'assigned-roce',boot_id:'12345678-1111-2222-3333-123456789abc',device:4,inode:9001,hcas:{mlx5_0:{pci:'0000:41:01.0',port:1}}}
+  const input=value=>nodes(ui.render()).find(n=>n.type==='textarea').props.onChange({target:{value}})
+  input('{');const before=ui.calls.length
+  await button('保存 RDMA 绑定','Save RDMA binding').props.onClick();assert.equal(ui.calls.length,before)
+  input(JSON.stringify(pins))
+  const rdmaSave=button('保存 RDMA 绑定','Save RDMA binding').props.onClick()
+  assert.deepEqual(JSON.parse(JSON.stringify(ui.calls.at(-1).payload.rdma_namespace)),pins)
+  finish({ok:true,value:{...ready,has_rdma:true,rdma_namespace:pins,version:'f'.repeat(64)}});await rdmaSave
+  input('')
+  const rdmaClear=button('移除 RDMA 绑定','Remove RDMA binding').props.onClick()
+  assert.equal(ui.calls.at(-1).payload.rdma_namespace,null)
+  finish({ok:true,value:ready});await rdmaClear
   const check=nodes(ui.render()).find(n=>n.type==='button')
   const diagnostic=check.props.onClick()
   assert.equal(ui.calls.at(-1).op,'distributed-site-check')
@@ -519,12 +693,13 @@ test('deployment advice uses the selected nodes and returns a reviewable baselin
  }
 })
 test('single-node capacity estimates submit the reviewed workload once and open its own resource approval',async()=>{
- for(const [language,engine] of [['en','vllm'],['zh','sglang']]){
+ for(const [language,engine,custom] of [['en','vllm',true],['zh','sglang',true],['en','vllm',false],['zh','sglang',false]]){
   const tr=k=>language==='zh'?k:english[k],root='ordinary-trial',node={server_id:server.id,role:'serve',gpu_ids:[2,4],model_asset:'weights',image_asset:engine}
-  const memory=0.24,context=512,concurrency=2,slo=125
+  const memory=0.24,context=custom?4354:512,concurrency=2,slo=125
   const serving={context_length:context,mem_fraction_static:memory,attention_backend:engine==='sglang'?'triton':'auto'}
-  const evidence={model_manifest_sha256:'a'.repeat(64),image_digest:'sha256:'+'b'.repeat(64),observation_digest:'c'.repeat(64)}
-  const workload={input_lengths:[context-48-(engine==='sglang'?2:0)],max_new_tokens:48,concurrency:[concurrency],requests_per_case:4}
+  const evidence={model_manifest_sha256:'a'.repeat(64),image_digest:'sha256:'+'b'.repeat(64),observation_digest:'c'.repeat(64),
+   ...(custom?{input_tokens:4096,output_tokens:256}:{})}
+  const workload={input_lengths:[custom?4096:context-48-(engine==='sglang'?2:0)],max_new_tokens:custom?256:48,concurrency:[concurrency],requests_per_case:4}
   const plan={kind:'deploy_verify',title:'Inference baseline',goal:'Measure quality, latency and throughput at the selected load.',
    machine_id:node.server_id,model_asset:node.model_asset,image_asset:node.image_asset,gpu_ids:node.gpu_ids,serving,workload,ttft_slo_ms:slo,deadline_seconds:120}
   const limits={cpu_cores:2,memory_gib:4,disk_gib:1,duration_seconds:120},reason='Measure a resource-matched baseline.'
@@ -532,7 +707,7 @@ test('single-node capacity estimates submit the reviewed workload once and open 
   const candidate={basis:'capacity_estimate',topology:'single_node_tp',engine,nodes:[node],total_gpus:2,tensor_parallel_size:2,
    mem_fraction_static:memory,memory_parameter:engine==='sglang'?'--mem-fraction-static':'--gpu-memory-utilization',proposal_template:proposal}
   const advice={objective:'throughput',status:'baseline_available',preferred:candidate,alternatives:[],blocking_checks:[],context_length:context,
-   concurrency,experiment_protocol:{ttft_slo_ms:slo},next_experiment:'compare_goodput'}
+   concurrency,...(custom?{input_tokens:4096,output_tokens:256}:{}),experiment_protocol:{ttft_slo_ms:slo},next_experiment:'compare_goodput'}
   const saved={...proposal,plan:{strategy:'auto',candidate_ids:[],performance_required:true,...plan},id:'9'.repeat(32),digest:'8'.repeat(64),
    root_session:root,server_id:node.server_id,status:'pending',review_expires_at:Date.now()/1000+120,assets:{image:{engine}}}
   let receipt=saved,opened,loseResponse=true
@@ -546,16 +721,27 @@ test('single-node capacity estimates submit the reviewed workload once and open 
   const tree=()=>nodes(ui.render()),button=key=>tree().find(n=>n.type==='button'&&text(n)===tr(key))
   const set=(control,value)=>control.props.onChange({target:{value}}),compare=()=>button('比较当前条件').props.onClick()
   set(tree().find(n=>n.props.list),'weights');set(tree().find(n=>n.props['aria-label']===tr('部署目标')),'throughput')
+  if(custom){
+   set(tree().find(n=>n.type==='input'&&n.props.max===16384),'4096')
+   set(tree().find(n=>n.type==='input'&&n.props.max===512),'256')
+  }
   set(tree().find(n=>n.props.max===600000),String(slo));await compare()
   const stale=button('提交部署试跑申请').props.onClick
   set(tree().find(n=>n.props.list),'unrelated');await stale()
   assert.deepEqual(ui.calls.map(c=>c.op),['distributed-readiness'])
+  if(custom)assert.deepEqual([ui.calls[0].payload.input_tokens,ui.calls[0].payload.output_tokens],[4096,256])
   set(tree().find(n=>n.props.list),'weights')
+  if(custom){
+   candidate.proposal_template={...proposal,recommendation_evidence:{...evidence,input_tokens:4095}}
+   await compare();assert.equal(button('提交部署试跑申请'),undefined);assert.equal(button('下载资源申请草案'),undefined)
+  }
   for(const change of [{serving:{...serving,mem_fraction_static:0.45}},{serving:{...serving,context_length:1024}},
    {workload:undefined},{workload:{...workload,concurrency:[3]}},{workload:{...workload,max_new_tokens:64}},
    {deadline_seconds:240},{ttft_slo_ms:70}]){
    candidate.proposal_template={...proposal,plan:{...plan,...change}};await compare()
-   assert.equal(button('提交部署试跑申请'),undefined);assert.ok(button('下载资源申请草案'))
+   assert.equal(button('提交部署试跑申请'),undefined)
+   if(custom&&('workload' in change)&&change.workload?.max_new_tokens!==256)assert.equal(button('下载资源申请草案'),undefined)
+   else assert.ok(button('下载资源申请草案'))
   }
   candidate.proposal_template={...proposal,limits:{cpu_cores:2,duration_seconds:120}};await compare()
   button('下载资源申请草案').props.onClick()
@@ -592,7 +778,7 @@ test('single-node capacity estimates submit the reviewed workload once and open 
   const review=fixture(op=>({ok:true,value:op==='resource-catalog'?catalog:{}}),'Resources',{sessionId:root,proposalId:opened.id},language)
   review.render();await settle()
   const card=nodes(review.render()).find(n=>n.props['aria-label']===tr('当前部署试跑申请')+' '+saved.id)
-  for(const value of [tr('单机推理基线'),tr('用当前资源测量推理基线。'),'GPU 2,4','512 tokens',tr('目标并发')+' 2',tr('授权时限 秒')+' 120',
+  for(const value of [tr('单机推理基线'),tr('用当前资源测量推理基线。'),'GPU 2,4',context+' tokens',tr('目标并发')+' 2',tr('授权时限 秒')+' 120',
    tr(engine==='vllm'?'设备总显存使用比例':'静态显存比例')+' '+memory])assert.ok(text(card).includes(value),value)
   await nodes(card).find(n=>n.type==='button'&&text(n)===tr('批准此方案一次')).props.onClick()
   const decision=review.calls.find(c=>c.op==='resource-decision')
@@ -642,6 +828,15 @@ test('deployment recommendations show original matching measurements and keep in
   for(const value of ['P95 '+tr('超过目标'),tr('目标内完成')+' 3/4',tr('每秒达标请求')+' 0.8'])assert.ok(withTarget.includes(value),value)
   for(const invalid of [{ttft_target_met:true},{cases:[sample]},{cases:[{...sample,ttft_goodput:{...goodput,met:4}}]}])
    assert.ok(!(await display({...measured,...invalid})).includes(tr('同配置部署实测')))
+  const parallel={tensor_parallel_size:1,pipeline_parallel_size:2,pipeline_layers:[5,6]}
+  Object.assign(row,{engine:'vllm',topology:'single_node_pp',total_gpus:2,layout_sha256:'6'.repeat(64)})
+  node.gpu_ids=plan.gpu_ids=[2,4];plan.serving={parallel}
+  const pipeline={...measured,parallel,gpu_ids:node.gpu_ids,layout_sha256:row.layout_sha256,
+   rank_evidence_sha256:'7'.repeat(64),cases:measured.cases.map(c=>({...c,gpu_count:2}))}
+  assert.ok((await display(pipeline)).includes(tr('同配置部署实测')))
+  for(const invalid of [{layout_sha256:'8'.repeat(64)},{rank_evidence_sha256:null},{tp_size:2}]){
+   assert.ok(!(await display({...pipeline,...invalid})).includes(tr('同配置部署实测')))
+  }
   assert.ok(ui.calls.every(call=>call.op==='distributed-readiness'))
  }
 })
@@ -732,6 +927,51 @@ function calibrationSamples(){
   warmed:{sample_count:0,failed_samples:2,window_ms:600,max_gap_ms:600,sampled_max_used_mib:null},
   generated:{sample_count:1,failed_samples:1,window_ms:350,max_gap_ms:350,sampled_max_used_mib:[5000,6300]}}
 }
+test('single-node GPU count filters an eight-GPU server and rejects mismatched reviews',async()=>{
+ for(const language of ['zh','en']){
+  const tr=key=>language==='zh'?key:english[key],{target,advice,proposal}=calibrationExample()
+  const gpus=Array.from({length:8},(_,index)=>index)
+  const machine={...server,node_readiness:{registered_model_ids:['weights']},observation:{gpus:gpus.map(index=>({index}))}}
+  let returned={...advice,single_node_gpu_count:2},extra={},savedIds=gpus
+  const ui=fixture((op,input)=>{
+   if(op==='distributed-readiness')return {ok:true,value:{...extra,model_asset:'weights',model_manifest_digest:target.model_manifest_sha256,deployment_advice:returned}}
+   if(op==='new-session')return {ok:true,value:{sessionId:'two-gpu-test'}}
+   assert.equal(op,'resource-propose');assert.deepEqual(Array.from(input.plan.gpu_ids),[2,4])
+   return {ok:true,value:{...proposal,plan:{...proposal.plan,gpu_ids:savedIds},root_session:'two-gpu-test',server_id:server.id,
+    id:'1'.repeat(32),digest:'2'.repeat(64)}}
+  },'PDRecommendation',{tasks:[],models:[{id:'weights'}],servers:[machine],openProposal(){}},language)
+  const tree=()=>nodes(ui.render()),button=k=>tree().find(n=>n.type==='button'&&text(n)===tr(k))
+  const control=k=>tree().find(n=>n.props['aria-label']===tr(k))
+  const set=(n,value)=>n.props.onChange({target:{value}}),width=()=>control('单机 GPU 数（可选）'),transport=()=>control('PD 传输方式')
+  const compare=()=>button('比较当前条件').props.onClick()
+  set(tree().find(n=>n.props.list),'weights');set(transport(),'rdma')
+  for(const value of ['0','2.5','9']){
+   set(width(),value);assert.ok(width().props['aria-invalid']&&button('比较当前条件').props.disabled)
+   assert.ok(text(ui.render()).includes(tr('单机 GPU 数须为 1 到 8 之间的整数。')))
+  }
+  set(width(),'2');assert.equal(transport().props.value,'');await compare()
+  const query=ui.calls.at(-1).payload
+  assert.equal(query.single_node_gpu_count,2);assert.equal(query.pd_transport,undefined)
+  assert.ok(text(control('节点、负载与传输').children[0]).includes(tr('单机 GPU 数')+' 2'))
+  assert.ok(text(control('部署建议')).includes(tr('单机 GPU 数')+' 2')&&text(ui.render()).includes('GPU 2, 4'))
+  await button('提交校准申请').props.onClick()
+  assert.ok(text(ui.render()).includes(tr('请重新核对校准申请的会话与回执。'))&&!button('查看这份校准申请'))
+  savedIds=[2,4];await button('提交校准申请').props.onClick();assert.ok(button('查看这份校准申请'))
+  const wrong={topology:'single_node_tp',engine:'sglang',basis:'capacity_estimate',nodes:[{...target,gpu_ids:gpus}],total_gpus:8}
+  for(const patch of [{single_node_gpu_count:undefined},{single_node_gpu_count:1},{preferred:wrong},
+   {alternatives:[wrong]},{preferred:{...wrong,nodes:[{...target,gpu_ids:[2]},{...target,server_id:'other',gpu_ids:[4]}],total_gpus:2}},
+   {calibration:{...advice.calibration,targets:[{...target,gpu_ids:gpus}]}},{layout_comparison:{single_node_gpu_count:4}},
+   {layout_comparison:{single_node_gpu_count:2,results:[{gpu_ids:gpus}]}}]){
+   returned={...advice,single_node_gpu_count:2,...patch};await compare()
+   assert.ok(text(ui.render()).includes(tr('部署建议与本次筛选条件不一致，请重新比较。'))&&!button('查看这份校准申请'))
+  }
+  returned={...advice,single_node_gpu_count:2};extra={asset_proposal:{roles:[]}};await compare()
+  assert.ok(!control('部署建议'));extra={}
+  set(transport(),'ssh_tcp');assert.equal(width().props.value,'')
+  returned=advice;await compare();assert.equal(ui.calls.at(-1).payload.pd_transport,'ssh_tcp')
+  assert.equal(ui.calls.at(-1).payload.single_node_gpu_count,undefined)
+ }
+})
 test('calibrated trials submit separate reviews and layout decisions stay tied to the selected workload and jobs',async()=>{
  for(const language of ['zh','en']){
   const tr=k=>language==='zh'?k:english[k],{advice,target,proposal}=calibrationExample()
@@ -814,6 +1054,28 @@ test('calibrated trials submit separate reviews and layout decisions stay tied t
   assert.ok(text(archive.render()).includes(tr('同负载跨服务器比较'))&&text(archive.render()).includes('bfloat16'))
   assert.ok(text(archive.render()).includes(tr('从同一客户端测量端到端请求，包含到各服务器的网络耗时。成本按计时批次的 GPU 秒计。')))
   archivedReport={...archivedReport,server_ids:['site-0','other']}
+  await entryButton().props.onClick()
+  assert.ok(text(archive.render()).includes(tr('未能核对已保存的比较结论。')))
+  const sameNode=peers.map(row=>({...row,server_id:'site-0',mem_fraction_static:0.4}))
+  archivedReport={...archivedReport,comparison_scope:'within_server',server_ids:undefined,results:sameNode,winner:sameNode[0]}
+  await entryButton().props.onClick()
+  assert.ok(text(archive.render()).includes(tr('同负载布局比较'))&&text(archive.render()).includes(tr('vLLM 总显存使用比例')))
+  const ranked=sameNode.map((row,i)=>({...row,gpu_ids:[2,4],topology:i?'single_node_tp':'single_node_pp',
+   layout_sha256:String(i+3).repeat(64),parallel:i?{tensor_parallel_size:2}:{tensor_parallel_size:1,pipeline_parallel_size:2,pipeline_layers:[5,6]},
+   rank_evidence_sha256:String(i+5).repeat(64)}))
+  archivedReport={...archivedReport,results:ranked,winner:ranked[0]}
+  await entryButton().props.onClick()
+  assert.ok(text(archive.render()).includes('TP 1 · PP 2')&&text(archive.render()).includes(tr('独立请求的 rank 记录')))
+  archivedReport={...archivedReport,single_node_gpu_count:2}
+  await entryButton().props.onClick();assert.ok(text(archive.render()).includes(tr('单机 GPU 数')+' 2'))
+  archivedReport={...archivedReport,single_node_gpu_count:8}
+  await entryButton().props.onClick();assert.ok(!accessButton('供此任务对话引用')&&text(archive.render()).includes(tr('未能核对已保存的比较结论。')))
+  archivedReport={...archivedReport,single_node_gpu_count:2}
+  for(const invalid of [{parallel:{tensor_parallel_size:2}},{rank_evidence_sha256:null},{topology:'single_node_mixed'}]){
+   archivedReport={...archivedReport,results:[{...ranked[0],...invalid},ranked[1]]}
+   await entryButton().props.onClick();assert.ok(text(archive.render()).includes(tr('未能核对已保存的比较结论。')))
+  }
+  archivedReport={...archivedReport,results:peers}
   await entryButton().props.onClick()
   assert.ok(text(archive.render()).includes(tr('未能核对已保存的比较结论。')))
   damaged=true;await entryButton().props.onClick();assert.ok(text(archive.render()).includes(tr('未能核对已保存的比较结论。')))
@@ -1510,6 +1772,10 @@ test('RDMA site checks bind both roles, distinguish archived evidence and requir
    assert.equal(op,'distributed-probe');assert.equal(payload.task_id,id)
    const archived=payload.check==='rdma_record'
    const rows=rdmaNodes.map(n=>({...n,status:archived?'no_record':'verified',checks:archived?{}:{...checks}}))
+   if(!archived)for(const row of rows)row.vf_routes=['test0','test1'].map(hca=>({hca,port:1,status:'verified'}))
+   if(defect==='missing' || defect==='partial')rows[0].vf_routes[1].status='unobserved'
+   if(defect==='partial'){rows[0].status='evidence_incomplete';rows[0].checks.peer_route=false}
+   if(defect==='duplicate')rows[0].vf_routes[1].hca='test0'
    if(defect==='role')rows[1].role='prefill'
    if(defect==='observation')delete rows[0].checks.peer_route
    return {ok:true,value:{task_id:id,scope:payload.check,ready_for_execution:defect==='scope',request_transport_verified:false,nodes:rows}}
@@ -1522,7 +1788,10 @@ test('RDMA site checks bind both roles, distinguish archived evidence and requir
   await click('核验 RDMA 隔离站点')
   assert.ok(text(ui.render()).includes(t('站点四项检查通过')))
   assert.ok(text(ui.render()).includes(t('正式部署仍需站点后端、当前租约和真实请求的 RDMA 传输证据。')))
-  for(defect of ['role','observation','scope']){
+  assert.match(text(ui.render()),/test0.*test1/)
+  defect='partial';await click('核验 RDMA 隔离站点')
+  assert.ok(text(ui.render()).includes(t('未取得该 VF 的路由记录')))
+  for(defect of ['role','observation','scope','missing','duplicate']){
    await click('核验 RDMA 隔离站点')
    assert.ok(nodes(ui.render()).some(n=>n.props.role==='alert'))
    assert.ok(!text(ui.render()).includes(t('站点四项检查通过')))
@@ -1685,14 +1954,37 @@ test('BF16 workbench binds a bounded hotspot shape; other recipes keep their ori
   assert.match(text(ui.render()),language==='en'?/Service hotspot input width/:/服务热点输入宽度/)
   await submit()
   assert.deepEqual(Array.from(ui.calls.at(-1).payload.recipe.benchmark_shape),[64,2048])
+  template().props.onChange({target:{value:'swiglu_bf16_cuda'}})
+  change(1,'2050')
+  assert.match(text(ui.render()),language==='en'?/Combined gate and up input width/:/拼接后 gate 与 up 的总宽度/)
+  const previous=ui.calls.length
+  await submit();assert.equal(ui.calls.length,previous)
+  change(1,'4096');await submit()
+  assert.equal(ui.calls.at(-1).payload.recipe.template,'swiglu_bf16_cuda')
+  assert.deepEqual(Array.from(ui.calls.at(-1).payload.recipe.benchmark_shape),[64,4096])
   template().props.onChange({target:{value:'rmsnorm_torch'}})
   await submit();assert.ok(!Object.hasOwn(ui.calls.at(-1).payload.recipe,'benchmark_shape'))
+ }
+})
+
+test('recipe form renders backend validation in the current language and retains ordinary messages',async()=>{
+ const reason='只有 CUDA BF16 算子配方支持选择基准形状'
+ for(const language of ['zh','en']){
+  let message='recipe: '+reason
+  const ui=fixture(op=>op==='workbench-save-profile'?{ok:false,error:{message}}:{ok:true,value:
+    op==='resource-catalog'?{servers:[server]}:op==='asset-catalog'?{assets:[]}:op==='asset-docker-inventory'?{images:[{Id:'sha256:'+'a'.repeat(64)}]}:{}
+  },'SoftwareRecipeForm',{onSaved:()=>assert.fail('rejected recipe was saved')},language)
+  for(let i=0;i<3;i++){ui.render();await settle()}
+  const submit=()=>nodes(ui.render()).find(n=>n.type==='form').props.onSubmit({preventDefault(){}})
+  const alert=()=>text(nodes(ui.render()).find(n=>n.props.role==='alert'))
+  await submit();assert.equal(alert(),'recipe: '+(language==='zh'?reason:english[reason]))
+  message='第三方工具的原始提示';await submit();assert.equal(alert(),message)
  }
 })
 test('reviewed service profile shows primary input shapes only for the lead kernel',async()=>{
  const task='a'.repeat(32),job='b'.repeat(32)
  const record={task_id:task,job_id:job,status:'verified_service_profile',request_id:'r',
-  suggested_operator_recipes:[{template:'rmsnorm_bf16_cuda',benchmark_shape:[64,2048]}],traces:[{summary:{
+  suggested_operator_recipes:[{template:'rmsnorm_bf16_cuda',benchmark_shape:[64,2048]},{template:'swiglu_bf16_cuda',benchmark_shape:[32,4096]}],traces:[{summary:{
   top:[{name:'copy',category:'gpu_memcpy'},{name:'fast_norm',category:'kernel'},{name:'other',category:'kernel'}],
   operator_shapes:[{kernel:'fast_norm',operator:'aten::rms_norm',input_shapes:[[64,2048],[2048]],input_dtypes:['c10::BFloat16','Half']},
    {kernel:'other',operator:'different',input_shapes:[[1,32]],input_dtypes:['Half']}]}}]}
@@ -1704,6 +1996,7 @@ test('reviewed service profile shows primary input shapes only for the lead kern
   assert.doesNotMatch(text(summary),/different|Half/)
   assert.match(text(tree),lang==='en'?/Primary inputs linked to the top kernel/:/首位内核关联的主输入/)
   assert.match(text(tree),lang==='en'?/Suggested workbench recipe for this shape/:/建议在软件工作区登记 CUDA BF16 RMSNorm 配方/)
+  assert.match(text(tree),/SwiGLU.*32 × 4096/)
  }
 })
 test('Docker view offers no mutation to an external container',async()=>{
@@ -1988,7 +2281,7 @@ test('Ray drafts retain their recipe or review the exact managed site before lau
    if(op==='distributed-preflight')return {ok:true,value:{plan:args,nodes:reviewedNodes(args),ready_for_review:true,ready_for_execution:false}}
    if(op==='distributed-review'){
     const task=tasks.find(t=>t.id===args.task_id),managed=Boolean(task.plan.ray_site)
-    const scope={nodes:reviewedNodes(task.plan)}
+    const scope={plan_digest:task.plan_digest,nodes:reviewedNodes(task.plan)}
     return {ok:true,value:{task:{...task,review:{digest,scope}},preflight:{ready_for_review:true,ready_for_execution:managed},review_digest:digest}}
    }
    assert.equal(op,'distributed-start');return {ok:true,value:{}}
@@ -2015,16 +2308,21 @@ test('Ray drafts retain their recipe or review the exact managed site before lau
   await button('重新预检').props.onClick()
   assert.equal(button('批准并启动此方案'),undefined)
   toggle(true)
+  control('验收通过后允许在线请求').props.onChange({target:{checked:true}})
+  assert.equal(control('Ray 请求协议').props.value,'text');set(control('Ray 请求协议'),'chat')
+  set(control('每次请求输出 token 上限'),'48')
   set(control('vLLM 总显存使用比例'),'1');await save()
   assert.ok(text(ui.render()).includes(tr('显存使用比例须大于 0 且小于 1。')))
   set(control('vLLM 总显存使用比例'),'0.43');set(control('Ray 并发请求上限'),'2.5');await save()
-  assert.ok(text(ui.render()).includes(tr('并发须为 1 到 8 之间的整数。')));assert.equal(tasks.length,1)
+  assert.ok(text(ui.render()).includes(tr('请核对在线请求的并发、输出和租约上限。')));assert.equal(tasks.length,1)
   set(control('Ray 并发请求上限'),'4')
   for(const [key,label] of [['network_id','站点 overlay 网络 ID'],['head_address','Head 容器地址'],['worker_address','Worker 容器地址']])set(control(label),site[key])
   button('静态预检').props.onClick();await settle()
   const preflight=ui.calls.find(c=>c.op==='distributed-preflight').payload
   assert.deepEqual({...preflight.ray_site},site);assert.equal(Object.hasOwn(preflight,'ray_parallel'),false)
   assert.equal(preflight.ray_gpu_memory_utilization,0.43);assert.equal(preflight.max_concurrency,4)
+  assert.equal(preflight.ray_online_serving,true);assert.equal(preflight.ray_online_protocol,'ray-chat-sse-v1');assert.equal(preflight.max_new_tokens,48)
+  assert.ok(preflight.nodes.every(n=>n.limits.duration_seconds===preflight.duration_seconds))
   assert.ok(text(ui.render()).includes(tr('vLLM 总显存使用比例')+' 0.43'))
   assert.deepEqual(Array.from(preflight.nodes,n=>[n.role,n.server_id,n.address,...n.gpu_ids]),[['head','left','10.1.0.1',2],['worker','right','10.1.0.2',3]])
   assert.equal(button('批准并启动此方案'),undefined)
@@ -2038,6 +2336,7 @@ test('Ray drafts retain their recipe or review the exact managed site before lau
   await button('批准并启动此方案').props.onClick()
   assert.deepEqual({...ui.calls.find(c=>c.op==='distributed-start').payload},{task_id:tasks[1].id,expected_digest:digest})
   set(control('部署类型'),'sglang_ray');button('静态预检').props.onClick();await settle()
+  assert.ok(!Object.hasOwn(ui.calls.filter(c=>c.op==='distributed-preflight').at(-1).payload,'ray_online_serving'))
   assert.equal(Object.hasOwn(ui.calls.filter(c=>c.op==='distributed-preflight').at(-1).payload,'ray_gpu_memory_utilization'),false)
   assert.ok(text(ui.render()).includes(tr('SGLang 静态显存比例')+' 0.18'))
  }
@@ -2115,7 +2414,7 @@ test('distributed cleanup remains available for the original uncertain task',asy
 
 test('site enrollment downloads each reviewed node in the selected language and never enables launch',async()=>{
  const taskId='a'.repeat(32),planDigest='b'.repeat(64),digest='d'.repeat(64)
- const plan={title:'运营草稿',nodes:[{server_id:'node-a',role:'prefill'},{server_id:'node-b',role:'decode'}]}
+ const plan={title:'运营草稿',pd_transport:'rdma',nodes:[{server_id:'node-a',role:'prefill'},{server_id:'node-b',role:'decode'}]}
  const task={id:taskId,status:'draft',plan,plan_digest:planDigest}
  const profiles=plan.nodes.map(node=>({schema:1,task_id:taskId,plan_digest:planDigest,review_digest:digest,...node,
    plan,model_path:'/models/example',recipe:{model_path:'/models/example',node,material:{commands:{[node.role]:['python3']}}}}))
@@ -2144,6 +2443,19 @@ test('site enrollment downloads each reviewed node in the selected language and 
      assert.equal(result.filename,'pilot-pd-'+profile.role+'-'+taskId+'.json')
      assert.deepEqual(JSON.parse(await result.blob.text()),profile)
    }
+   const qualification=structuredClone(pending)
+   delete qualification.site_enrollment.unconfirmed_server_id
+   Object.assign(qualification.site_enrollment,{purpose:'rdma_runtime_qualification',requires_site_approval:true,model_launch_authorized:false})
+   for(const profile of qualification.site_enrollment.nodes)profile.purpose=qualification.site_enrollment.purpose
+   reply=qualification;await review()
+   assert.ok(text(ui.render()).includes(label('RDMA 资格实验配方'))&&!text(ui.render()).includes(label('首个未确认节点')))
+   download(profiles[0]).props.onClick()
+   assert.equal(JSON.parse(await ui.downloads.at(-1).blob.text()).purpose,'rdma_runtime_qualification')
+   assert.equal(button(label('批准并启动此方案')),undefined)
+   for(const corrupt of [x=>{x.model_launch_authorized=true},x=>{delete x.nodes[1].purpose},x=>{x.requires_site_approval=false}]){
+     reply=structuredClone(qualification);corrupt(reply.site_enrollment);await review()
+     assert.equal(download(profiles[0]),undefined);assert.equal(button(label('批准并启动此方案')),undefined)
+   }
    for(const corrupt of [
      x=>{x.task.id='c'.repeat(32)},x=>{x.site_enrollment.nodes[0].task_id='c'.repeat(32)},
      x=>{x.site_enrollment.nodes[1].role='prefill'},x=>{x.site_enrollment.nodes[1].review_digest='c'.repeat(64)},
@@ -2162,7 +2474,7 @@ test('site enrollment downloads each reviewed node in the selected language and 
    assert.ok(!nodes(ui.render()).some(n=>n.props.role==='alert'))
    assert.equal(download(profiles[0]),undefined)
    assert.equal(button(label('批准并启动此方案')),undefined)
-   assert.equal(ui.downloads.length,2)
+   assert.equal(ui.downloads.length,3)
    assert.ok(!ui.calls.some(c=>c.op==='distributed-start'))
  }
 })
@@ -2317,6 +2629,69 @@ function onlinePDCase(){
  return {task,target,group}
 }
 
+test('a PD standby enrollment pins the reviewed draft and service revision and reconciles registration',async()=>{
+ for(const lang of ['zh','en']){
+  const {task,target,group}=onlinePDCase(),tr=k=>lang==='en'?english[k]:k
+  delete task.run_id;task.status='draft';task.review.digest='e'.repeat(64)
+  task.plan.pd_online_protocol='pd-sse-v2'
+  const pin='d'.repeat(64),added=[],attempts=[]
+  const proof={...target,service_id:group.service_id,revision:group.revision,review_digest:task.review.digest,standby_pin:pin}
+  let valid=false,lost=true
+  const ui=fixture(async(op,args)=>{
+   if(op==='serving-list')return {ok:true,value:{services:[group]}}
+   if(op==='distributed-standby-target'){
+    assert.deepEqual({...args},{task_id:task.id,service_id:group.service_id,expected_revision:group.revision})
+    return {ok:true,value:valid?proof:{...proof,allocated_nodes:[]}}
+   }
+   assert.equal(op,'serving-scale');attempts.push(args)
+   if(lost){lost=false;return {ok:false,error:{message:'response lost'}}}
+   group.members.push({task_id:task.id,role:'standby',phase:'cold'})
+   return {ok:true,value:{}}
+  },'PDStandbyEnrollment',{task,onRegistered:id=>added.push(id)},lang)
+  const tree=()=>nodes(ui.render()),button=k=>tree().find(n=>n.type==='button'&&text(n)===tr(k))
+  await button('查找同模型在线服务').props.onClick()
+  tree().find(n=>n.type==='select').props.onChange({target:{value:group.service_id}})
+  await button('核对冷启动范围').props.onClick()
+  assert.equal(button('批准一次按需冷启动'),undefined);assert.ok(tree().some(n=>n.props.role==='alert'))
+  valid=true;await button('核对冷启动范围').props.onClick()
+  assert.match(text(ui.render()),/prefill · left · GPU 1, 3/)
+  await button('批准一次按需冷启动').props.onClick();assert.equal(added.length,0)
+  await button('批准一次按需冷启动').props.onClick()
+  assert.deepEqual(added,[group.service_id]);assert.deepEqual(attempts[0],attempts[1])
+  assert.deepEqual({...attempts[0].standby_pd_reviews},{[task.id]:pin})
+  assert.deepEqual([...attempts[0].standby_task_ids],[task.id])
+  assert.deepEqual([...attempts[0].task_ids],[group.members[0].task_id])
+ }
+})
+
+test('online Ray enrollment requires the reviewed two CUDA ranks, input protocol and current run',async()=>{
+ for(const lang of ['zh','en']){
+  const {task,target,group}=onlinePDCase(),tr=k=>lang==='en'?english[k]:k
+  task.execution_backend='vllm_ray_cuda_v1'
+  task.plan={...task.plan,mode:'vllm_ray',pd_online_serving:false,ray_site:{network_id:'a'.repeat(25)},ray_online_serving:true}
+  task.plan.nodes=task.plan.nodes.map((n,i)=>({...n,role:i?'worker':'head',gpu_ids:[i]}))
+  target.backend=task.execution_backend;target.allocated_nodes=task.plan.nodes;target.input_protocol='openai_text_completion_v1'
+  let mismatch=true
+  const ui=fixture(async(op,args)=>{
+   if(op==='serving-list')return {ok:true,value:{services:[group,{...group,service_id:'raw-input',input_protocol:'openai_text_completion_v1'}]}}
+   assert.equal(op,'distributed-online-target');assert.equal(args.task_id,task.id)
+   return {ok:true,value:mismatch?{...target,backend:'pd_site_v1'}:target}
+  },'DistributedOnlineOperations',{task},lang)
+  const tree=()=>nodes(ui.render()),button=k=>tree().find(n=>n.type==='button'&&text(n)===tr(k))
+  tree()[0].props.onToggle({currentTarget:{open:true}});await settle()
+  await button('核对当前 Ray 接流资格').props.onClick()
+  assert.equal(button('绑定已验收部署'),undefined)
+  mismatch=false;await button('核对当前 Ray 接流资格').props.onClick()
+  assert.match(text(ui.render()),/head · left · GPU 0.*worker · right · GPU 1/)
+  assert.ok(text(ui.render()).includes(tr('每个 Ray 运行最多登记 4096 次尝试，含撤回。用满后须排空并启动新运行。')))
+  assert.ok(button('绑定已验收部署'))
+  const compatible=tree().find(n=>n.type==='select')
+  assert.deepEqual(nodes(compatible).filter(n=>n.type==='option').map(n=>n.props.value),['','raw-input'])
+  task.status='recovered'
+  assert.equal(button('绑定已验收部署'),undefined)
+ }
+})
+
 test('Owner binds or progressively releases a live PD pair and retains its receipt and drain controls in both languages',async()=>{
  for(const language of ['zh','en']){
   const {task,target,group}=onlinePDCase(),tr=k=>language==='en'?english[k]:k
@@ -2337,7 +2712,7 @@ test('Owner binds or progressively releases a live PD pair and retains its recei
     assert.equal(op,'serving-retire');groups=groups.map(s=>s.service_id!==payload.service_id?s:{...s,lifecycle:'retiring'})
    }
    return {ok:true,value:{}}
-  },'PDOnlineOperations',{task},language)
+  },'DistributedOnlineOperations',{task},language)
   const tree=()=>nodes(ui.render()),button=(key,list=tree())=>list.find(n=>n.type==='button'&&text(n)===tr(key))
   const field=(key,list=tree())=>nodes(list.find(n=>n.type==='label'&&text(n).trimStart().startsWith(tr(key)))).find(n=>['input','select'].includes(n.type))
   const set=(n,value)=>n.props.onChange({target:{value}})
@@ -2403,7 +2778,7 @@ test('the global PD service can verify and pin a matching ordinary deployment; p
    assert.equal(method,'serving-release');assert.equal(args.candidate_task_id,row.task_id)
    assert.deepEqual({...args.expected_candidate},{task_id:row.task_id,sha256:pin});return {ok:true,value:{}}
   }
-  const owner=fixture(handler,'PDOnlineOperations',{task},language)
+  const owner=fixture(handler,'DistributedOnlineOperations',{task},language)
   nodes(owner.render())[0].props.onToggle({currentTarget:{open:true}});await settle()
   const props=nodes(owner.render()).find(n=>n.type?.name==='ServiceControlPanel').props
   const privatePanel=fixture(handler,'ServiceControlPanel',{...props,sessionId:'private'},language)
@@ -2430,7 +2805,7 @@ test('PD online controls reject stale or mismatched receipts and never promote a
   {...target,max_concurrency:6},{...target,model_digest:'f'.repeat(64)},{...target,allocated_nodes:[target.allocated_nodes[0]]},
   {...target,allocated_nodes:[target.allocated_nodes[0],{...target.allocated_nodes[1],gpu_ids:[0,1]}]}]
  let resolve
- const ui=fixture(op=>op==='serving-list'?{ok:true,value:{services:[group]}}:new Promise(done=>{resolve=done}),'PDOnlineOperations',{task},'en')
+ const ui=fixture(op=>op==='serving-list'?{ok:true,value:{services:[group]}}:new Promise(done=>{resolve=done}),'DistributedOnlineOperations',{task},'en')
  const button=k=>nodes(ui.render()).find(n=>n.type==='button'&&text(n)===english[k])
  const bind=()=>button('绑定已验收部署'),verify=()=>button('核对当前 PD 接流资格')
  nodes(ui.render())[0].props.onToggle({currentTarget:{open:true}});await settle()
@@ -2443,7 +2818,7 @@ test('PD online controls reject stale or mismatched receipts and never promote a
  resolve({ok:true,value:target});await waiting;assert.equal(bind(),undefined);assert.equal(verify(),undefined)
  for(const change of [{status:'failed'},{deadline:0},{plan:{...task.plan,pd_online_serving:false}},{review:{scope:{plan_digest:'other'}}}]){
   const context={...task,status:'running',...change}
-  const history=fixture(op=>{assert.equal(op,'serving-list');return {ok:true,value:{services:[]}}},'PDOnlineOperations',{task:context},'en')
+  const history=fixture(op=>{assert.equal(op,'serving-list');return {ok:true,value:{services:[]}}},'DistributedOnlineOperations',{task:context},'en')
   nodes(history.render())[0].props.onToggle({currentTarget:{open:true}});await settle()
   assert.equal(nodes(history.render()).some(n=>n.type==='button'&&[english['绑定已验收部署'],english['核对当前 PD 接流资格']].includes(text(n))),false)
  }
@@ -2454,7 +2829,7 @@ test('expiry withdraws a verified PD binding and a previously rendered send butt
  const {task,target,group}=onlinePDCase()
  let now=Date.now(),alarm,cleared=0
  const timing={Date:class extends Date{static now(){return now}},setTimeout:fn=>{alarm=fn;return 11},clearTimeout:id=>{assert.equal(id,11);cleared++}}
- const ui=fixture(op=>({ok:true,value:op==='serving-list'?{services:[]}:target}),'PDOnlineOperations',{task},'en',timing)
+ const ui=fixture(op=>({ok:true,value:op==='serving-list'?{services:[]}:target}),'DistributedOnlineOperations',{task},'en',timing)
  const find=k=>nodes(ui.render()).find(n=>n.type==='button'&&text(n)===english[k])
  nodes(ui.render())[0].props.onToggle({currentTarget:{open:true}});await settle()
  await find('核对当前 PD 接流资格').props.onClick();assert.ok(find('绑定已验收部署'))
@@ -2475,7 +2850,7 @@ test('only opted-in managed PD runs expose the online entry and request receipts
   {...task,id:'3'.repeat(32),plan:{...task.plan,pd_online_serving:false}},{...task,id:'4'.repeat(32),status:'stopped',restored:true}]
  const workbench=fixture(op=>({ok:true,value:op==='distributed-catalog'?tasks:{servers:[],assets:{models:[],images:[]}}}),'DistributedWorkbench',{},'en')
  workbench.render();await settle()
- assert.deepEqual(nodes(workbench.render()).filter(n=>n.type?.name==='PDOnlineOperations').map(n=>n.props.task.id),[task.id,tasks[4].id])
+ assert.deepEqual(nodes(workbench.render()).filter(n=>n.type?.name==='DistributedOnlineOperations').map(n=>n.props.task.id),[task.id,tasks[4].id])
  assert.ok(workbench.calls.every(call=>['distributed-catalog','resource-catalog'].includes(call.op)))
  for(const language of ['zh','en']){
   const request_id='original-request',service_id=group.service_id
@@ -2515,6 +2890,8 @@ test('request receipts survive refresh and distinguish auxiliary buffers from fu
    assert.deepEqual(JSON.parse(await exported.blob.text()),sample)
    sample.auxiliary_tcp.status='unconfirmed'
    assert.ok(text(ui.render()).includes(label('辅助 TCP 缓冲区尚未确认')))
+   sample.transfer_verification={status:'unconfirmed',reason:'rdma_request_evidence_missing',verified_ranks:0}
+   assert.ok(text(ui.render()).includes(label('缺少此请求在两端的 RDMA 传输证据')))
    sample.transfer_verification={status:'unconfirmed',reason:'receive_incomplete',role:'decode',rank:0,verified_ranks:0}
    await button('刷新任务状态').props.onClick()
    assert.ok(text(ui.render()).replace(/\s+/g,' ').includes(label('未确认全部数据写入接收端')+' · Decode · Rank 0 · '+label('已核验的 rank 数')+' 0'))
@@ -2589,6 +2966,7 @@ test('site errors and TP layout diagnostics localize their protocol fields and p
    ['PD 站点 close_observation 超时，须按原运行核查','PD site operation close_observation timed out. Check the original run.'],
    ['PD 站点 probe 回执已过期','The receipt for PD site operation probe has expired.'],
    ['PD prefill router 冷启动失败','Cold start failed for the PD prefill router.'],
+   ['input_tokens: 数值超出允许范围 (≥ 16)','input_tokens: Number outside the allowed range (≥ 16)'],
    ['node-a: Qwen3ForCausalLM 的 7 个查询头无法均分给 3 个 Attention TP rank','node-a: Qwen3ForCausalLM cannot evenly split 7 query heads across 3 attention TP ranks.'],
    ['Qwen2ForCausalLM 的 2 个 KV 头无法在 3 个 Attention TP rank 间均分或复制','Qwen2ForCausalLM cannot evenly split or replicate 2 KV heads across 3 attention TP ranks.'],
    ['Qwen3NextForCausalLM 的 linear_num_key_heads=4 无法均分给 3 个 Attention TP rank','Qwen3NextForCausalLM cannot evenly split linear_num_key_heads=4 across 3 attention TP ranks.'],

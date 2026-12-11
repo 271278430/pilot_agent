@@ -19,7 +19,8 @@ from pilot_infra.distributed_service import DistributedService
 from pilot_infra.fleet_transport import FleetTransport
 from pilot_infra.pd_site_probe import encode_generation, generation_body, generation_protocol
 from pilot_infra.resource_registry import ResourceRegistry
-from tests.test_distributed_planning import lock_count, plan, preflight_fixture
+from tests.test_distributed_planning import lock_count, preflight_fixture
+from tests.test_distributed_planning import tcp_plan as plan
 from tests.test_pd_site_adapter import Site, extend_with_tcp_observations, write_config
 
 
@@ -411,6 +412,34 @@ def test_unsupported_pd_state_invalidates_a_prior_review_before_control_admissio
     assert not any(action in ("admit", "launch") for _, action, _ in runtime.calls) and lock_count(data) == 0
 
 
+@pytest.mark.pilot_scenario("cross_node")
+def test_owner_exports_both_rdma_qualification_profiles_without_a_deployment_grant(host_site):
+    from tests.test_distributed_planning import plan as rdma_plan
+
+    call, data, runtime, _ = host_site
+    tid = call("create", **rdma_plan())["id"]
+    result = call("review", task_id=tid)
+    assert not result["preflight"]["ready_for_execution"] and result["review_digest"] is None and "review" not in result["task"]
+    exported = result["site_enrollment"]
+    assert exported["purpose"] == "rdma_runtime_qualification" and exported["requires_site_approval"]
+    assert not exported["model_launch_authorized"] and "unconfirmed_server_id" not in exported
+    pairs = {(n["role"], n["server_id"]) for n in result["task"]["plan"]["nodes"]}
+    assert {(n["role"], n["server_id"]) for n in exported["nodes"]} == pairs
+    for node in exported["nodes"]:
+        assert node["purpose"] == exported["purpose"] and node["task_id"] == tid and node["recipe"]["transport"] == "rdma"
+        assert node["review_digest"] == exported["review_digest"] and node["plan_digest"] == result["task"]["plan_digest"]
+    with pytest.raises(ValueError, match="审阅"):
+        call("start", task_id=tid, expected_digest=exported["review_digest"])
+    assert [(req["scope"]["role"], action) for _, action, req in runtime.calls] == [("prefill", "inventory"), ("decode", "inventory")]
+    def missing(action, reply):
+        if action == "inventory" and reply["scope"]["role"] == "decode":
+            reply["result"]["unknown"] = True
+    runtime.mutate = missing
+    with pytest.raises(ValueError):
+        call("review", task_id=tid)
+    assert "review" not in call("view", task_id=tid) and lock_count(data) == 0
+
+
 def test_owner_can_enroll_exact_profiles_before_admission_and_ready_reviews_expire(host_site):
     call, data, runtime, _ = host_site
     task_id = call("create", **plan())["id"]
@@ -534,6 +563,27 @@ def test_cli_formal_start_uses_same_owner_host_and_exact_review(tmp_path, monkey
     assert calls[-1] == (tmp_path, "pilot-infra-api", "distributed-online-target", {"task_id": "a" * 32})
 
 
+def test_cli_online_comparison_uses_the_global_owner_rpc_for_steps_and_rereads(tmp_path, monkeypatch, capsys):
+    calls = []
+    def owner(root, api, operation, payload, **options):
+        calls.append((root, api, operation, payload))
+        return {"submitted": operation}
+
+    monkeypatch.setattr("pilot_host.owner_rpc.owner_request", owner)
+    prefix = ["--root", str(tmp_path), "serving"]
+    record = {"comparison_id": "1" * 32, "step": 2}
+    path = tmp_path / "step.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(SystemExit):
+        business([*prefix, "compare-step", "--task-id", "2" * 32, "--file", str(path)])
+    business([*prefix, "compare-step", "--file", str(path)])
+    assert json.loads(capsys.readouterr().out) == {"submitted": "serving-compare-step"}
+    business([*prefix, "compare-list"])
+    assert json.loads(capsys.readouterr().out) == {"submitted": "serving-compare-list"}
+    assert calls == [(tmp_path, "pilot-infra-api", "serving-compare-step", record),
+                     (tmp_path, "pilot-infra-api", "serving-compare-list", {})]
+
+
 def test_confirmed_launch_cannot_settle_as_never_submitted(host_site):
     call, data, runtime, _ = host_site
     draft = call("create", **plan())
@@ -595,9 +645,8 @@ def online_pd(host_site, tmp_path, monkeypatch):
     assets = data.infra.assets.read()
     for model, image in zip(assets["models"], assets["images"], strict=True):
         model["manifest_digest"] = image["environment"]["probe_model"]["manifest_digest"] = local_manifest
-    topology = {**plan(), "pd_transport": "ssh_tcp", "pd_online_serving": True}
+    topology = {**plan(), "pd_online_serving": True}
     for node in topology["nodes"]:
-        node["rdma_device"] = None
         gpu = node["gpu_ids"][0] + 4
         server = data.registry.get(node["server_id"])
         server["policy"]["approvable_gpu_ids"].append(gpu)
@@ -643,7 +692,8 @@ def online_pd(host_site, tmp_path, monkeypatch):
             if state["result"] == "succeeded":
                 result.update(text="4", sample={"output_chars": 1, "content_chunks": 1, "ttft_ms": 2.,
                               "tpot_estimate_ms": None, "output_sha256": hashlib.sha256(b"4").hexdigest(),
-                              "prompt_tokens": 8, "completion_tokens": 1, "generation_protocol": protocols[req["body"]["attempt"]]})
+                              "prompt_tokens": state.get("prompt_tokens", 8), "completion_tokens": 1, "generation_protocol": protocols[req["body"]["attempt"]],
+                              **({"finish_reason": state["finish_reason"]} if state.get("finish_reason") else {})})
                 if state.get("wrong_wire"):
                     result["sample"]["generation_protocol"] = {**protocols[req["body"]["attempt"]], "wire_sha256": "0" * 64}
         return {**{k: req[k] for k in ("protocol", "action", "scope", "nonce")}, "result": result}
@@ -652,6 +702,42 @@ def online_pd(host_site, tmp_path, monkeypatch):
     def owner(operation, **args):
         return HostDomain(tmp_path).call("infra-serving-" + operation, role="owner", arguments=args)
     return call, owner, data, site, task, state, events
+
+
+@pytest.mark.pilot_scenario("cross_node")
+def test_tcp_request_cannot_admit_rdma_or_reopen_as_verified_rdma(online_pd):
+    from pilot_infra.pd_site_collection import collection_digest
+    from pilot_infra.store import digest
+    from tests.test_distributed_planning import plan as rdma_plan
+
+    call, _, domain, site, tcp, _, online_events = online_pd
+    assert call("online-target", task_id=tcp["id"])["run_id"] == tcp["run_id"]
+    assert call("stop", task_id=tcp["id"])["restored"] and lock_count(domain) == 0
+    site.calls.clear()
+    online_events.clear()
+    draft = call("create", **{**rdma_plan(), "request_id": "rdma-comparison"})
+    review = call("review", task_id=draft["id"])
+    assert review["review_digest"] is None and not review["preflight"]["ready_for_execution"]
+    assert "RDMA" in review["preflight"]["execution_blockers"][0]
+    assert all(action == "inventory" for _, action, _ in site.calls) and lock_count(domain) == 0
+
+    scope = domain._scope(draft, review["preflight"])
+    old = json.dumps(tcp).replace(tcp["id"], draft["id"]).replace(tcp["plan_digest"], draft["plan_digest"])
+    legacy = json.loads(old.replace(tcp["review"]["digest"], digest(scope)))
+    legacy["plan"], legacy["review"]["scope"] = draft["plan"], scope
+    legacy["evidence"]["site_collection_sha256"] = collection_digest(legacy["site_collection"])
+    assert legacy["site_collection"]["transfer_verification"]["status"] == "verified"
+    assert legacy["review"]["digest"] == digest(scope) and scope["plan_digest"] == digest(legacy["plan"])
+    with domain.store.db() as db:
+        db.execute("UPDATE pd_tasks SET data=? WHERE id=?", (json.dumps(legacy), draft["id"]))
+    stored = call("view", task_id=draft["id"])
+    formal = call("inspect", task_id=draft["id"], run_id=tcp["run_id"])["formal_run"]
+    expected = {"status": "unconfirmed", "reason": "rdma_request_evidence_missing"}
+    assert stored["site_collection"]["transfer_verification"] == formal["transfer_verification"] == expected
+    assert not domain.verified_evidence(stored, stored["evidence"]) and not formal["request_verified"]
+    with pytest.raises(ValueError, match="Online PD"):
+        call("online-target", task_id=draft["id"])
+    assert not online_events and lock_count(domain) == 0
 
 
 @pytest.mark.pilot_scenario("online_optimization")
@@ -839,7 +925,7 @@ def test_online_pd_maintenance_reclaims_expired_lease_without_extending_it(onlin
     owner("create", service_id="lease", task_id=task["id"])
     control = serving_control.ServingControl(InfraService(tmp_path))
     assert "lease" not in control.maintenance_candidates()
-    clock = SimpleNamespace(time=lambda: task["deadline"] + 1, monotonic=time.monotonic, sleep=time.sleep)
+    clock = SimpleNamespace(time=lambda: task["deadline"] + 1, monotonic=time.monotonic, perf_counter=time.perf_counter, sleep=time.sleep)
     for mod in (serving_control, serving_requests):
         monkeypatch.setattr(mod, "time", clock)
     assert control.maintenance_candidates() == ["lease"]

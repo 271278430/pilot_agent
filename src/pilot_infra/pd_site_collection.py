@@ -4,6 +4,7 @@ import re
 
 from .pd_evidence import ready_component_identity
 from .pd_participants import prefill_state_requirements, reviewed_device_partitions
+from .pd_rdma_events import check_records, sender_writes
 from .pd_site_aux import FIELDS as SAMPLE
 from .pd_site_aux import received_buffer
 from .pd_site_content import valid_content, valid_reuse
@@ -64,7 +65,8 @@ def check_prefill_diagnostic(task, node, value):
     for i, row in enumerate(value["ranks"]):
         fields = flags | {"rank", "gpu_id", "aux_tcp_sends"}
         proof = fields | {"transfer_source", "destination_location_sha256"}
-        if (type(row) is not dict or set(row) - {"chunk_count", "reused_prefix"} not in (fields, proof, fields | {"transfer_blocker"})
+        if (type(row) is not dict or set(row) - {"chunk_count", "reused_prefix", "rdma_calls"} not in (fields, proof, fields | {"transfer_blocker"})
+                or "rdma_calls" in row and task["plan"].get("pd_transport", "rdma") != "rdma"
                 or bool({"chunk_count", "reused_prefix"} & row.keys()) and "transfer_source" not in row
                 or "transfer_source" in row and (not valid_content(row["transfer_source"]) or not _hash(row["destination_location_sha256"]))
                 or "reused_prefix" in row and not valid_reuse(row["reused_prefix"], row["transfer_source"])
@@ -74,6 +76,8 @@ def check_prefill_diagnostic(task, node, value):
                 or row["gpu_id"] != node["gpu_ids"][i] or any(type(row[k]) is not bool for k in flags)
                 or row["aux_tcp_sends"] != [] and not _valid_samples(row["aux_tcp_sends"], i, route["bootstrap_room"])):
             raise ValueError("Prefill 诊断的设备或 TCP 发送记录不完整")
+        if "rdma_calls" in row:
+            check_records(row["rdma_calls"])
 
 
 def _decode_correlation(task, prefill, decode):
@@ -205,6 +209,16 @@ def transfer_verification(task, collection):
                 or digest(review["scope"]) != review["digest"] or digest(plan) != task["plan_digest"]
                 or review["scope"]["plan_digest"] != task["plan_digest"]):
             return missing
+        transport = plan.get("pd_transport", "rdma")
+        native = transport == "rdma"
+        source = ((collection.get("prefill") or {}).get("receipt") or {}).get("diagnostic") or {}
+        if transport != "ssh_tcp" and not (native and any(type(row) is dict and "rdma_calls" in row for row in source.get("ranks", []))):
+            return {**missing, "reason": "rdma_request_evidence_missing"}
+        commitment = (task.get("evidence") or {}).get("site_collection_sha256")
+        if native:
+            original = collection_digest(collection)
+            if collection.get("native_capture_sha256") != original or commitment is not None and commitment != original:
+                return missing
         nodes = {n["role"]: n for n in plan["nodes"]}
         if (len(nodes["prefill"]["gpu_ids"]) != len(nodes["decode"]["gpu_ids"])
                 or plan.get("pd_parallel") is not None and
@@ -238,6 +252,7 @@ def transfer_verification(task, collection):
         required = prefill_state_requirements(reviewed["pd_state_manifest"], reviewed, nodes["prefill"]["gpu_ids"])
         destinations = {r["rank"]: r for r in decode["ranks"]}
         prefix = None
+        writes = []
         for rank, src in enumerate(prefill["ranks"]):
             gap = _rank_gap(src, destinations[rank], required[rank])
             if gap:
@@ -247,9 +262,22 @@ def transfer_verification(task, collection):
             if reused and plan.get("pd_decode_radix_cache") is not True or rank and span != prefix:
                 return {**missing, "reason": "prefix_mismatch", "role": "decode", "rank": rank, "verified_ranks": rank}
             prefix = span
+            if native:
+                try:
+                    observed = sender_writes(src.get("rdma_calls"), prefill["route"]["bootstrap_room"], rank)
+                except (TypeError, ValueError):
+                    return {**missing, "reason": "rdma_sender_unconfirmed", "role": "prefill", "rank": rank}
+                if any(observed[key] != src["transfer_source"][key] for key in ("kv_bytes", "state_bytes")):
+                    return {**missing, "reason": "rdma_sender_mismatch", "role": "prefill", "rank": rank}
+                writes.append(observed)
+        if native:
+            return {**missing, "reason": "rdma_request_evidence_missing", "application_content_ranks": len(writes),
+                    "sender_work_requests": sum(row["work_requests"] for row in writes),
+                    "sender_kv_bytes": sum(row["kv_bytes"] for row in writes),
+                    "sender_state_bytes": sum(row["state_bytes"] for row in writes),
+                    "missing_evidence": ["loaded_native_elf", "queue_vf_identity", "remote_write_range", "receiver_mr_generation"]}
         if auxiliary_tcp_result(task, prefill, decode)["status"] != "matched":
             return {**missing, "reason": "auxiliary_unconfirmed"}
-        commitment = (task.get("evidence") or {}).get("site_collection_sha256")
         if commitment is not None and commitment != collection_digest(collection):
             return missing
         verified = {"status": "verified", "verified_ranks": len(destinations)}

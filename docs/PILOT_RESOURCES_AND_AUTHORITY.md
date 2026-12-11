@@ -48,9 +48,17 @@ Linux 上每台节点运行两个进程。控制服务根据站点预先核定�
 
 ### 核验站点已分配的 RDMA 网络
 
-站点已在两端分配 Linux 命名网络空间和 SR-IOV VF 时，Owner 可以在同一份本地站点配置的节点对象中添加 `rdma_namespace`。登记该空间的名称 `name`、内核启动代次 `boot_id`、命名空间挂载的设备号 `device` 与 inode `inode`，以及每个 HCA 对应的 VF PCI 地址与物理端口，例如 `"hcas":{"mlx5_0":{"pci":"0000:41:01.0","port":1}}`。设备号与 inode 取自节点上的 `stat -Lc '%d %i' /run/netns/名称`，启动代次取自 `/proc/sys/kernel/random/boot_id`。启用该诊断需要既有 SSH 账户能够进入指定命名空间读取状态。
+站点已在两端分配 Linux 命名网络空间和 SR-IOV VF 时，Owner 可在各节点的「PD 站点服务身份登记」中展开「站点 RDMA 绑定」。填写该空间的名称 `name`、启动代次 `boot_id`、挂载设备号 `device` 与 `inode`，以及各 HCA 的 VF PCI 地址与物理端口，例如 `"hcas":{"mlx5_0":{"pci":"0000:41:01.0","port":1}}`。设备号与 inode 取自 `stat -Lc '%d %i' /run/netns/名称`，启动代次取自 `/proc/sys/kernel/random/boot_id`。保存后可读回同一绑定，清空并选择「移除 RDMA 绑定」可保留两个服务 UID。CLI 的 `distributed site-save --file CHANGE` 接受同一 `rdma_namespace` 对象。后续现场核验需要既有 SSH 账户能够进入该空间读取状态。
 
-在 RDMA 草稿中运行站点核验，或执行 `pilot-harness business --root . distributed probe-rdma-site --task-id ID`。固定程序从两端读取命名空间身份、内核 RDMA 的 exclusive 模式、SR-IOV 的 PF/VF 双向关系、HCA 端口与 GID、uverbs 字符设备号，以及查询对端地址时所选的路由。当前路由核对覆盖 IPv4 RoCE v2 直连。每个角色的四组检查分别显示结果。最近一批原件保存在该任务的本机数据库中。`distributed rdma-record --task-id ID` 离线核对采集时对应的身份、原件摘要和结论。[站点诊断](../src/pilot_infra/rdma_site.py)
+在 RDMA 草稿中运行站点核验，或执行 `pilot-harness business --root . distributed probe-rdma-site --task-id ID`。固定程序从两端读取命名空间身份、内核 RDMA 的 exclusive 模式、SR-IOV 的 PF/VF 双向关系、HCA 端口与 GID、uverbs 字符设备号，以及查询对端地址时所选的路由。当前路由核对覆盖 IPv4 RoCE v2 直连。每个角色分别显示四组检查，路由检查列出每张 VF 的 HCA 名、端口和观测结果。最近一批原件保存在该任务的本机数据库中。`distributed rdma-record --task-id ID` 离线核对采集时对应的身份、原件摘要和结论。[站点诊断](../src/pilot_infra/rdma_site.py)
+
+站点管理员可用同一个导出的运行包核查站点已分配的容器和设备。在控制端状态目录的 `rdma-approved/TASK_ID.json` 登记任务编号、方案摘要、角色、Docker daemon ID、容器及镜像 ID、原容器启动时间、网络命名空间，以及按 HCA 指定的 uverbs 设备名和主次设备号。该文件由 root 所有。运行时使用实际的任务编号和摘要。
+
+```sh
+python3 -I -S -B "$SITE_RUNTIME" check-rdma-holder --state-dir "$CONTROL_STATE" --task-id "$TASK_ID" --plan-digest "$PLAN_DIGEST"
+```
+
+该命令先核对原容器与命名空间，并检查同一 Docker daemon 上其他容器对该命名空间的使用，再核对每张 VF 的字符设备。最后重读原代次。输出列出首个缺项，全部通过时附容器运行身份及登记摘要。该检查只读，可在同一任务中重复执行。[站点容器核查](../src/pilot_infra/pd_site_rdma_holder.py)
 
 站点诊断通过后，正式 RDMA 执行仍需站点控制服务就该代次和本次租约限定容器可访问的设备与连接。请求级验收还需将固定 Mooncake/verbs 实现发出的传输操作、队列对、完成记录和字节区间关联到同一模型请求，对上对端实际写入内容及 Decode 提交。端口计数器由共享流量累计；其增量只能作为链路观测。
 

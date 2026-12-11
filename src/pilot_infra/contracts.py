@@ -92,9 +92,18 @@ class Workload(Contract):
         return self
 
     @classmethod
-    def calibration(cls, context, concurrency):
-        return cls(input_lengths=[min(1024, context - 50)], concurrency=[concurrency],
-                   requests_per_case=concurrency, max_new_tokens=48)
+    def calibration(cls, context, concurrency, *, input_tokens=None, output_tokens=None):
+        length, output = target_tokens(context, "sglang", input_tokens, output_tokens)
+        return cls(input_lengths=[length], concurrency=[concurrency], requests_per_case=concurrency, max_new_tokens=output)
+
+
+def target_tokens(context, engine, input_tokens=None, output_tokens=None):
+    output = output_tokens if output_tokens is not None else 48
+    available = context - output - (2 if engine == "sglang" else 0)
+    length = input_tokens if input_tokens is not None else min(1024, available)
+    if not 16 <= length <= available:
+        raise ValueError("输入 token、输出上限及引擎预留空间超过目标上下文")
+    return length, output
 
 
 class InfraPlan(Contract):
@@ -125,7 +134,8 @@ class InfraPlan(Contract):
             concurrency = self.workload.concurrency[0]
             if (self.target_task_id or self.candidate_ids or self.engine_source_profile or self.strategy != "single"
                     or self.performance_required or self.ttft_slo_ms is not None
-                    or concurrency > 8 or self.workload != Workload.calibration(self.serving.context_length, concurrency)
+                    or concurrency > 8 or self.workload != Workload.calibration(self.serving.context_length, concurrency,
+                        input_tokens=self.workload.input_lengths[0], output_tokens=self.workload.max_new_tokens)
                     or self.serving != ServingConfig(context_length=self.serving.context_length,
                         mem_fraction_static=self.serving.mem_fraction_static, attention_backend=self.serving.attention_backend,
                         max_new_tokens=self.workload.max_new_tokens, weight_load_mode=self.serving.weight_load_mode)):
@@ -215,8 +225,21 @@ class EngineSourceSearch(Contract):
 class EngineSourcePatch(Contract):
     path: str = Field(min_length=1, max_length=240)
     expected_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
-    old_text: str = Field(min_length=1, max_length=16000)
-    new_text: str = Field(max_length=16000)
+    old_text: str | None = Field(default=None, min_length=1, max_length=16000)
+    new_text: str | None = Field(default=None, max_length=16000)
+    swiglu_benchmark_shape: list[Annotated[int, Field(strict=True)]] | None = Field(default=None, min_length=2, max_length=2)
+
+    @model_validator(mode="after")
+    def patch_input(self):
+        from .software_templates import SWIGLU, SWIGLU_MODULE, operator_shape
+
+        if self.swiglu_benchmark_shape is None:
+            if self.old_text is None or self.new_text is None:
+                raise ValueError("A text patch needs one original fragment and its replacement")
+        elif (self.old_text is not None or self.new_text is not None or self.path != SWIGLU_MODULE
+              or not operator_shape(SWIGLU, self.swiglu_benchmark_shape)):
+            raise ValueError("Select only the registered SwiGLU module and packed benchmark shape")
+        return self
 
 
 class EngineReview(Contract):

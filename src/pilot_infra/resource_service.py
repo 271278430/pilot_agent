@@ -400,7 +400,8 @@ class ResourceService:
                      and g["uuid"] not in busy and f"{server['id']}:gpu:{g['index']}" not in locks]
         model = {**assets["model"], "basis": "current", "revision": assets["model"]["fleet_asset_revision"]}
         request = DistributedReadiness(model_asset=model["id"], context_length=plan["serving"]["context_length"],
-                                      concurrency=plan["workload"]["concurrency"][0])
+                                      concurrency=plan["workload"]["concurrency"][0],
+                                      input_tokens=evidence.get("input_tokens"), output_tokens=evidence.get("output_tokens"))
         row = {"next_checks": [], "model_assets": [model], "idle_authorized_gpu_ids": available}
         _, _, targets = single_node_candidates(request, server, row, observation, executor,
                                                {model["id"]: model}, [assets["image"]], executor["root"])

@@ -329,7 +329,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--history", nargs="?", const="all", metavar="REVISION_OR_RANGE",
                         help="also inspect commits and removed or renamed paths, optionally limited to e.g. origin/main..HEAD")
-    revision = parser.parse_args().history
+    parser.add_argument("--github-noreply", action="store_true", help="require GitHub noreply author and committer addresses in the selected history")
+    options = parser.parse_args()
+    revision = options.history
+    if options.github_noreply and not revision:
+        parser.error("--github-noreply requires --history and a commit selection")
     commits = _history(revision)
     entries = index_entries(ROOT)
     failures = set()
@@ -351,6 +355,14 @@ def main() -> int:
                 tree = headers.splitlines()[0].removeprefix(b"tree ")
                 ref = "history " + oid[:12].decode("ascii")
                 inspect("<commit message>", message, ref)
+                for field in (b"author", b"committer"):
+                    rows = [line for line in headers.splitlines() if line.startswith(field + b" ")]
+                    label = "<commit " + field.decode("ascii") + ">"
+                    inspect(label, b"\n".join(rows), ref)
+                    if options.github_noreply and (len(rows) != 1 or not re.fullmatch(
+                            field + rb" [^<>]* <(?:[a-z0-9._+-]+@users\.noreply\.github\.com|noreply@github\.com)> -?\d+ [+-]\d{4}",
+                            rows[0], re.I)):
+                        failures.add((label, ref, "Git identity uses an address outside GitHub noreply"))
                 if tree in trees:
                     continue
                 trees.add(tree)

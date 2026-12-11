@@ -571,6 +571,8 @@ class DistributedService:
         expected.update(mode="sglang_pd", pd_transport=proposal["proposed_transport"], nodes=nodes,
                         context_length=proposal["context_length"], max_concurrency=proposal["max_concurrency"],
                         pd_memory_fraction=proposal["mem_fraction_static"], duration_seconds=proposal["limits_per_node"]["duration_seconds"])
+        if "max_new_tokens" in proposal:
+            expected["max_new_tokens"] = proposal["max_new_tokens"]
         for option in ("pd_decode_radix_cache", "pd_online_serving"):
             if plan.get(option) is True:
                 expected[option] = True
@@ -667,9 +669,19 @@ class DistributedService:
         from .pd_site_probe import expected_word
 
         run_id = task.get("run_id")
-        if task.get("execution_backend") != "pd_site_v1" or not re.fullmatch(r"[a-f0-9]{32}", str(run_id)):
+        if not re.fullmatch(r"[a-f0-9]{32}", str(run_id)):
             return None
         evidence = task.get("evidence")
+        if task.get("execution_backend") != "pd_site_v1":
+            if (task.get("execution_backend") is None and task["plan"].get("mode") == "sglang_pd"
+                    and task["plan"].get("pd_transport", "rdma") == "rdma" and isinstance(evidence, dict)
+                    and evidence.get("run_id") == run_id and isinstance(evidence.get("kv_transfer"), dict)
+                    and evidence.get("review_digest") == (task.get("review") or {}).get("digest")
+                    and evidence["kv_transfer"].get("backend") == "mooncake"
+                    and evidence["kv_transfer"].get("request_id") == task.get("acceptance_probe_id")):
+                return {"run_id": run_id, "status": task["status"], "request_verified": False,
+                        "transfer_verification": {"status": "unconfirmed", "reason": "rdma_request_evidence_missing"}}
+            return None
         accepted = (self.verified_evidence(task, evidence)
                     and evidence["http"]["output"].strip() == expected_word(task["acceptance_probe_id"]))
         settlement = {}
@@ -1027,6 +1039,21 @@ class DistributedService:
             except UnsupportedSiteObservation as error:
                 supported = False
                 checked = {**checked, "ready_for_execution": False, "execution_blockers": [str(error)]}
+                planned = {(n["role"], n["server_id"]) for n in task["plan"]["nodes"]}
+                inspected = {(n["role"], n["server_id"]) for n in scope["nodes"]
+                             if n.get("pd_site_binding") and n.get("platform") == "musa" and not n.get("issues")}
+                prepare = getattr(self.adapter, "site_enrollment", None)
+                if (task["plan"].get("pd_transport") == "rdma" and len(scope["nodes"]) == len(planned) == 2
+                        and {role for role, _ in planned} == {"prefill", "decode"} and planned == inspected and callable(prepare)):
+                    profiles = prepare(candidate)
+                    if (profiles["review_digest"] != review_digest or len(profiles["nodes"]) != 2
+                            or {(n["role"], n["server_id"]) for n in profiles["nodes"]} != planned
+                            or any(n["review_digest"] != review_digest or n["plan_digest"] != task["plan_digest"]
+                                   or n["task_id"] != task_id for n in profiles["nodes"])):
+                        raise ValueError("站点独立观测缺少审阅所需的身份或清单") from None
+                    purpose = "rdma_runtime_qualification"
+                    enrollment = {**profiles, "purpose": purpose, "requires_site_approval": True,
+                                  "model_launch_authorized": False, "nodes": [{**n, "purpose": purpose} for n in profiles["nodes"]]}
             except SiteAdmissionPending as pending:
                 # The control profile pins this very digest. Let the Owner take the
                 # material to each site without installing a startable review.
@@ -1188,6 +1215,8 @@ class DistributedService:
         if set(identities) != {node["server_id"] for node in nodes} or len(set(identities.values())) != len(nodes):
             return False
         if task["plan"]["mode"] == "sglang_pd":
+            if task["plan"].get("pd_transport", "rdma") != "ssh_tcp":
+                return False
             requirements = DistributedService.reviewed_pd_state_requirements(task)
             if requirements is None:
                 return False
@@ -1363,7 +1392,7 @@ class DistributedService:
             return verified_site_workers(task, evidence)
         return not task["plan"].get("ray_parallel") or verified_ray_layout(task, evidence)
 
-    def start(self, task_id, expected_digest):
+    def start(self, task_id, expected_digest, *, standby_service=None):
         if service := self.ray_service(self.get(task_id)):
             return service.start(task_id, expected_digest)
         if self.adapter is None:
@@ -1414,6 +1443,13 @@ class DistributedService:
             if (not locked_check["ready_for_review"] or digest(locked_check["nodes"]) != local_nodes_digest
                     or digest(material) != current_scope["commands_digest"]):
                 raise ValueError("节点观测、授权或资产变化；请重新审阅")
+            cold = None
+            if standby_service:
+                from . import serving_pd_standby
+
+                cold = serving_pd_standby.claim(db, current, standby_service, self.clock())
+            elif self.store.online_member(db, task_id):
+                raise ValueError("An enrolled PD standby must start through its serving service")
             for key in self.resources(current):
                 holder = db.execute("SELECT task_id FROM locks WHERE resource=?", (key,)).fetchone()
                 if holder:
@@ -1421,12 +1457,15 @@ class DistributedService:
                 db.execute("INSERT INTO locks VALUES(?,?)", (key, task_id))
             current.update(status="starting", restored=False, started_nodes=[], run_id=uuid.uuid4().hex,
                            acceptance_probe_id=uuid.uuid4().hex,
-                           deadline=self.clock() + current["plan"]["duration_seconds"])
+                           deadline=cold["deadline"] if cold else self.clock() + current["plan"]["duration_seconds"])
+            if cold:
+                serving_pd_standby.bind_start(db, current, standby_service, cold, self.clock())
             if any("pd_site_binding" in row for row in current_scope["nodes"]):
                 current["execution_backend"] = "pd_site_v1"
             if current["plan"].get("ray_site"):
                 current["execution_backend"] = "vllm_ray_cuda_v1"
             db.execute("UPDATE pd_tasks SET data=? WHERE id=?", (json.dumps(current), task_id))
+        failure_stage = "cold_start_failed"
         try:
             if current.get("execution_backend") == "pd_site_v1":
                 baselines = self.adapter.capture_baselines(current)
@@ -1455,9 +1494,15 @@ class DistributedService:
                 if self.clock() >= current["deadline"]:
                     raise TimeoutError("分布式任务已到期")
             if current.get("execution_backend") == "pd_site_v1":
+                failure_stage = "cold_readiness_failed"
                 def still_starting():
                     latest = self.get(task_id)
-                    return latest.get("run_id") == current["run_id"] and latest["status"] == "starting"
+                    if latest.get("run_id") != current["run_id"] or latest["status"] != "starting":
+                        return False
+                    if cold:
+                        with self.store.db() as db:
+                            return serving_pd_standby.selected(db, current)
+                    return True
 
                 def save_readiness(observed):
                     current["site_readiness"] = observed
@@ -1467,6 +1512,7 @@ class DistributedService:
                 self.adapter.wait_ready(current, still_starting, on_change=save_readiness)
                 if not still_starting() or self.clock() >= current["deadline"]:
                     raise ValueError("原运行已中断或到期")
+            failure_stage = "acceptance_failed"
             collect = getattr(self.adapter, "verify_and_record", None)
             if current.get("execution_backend") == "pd_site_v1" and callable(collect):
                 def save_collection(observed):
@@ -1486,6 +1532,16 @@ class DistributedService:
             return current
         except Exception as exc:
             current.update(error_type=type(exc).__name__, error=str(exc)[:500])
+            if cold:
+                with self.store.db() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    db.execute("UPDATE pd_tasks SET data=json_set(data,'$.error_type',?,'$.error',?) WHERE id=? "
+                               "AND json_extract(data,'$.run_id')=? AND json_extract(data,'$.status')='starting'",
+                               (current["error_type"], current["error"], task_id, current["run_id"]))
+                    db.execute("UPDATE serving_members SET phase='cleanup',reason=? WHERE service_id=? "
+                               "AND task_id=? AND json_extract(snapshot,'$.run_id')=? AND phase='launching'",
+                               (failure_stage, standby_service, task_id, current["run_id"]))
+                return self.get(task_id)
             try:
                 return self._stop(current, failed=True)
             except ValueError:
@@ -1505,6 +1561,11 @@ class DistributedService:
             if (previous["status"] != expected or previous.get("run_id") != task.get("run_id")
                     or (expected == "stopping" and previous.get("stop_id") != task.get("stop_id"))):
                 raise ValueError("任务操作已变化，不覆盖当前状态")
+            if expected == "starting" and previous.get("serving_start_worker"):
+                from .serving_pd_standby import selected
+
+                if not selected(db, task):
+                    raise ValueError("PD standby activation was withdrawn")
             db.execute("UPDATE pd_tasks SET data=? WHERE id=?", (json.dumps(task), task["id"]))
 
     def _stop(self, task, failed=False, recovering=False, serving_member=None):

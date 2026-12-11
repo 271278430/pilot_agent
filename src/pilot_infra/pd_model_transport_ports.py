@@ -247,12 +247,13 @@ def observe_rank(host_pid, container_init_pid, native_identities, container_pids
         fields = line.split(maxsplit=5)
         if len(fields) != 6 or "x" not in fields[1]:
             continue
-        name = fields[5].rsplit("/", 1)[-1]
-        if (name not in native_identities and not ("/mooncake/" in fields[5]
+        library = fields[5].removesuffix(" (deleted)")
+        name = library.rsplit("/", 1)[-1]
+        if (name not in native_identities and not ("/mooncake/" in library
                 and re.match(r"(?:engine(?:\.cpython-[\w-]+)?|libasio)\.so\b", name))):
             continue
         major, minor = (int(x, 16) for x in fields[3].split(":"))
-        if native_identities.get(name) != (os.makedev(major, minor), int(fields[4])):
+        if library != fields[5] or native_identities.get(name) != (os.makedev(major, minor), int(fields[4])):
             raise ValueError("The model process maps an unreviewed native transfer library")
         mapped.add(name)
     if (type(container_pids) not in (tuple, list) or not 1 <= len(container_pids) <= 2048

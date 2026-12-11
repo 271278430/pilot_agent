@@ -23,6 +23,7 @@ from .pd_site_prefill import (
     FULL_TRANSFER_SOURCES,
     PRE_CONTENT_SOURCES,
     PREFILL_CANDIDATE,
+    RDMA_SOURCES,
     SINGLE_CHUNK_SOURCES,
 )
 from .pd_site_prefill_capture import SitePrefillCapture, diagnostic_receipt
@@ -222,14 +223,14 @@ class PDSiteObserver:
         fields = {"route_pid", "rank_pids", "engine_uid", "parallel", "loaded_sources"}
         prefill = scope["role"] == "prefill"
         allowed = (fields, fields | {"review_scope"}) if prefill else (fields,)
-        pins = (PREFILL_CANDIDATE,) if prefill else DECODE_PINS
+        pins = (PREFILL_CANDIDATE, RDMA_SOURCES) if prefill else DECODE_PINS
         if type(source) is not dict or set(source) not in allowed or source["loaded_sources"] not in pins:
             raise ValueError("Missing observed engine processes and loaded source identities")
         binding = {**{k: source[k] for k in fields}, "scope": scope, "acceptance_probe_id": frozen["acceptance_probe_id"],
                    "lease_deadline": frozen["lease_deadline"], "gpu_ids": info["gpu_ids"],
                    "engine_watch": info["watch"], "engine_netns": info["netns"], "engine_identity": info["identity"]}
         if prefill:
-            binding["loaded_connector_sha256"] = PREFILL_CANDIDATE[CONNECTOR]
+            binding["loaded_connector_sha256"] = source["loaded_sources"][CONNECTOR]
             if "review_scope" in source:
                 review = source["review_scope"]
                 encoded = json.dumps(review, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
@@ -324,7 +325,7 @@ class PDSiteObserver:
                 or record.get("request_id") != frozen["acceptance_probe_id"]
                 or record.get("engine_identity") != body["engine_identity"] or record.get("formal_acceptance") is not False
                 or record.get("status") not in ("observed", "unconfirmed")
-                or record.get("source_sha256") not in (PREFILL_CANDIDATE, FULL_TRANSFER_SOURCES, SINGLE_CHUNK_SOURCES, PRE_CONTENT_SOURCES)
+                or record.get("source_sha256") not in (PREFILL_CANDIDATE, RDMA_SOURCES, FULL_TRANSFER_SOURCES, SINGLE_CHUNK_SOURCES, PRE_CONTENT_SOURCES)
                 or type(seal) is not dict or not _gpu_ids(seal.get("gpu_ids")) or seal["gpu_ids"] != gpus
                 or seal.get("diagnostic_sha256") != observation_digest(record)):
             raise ValueError("Sealed Prefill diagnostic differs from its original capture")

@@ -95,6 +95,18 @@ def verified_chunks(stream, row):
     return chunks
 
 
+def verify_exported_elf(path, row):
+    from .wheel_abi import elf_requirements
+
+    with path.open("rb") as handle:
+        data = handle.read(row["size_bytes"] + 1)
+    if len(data) != row["size_bytes"] or hashlib.sha256(data).hexdigest() != row["sha256"]:
+        raise ValueError("Exported ELF bytes differ from the native build receipt")
+    architecture, needed = elf_requirements(data)
+    if architecture != "EM_X86_64" or needed != row.get("needed"):
+        raise ValueError("Exported ELF dependencies differ from the native build receipt")
+
+
 class NativeBuild:
     """Plan and run via the existing Owner registry and verified fleet connection."""
 
@@ -427,19 +439,23 @@ class NativeBuild:
         receipt = self.recover(plan)
         if receipt["status"] != "completed":
             raise ValueError("Only a completed native build can export artifacts")
+        rows = receipt["artifacts"]
+        if (not isinstance(rows, list) or len(rows) != 2
+                or not all(isinstance(row, dict) and isinstance(row.get("name"), str)
+                           and re.fullmatch(native_build_worker.FILE_PATTERN, row["name"])
+                           and type(row.get("size_bytes")) is int and 0 < row["size_bytes"] <= 96 * 1024**2 for row in rows)
+                or len({r["name"] for r in rows}) != 2 or not any(r["name"] == "libasio.so" for r in rows)):
+            raise ValueError("Expected the two distinct reviewed native build artifacts")
         dest = self.directory(plan["task_id"]) / "artifacts"
         dest.mkdir(mode=0o700, exist_ok=True)
         if dest.is_symlink() or dest.resolve() != dest:
             raise ValueError("Unsafe artifact destination")
         verified = {}
-        for row in receipt["artifacts"]:
-            if (
-                not re.fullmatch(native_build_worker.FILE_PATTERN, row["name"])
-                or not 0 < row["size_bytes"] <= 96 * 1024**2
-            ):
-                raise ValueError("Artifact is outside the reviewed export contract")
+        for row in rows:
             path = self.layout.path(dest / row["name"])
-            if not path.is_file() or native_build_worker.checksum(path) != row["sha256"]:
+            if path.is_file() and native_build_worker.checksum(path) == row["sha256"]:
+                verify_exported_elf(path, row)
+            else:
                 import tempfile
 
                 with tempfile.NamedTemporaryFile(dir=dest, delete=False) as f:
@@ -452,8 +468,7 @@ class NativeBuild:
                             if len(block) != min(1024**2, row["size_bytes"] - stream.tell()):
                                 raise ValueError("Truncated artifact chunk")
                             stream.write(block)
-                    if native_build_worker.checksum(partial) != row["sha256"]:
-                        raise ValueError("Downloaded ELF hash differs")
+                    verify_exported_elf(partial, row)
                     partial.replace(path)
                 finally:
                     partial.unlink(missing_ok=True)

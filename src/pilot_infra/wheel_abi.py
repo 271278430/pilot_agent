@@ -4,9 +4,11 @@ import hashlib
 import io
 import json
 import re
+import struct
 import zipfile
 from pathlib import PurePosixPath
 
+from elftools.common.exceptions import ELFError
 from elftools.elf.elffile import ELFFile
 from packaging.utils import parse_wheel_filename
 
@@ -15,6 +17,75 @@ from repopilot.storage import atomic_json
 
 from .store import digest
 from .wheel_cache import BASE
+
+
+def elf_requirements(data):
+    try:
+        elf = ELFFile(io.BytesIO(data))
+    except (ELFError, OSError, ValueError) as error:
+        raise ValueError("Invalid ELF shared object") from error
+    phdr = elf.structs.Elf_Phdr
+    count, start, width = (elf.header[k] for k in ("e_phnum", "e_phoff", "e_phentsize"))
+    if (elf.header.e_type != "ET_DYN" or not 1 <= count <= 256 or width != phdr.sizeof()
+            or start + count * width > len(data)):
+        raise ValueError("Expected a bounded ELF shared object")
+    headers = [phdr.parse(data[i:i + width]) for i in range(start, start + count * width, width)]
+    dynamic = [p for p in headers if p.p_type == "PT_DYNAMIC"]
+    if len(dynamic) != 1:
+        raise ValueError("Expected one ELF dynamic table")
+    table = dynamic[0]
+    form = ("<" if elf.little_endian else ">") + ("qQ" if elf.elfclass == 64 else "iI")
+    entry_size = struct.calcsize(form)
+    size, offset = table.p_filesz, table.p_offset
+    if size % entry_size or not 1 <= size // entry_size <= 4096 or offset + size > len(data):
+        raise ValueError("Invalid ELF dynamic table bounds")
+    def file_offset(address, length):
+        positions = {p.p_offset + address - p.p_vaddr for p in headers if p.p_type == "PT_LOAD"
+                     and p.p_filesz <= p.p_memsz and p.p_offset + p.p_filesz <= len(data)
+                     and p.p_vaddr <= address and address + length <= p.p_vaddr + p.p_filesz}
+        if len(positions) != 1:
+            raise ValueError("ELF dynamic data lacks a unique file-backed mapping")
+        return positions.pop()
+    if file_offset(table.p_vaddr, size) != offset:
+        raise ValueError("ELF dynamic table mapping differs")
+    strings, names = {}, []
+    for tag, val in struct.iter_unpack(form, data[offset:offset + size]):
+        if tag == 0:
+            break
+        if tag == 1:
+            names.append(val)
+        if tag in (5, 10):
+            if tag in strings:
+                raise ValueError("Ambiguous ELF dynamic string table")
+            strings[tag] = val
+    else:
+        raise ValueError("Unterminated ELF dynamic table")
+    needed = set()
+    if strings or names:
+        if strings.keys() != {5, 10} or strings[10] < 1:
+            raise ValueError("Missing ELF dynamic string table bounds")
+        start = file_offset(strings[5], strings[10])
+        end = start + strings[10]
+        if data[start] != 0 or data[end - 1] != 0:
+            raise ValueError("Unterminated ELF dynamic string table")
+        for name in set(names):
+            if name >= strings[10]:
+                raise ValueError("ELF dependency lies outside the dynamic string table")
+            stop = data.find(b"\0", start + name, min(end, start + name + 4096))
+            if stop <= start + name:
+                raise ValueError("Invalid ELF dependency name")
+            needed.add(data[start + name:stop].decode("utf-8"))
+    return elf.header.e_machine, sorted(needed)
+
+
+def load_inventory(path):
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("Duplicate target image inventory field")
+        return result
+
+    return json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique)
 
 
 def inspect_wheel(root, filename, checksum, member, inventory):
@@ -51,26 +122,7 @@ def inspect_wheel(root, filename, checksum, member, inventory):
                     or selected[0].compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)):
                 raise ValueError("Shared object is absent, ambiguous or exceeds the inspection limit")
             data = archive.read(selected[0])
-    elf = ELFFile(io.BytesIO(data))
-    if elf.header.e_type != "ET_DYN" or not 0 < elf.num_segments() <= 256:
-        raise ValueError("Expected a bounded ELF shared object")
-    segments = [s for s in elf.iter_segments() if s["p_type"] == "PT_DYNAMIC"]
-    if len(segments) != 1:
-        raise ValueError("Expected one ELF dynamic table")
-    segment = segments[0]
-    width = elf.elfclass // 4
-    size = segment["p_filesz"]
-    if size % width or not 0 < size // width <= 4096 or segment["p_offset"] + size > len(data):
-        raise ValueError("Invalid ELF dynamic table bounds")
-    needed = set()
-    for i in range(size // width):
-        tag = segment.get_tag(i)
-        if tag.entry.d_tag == "DT_NULL":
-            break
-        if tag.entry.d_tag == "DT_NEEDED":
-            needed.add(tag.needed)
-    else:
-        raise ValueError("Unterminated ELF dynamic table")
+    architecture, needed = elf_requirements(data)
     checks = []
     for family, observed in sorted(families.items()):
         required = sorted(n for n in needed if n == family or n.startswith(family + "."))
@@ -79,7 +131,7 @@ def inspect_wheel(root, filename, checksum, member, inventory):
     gap = any(item["missing_from_inventory"] for item in checks)
     report = {"schema": 1, "image_id": inventory["image_id"], "inventory_source": "owner_supplied",
               "wheel": filename, "wheel_sha256": checksum, "member": member, "member_sha256": hashlib.sha256(data).hexdigest(),
-              "architecture": elf.header.e_machine, "dt_needed": sorted(needed), "checks": checks,
+              "architecture": architecture, "dt_needed": needed, "checks": checks,
               "status": "soname_missing_from_inventory" if gap else "inspected",
               "next_check": "check_image_libraries_or_build_for_target_sdk" if gap else "verify_loading_in_target_container",
               "runtime_compatibility_verified": False}

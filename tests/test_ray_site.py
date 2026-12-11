@@ -1,15 +1,21 @@
+import base64
 import copy
+import hashlib
 import importlib.util
 import json
 import subprocess
 import sys
+import tempfile
+import time
+from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from types import SimpleNamespace
 
 import pytest
 
+from pilot_infra import ray_online
 from pilot_infra.distributed_contracts import DistributedPlan
 from pilot_infra.distributed_recipes import render_commands
 from pilot_infra.distributed_service import DistributedService
@@ -20,8 +26,8 @@ from tests.test_distributed_planning import plan, preflight_fixture
 SITE = {"network_id": "b" * 25, "head_address": "10.40.0.3", "worker_address": "10.40.0.4"}
 
 
-@pytest.fixture
-def loopback_vllm():
+@contextmanager
+def loopback_endpoint(answer="4", prompt_tokens=12):
     calls, faults = [], []
 
     class Handler(BaseHTTPRequestHandler):
@@ -40,7 +46,27 @@ def loopback_vllm():
             choice = {"text": "4", "index": 0, "finish_reason": "stop", "stop_reason": None}
             body = {"id": "cmpl-" + nonce, "model": payload["model"], "object": "text_completion", "choices": [choice],
                     "usage": {"prompt_tokens": 12, "completion_tokens": 1, "total_tokens": 13}}
+            chat = self.path == "/v1/chat/completions"
+            if chat:
+                assert payload["chat_template_kwargs"] == {"enable_thinking": False} and "prompt" not in payload
+                choice["message"] = {"role": "assistant", "content": choice.pop("text")}
+                body.update(id="chatcmpl-" + nonce, object="chat.completion")
+            body["usage"].update(prompt_tokens=prompt_tokens, total_tokens=prompt_tokens + 1)
             metadata = {"request_id_header": nonce, "status": 200, "type": "application/json"}
+            if payload.get("stream"):
+                if chat:
+                    choice.pop("message")
+                    choice["delta"] = {"content": answer}
+                    body["object"] = "chat.completion.chunk"
+                else:
+                    choice["text"] = answer
+                metadata["type"] = "text/event-stream"
+                metadata["wire"] = b"data: " + json.dumps(body).encode() + b"\n\ndata: [DONE]\n\n"
+                if payload.get("prompt") == "prefix-check":
+                    before = {**body, "choices": [{**choice, "text": "蓝", "finish_reason": None}], "usage": None}
+                    tail = {**body, "choices": [{**choice, "text": "天"}], "usage": {"prompt_tokens": 12, "completion_tokens": 2, "total_tokens": 14}}
+                    metadata["first"] = b"data: " + json.dumps(before).encode() + b"\n\n"
+                    metadata["wire"] = metadata["first"] + b"data: " + json.dumps(tail).encode() + b"\n\ndata: [DONE]\n\n"
             for change in faults:
                 change(body, choice, metadata)
             if metadata.get("disconnect"):
@@ -53,6 +79,12 @@ def loopback_vllm():
                 self.send_header("X-Request-Id", metadata["request_id_header"])
             self.send_header("Content-Length", str(metadata.get("length", len(wire))))
             self.end_headers()
+            if first := metadata.get("first"):
+                self.wfile.write(first)
+                self.wfile.flush()
+                if not metadata["prefix_gate"].wait(6):
+                    return
+                wire = wire[len(first):]
             self.wfile.write(wire[:65537])
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -64,6 +96,12 @@ def loopback_vllm():
         server.shutdown()
         thread.join()
         server.server_close()
+
+
+@pytest.fixture
+def loopback_vllm():
+    with loopback_endpoint() as endpoint:
+        yield endpoint
 
 
 def execute_probe(code, probe):
@@ -94,12 +132,13 @@ def test_network_registration_binds_isolation_members_and_container_addresses():
     assert argv[argv.index("--mount") + 1] == "type=bind,src=/models/bound,dst=/model,readonly"
 
 
-@pytest.mark.pilot_scenario("cross_node")
-def test_managed_ray_review_run_and_restore_through_normal_service(tmp_path, monkeypatch, loopback_vllm):
+def managed_ray_site(tmp_path, monkeypatch, loopback_vllm, online=True, *, chat=False, manifest=None, extra_devices=False):
     service, servers, observations, models, images = preflight_fixture(tmp_path, monkeypatch, simulated_state_inspector=False)
-    raw = {**plan("vllm_ray"), "ray_site": dict(SITE), "ray_gpu_memory_utilization": 0.4, "max_concurrency": 4}
-    port, http_calls, _ = loopback_vllm
+    raw = {**plan("vllm_ray"), "ray_site": dict(SITE), "ray_gpu_memory_utilization": 0.4, "max_concurrency": 4, "ray_online_serving": online}
+    port, http_calls, faults = loopback_vllm
     next(n for n in raw["nodes"] if n["role"] == "head")["ports"]["api"] = port
+    if chat:
+        raw["ray_online_protocol"] = "ray-chat-sse-v1"
     commands = render_commands(raw)
     assert SITE["head_address"] in commands["head"] and SITE["worker_address"] in commands["worker"]
     assert commands["serve"][commands["serve"].index("--worker-cls") + 1] == "pilot_ray_worker.PilotWorker"
@@ -108,9 +147,14 @@ def test_managed_ray_review_run_and_restore_through_normal_service(tmp_path, mon
     monkeypatch.setattr("pilot_infra.asset_service.AssetService.executor", lambda self, key, cleanup=False: executors[key])
     for index, (node, image) in enumerate(zip(raw["nodes"], images, strict=True)):
         key = node["server_id"]
+        if extra_devices:
+            node["gpu_ids"] = [index + 8]
+            observations[key]["gpus"][0]["index"] = index + 8
+            servers[key]["policy"]["approvable_gpu_ids"] = list(node["gpu_ids"])
+            node["ports"] = {k: p if k == "api" else p + 400 for k, p in node["ports"].items()}
         servers[key].update(connection={"transport": "ssh", "target": {"fingerprint": "SHA256:" + "A" * 43}})
         servers[key]["policy"]["network_ports"] = list(node["ports"].values())
-        executors[key].update(server_id=key, platform="cuda")
+        executors[key].update(server_id=key, platform="cuda", enabled=True)
         observations[key]["accelerator_platform"] = "cuda"
         observations[key]["gpus"][0].update(platform="cuda", uuid=f"GPU-00000000-0000-0000-0000-{index:012d}")
         image.update(engine="vllm", platform="cuda")
@@ -118,39 +162,110 @@ def test_managed_ray_review_run_and_restore_through_normal_service(tmp_path, mon
                                     cli_checks={"vllm_server_help": True, "ray_start_help": True},
                                     cli_diagnostics={"vllm_server_help": {"status": "ok",
                                         "available_flags": sorted(a for a in commands["serve"] if a.startswith("--"))}})
+    commands = render_commands(raw)
     events, receipts = [], {}
+    configs, streams, loss = {}, [], {"generate": True}
+    calls_by_network = {SITE["network_id"]: http_calls}
+    commands_by_network = {SITE["network_id"]: commands}
+    if sys.platform == "win32":
+        monkeypatch.setitem(sys.modules, "fcntl", SimpleNamespace(LOCK_EX=1, flock=lambda *_: None))
 
     def exchange(self, server, executor, data, timeout=50):
         key = server["id"]
         action = data["action"]
         events.append((key, action))
         if action == "inspect":
-            return {"gpu_uuid": observations[key]["gpus"][0]["uuid"], "network_id": SITE["network_id"]}
+            device = next(gpu for gpu in observations[key]["gpus"] if gpu["index"] == data["gpu_id"])
+            return {"gpu_uuid": device["uuid"], "network_id": data["site"]["network_id"],
+                    **({"online_protocol": data["online_protocol"]} if data.get("online") else {})}
+        run = data["scope"]["run_id"]
+        identity = (run, key)
+        root = tmp_path / run / key
         if action == "launch":
             cfg = data["config"]
-            assert cfg["ray"] == commands[data["role"]] and cfg["deadline"] == data["deadline"]
+            if online:
+                configs[identity] = cfg["online"]
+                root.mkdir(parents=True)
+            assert cfg["ray"] == commands_by_network[data["site"]["network_id"]][data["role"]] and cfg["deadline"] == data["deadline"]
             assert bool(cfg["serve"]) == (data["role"] == "head")
             if cfg["serve"]:
                 for flag, value in (("--gpu-memory-utilization", "0.4"), ("--max-num-seqs", "4")):
                     assert cfg["serve"].count(flag) == 1 and cfg["serve"][cfg["serve"].index(flag) + 1] == value
             assert source_digests().keys() == {"ray_node", "ray_bootstrap", "ray_worker_probe", "ray_site"}
-            receipts[key] = {**cfg["binding"], "gpu_uuid": data["gpu_uuid"], "rank": int(data["role"] == "worker"),
-                    "bundle_index": int(data["role"] == "worker"), "container_id": "c" * 64, "host_gpu_pid": 1234,
+            cid = hashlib.sha256((run + key).encode()).hexdigest()
+            receipts[identity] = {**cfg["binding"], "gpu_uuid": data["gpu_uuid"], "rank": int(data["role"] == "worker"),
+                    "bundle_index": int(data["role"] == "worker"), "container_id": cid, "host_gpu_pid": 1234,
                     "event": "model_forward", "scheduled_tokens": 12, "pid": 512, "worker_id": "worker-" + key,
-                    "ray_node_id": "ray-" + key, "placement_group_id": "f" * 18, "engine_request_id": "cmpl-" + cfg["binding"]["request_id"] + "-0"}
-            return {"container_id": "c" * 64}
+                    "ray_node_id": "ray-" + key, "placement_group_id": "f" * 18, "engine_request_id": "chatcmpl-" + cfg["binding"]["request_id"] if chat else "cmpl-" + cfg["binding"]["request_id"] + "-0"}
+            if online:
+                receipts[identity].update(host_gpu_start_ticks=126, container_started_at="2026-01-01T00:00:00Z")
+            return {"container_id": cid}
         if action in {"probe", "health"}:
             probe = data["probe"]
             if action == "health":
                 return execute_probe(HEALTH, probe)
             return completion_receipt(probe, execute_probe(PROBE, probe))
         if action == "collect":
-            return [receipts[key]]
+            return [receipts[identity]]
+        if action.startswith("online_"):
+            op, value = action.removeprefix("online_"), data["request"]
+            assert online and data["expected_container"] == receipts[identity]["container_id"]
+            attempt = value["attempt"]
+            def rpc():
+                return ray_online.dispatch(root, configs[identity], op, value)
+            if op == "generate":
+                def detached():
+                    try:
+                        rpc()
+                    except (ValueError, OSError):
+                        pass
+                thread = Thread(target=detached, daemon=True)
+                thread.start()
+                streams.append(thread)
+                if loss.pop("generate", False):
+                    raise TimeoutError("lost submit response")
+                return {"submitted": True}
+            if op == "arm" and key == "node-1" and loss.get("revoke"):
+                servers[key]["policy"]["approvable_gpu_ids"] = []
+            if op == "forward":
+                assert any(body and body.get("stream") and body["request_id"] == attempt for _, body in calls_by_network[data["site"]["network_id"]])
+                path = root / attempt / "forward.json"
+                if not path.exists():
+                    ray_online.save(path, {**receipts[identity], "request_id": attempt, "engine_request_id": "chatcmpl-" + attempt if chat else "cmpl-" + attempt + "-0",
+                                           "completed_at_ns": time.time_ns(), "scheduled_tokens": 4})
+                row = rpc()
+                if loss.get("rank") == key:
+                    return {**row, "engine_request_id": "cmpl-wrong-0"}
+                return row
+            if op == "finished":
+                directory = root / attempt
+                if loss.get("missing_finished") == key:
+                    raise FileNotFoundError("Rank has not recorded completion")
+                assert any(body and body.get("stream") and body["request_id"] == attempt for _, body in calls_by_network[data["site"]["network_id"]])
+                if not (directory / "finished.json").exists():
+                    row = {k: v for k, v in receipts[identity].items() if k != "scheduled_tokens"}
+                    ray_online.save(directory / "finished.json", {**row, "request_id": attempt, "engine_request_id": "chatcmpl-" + attempt if chat else "cmpl-" + attempt + "-0",
+                                    "event": "request_finished", "wire_sha256": ray_online.load(directory / "arm.json")["wire_sha256"],
+                                    "completed_at_ns": time.time_ns()})
+                return {**rpc(), **(loss.get("wrong_finished", {}) if key == "node-1" else {})}
+            result = rpc()
+            if op == "release_terminal" and key == "node-1" and loss.pop("lost_release", False):
+                raise TimeoutError("Lost acknowledgement after releasing the second rank")
+            if op == "poll" and value["request_id"] == "lost-prefix" and result.get("sample", {}).get("output_chars") == 1:
+                loss["prefix_gate"].set()
+            if op == "poll" and value["request_id"] == "owner-cancel" and result.get("sample", {}).get("output_chars") == 1:
+                loss["prefix_seen"].set()
+            if op == "poll" and loss.get("terminal_poll") and result["status"] == "succeeded":
+                del loss["terminal_poll"]
+                raise TimeoutError("lost terminal read")
+            return result
         assert action in {"fence", "settle"}
         return {"fenced": True, "restored": action == "settle", "run_id": data["scope"]["run_id"]}
 
     monkeypatch.setattr(RaySiteAdapter, "exchange", exchange)
     for model in models:
+        if manifest:
+            model["manifest_digest"] = manifest
         model["manifest"]["digest"] = model["manifest_digest"]
     catalog = [{"server_id": item["server_id"], "kind": kind, "asset_id": item["id"], "status": "ready", "revision": 1,
                 "prepared": {"manifest": item["manifest"]} if kind == "model" else {"digest": item["digest"]}}
@@ -158,6 +273,18 @@ def test_managed_ray_review_run_and_restore_through_normal_service(tmp_path, mon
     service.assets.rows = lambda _: catalog
     service.assets.projected = lambda: (models, images)
     service.registry.catalog = lambda: list(servers.values())
+    return SimpleNamespace(service=service, raw=raw, servers=servers, observations=observations, images=images, configs=configs, events=events,
+                           streams=streams, loss=loss, calls_by_network=calls_by_network, commands_by_network=commands_by_network)
+
+
+@pytest.mark.pilot_scenario("cross_node")
+@pytest.mark.parametrize("online", [False, True])
+def test_managed_ray_review_run_and_restore_through_normal_service(tmp_path, monkeypatch, loopback_vllm, online, record_property):
+    site = managed_ray_site(tmp_path, monkeypatch, loopback_vllm, online)
+    service, raw, servers, images, observations = site.service, site.raw, site.servers, site.images, site.observations
+    port, http_calls, faults = loopback_vllm
+    configs, events, streams, loss = site.configs, site.events, site.streams, site.loss
+    calls_by_network, commands_by_network = site.calls_by_network, site.commands_by_network
     query = {"model_asset": "model-0", "context_length": 512, "concurrency": 4}
 
     def advice(**filters):
@@ -246,17 +373,220 @@ def test_managed_ray_review_run_and_restore_through_normal_service(tmp_path, mon
     old["review_digest"] = legacy["review"]["digest"] = digest(legacy["review"]["scope"])
     for worker in old["ray"]["workers"]:
         worker["review_digest"] = old["review_digest"]
-    assert DistributedService.verified_evidence(legacy, old)
+    assert DistributedService.verified_evidence(legacy, old) is (not online)
     for change in ({"gpu_uuid": "wrong"}, {"placement_group_id": "a" * 18}, {"rank": 1}, {"engine_request_id": "wrong"}):
         evidence = copy.deepcopy(running["evidence"])
         evidence["ray"]["workers"][0].update(change)
         assert not DistributedService.verified_evidence(running, evidence)
-    monkeypatch.setattr("pilot_infra.distributed_service.DistributedService", lambda infra: service)
-    stopped = service.infra.dispatch("infra-distributed-stop", "", "owner", {"task_id": task["id"]})
+    if online:
+        from pilot_infra.serving_control import ServingControl
+
+        control = ServingControl(service.infra)
+        control.replicas._distributed = service
+        task_id, sid = task["id"], "chat"
+        assert control.task_scope(task_id)["kind"] == "distributed_ray"
+        installed = control.call("create", {"task_id": task_id, "service_id": sid})
+        assert installed["members"][0]["backend"] == "vllm_ray_cuda_v1"
+        assert installed["input_protocol"] == installed["members"][0]["input_protocol"] == "openai_text_completion_v1"
+        with pytest.raises(ValueError, match="Retire"):
+            service.stop(task_id)
+        request = {"service_id": sid, "request_id": "live", "prompt": "请给出一位数", "expected_output": "4", "max_tokens": 3}
+        received = control.call("generate", request)
+        assert received["status"] == "succeeded", received
+        assert received["quality_passed"] and received["text"] == "4" and received["completion_tokens"] == 1
+        assert received["generation_protocol"]["path"] == "/v1/completions" and received["generation_protocol"]["max_tokens"] == 3
+        assert received["generation_protocol"]["wire_sha256"] == hashlib.sha256(ray_online.encoded(http_calls[-1][1])).hexdigest()
+        assert {w["rank"] for w in received["ray_workers"]} == {0, 1} and received["ray_attempt_settled"]
+        repeated = control.call("generate", request)
+        assert repeated["attempt_id"] == received["attempt_id"] and request["prompt"] not in json.dumps(repeated, ensure_ascii=False)
+        assert sum(action == "online_generate" for _, action in events) == 1 and len(http_calls) == 3
+        loss["rank"] = "node-1"
+        missing = {**request, "request_id": "rank-unconfirmed"}
+        uncertain = control.call("generate", missing)
+        assert uncertain["status"] == "unknown" and "ray_workers" not in uncertain
+        assert control.call("generate", missing)["attempt_id"] == uncertain["attempt_id"]
+        assert control.call("reconcile", {"service_id": sid})["members"][0]["phase"] == "uncertain"
+        del loss["rank"]
+        assert control.call("reconcile", {"service_id": sid})["members"][0]["phase"] == "ready"
+        recovered = control.call("view", {"service_id": sid, "request_id": missing["request_id"]})["receipt"]
+        assert recovered["status"] == "unknown" and recovered["ray_attempt_settled"] and len(recovered["ray_workers"]) == 2
+        assert sum(action == "online_generate" for _, action in events) == 2 and len(http_calls) == 4
+        from tests.test_serving_control import route_ids
+
+        with loopback_endpoint(answer="8") as (other_port, other_calls, _):
+            second = copy.deepcopy(raw)
+            second.update(request_id="ray-canary", ray_site={**SITE, "network_id": "c" * 25})
+            for node in second["nodes"]:
+                server = servers[node["server_id"]]
+                gpu = node["gpu_ids"][0] + 4
+                base = observations[node["server_id"]]["gpus"][0]
+                observations[node["server_id"]]["gpus"].append({**base, "index": gpu, "uuid": f"GPU-00000000-0000-0000-0000-{gpu:012d}"})
+                node["gpu_ids"] = [gpu]
+                server["policy"]["approvable_gpu_ids"].append(gpu)
+                node["ports"] = {k: other_port if k == "api" else p + 200 for k, p in node["ports"].items()}
+                server["policy"]["network_ports"].extend(node["ports"].values())
+            calls_by_network[second["ray_site"]["network_id"]] = other_calls
+            commands_by_network[second["ray_site"]["network_id"]] = render_commands(second)
+            other = service.create(second)["id"]
+            grant = service.review(other)
+            deployed = service.start(other, grant["review_digest"])
+            assert deployed["status"] == "running", deployed.get("error")
+            version = installed["revision"]
+            with monkeypatch.context() as mismatch:
+                accepted = control.replicas.freeze(other)
+                mismatch.setattr(control.replicas, "freeze", lambda task_id, **_: {k: v for k, v in accepted.items() if k != "backend"})
+                for operation, args in (("release", {"candidate_task_id": other}), ("scale", {"task_ids": [task_id, other]})):
+                    with pytest.raises(ValueError, match="input protocol"):
+                        control.call(operation, {"service_id": sid, "expected_revision": version, "request_id": "mix-" + operation, **args})
+            release = control.call("release", {"service_id": sid, "expected_revision": version, "request_id": "rollout",
+                                               "candidate_task_id": other, "steps": [50, 100], "min_samples": 1, "min_quality_rate": 1.})
+            assert all(m["input_protocol"] == "openai_text_completion_v1" for m in release["members"])
+            for lane, rid in route_ids().items():
+                out = control.call("generate", {**request, "request_id": rid})
+                assert out["status"] == "succeeded" and out["lane"] == lane and len(out["ray_workers"]) == 2
+                assert out["task_id"] == (task_id if lane == "baseline" else other) and out["quality_passed"] == (lane == "baseline")
+            assert control.call("reconcile", {"service_id": sid})["release"]["reason"] == "quality_rate"
+            rolled = control.call("reconcile", {"service_id": sid})
+            assert next(m for m in rolled["members"] if m["task_id"] == other)["phase"] == "released" and service.get(other)["restored"]
+            assert control.call("generate", {**request, "request_id": "after-rollback"})["task_id"] == task_id
+            assert sum(a == "online_generate" for _, a in events) == 5
+        loss["terminal_poll"] = True
+        loss["prefix_gate"] = Event()
+        faults.append(lambda _b, _c, meta: meta.update(prefix_gate=loss["prefix_gate"]))
+        incomplete = control.call("generate", {**request, "request_id": "lost-prefix", "prompt": "prefix-check"})
+        assert incomplete["status"] == "unknown" and incomplete["output_chars"] == 1 and incomplete["output_sha256"] == hashlib.sha256("蓝".encode()).hexdigest()
+        with control.infra.store.db() as db:
+            db.execute("UPDATE serving_requests SET evidence=json_set(evidence,'$.output_sha256',?) WHERE request_id='lost-prefix'", ("0" * 64,))
+        quarantined = control.call("reconcile", {"service_id": sid})
+        assert next(m for m in quarantined["members"] if m["task_id"] == task_id)["phase"] == "uncertain"
+        with control.infra.store.db() as db:
+            db.execute("UPDATE serving_requests SET evidence=json_set(evidence,'$.output_sha256',?) WHERE request_id='lost-prefix'", (incomplete["output_sha256"],))
+        control.call("reconcile", {"service_id": sid})
+        confirmed = control.call("view", {"service_id": sid, "request_id": "lost-prefix"})["receipt"]
+        assert confirmed["ray_attempt_settled"] and confirmed["ray_settlement"]["output_sha256"] == hashlib.sha256("蓝天".encode()).hexdigest()
+        assert sum(a == "online_generate" for _, a in events) == 6
+        check_ray_terminal_recovery(control, request, task_id, loss, http_calls, faults, streams)
+        dispatches = sum(a == "online_generate" for _, a in events)
+        http_count = len(http_calls)
+        loss["revoke"] = True
+        denied = control.call("generate", {**request, "request_id": "revoked"})
+        assert denied["status"] == "failed" and not denied.get("ray_dispatch_intent")
+        assert sum(action == "online_generate" for _, action in events) == dispatches and len(http_calls) == http_count
+        key = {"attempt": denied["attempt_id"], "service_id": sid, "request_id": "revoked"}
+        for server in servers:
+            directory = tmp_path / running["run_id"] / server
+            assert (directory / key["attempt"] / "disarmed.json").is_file() and not (directory / key["attempt"] / "arm.json").exists()
+            assert ray_online.dispatch(directory, configs[(running["run_id"], server)], "disarm", key) == {"disarmed": True}
+        control.call("retire", {"service_id": sid, "expected_revision": rolled["revision"], "request_id": "finished"})
+        assert control.call("reconcile", {"service_id": sid})["lifecycle"] == "retired"
+        for thread in streams:
+            thread.join(3)
+            assert not thread.is_alive()
+        stopped = service.get(task_id)
+        record_property("pilot_checks", "review,rank_forward,online_stream,request_recovery,retirement")
+    else:
+        monkeypatch.setattr("pilot_infra.distributed_service.DistributedService", lambda infra: service)
+        stopped = service.infra.dispatch("infra-distributed-stop", "", "owner", {"task_id": task["id"]})
     assert stopped["restored"] and stopped["status"] == "stopped"
     assert service.inspect_for_agent({"task_id": task["id"]})["ray_model_run"] == {**summary, "restored": True}
     assert events[-4:] == [("node-1", "fence"), ("node-0", "fence"), ("node-1", "settle"), ("node-0", "settle")]
-    assert service.infra.dispatch("infra-distributed-recover", "", "owner", {"task_id": task["id"]}) == stopped
+    assert service.recover(task["id"]) == stopped
+
+
+@pytest.mark.pilot_scenario("cross_node")
+def test_ray_chat_requires_reviewed_chat_admission_and_both_original_workers(tmp_path, monkeypatch, loopback_vllm):
+    from pilot_infra.serving_control import ServingControl
+
+    site = managed_ray_site(tmp_path, monkeypatch, loopback_vllm, chat=True)
+    service, raw = site.service, site.raw
+    with pytest.raises(ValueError, match="explicit online"):
+        DistributedPlan.model_validate({**raw, "ray_online_serving": False})
+    task = service.create(raw)
+    review = service.review(task["id"])
+    running = service.start(task["id"], review["review_digest"])
+    assert running["status"] == "running", running.get("error")
+    evidence = running["evidence"]
+    assert evidence["http"]["path"] == "/v1/chat/completions"
+    assert all(w["engine_request_id"] == "chatcmpl-" + running["acceptance_probe_id"] for w in evidence["ray"]["workers"])
+    for wrong in ("cmpl-" + running["acceptance_probe_id"] + "-0", "chatcmpl-" + running["acceptance_probe_id"] + "-0"):
+        changed = copy.deepcopy(evidence)
+        changed["ray"]["workers"][0]["engine_request_id"] = wrong
+        assert not DistributedService.verified_evidence(running, changed)
+    control = ServingControl(service.infra)
+    control.replicas._distributed = service
+    group = control.call("create", {"service_id": "ray-chat", "task_id": task["id"]})
+    assert group["input_protocol"] == "openai_chat_messages_v1"
+    request = {"service_id": "ray-chat", "request_id": "checked", "prompt": "Four?", "expected_output": "4", "max_tokens": 3}
+    reply = control.call("generate", request)
+    assert reply["status"] == "succeeded", reply
+    assert reply["quality_passed"] and reply["finish_reason"] == "stop" and reply["ray_attempt_settled"]
+    assert len(reply["ray_workers"]) == 2 and all(r["engine_request_id"] == "chatcmpl-" + reply["attempt_id"] for r in reply["ray_workers"])
+    assert reply["generation_protocol"]["path"] == "/v1/chat/completions" and reply["generation_protocol"]["enable_thinking"] is False
+    assert [path for path, _ in loopback_vllm[1]] == ["/health", "/v1/chat/completions", "/v1/chat/completions"]
+    assert loopback_vllm[1][-1][1]["messages"] == [{"role": "user", "content": "Four?"}]
+    assert control.call("generate", request)["attempt_id"] == reply["attempt_id"]
+    control.call("retire", {"service_id": "ray-chat", "expected_revision": group["revision"], "request_id": "finished"})
+    assert control.call("reconcile", {"service_id": "ray-chat"})["lifecycle"] == "retired" and service.get(task["id"])["restored"]
+    for thread in site.streams:
+        thread.join(3)
+        assert not thread.is_alive()
+
+
+def check_ray_terminal_recovery(control, request, task_id, loss, calls, faults, streams):
+    group = {"service_id": request["service_id"]}
+    def phase():
+        status = control.call("reconcile", group)
+        return next(member["phase"] for member in status["members"] if member["task_id"] == task_id)
+
+    before = control.call("view", group)["metrics"]
+    count = len(calls)
+    error = {**request, "request_id": "engine-error"}
+    faults.append(lambda body, choice, meta: meta.update(wire=b"data: " + json.dumps({**body, "choices": [{**choice, "finish_reason": "error"}]}).encode() + b"\n\n"))
+    failed = control.call("generate", error)
+    faults.pop()
+    assert failed["status"] == "unknown" and failed["ray_dispatch_intent"]
+    loss["missing_finished"] = "node-1"
+    assert phase() == "uncertain"
+    del loss["missing_finished"]
+    for changed in ({"engine_request_id": "cmpl-other-0"}, {"wire_sha256": "1" * 64}, {"host_gpu_start_ticks": 127}):
+        loss["wrong_finished"] = changed
+        assert phase() == "uncertain"
+    del loss["wrong_finished"]
+    loss["lost_release"] = True
+    assert phase() == "uncertain"
+    assert phase() == "ready"
+    settled = control.call("generate", error)
+    assert settled["attempt_id"] == failed["attempt_id"] and settled["status"] == "failed" and settled["ray_attempt_settled"]
+    assert settled["ray_settlement"] == {"status": "failed", "terminal_event": "engine_error"}
+    assert len(settled["ray_finished_workers"]) == 2 and "text" not in settled and not settled["quality_passed"] and len(calls) == count + 1
+
+    cancel = {**request, "request_id": "owner-cancel", "prompt": "prefix-check"}
+    loss.update(prefix_gate=Event(), prefix_seen=Event(), missing_finished="node-0")
+    result = []
+    thread = Thread(target=lambda: result.append(control.call("generate", cancel)))
+    thread.start()
+    try:
+        assert loss["prefix_seen"].wait(6)
+        assert control.call("cancel", {**group, "request_id": cancel["request_id"]})["cancel_requested"]
+        thread.join(6)
+        assert not thread.is_alive() and result[0]["status"] == "cancelled"
+        assert phase() == "uncertain"
+        assert not control.call("generate", cancel).get("ray_attempt_settled")
+        loss["prefix_gate"].set()
+        streams[-1].join(3)
+        assert not streams[-1].is_alive() and phase() == "uncertain"
+        del loss["missing_finished"]
+        assert phase() == "ready"
+    finally:
+        loss["prefix_gate"].set()
+        thread.join(6)
+    settled = control.call("generate", cancel)
+    assert settled["ray_settlement"] == {"status": "cancelled", "terminal_event": "client_cancelled"}
+    assert settled["attempt_id"] == result[0]["attempt_id"] and settled["status"] == "cancelled" and settled["ray_attempt_settled"]
+    assert settled["output_chars"] == 1 and settled["output_scope"] == "confirmed_prefix" and "text" not in settled and len(calls) == count + 2
+    after = control.call("view", group)["metrics"]
+    assert after["counts"]["succeeded"] == before["counts"]["succeeded"] and after["completion_tokens"] == before["completion_tokens"]
+    assert control.call("generate", {**request, "request_id": "after-terminal-recovery"})["status"] == "succeeded" and len(calls) == count + 3
 
 
 @pytest.mark.parametrize("name,change", [
@@ -310,6 +640,26 @@ def test_ray_probe_dispatch_records_on_node_and_never_regenerates_unknown_reques
         receipt = ray_node.dispatch(worker, tmp_path, data)
         assert receipt["output"] == "4" and ray_node.dispatch(worker, tmp_path, data) == receipt
         assert json.loads(journal.read_bytes())["completion_receipt"] == receipt
+        state = json.loads(journal.read_bytes())
+        fleet_worker.atomic(journal, {**state, "online": {"role": "worker", "run_id": scope["run_id"], "deadline": data["deadline"]}})
+        terminal = {**data, "role": "worker", "action": "online_finished", "expected_container": container["Id"], "request": {}}
+        record = {"pid": 19, "gpu_uuid": "GPU-reviewed", "event": "request_finished"}
+        process = tmp_path / "proc" / "4711"
+        process.mkdir(parents=True)
+        (process / "status").write_text("NSpid:\t4711\t19\n")
+        (process / "stat").write_text("4711 (ray worker) " + " ".join(["S", *(["0"] * 18), "307"]))
+        container["State"]["StartedAt"] = "original-start"
+        worker.docker = lambda args: SimpleNamespace(stdout="PID\n4711\n")
+        monkeypatch.setattr(ray_node, "Path", lambda p: tmp_path / p.lstrip("/"))
+        monkeypatch.setattr(ray_node, "online_action", lambda *args: record)
+        monkeypatch.setattr(ray_node.subprocess, "run", lambda *args, **kw: SimpleNamespace(stdout="GPU-reviewed, 4711\n"))
+        assert ray_node.dispatch(worker, tmp_path, terminal) == {**record, "host_gpu_pid": 4711, "host_gpu_start_ticks": 307,
+                                                               "container_id": container["Id"], "container_started_at": "original-start"}
+        record["pid"] = 20
+        with pytest.raises(ValueError, match="did not match"):
+            ray_node.dispatch(worker, tmp_path, terminal)
+        with pytest.raises(ValueError, match="approved head"):
+            ray_node.dispatch(worker, tmp_path, {**terminal, "action": "online_read"})
     else:
         with pytest.raises((ValueError, subprocess.CalledProcessError)):
             ray_node.dispatch(worker, tmp_path, data)
@@ -319,7 +669,8 @@ def test_ray_probe_dispatch_records_on_node_and_never_regenerates_unknown_reques
     assert [path for path, _ in calls] == ["/health", "/v1/completions"]
 
 
-def test_ray_compiled_dag_records_only_completed_model_runner_forward(tmp_path, monkeypatch):
+@pytest.mark.parametrize("chat", [False, True])
+def test_ray_compiled_dag_records_only_completed_model_runner_forward(tmp_path, monkeypatch, chat):
     class Runner:
         def execute_model(self, schedule):
             if getattr(schedule, "error", False):
@@ -346,11 +697,14 @@ def test_ray_compiled_dag_records_only_completed_model_runner_forward(tmp_path, 
     monkeypatch.setattr(runtime, "Path", lambda p: tmp_path / Path(p).name)
     monkeypatch.setattr(runtime, "device_uuid", lambda: "GPU-from-CUDA")
     (tmp_path / "binding.json").write_text(json.dumps({"request_id": "nonce"}))
+    online = tmp_path / "online"
+    online.mkdir()
+    (tmp_path / "online.json").write_text(json.dumps({"version": "ray-chat-sse-v1" if chat else "ray-sse-v1"}))
     worker = runtime.PilotWorker()
     assert worker.init_device() == "device initialized"
     forward = worker.model_runner.execute_model
     assert forward(SimpleNamespace(num_scheduled_tokens={"cmpl-other-0": 10})) == "forward output"
-    sample = {"cmpl-nonce-0": 12}
+    sample = {"chatcmpl-nonce" if chat else "cmpl-nonce-0": 12}
     with pytest.raises(ValueError, match="forward failed"):
         forward(SimpleNamespace(num_scheduled_tokens=sample, error=True))
     receipt = tmp_path / "forward-1.json"
@@ -360,3 +714,108 @@ def test_ray_compiled_dag_records_only_completed_model_runner_forward(tmp_path, 
     row = json.loads(receipt.read_text())
     assert sync == [True] and row["gpu_uuid"] == "GPU-from-CUDA" and row["scheduled_tokens"] == 12
     assert row["rank"] == row["bundle_index"] == 1 and row["ray_node_id"] == "node" and row["worker_id"] == "actor"
+    attempt = "b" * 32
+    key = "chatcmpl-" + attempt if chat else "cmpl-" + attempt + "-0"
+    assert forward(SimpleNamespace(num_scheduled_tokens={key: 3})) == "forward output"
+    directory = online / attempt
+    directory.mkdir()
+    ray_online.save(directory / "arm.json", {"attempt": attempt, "wire_sha256": "c" * 64})
+    other_protocol = "cmpl-" + attempt + "-0" if chat else "chatcmpl-" + attempt
+    forward(SimpleNamespace(num_scheduled_tokens={other_protocol: 3}))
+    assert not (directory / "forward.json").exists()
+    with pytest.raises(ValueError):
+        forward(SimpleNamespace(num_scheduled_tokens={key: 3}, error=True))
+    assert not (directory / "forward.json").exists()
+    for _ in range(2):
+        assert forward(SimpleNamespace(num_scheduled_tokens={key: 3})) == "forward output"
+    captured = ray_online.load(directory / "forward.json")
+    assert captured["engine_request_id"] == key and captured["request_id"] == attempt and captured["scheduled_tokens"] == 3
+    assert sync == [True, True] and json.loads(receipt.read_text()) == row
+    terminal = directory / "finished.json"
+    for scheduled, finished in (({}, {"cmpl-other-0"}), ({key: 4}, {key}), ({}, key), ({}, [key])):
+        forward(SimpleNamespace(num_scheduled_tokens=scheduled, finished_req_ids=finished))
+    with pytest.raises(ValueError):
+        forward(SimpleNamespace(num_scheduled_tokens={}, finished_req_ids={key}, error=True))
+    assert not terminal.exists()
+    schedule = SimpleNamespace(num_scheduled_tokens={}, finished_req_ids={key})
+    for _ in range(2):
+        assert forward(schedule) == "forward output"
+    finished = ray_online.load(terminal)
+    assert finished["event"] == "request_finished" and finished["wire_sha256"] == "c" * 64 and finished["engine_request_id"] == key
+    assert finished["rank"] == 1 and finished["gpu_uuid"] == captured["gpu_uuid"] and sync == [True] * 3
+
+
+def test_ray_online_failure_keeps_a_single_claim_and_redacted_receipt(tmp_path, monkeypatch, loopback_vllm):
+    if sys.platform == "win32":
+        monkeypatch.setitem(sys.modules, "fcntl", SimpleNamespace(LOCK_EX=1, flock=lambda *_: None))
+    port, calls, faults = loopback_vllm
+    config = {"version": "ray-sse-v1", "role": "head", "port": port, "model": "fixture", "deadline": time.time() + 10,
+              "max_tokens": 8, "max_concurrency": 1}
+    attempt, prompt = "c" * 32, "请给出一位数"
+    key = {"service_id": "ray", "request_id": "one", "attempt": attempt}
+    proof = ray_online.generation_protocol(ray_online.request_body("fixture", attempt, prompt, 3))
+    arm = {**key, "max_tokens": 3, "deadline": config["deadline"], "wire_sha256": proof["wire_sha256"]}
+    def call(action, value):
+        return ray_online.dispatch(tmp_path, config, action, value)
+    assert call("arm", arm) == call("arm", arm) == {"armed": True}
+    for bad in ({**arm, "max_tokens": 9}, {**arm, "attempt": "b" * 32}, {**arm, "service_id": "other"}):
+        with pytest.raises(ValueError):
+            call("arm", bad)
+    def wrong_header(_body, _choice, metadata):
+        metadata["request_id_header"] = "d" * 32
+    faults.append(wrong_header)
+    with pytest.raises(ValueError, match="different HTTP identity"):
+        call("generate", {**key, "prompt": prompt})
+    stored = call("read", key)
+    assert stored["status"] == "failed" and stored["sample"]["generation_protocol"] == proof
+    assert "terminal_event" not in stored and call("cancel", key) == stored
+    assert "text" not in stored and not (tmp_path / attempt / "sample.json").exists()
+    assert all(prompt.encode() not in p.read_bytes() for p in (tmp_path / attempt).iterdir())
+    with pytest.raises(FileExistsError):
+        call("generate", {**key, "prompt": prompt})
+    with pytest.raises(ValueError):
+        call("release", key)
+    ray_online.save(tmp_path / attempt / "finished.json", {"event": "request_finished", "request_id": attempt,
+                    "engine_request_id": "cmpl-" + attempt + "-0", "completed_at_ns": 42, "wire_sha256": proof["wire_sha256"]})
+    for event in ray_online.TERMINAL_STATUS:
+        with pytest.raises(ValueError, match="head has no matching terminal receipt"):
+            call("release_terminal", {**key, "finished_at_ns": 42, "wire_sha256": proof["wire_sha256"], "terminal_event": event})
+    assert not (tmp_path / attempt / "settled").exists()
+    assert len(calls) == 1
+
+
+def test_ray_error_requires_the_original_response_and_explicit_engine_failure():
+    error = {"message": "generation aborted", "type": "InternalServerError", "code": 500}
+    assert ray_online.engine_error({"error": error}, "one", "fixture")
+    assert ray_online.engine_error({"object": "error", **error}, "one", "fixture")
+    for frame in ({"error": {**error, "id": "cmpl-other"}}, {"object": "error", **error, "model": "other"},
+                  {"error": {}}, {"status": "cancelled"}, {"choices": [{"index": 0, "finish_reason": "abort"}]}):
+        assert not ray_online.engine_error(frame, "one", "fixture")
+
+
+def test_ray_request_keeps_prompt_out_of_process_arguments_and_closes_the_input_handle(monkeypatch, tmp_path):
+    from pilot_infra import ray_node
+
+    prompt = "秘密需求\n" + "\x00" * 64000
+    args = {"request_id": "specific", "service_id": "ray", "attempt": "b" * 32, "prompt": prompt}
+    handles = []
+    def docker(argv, timeout):
+        assert argv[0:3] == ["exec", "--detach", "--env-file"] and argv[-1] == "generate"
+        assert prompt not in " ".join(argv) and "specific" not in " ".join(argv)
+        fd = int(argv[3].rsplit("/", 1)[1])
+        handles.append(fd)
+        if sys.platform == "linux":
+            data = Path(argv[3]).read_bytes()
+        else:
+            data = ray_node.os.read(fd, 100000)
+        name, envelope = data.split(b"=", 1)
+        assert name == b"PILOT_RAY_REQUEST" and base64.b64decode(json.loads(envelope)["prompt"]).decode() == prompt
+        return SimpleNamespace(stdout="")
+    with ExitStack() as stack:
+        if not hasattr(ray_node.os, "memfd_create"):
+            backing = stack.enter_context(tempfile.TemporaryFile(dir=tmp_path))
+            monkeypatch.setattr(ray_node.os, "memfd_create", lambda *_: ray_node.os.dup(backing.fileno()), raising=False)
+            monkeypatch.setattr(ray_node.os, "MFD_CLOEXEC", 1, raising=False)
+        assert ray_node.online_action(SimpleNamespace(docker=docker), "c" * 64, "generate", args) == {"submitted": True}
+        with pytest.raises(OSError):
+            ray_node.os.fstat(handles[0])

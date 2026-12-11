@@ -199,8 +199,8 @@ def test_three_node_inventory_selects_by_resources_and_results_are_stable(fleet)
     assert all(n["server_id"] != "node-0" for c in first["alternatives"] for n in c["nodes"])
 
 
-def pair_adoption(service):
-    query = {"model_asset": "model-0", "pd_transport": "ssh_tcp", "context_length": 512, "concurrency": 3}
+def pair_adoption(service, **selection):
+    query = {"model_asset": "model-0", "pd_transport": "ssh_tcp", "context_length": 512, "concurrency": 3, **selection}
     proposal = service.readiness(query, owner=True)["asset_proposal"]
     original = plan()
     nodes = [{**row, "address": next(n["address"] for n in original["nodes"] if n["server_id"] == row["server_id"]),
@@ -208,8 +208,40 @@ def pair_adoption(service):
               "limits": dict(proposal["limits_per_node"])} for row in proposal["roles"]]
     topology = {**original, "nodes": nodes, "request_id": "pair-adoption-01", "pd_transport": proposal["proposed_transport"],
                 "max_concurrency": proposal["max_concurrency"], "context_length": proposal["context_length"],
+                **({"max_new_tokens": proposal["max_new_tokens"]} if "max_new_tokens" in proposal else {}),
                 "pd_memory_fraction": proposal["mem_fraction_static"], "duration_seconds": proposal["limits_per_node"]["duration_seconds"]}
     return {"query": query, "expected_digest": proposal["adoption_sha256"], "plan": topology}
+
+
+def test_token_shape_controls_context_engine_headroom_and_pair_adoption(fleet):
+    service, *_ = fleet
+    query = {"model_asset": "model-0", "input_tokens": 4096, "output_tokens": 256}
+    assert DistributedReadiness(**query).effective_context == 4354
+    advice = service.readiness(query, owner=True)["deployment_advice"]
+    baseline = advice["preferred"]["proposal_template"]
+    assert baseline["plan"]["serving"]["context_length"] == 4354 and baseline["plan"]["serving"]["max_new_tokens"] == 256
+    assert baseline["plan"]["workload"]["input_lengths"] == [4096] and baseline["plan"]["workload"]["max_new_tokens"] == 256
+    changed = copy.deepcopy(baseline)
+    changed["plan"]["workload"]["input_lengths"] = [4000]
+    with pytest.raises(ValidationError, match="已选负载"):
+        ResourceProposal.model_validate({"request_id": "mismatched-load", **changed})
+    for bad in ({"context_length": 4096}, {"input_tokens": True}, {"output_tokens": 513}, {"input_tokens": 15}):
+        with pytest.raises(ValidationError):
+            service.readiness({**query, **bad})
+    blocked = service.readiness({**query, "context_length": 4352})
+    assert "workload_context_exceeded" in blocked["next_checks"] and blocked.get("asset_proposal") is None
+    request = pair_adoption(service, input_tokens=128, output_tokens=72)
+    with pytest.raises(ValueError, match="负载"):
+        service.adopt({**request, "plan": {**request["plan"], "max_new_tokens": 32}})
+    task = service.adopt(request)
+    assert task["plan"]["max_new_tokens"] == 72 and task["adoption"]["query"]["input_tokens"] == 128
+    revised = {**request["query"], "output_tokens": 96}
+    result = service.readiness(revised, owner=True)
+    assert all(c["source_task_id"] != task["id"] for c in result["candidates"])
+    assert result["asset_proposal"]["max_new_tokens"] == 96
+    pair = next(o for o in result["deployment_advice"]["alternatives"] if o["topology"] == "prefill_decode")
+    assert "measure_distributed_workload" in pair["required_checks"]
+    assert "distributed_output_limit" in service.readiness({**revised, "output_tokens": 300})["next_checks"]
 
 
 def test_adopting_online_pd_requires_explicit_consent_and_preserves_the_suggested_limits(fleet):
@@ -590,7 +622,8 @@ def run_calibrated_trial_fixture(domain, task, monkeypatch, profile=None, *, ope
         return job
 
 
-def test_calibrated_layouts_require_new_approval_and_complete_independent_serving_jobs(tmp_path, monkeypatch):
+@pytest.mark.parametrize("selection", [{}, {"input_tokens": 192, "output_tokens": 72}])
+def test_calibrated_layouts_require_new_approval_and_complete_independent_serving_jobs(tmp_path, monkeypatch, selection):
     from pilot_infra import worker
     from pilot_infra.deployment_comparison import load_run
     from tests.test_capacity_calibration import (
@@ -601,13 +634,15 @@ def test_calibrated_layouts_require_new_approval_and_complete_independent_servin
 
     domain, _, _, _, _, resources = calibration_fleet(tmp_path, monkeypatch, [0, 1], free_mib=29500)
     install_calibration_node(monkeypatch, eligible_calibration_traces)
-    query = {"model_asset": "model-0", "server_ids": ["node-0"], "context_length": 512, "concurrency": 2}
+    query = {"model_asset": "model-0", "server_ids": ["node-0"], "context_length": 512, "concurrency": 2, **selection}
     def advice(**scope):
         return domain.readiness(query, **scope)["deployment_advice"]
     targets = advice(owner=True)["calibration"]["targets"]
     assert [t["gpu_ids"] for t in targets] == [[0], [0, 1]]
     for width, target in enumerate(targets, 1):
         task = activate_review_template(domain, f"calibration-{width}", target["proposal_template"])
+        assert task["plan"]["workload"]["input_lengths"] == [selection.get("input_tokens", 462)]
+        assert task["plan"]["workload"]["max_new_tokens"] == selection.get("output_tokens", 48)
         job = start(domain.infra, task)["task"]["state"]["active_job"]
         result = worker.run(domain.root, job)
         assert result["passed"], result
@@ -631,12 +666,15 @@ def test_calibrated_layouts_require_new_approval_and_complete_independent_servin
             summary = {"job_id": test_job}
             _, _, cases, _, _ = load_run(domain.infra, db, summary)
             assert summary["quality"] == {"attempted": 4, "passed": 4}
-            assert cases[462, 2]["peak_client_concurrency"] == 2
+            assert cases[selection.get("input_tokens", 462), 2]["peak_client_concurrency"] == 2
             assert not db.execute("SELECT 1 FROM locks WHERE task_id=?", (task["id"],)).fetchone()
     report = advice(owner=True)["layout_comparison"]
     assert report["status"] == "measured", report
     assert {len(r["gpu_ids"]): r["job_id"] for r in report["results"]} == tests_by_width
     assert all(r["successful"] == r["attempted"] == 4 and r.get("calibration") for r in report["results"])
+    assert all((r["input_tokens"], r["output_tokens"]) == (selection.get("input_tokens", 462), selection.get("output_tokens", 48)) for r in report["results"])
+    other_load = domain.readiness({**query, "input_tokens": 200}, owner=True)["deployment_advice"]
+    assert all(not t.get("calibration_observation") for t in other_load["calibration"]["targets"])
     if report["winner"]:
         assert report["winner"]["value"] == min(r["value"] for r in report["results"])
     else:
@@ -1083,6 +1121,9 @@ def test_calibration_selects_the_smallest_supported_group_for_the_known_memory_f
     assert advice["calibration"]["targets"][0]["gpu_ids"] == [0, 1] and advice["preferred"] is None
     gpu["free_mib"] = 12000
     assert service.readiness(args)["deployment_advice"]["calibration"]["targets"][0]["gpu_ids"] == [0]
+    selected = service.readiness({**args, "single_node_gpu_count": 2})["deployment_advice"]
+    assert selected["calibration"]["target_count"] == 1 and selected["calibration"]["targets"][0]["gpu_ids"] == [0, 1]
+    assert not service.readiness({**args, "single_node_gpu_count": 3})["deployment_advice"]["calibration"]["targets"]
 
 
 @pytest.mark.parametrize("case", [
@@ -1193,6 +1234,8 @@ def test_higher_memory_pd_recipe_can_be_a_reviewable_baseline(fleet):
 
 
 @pytest.mark.parametrize("params", [{"ttft_slo_ms": -1}, {"ttft_slo_ms": True}, {"ttft_slo_ms": float("nan")},
+                                    {"single_node_gpu_count": True}, {"single_node_gpu_count": 9}, {"single_node_gpu_count": 0},
+                                    {"single_node_gpu_count": "2"}, {"single_node_gpu_count": 2, "pd_transport": "rdma"},
                                     {"ttft_slo_ms": 600001}, {"server_ids": ["a"] * 2},
                                     {"server_ids": [f"n{i}" for i in range(51)]}, {"objective": "fastest"}])
 def test_selection_rejects_invalid_targets(params):

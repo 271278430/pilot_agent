@@ -8,6 +8,7 @@ import time
 from contextvars import ContextVar
 
 from .pd_participants import prefill_state_requirements
+from .pd_rdma_events import rank_calls
 from .pd_site_content import _pilot_pd_content, _pilot_pd_ranges, valid_content, valid_reuse
 from .pd_site_decode import (
     CHAT,
@@ -30,6 +31,7 @@ PREFILL_ORIGINAL = {CHAT: ORIGINAL[CHAT], SCHEDULER: "479fa850b27f590a0078da2ac6
 PREFILL_CANDIDATE = {CHAT: "5ccced292852d01a9e86ab4649650bb583cdf2170ddb2025238295bf6926c08e",
                      SCHEDULER: "49e1f0ffac180c278917bc28eb7fd481eaec0e88fa71dceac814a3e2d284ead3",
                      CONNECTOR: CANDIDATE_SHA256}
+RDMA_SOURCES = {**PREFILL_CANDIDATE, CONNECTOR: "e49252e9b3b40c57bd39b57206eaf72dc21ab2902b8c9d1335ee026b5ec7e768"}
 FULL_TRANSFER_SOURCES = {**PREFILL_CANDIDATE, SCHEDULER: "ec34c27fadc546a4efe5c09f4122537be00bb05386f8ef134d31e28d1c7364f1"}
 SINGLE_CHUNK_SOURCES = {**PREFILL_CANDIDATE, SCHEDULER: "23039da8c386fa56b56b41ea4804de8320c4494eff53a07a179a98813a2e5b37",
                         CONNECTOR: "a3e58ae70758f423d74ceb8c39400a7326ee20a0439239703868946cf4931bdf"}
@@ -794,8 +796,9 @@ def inspect_site_prefill(frozen, room, read_window):
     scope, identity = frozen["scope"], frozen["engine_identity"]
     gpus, pids, watch = frozen["gpu_ids"], frozen["rank_pids"], frozen["engine_watch"]
     validate_watch(watch)
+    rdma = frozen.get("loaded_sources") == RDMA_SOURCES and frozen.get("loaded_connector_sha256") == RDMA_SOURCES[CONNECTOR]
     if (type(room) is not int or room <= 0 or scope.get("role") != "prefill"
-            or frozen.get("loaded_connector_sha256") not in (CANDIDATE_SHA256, SINGLE_CHUNK_SOURCES[CONNECTOR], PRE_CONTENT_SOURCES[CONNECTOR],
+            or not rdma and frozen.get("loaded_connector_sha256") not in (CANDIDATE_SHA256, SINGLE_CHUNK_SOURCES[CONNECTOR], PRE_CONTENT_SOURCES[CONNECTOR],
                                                             TCP_ONLY_SHA256, UNMETERED_LAYOUT_SHA256, SLOT_ONLY_SHA256)
             or not isinstance(gpus, list)
             or not 1 <= len(gpus) <= 8 or not isinstance(pids, list) or len(gpus) != len(pids)
@@ -829,6 +832,10 @@ def inspect_site_prefill(frozen, room, read_window):
     for rank, pid in enumerate(pids):
         events = ranks[pid]
         continuous = _sequence_contiguous(events)
+        native = None
+        if rdma:
+            native = rank_calls(events, room)
+            events = [e for e in events if e["kind"] != "native_writes"]
         chunks = _chunks(events, room)
         # Only the original full-page direct path has one successful synchronous batch per scheduled slice.
         complete = continuous and bool(chunks)
@@ -837,7 +844,7 @@ def inspect_site_prefill(frozen, room, read_window):
             good = (chunk["events"] == ["schedule", "peer", "batch_return", "direct_return"]
                     and chunk.get("sender_skipped") is False and chunk.get("dummy_peer") is False
                     and chunk["direct_return_codes"] == [0] and len(chunk["batches"]) == 1
-                    and frozen["loaded_connector_sha256"] in (CANDIDATE_SHA256, SINGLE_CHUNK_SOURCES[CONNECTOR], PRE_CONTENT_SOURCES[CONNECTOR])
+                    and (rdma or frozen["loaded_connector_sha256"] in (CANDIDATE_SHA256, SINGLE_CHUNK_SOURCES[CONNECTOR], PRE_CONTENT_SOURCES[CONNECTOR]))
                     and chunk.get("registered_kv_mapping") is True
                     and chunk["batches"][0]["return_code"] == 0 and chunk["batches"][0]["acknowledged_bytes"] > 0
                     and chunk["start"] == cursor and type(chunk["stop"]) is int and chunk["stop"] > cursor
@@ -859,11 +866,13 @@ def inspect_site_prefill(frozen, room, read_window):
                        "aux_tcp_sends": _tcp_sends(aux, room, rank) if tcp_peer else [],
                        "reviewed_state_slots_covered": complete and _covered_state_types(states, required.get(rank)),
                        "observed_sync_state_slots": complete and _observed_sync_states(states), "chunks": chunks})
-        if frozen.get("loaded_sources") in (PREFILL_CANDIDATE, FULL_TRANSFER_SOURCES, SINGLE_CHUNK_SOURCES) and frozen["loaded_connector_sha256"] == frozen["loaded_sources"][CONNECTOR]:
+        if rdma:
+            result[-1]["rdma_calls"] = native
+        if frozen.get("loaded_sources") in (PREFILL_CANDIDATE, RDMA_SOURCES, FULL_TRANSFER_SOURCES, SINGLE_CHUNK_SOURCES) and frozen["loaded_connector_sha256"] == frozen["loaded_sources"][CONNECTOR]:
             proof = _transfer_source(events, room, result[-1], required.get(rank))
             if proof and len(chunks) > 1 and frozen["loaded_sources"] == SINGLE_CHUNK_SOURCES:
                 proof = None
-            if proof and "reused_prefix" in proof and frozen["loaded_sources"] != PREFILL_CANDIDATE:
+            if proof and "reused_prefix" in proof and frozen["loaded_sources"] not in (PREFILL_CANDIDATE, RDMA_SOURCES):
                 proof = None
             result[-1].update(proof or {"transfer_blocker": "prefill_content_unverified"})
     if observe_runtime(watch, frozen["engine_netns"]) != identity or time.time() >= frozen["lease_deadline"]:

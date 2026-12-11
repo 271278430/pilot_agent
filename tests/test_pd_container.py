@@ -138,9 +138,12 @@ def test_native_overlay_content_and_running_process_maps(tmp_path, monkeypatch):
     assert pd_container.mapped_transfer_processes(10, files, proc) == 0
     (proc / "11/maps").write_text(good)
     assert pd_container.mapped_transfer_processes(10, files, proc) == 1
-    (proc / "11/maps").write_text(good + mapping("engine.so", 1))
-    with pytest.raises(ValueError, match="different native"):
-        pd_container.mapped_transfer_processes(10, files, proc)
+    for extra in (mapping("engine.so", 1), mapping("libasio.so.1", 98), mapping("libasio.so (deleted)", 98),
+                  mapping("libasio.so (deleted)", files["libasio.so"][1]),
+                  mapping(engine + " (deleted)", 99).replace("/code/mooncake/", "/previous/")):
+        (proc / "11/maps").write_text(good + extra)
+        with pytest.raises(ValueError, match="different native"):
+            pd_container.mapped_transfer_processes(10, files, proc)
 
 
 def test_native_transfer_receipt_is_bound_and_optional(rehearsal):

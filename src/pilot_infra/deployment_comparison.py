@@ -13,7 +13,7 @@ from .engine import QUALITY, VLLMEngine
 from .fleet_worker import layout_observer_available, pid_limit_matches
 from .inference_http import GenerationStream, cached_input_tokens
 from .metrics import allocated_gpu_count, gpu_seconds_per_success, summarize
-from .parallel_layout import single_layout
+from .parallel_layout import layout_reference, single_layout
 from .parallel_measurement import verify_layout
 from .resource_contracts import check_cpu_affinity
 from .store import digest
@@ -360,12 +360,14 @@ def load_run(service, db, summary, *, max_bytes=None, optimization=None, operato
                 and data["started_epoch"] <= capture["sample"]["started_at"] <= capture["sample"]["finished_at"] <= result["observed_at"],
                 "parallel_execution_unverified")
         geometry = single_layout(plan, assets["model"], assets["image"])
+        require(assets.get("parallel_layout", geometry) == geometry, "configuration_mismatch")
         try:
             checked = verify_layout(plan, geometry, candidate["digest"], capture["sample"], capture["raw"])
         except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
             raise Incomparable("parallel_execution_unverified") from exc
         require(all(capture.get(k) == v for k, v in checked.items()), "parallel_execution_unverified")
-        summary.update(parallel=layout, rank_evidence_sha256=capture["raw_sha256"])
+        summary.update(layout_reference(layout, geometry), rank_evidence_sha256=capture["raw_sha256"])
+        conditions["layout_sha256"] = summary["layout_sha256"]
     cases, requests = measured_cases(result, plan, assets["model"], len(devices), data["started_epoch"])
     if layout:
         require(capture["sample"]["client_request_id"] not in requests, "reused_evidence")
@@ -391,12 +393,12 @@ def layout_difference(first_run, second_run, *, compare_recipes=False):
     if a_layout and b_layout:
         a_settings = ({k: v for k, v in a_settings[0].items() if k != "parallel"}, *a_settings[1:])
         b_settings = ({k: v for k, v in b_settings[0].items() if k != "parallel"}, *b_settings[1:])
-    if compare_recipes:
+    if compare_recipes and left != right:
         a_settings = ({**a_settings[0], "mem_fraction_static": None}, *a_settings[1:])
         b_settings = ({**b_settings[0], "mem_fraction_static": None}, *b_settings[1:])
     if a_settings != b_settings:
         return "configuration_mismatch"
-    if len(left) == len(right) and a_layout == b_layout:
+    if len(left) == len(right) and a.get("layout_sha256") == b.get("layout_sha256"):
         return "same_layout"
     smaller, larger = sorted((left, right), key=len)
     if not smaller.items() <= larger.items():
@@ -410,9 +412,8 @@ def placement_difference(first_run, second_run):
     (a, left, first, a_requests, a_container), (b, right, second, b_requests, b_container) = first_run, second_run
     if a_container == b_container or a_requests & b_requests:
         return "reused_evidence"
-    if a["node"][0] == b["node"][0]:
-        return layout_difference(first_run, second_run, compare_recipes=True)
-    if a["node"][1] == b["node"][1] or set(left.values()) & set(right.values()):
+    same_node = a["node"][0] == b["node"][0]
+    if not same_node and (a["node"][1] == b["node"][1] or set(left.values()) & set(right.values())):
         return "device_mismatch"
     ca, cb = a["comparison"], b["comparison"]
     if ca["protocol"] != cb["protocol"] or ca["engine"] != cb["engine"]:
@@ -431,7 +432,7 @@ def placement_difference(first_run, second_run):
             or not ca["warmup_verified"] or not cb["warmup_verified"] or ca["workload_digest"] != cb["workload_digest"] or first.keys() != second.keys()
             or any(first[k]["cached_input_tokens"] != second[k]["cached_input_tokens"] for k in first)):
         return "workload_mismatch"
-    return None
+    return layout_difference(first_run, second_run, compare_recipes=True) if same_node else None
 
 
 def compare_runs(service, args):

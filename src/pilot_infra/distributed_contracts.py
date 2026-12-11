@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, model_serializer, model_validator
 
-from .contracts import Contract, ParallelLayout
+from .contracts import Contract, ParallelLayout, target_tokens
 from .resource_contracts import ResourceLimits
 
 Port = Annotated[int, Field(strict=True, ge=1024, le=65535)]
@@ -158,6 +158,8 @@ class DistributedPlan(Contract):
     pd_runtime: PDRuntimeSettings | None = None
     ray_gpu_memory_utilization: float | None = Field(default=None, strict=True, gt=0, lt=1, allow_inf_nan=False)
     ray_parallel: ParallelLayout | None = None
+    ray_online_serving: bool = Field(default=False, strict=True)
+    ray_online_protocol: Literal["ray-chat-sse-v1"] | None = None
     ray_site: dict[Literal["network_id", "head_address", "worker_address"], str] | None = None
     # These adapters intentionally support one worker per role and rank.
     # Multi-rank routing needs its own explicit protocol and validation.
@@ -165,13 +167,15 @@ class DistributedPlan(Contract):
     @model_serializer(mode="wrap")
     def serialize(self, handler):
         fields = handler(self)
-        for key in ("ray_parallel", "ray_site", "ray_gpu_memory_utilization", "pd_online_protocol"):
+        for key in ("ray_parallel", "ray_site", "ray_gpu_memory_utilization", "pd_online_protocol", "ray_online_protocol"):
             if fields.get(key) is None:
                 fields.pop(key, None)
         if not self.pd_decode_radix_cache:
             fields.pop("pd_decode_radix_cache", None)
         if not self.pd_online_serving:
             fields.pop("pd_online_serving", None)
+        if not self.ray_online_serving:
+            fields.pop("ray_online_serving", None)
         return fields
 
     @property
@@ -194,6 +198,10 @@ class DistributedPlan(Contract):
             raise ValueError("Decode prefix reuse requires an SSH/TCP PD plan with equal TP groups")
         if self.ray_gpu_memory_utilization is not None and self.mode != "vllm_ray":
             raise ValueError("Ray GPU memory utilization requires the vLLM Ray executor")
+        if self.ray_online_protocol and not self.ray_online_serving:
+            raise ValueError("A Ray chat protocol requires explicit online serving approval")
+        if self.ray_online_serving and not self.ray_site:
+            raise ValueError("Online Ray requires the reviewed two-node managed CUDA site")
         if self.ray_parallel is not None:
             if self.mode != "vllm_ray":
                 raise ValueError("Explicit Ray layouts require the vLLM executor")
@@ -322,19 +330,34 @@ class DistributedReadiness(Contract):
     server_ids: list[str] = Field(default_factory=list, max_length=50)
     model_asset: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,80}$")
     comparison_engine: Literal["sglang", "vllm"] | None = None
+    single_node_gpu_count: int | None = Field(default=None, strict=True, ge=1, le=8)
     pd_transport: Literal["rdma", "ssh_tcp"] | None = None
     context_length: int | None = Field(default=None, strict=True, ge=512, le=262144)
+    input_tokens: int | None = Field(default=None, strict=True, ge=16, le=16384)
+    output_tokens: int | None = Field(default=None, strict=True, ge=8, le=512)
     concurrency: int | None = Field(default=None, strict=True, ge=1, le=8)
     objective: Literal["resource_efficiency", "latency", "throughput"] = "resource_efficiency"
     ttft_slo_ms: float | None = Field(default=None, strict=True, gt=0, le=600000, allow_inf_nan=False)
+
+    @property
+    def effective_context(self):
+        return self.context_length or max(1024, (self.input_tokens or 16) + (self.output_tokens or 48) + 2)
+
+    @property
+    def workload_selection(self):
+        return self.model_dump(include={"input_tokens", "output_tokens"}, exclude_none=True)
 
     @model_validator(mode="after")
     def selection(self):
         import re
 
         if self.model_asset is None and (self.objective != "resource_efficiency"
-                or any(v is not None for v in (self.pd_transport, self.context_length, self.concurrency, self.ttft_slo_ms, self.comparison_engine))):
+                or any(v is not None for v in (self.pd_transport, self.context_length, self.concurrency, self.ttft_slo_ms, self.comparison_engine,
+                                               self.input_tokens, self.output_tokens, self.single_node_gpu_count))):
             raise ValueError("筛选部署方案需指定模型资产 ID")
+        if self.single_node_gpu_count is not None and self.pd_transport is not None:
+            raise ValueError("单节点卡数和跨节点 PD 传输不能同时筛选")
+        target_tokens(self.effective_context, self.comparison_engine or "vllm", self.input_tokens, self.output_tokens)
         if len(set(self.server_ids)) != len(self.server_ids):
             raise ValueError("选择的服务器不能重复")
         if any(not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value) for value in self.server_ids):

@@ -17,6 +17,28 @@ def registered_profiles(root):
     return [json.loads(path.read_bytes()) for path in sorted(directory.glob("*/profile.json")) if path.parent.name[:1] != "."]
 
 
+def registered_swiglu_source(root, profile):
+    from .software_templates import SWIGLU_MODULE
+
+    sources = set()
+    for recipe in registered_profiles(root):
+        if (recipe.get("module") != SWIGLU_MODULE or recipe.get("backend") != "sglang-node-module" or recipe.get("version") != "0.5.17"
+                or recipe.get("server_id") != profile["server_id"] or recipe.get("image_digest") != profile["image_digest"]):
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", str(recipe.get("id"))):
+            raise ValueError("Invalid registered operator profile")
+        path = Path(root).resolve() / ".local/operator-modules" / recipe["id"] / "source" / SWIGLU_MODULE
+        if path.resolve() != path or not path.is_file() or path.stat().st_nlink != 1 or path.stat().st_size > 400000:
+            raise ValueError("Registered SwiGLU module source is unavailable")
+        source = path.read_bytes()
+        if hashlib.sha256(source).hexdigest() != recipe.get("baseline_sha256"):
+            raise ValueError("Registered SwiGLU module source changed")
+        sources.add(source.decode())
+    if len(sources) > 1:
+        raise ValueError("Conflicting SwiGLU module sources for the registered image")
+    return next(iter(sources), None)
+
+
 def image_binding(image):
     env = image.get("environment") or {}
     return {"backend": "sglang-node-module", "server_id": image.get("server_id"), "image_id": image.get("id"), "image_digest": image.get("digest"),
@@ -106,6 +128,9 @@ def register(infra, request):
 
 
 def build_module(candidate, operation, recipe, destination, cancelled):
+    from .engine_source import artifact_path
+
+    destination = artifact_path(destination)
     base = destination.parent.parent
     name = recipe["module"]
     source = (base / "engine-source" / name).read_bytes()
@@ -129,11 +154,13 @@ def build_module(candidate, operation, recipe, destination, cancelled):
 
 
 def launch_artifact(engine):
+    from .engine_source import artifact_path
+
     recipe = engine.candidate["engine_source"]["profile"]
     check_image(recipe, engine.image)
     artifact = engine.artifact()
     module = recipe["module"]
-    base = engine.paths()[0]
+    base = artifact_path(engine.paths()[0])
     source = (base / artifact["runtime"] / module).read_bytes()
     if (artifact.get("build_runtime") != "pure_python_module" or artifact.get("build_image") != engine.image["digest"]
             or hashlib.sha256(operator_wheel(module, recipe["version"], source)).hexdigest() != artifact["wheel_sha256"]):

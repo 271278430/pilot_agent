@@ -1,21 +1,51 @@
 import ast
 import hashlib
 import json
+import os
+import stat
 import time
 import uuid
 from contextlib import contextmanager
 
 from repopilot.storage import now
 
-from . import serving_pd
+from . import serving_pd, serving_ray
 from .fleet_worker import validate_adapter_options
 from .process_engine import engine_for
 from .store import digest
 
 
+def acceptance_bytes(store, task_id, test_id, expected, max_bytes):
+    path = store.path(task_id, f"jobs/{test_id}/result.json")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
+            raise ValueError("Invalid serving acceptance evidence file")
+        raw = stream.read(max_bytes + 1)
+    if len(raw) > max_bytes or hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError("The original chat acceptance evidence changed")
+    return raw
+
+
 def close(engine):
     if callable(getattr(engine, "close", None)):
         engine.close()
+
+
+def distributed_target(frozen):
+    return frozen.get("backend") in {"pd_site_v1", serving_ray.BACKEND}
+
+
+def input_protocol(frozen):
+    if frozen.get("backend") == serving_ray.BACKEND:
+        value = frozen.get("input_protocol", "openai_text_completion_v1")
+        if value in ("openai_chat_messages_v1", "openai_text_completion_v1"):
+            return value
+        raise ValueError("Unknown Ray serving input protocol")
+    if frozen.get("backend") in (None, "pd_site_v1"):
+        return "openai_chat_messages_v1"
+    raise ValueError("Unknown serving input protocol")
 
 
 class ServingReplicas:
@@ -91,9 +121,7 @@ class ServingReplicas:
         if (job["task_id"] != frozen["task_id"] or job["action"] not in {"test", "rollback"} or job["status"] != "completed"
                 or job["data"]["candidate_id"] != candidate["id"]):
             raise ValueError("Cannot locate the original chat acceptance")
-        original = self.infra.store.path(job["data"]["consumer_task_id"], f"jobs/{job['id']}/result.json").read_bytes()
-        if hashlib.sha256(original).hexdigest() != job["data"]["result"]["evidence_sha256"]:
-            raise ValueError("The original chat acceptance evidence changed")
+        original = acceptance_bytes(self.infra.store, job["data"]["consumer_task_id"], job["id"], job["data"]["result"]["evidence_sha256"], 16 << 20)
         receipt = json.loads(original)
         if (receipt.get("passed") is not True or receipt.get("candidate_digest") != frozen["digest"]
                 or any(receipt["identity"].get(k) != frozen[k] for k in ("container_id", "started_at"))):
@@ -151,6 +179,10 @@ class ServingReplicas:
         return candidate
 
     def authority(self, frozen):
+        if frozen.get("backend") == serving_ray.BACKEND:
+            engine = serving_ray.RayReplica(self.distributed, frozen)
+            engine.authority()
+            return engine
         if frozen.get("backend") == "pd_site_v1":
             engine = serving_pd.PDReplica(self.distributed, None, frozen)
             engine.authority()
@@ -166,7 +198,7 @@ class ServingReplicas:
 
     @contextmanager
     def engine(self, frozen, *, verify_pd=True):
-        if frozen.get("backend") == "pd_site_v1":
+        if distributed_target(frozen):
             engine = self.authority(frozen)
             if verify_pd:
                 engine.identity()
@@ -186,7 +218,7 @@ class ServingReplicas:
 
     @staticmethod
     def identity(engine, frozen):
-        if frozen.get("backend") == "pd_site_v1":
+        if distributed_target(frozen):
             engine.identity()
             return
         live = engine.verify_identity(ready=False)

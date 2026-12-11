@@ -245,7 +245,7 @@ def test_old_auxiliary_recipe_can_be_settled_but_requires_a_new_review_to_launch
     assert set(f.docker.rows) == {f.docker.holder}
 
 
-@pytest.mark.parametrize("change", ["recipe", "epoch", "review", "model", "daemon", "busy", "locked", "relay", "expired", "absent"])
+@pytest.mark.parametrize("change", ["recipe", "epoch", "review", "model", "daemon", "busy", "locked", "relay", "expired", "absent", "qualification"])
 def test_original_approval_and_resources_required_before_create(tmp_path, monkeypatch, change):
     f = fixture(tmp_path, monkeypatch)
     if change == "recipe":
@@ -268,6 +268,8 @@ def test_original_approval_and_resources_required_before_create(tmp_path, monkey
         f.deadline = time.time()-1
     elif change == "absent":
         f.approved.unlink()
+    elif change == "qualification":
+        site.worker.atomic(f.approved, {**f.profile, "purpose": "rdma_runtime_qualification"})
     with pytest.raises((ValueError, FileNotFoundError)):
         launch(f)
     assert not f.docker.started and set(f.docker.rows) == {f.docker.holder}

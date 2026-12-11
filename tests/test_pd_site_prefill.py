@@ -75,6 +75,50 @@ def test_two_ranks_and_chunk_lengths_never_imply_formal_delivery(capture):
     assert {"typed_additional_state", "auxiliary_transfer"} <= set(result["missing_evidence"])
 
 
+@pytest.mark.parametrize("defect", ["none", "foreign_pid", "wrong_rank", "missing_tail", "replayed_part", "wrong_source", "other_room"])
+def test_fixed_native_batches_reassemble_only_inside_enrolled_rank_socket(capture, defect):
+    from pilot_infra.pd_rdma_events import sender_writes
+    from tests.test_pd_rdma_candidate import native_call
+
+    frozen, window, observe = capture
+    frozen.update(loaded_sources=pd.RDMA_SOURCES, loaded_connector_sha256=pd.RDMA_SOURCES[pd.CONNECTOR])
+    if defect == "wrong_source":
+        frozen.update(loaded_sources=pd.PREFILL_CANDIDATE, loaded_connector_sha256=pd.CANDIDATE_SHA256)
+    original, window["packets"] = window["packets"], []
+    for rank, pid in enumerate(frozen["rank_pids"]):
+        rank_packets = []
+        for packet in (p for p in original if p["pid"] == pid):
+            batch = packet["event"]
+            if batch["kind"] == "batch_return":
+                batch.update(block_count=1, submitted_bytes=64)
+                room = 72 if defect == "other_room" else 71
+                call = 1 + int(batch["final"])
+                rows = native_call(rank=rank, room=room, call=call, chain=6+call)
+                for part, values in enumerate((rows[:8], rows[8:])):
+                    if defect == "missing_tail" and part:
+                        continue
+                    event = {**batch, "kind": "native_writes", "room": room, "call": call,
+                             "part": 0 if defect == "replayed_part" else part, "parts": 2, "rows": values}
+                    if defect == "wrong_rank":
+                        event["rank"] ^= 1
+                    rank_packets.append({**packet, "pid": 999 if defect == "foreign_pid" else pid, "event": event})
+            rank_packets.append(packet)
+        for seq, packet in enumerate(rank_packets, start=1):
+            packet["event"]["seq"] = seq
+        window["packets"].extend(rank_packets)
+    if defect in ("none", "other_room"):
+        info = observe()
+        for rank, row in enumerate(info["rank_diagnostics"]):
+            if defect == "other_room":
+                assert row["rdma_calls"] == []
+            else:
+                assert sender_writes(row["rdma_calls"], 71, rank)["kv_bytes"] == 128
+            assert row["sequence_contiguous"] and info["formal_acceptance"] is False
+    else:
+        with pytest.raises(ValueError):
+            observe()
+
+
 @pytest.mark.parametrize("defect", ["none", "short_request", "changed_source", "missing_target", "changed_state_slot",
                                     "changed_state_count", "state_bytes", "missing_tail", "early_state", "changed_rid",
                                     "duplicate_expected", "old_pin", "unreviewed", "extra_summary_field"])

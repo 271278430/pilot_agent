@@ -1,9 +1,14 @@
 """Reviewed seed and independent checks, separate from candidate source."""
 
+import ast
 from pathlib import Path
 
 GPU_PROFILE_TEMPLATES = {"gpu_profile_cuda": "cuda", "gpu_profile_musa": "musa"}
 RMS_TEMPLATES = {"rmsnorm_cuda", "rmsnorm_torch", "rmsnorm_musa", "rmsnorm_bf16_cuda"}
+SWIGLU = "swiglu_bf16_cuda"
+SWIGLU_MODULE = "sglang/srt/layers/activation.py"
+SHAPED_OPERATORS = {"rmsnorm_bf16_cuda", SWIGLU}
+OPERATOR_TEMPLATES = RMS_TEMPLATES | {SWIGLU}
 
 GPU_PROFILE_SEED = """def run(x):
     return x.square().mean(dim=-1)
@@ -37,6 +42,29 @@ def run(x,eps=1e-6):
 RMS_NATIVE_SEED = """import torch.nn.functional as F
 def run(x,eps=1e-6):
     return F.rms_norm(x,(x.shape[-1],),eps=eps)
+"""
+SWIGLU_SEED = """import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _pilot_swiglu(x, y, count, width: tl.constexpr, block: tl.constexpr):
+    index = tl.program_id(0) * block + tl.arange(0, block)
+    source = (index // width) * (2 * width) + index % width
+    gate = tl.load(x + source, index < count, 0).to(tl.float32)
+    up = tl.load(x + source + width, index < count, 0).to(tl.float32)
+    tl.store(y + index, gate * tl.sigmoid(gate) * up, index < count)
+
+
+def run(x):
+    rows, packed = x.shape
+    if x.device.type != "cuda" or x.dtype != torch.bfloat16 or not x.is_contiguous() or packed % 16:
+        raise ValueError("Unsupported packed CUDA BF16 SwiGLU input")
+    width = packed // 2
+    out = torch.empty((rows, width), device=x.device, dtype=x.dtype)
+    _pilot_swiglu[(triton.cdiv(out.numel(), 256),)](x, out, out.numel(), width, 256)
+    return out
 """
 RMS_CHECK = """import json,statistics,sys,torch
 sys.path.insert(0,'/workspace')
@@ -108,13 +136,72 @@ def valid_bf16_shape(shape):
             and 1 <= shape[0] <= 8192 and 1 <= shape[1] <= 16384 and shape[0] * shape[1] <= 8388608)
 
 
+def operator_shape(template, shape):
+    return valid_bf16_shape(shape) and (template != SWIGLU or shape[1] % 16 == 0)
+
+
+def swiglu_image(image):
+    from .fleet_worker import checked_loaded_kernel
+
+    env = image.get("environment") or {}
+    if (image.get("engine") != "sglang" or (image.get("platform") or (image.get("stack_recipe") or {}).get("platform")) != "cuda"
+            or (env.get("packages") or {}).get("sglang") != "0.5.17"):
+        return False
+    if not env.get("runtime_packages_sha256"):
+        return True
+    loaded = ((env.get("cli_diagnostics") or {}).get("sglang_model_class_import") or {}).get("loaded_kernel")
+    checked = checked_loaded_kernel(loaded, package_mount=False)
+    return bool(checked and checked["package"] and checked["native_modules"])
+
+
+def swiglu_module(source, shape):
+    if not operator_shape(SWIGLU, shape):
+        raise ValueError("Invalid packed SwiGLU benchmark shape")
+    tree = ast.parse(source)
+    methods = [f for c in tree.body if isinstance(c, ast.ClassDef) and c.name == "SiluAndMul"
+               for f in c.body if isinstance(f, ast.FunctionDef) and f.name == "forward_cuda"]
+    if len(methods) != 1 or any(getattr(n, "name", None) in {"run", "_pilot_swiglu"} for n in tree.body):
+        raise ValueError("Unsupported SGLang SiluAndMul.forward_cuda source")
+    method = methods[0]
+    args = method.args
+    if (method.decorator_list or args.posonlyargs or args.kwonlyargs or args.defaults or args.vararg or args.kwarg
+            or [a.arg for a in args.args] != ["self", "x"]):
+        raise ValueError("Unsupported SGLang SiluAndMul.forward_cuda signature")
+    imported = any(isinstance(n, ast.ImportFrom) and n.module == "sgl_kernel" and any(
+        a.name == "silu_and_mul" and a.asname is None for a in n.names) for n in ast.walk(tree))
+    statements = method.body[1:] if ast.get_docstring(method) is not None else method.body
+    forwarded = [ast.dump(n) for n in statements]
+    originals = ["return silu_and_mul(x)", """d = x.shape[-1] // 2
+output_shape = x.shape[:-1] + (d,)
+out = torch.empty(output_shape, dtype=x.dtype, device=x.device)
+silu_and_mul(x, out)
+return out"""]
+    if not imported or not any(forwarded == [ast.dump(n) for n in ast.parse(body).body] for body in originals):
+        raise ValueError("Cannot verify the original SGLang fused SiLU call")
+    lines = source.splitlines(keepends=True)
+    index = statements[0].lineno - 1
+    if index + 1 <= method.lineno:
+        raise ValueError("Unsupported inline SGLang method")
+    indent = lines[index][:len(lines[index]) - len(lines[index].lstrip())]
+    guard = (f"{indent}if (x.device.type == 'cuda' and x.dtype == torch.bfloat16 and x.is_contiguous() and tuple(x.shape) == {tuple(shape)}\n"
+             f"{indent}        and torch.version.cuda and not torch.version.hip and torch.cuda.get_device_capability(x.device)[0] >= 8):\n"
+             f"{indent}    return run(x)\n")
+    lines.insert(index, guard)
+    changed = "".join(lines).rstrip("\r\n") + "\n\n\n" + SWIGLU_SEED
+    compile(changed, SWIGLU_MODULE, "exec")
+    if len(changed.encode()) > 400000:
+        raise ValueError("SwiGLU source exceeds the admitted module budget")
+    return changed
+
+
 def material(template, python, benchmark_shape=None):
     from .pd_template import CHECK, SEED
-    if template == "rmsnorm_bf16_cuda":
-        if not valid_bf16_shape(benchmark_shape):
-            raise ValueError("BF16 基准形状须为两维，最多 8192 行、16384 列和 8388608 个元素")
-        check = Path(__file__).with_name("rmsnorm_bf16_check.py").read_text(encoding="utf-8")
-        return {"kind": "operator", "platform": "cuda", "files": {"kernel.py": RMS_NATIVE_SEED},
+    if template in SHAPED_OPERATORS:
+        if not operator_shape(template, benchmark_shape):
+            raise ValueError("Invalid BF16 benchmark input shape")
+        check_name, seed = ("swiglu_bf16_check.py", SWIGLU_SEED) if template == SWIGLU else ("rmsnorm_bf16_check.py", RMS_NATIVE_SEED)
+        check = Path(__file__).with_name(check_name).read_text(encoding="utf-8")
+        return {"kind": "operator", "platform": "cuda", "files": {"kernel.py": seed},
                 "checks": {"verify.py": check}, "steps": [{"stage": "operator_validation",
                     "argv": [python, "-B", "/checks/verify.py", *map(str, benchmark_shape)], "timeout": 60}]}
     if template in GPU_PROFILE_TEMPLATES:

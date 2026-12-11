@@ -59,12 +59,12 @@ def main(argv=None):
     p.add_argument("--inventory", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.command == "inspect-wheel":
-        from pilot_infra.wheel_abi import inspect_wheel
+        from pilot_infra.wheel_abi import inspect_wheel, load_inventory
 
         if args.inventory.stat().st_size > 128 * 1024:
             raise ValueError("Image library inventory exceeds 128 KiB")
         value = inspect_wheel(args.root, args.filename, args.sha256, args.member,
-                              json.loads(args.inventory.read_text(encoding="utf-8-sig")))
+                              load_inventory(args.inventory))
         print(json.dumps(value, ensure_ascii=False, indent=2))
         return
     if args.command == "fetch-wheel":

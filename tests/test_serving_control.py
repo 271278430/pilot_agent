@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import pairwise
+from types import SimpleNamespace
 
 import pytest
 
@@ -263,7 +264,7 @@ def test_serving_recovers_old_accepted_options_only_from_matching_original_evide
     assert member["chat_generation"] == {"model": task, "adapter_options": options, "adapter_sha256": digest(options)}
 
 
-@pytest.mark.parametrize("defect", ["id", "model", "choice"])
+@pytest.mark.parametrize("defect", ["id", "model", "choice", "text_completion", "text_choice"])
 def test_interleaved_generation_is_failed_without_replaying_or_counting_foreign_content(serving, stream_handlers, defect):
     ctl, deploy, _, _, arrivals, *_ = serving
     task = deploy(0)
@@ -271,9 +272,13 @@ def test_interleaved_generation_is_failed_without_replaying_or_counting_foreign_
 
     def interleave(wire):
         original = {"id": "engine-generated", "model": task, "choices": []}
-        other = {**original, "choices": [{"index": 1 if defect == "choice" else 0, "text": "foreign"}]}
+        other = {**original, "choices": [{"index": 1 if defect == "choice" else 0, "delta": {"content": "foreign"}}]}
         if defect in {"id", "model"}:
             other[defect] = "other-generation"
+        if defect == "text_completion":
+            other["object"] = "text_completion"
+        if defect == "text_choice":
+            other["choices"] = [{"index": 0, "text": "foreign"}]
         for frame in (original, other):
             wire.write(b"data: " + json.dumps(frame).encode() + b"\n\n")
         wire.flush()
@@ -410,6 +415,19 @@ def test_overload_alerts_age_out_but_original_routing_receipt_survives(serving):
         db.execute("UPDATE serving_members SET snapshot=json_remove(snapshot,'$.gpu_ids')")
     assert "deployment" not in call(ctl, "view", request_id="served")["receipt"]
     assert "allocated_gpu_ids" not in call(ctl, "generate", request_id="legacy", prompt="next")["deployment"]
+
+
+def test_router_and_stream_measure_fast_responses_on_one_precise_clock(serving, monkeypatch):
+    ctl, deploy, *_ = serving
+    call(ctl, "create", task_id=deploy(0))
+    coarse = SimpleNamespace(time=time.time, monotonic=lambda: 100.0, perf_counter=time.perf_counter, sleep=time.sleep)
+    monkeypatch.setattr("pilot_infra.serving_transport.time", coarse)
+    monkeypatch.setattr("pilot_infra.serving_requests.time", coarse)
+    start = time.perf_counter()
+    result = call(ctl, "generate", request_id="clock", prompt="trace")
+    duration_ms = (time.perf_counter() - start) * 1000
+    assert result["status"] == "succeeded"
+    assert 0 < result["ttft_ms"] <= result["router_ttft_ms"] <= duration_ms
 
 
 @pytest.mark.parametrize("scenario", ["over_limit", "old_sample", "quiet_at_full_traffic"])

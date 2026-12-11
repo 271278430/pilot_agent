@@ -119,10 +119,10 @@ test('service and optimization controls enforce the actual task Sessions and pre
   assert.equal((await running).value.action,'generate')
 })
 
-test('global PD service management checks every bound root and preserves the private session boundary',async()=>{
+for(const kind of ['distributed_pd','distributed_ray']) test(`global ${kind} management checks each root and preserves the private session boundary`,async()=>{
   const pd='1'.repeat(32),one='2'.repeat(32),two='3'.repeat(32)
   const roots=Object.fromEntries(['left','right'].map(id=>[id,{id,ctx:{},status:'idle',session:{header:{}}}]))
-  let scope=[{kind:'distributed_pd',task_id:pd,session_id:null}],observe=false
+  let scope=[{kind,task_id:pd,session_id:null}],observe=false
   const commands=[],reads=[]
   const rpc=rpcFixture(async(op,id,role,payload)=>{
     if(op==='infra-distributed-online-target'){reads.push(id);return {task_id:payload.task_id}}
@@ -147,15 +147,46 @@ test('global PD service management checks every bound root and preserves the pri
   assert.equal((await rpc('serving-release','',args)).ok,true)
   observe=true;assert.equal((await rpc('serving-release','',args)).ok,false);observe=false
   assert.equal((await rpc('serving-release','',args,'agent')).ok,false)
-  scope=[{kind:'distributed_pd',task_id:pd,session_id:'right'}];observe=true
+  scope=[{kind,task_id:pd,session_id:'right'}];observe=true
   assert.equal((await rpc('distributed-online-target','',{task_id:pd})).ok,false);assert.deepEqual(reads,[''])
   observe=false;assert.equal((await rpc('distributed-online-target','',{task_id:pd})).ok,true);assert.deepEqual(reads,['','right'])
-  scope=[{kind:'distributed_pd',task_id:pd,session_id:'left'},{task_id:one,session_id:'left'}]
+  scope=[{kind,task_id:pd,session_id:'left'},{task_id:one,session_id:'left'}]
   assert.equal((await rpc('serving-release','left',args)).ok,true)
-  for(const invalid of [[],[{task_id:one,session_id:null}],[{kind:'distributed_pd',session_id:null}]]){
+  for(const invalid of [[],[{task_id:one,session_id:null}],[{kind,session_id:null}]]){
     scope=invalid;assert.equal((await rpc('serving-release','',args)).ok,false)
   }
   assert.deepEqual(commands.map(c=>c.tasks),[[pd],[one,two,pd],[pd,one]])
+})
+
+test('online comparison steps check both original sessions and global reads do not send inference',async()=>{
+  const tasks=['1'.repeat(32),'2'.repeat(32)], inputs={comparison_id:'a'.repeat(32),step:0}
+  const roots=['single','pd'].map(id=>({id,status:'idle',ctx:{},session:{header:{}}}))
+  const delivered=[]
+  let reviewed=true
+  const rpc=rpcFixture(async(op,id,role,payload)=>{
+    assert.equal(id,'')
+    assert.equal(role,'owner')
+    if(op==='infra-serving-scope')return tasks.map((task_id,i)=>({task_id,session_id:roots[i].id,kind:i?'distributed_pd':'deploy_verify'}))
+    if(op==='infra-serving-authorized'){
+      assert.equal(payload.action,'compare-step')
+      assert.deepEqual(Array.from(payload.allowed_tasks),tasks)
+      assert.equal(payload.input.comparison_id,inputs.comparison_id)
+    }
+    delivered.push(op)
+    return {}
+  },{sessionController:{resolveAgent:async id=>({agent:roots.find(r=>r.id===id)})},subagents:{listChildren:async()=>[]},
+    agentPresets:{composedPreset:()=>'infra-lead'},permissionPresets:{current:s=>s===roots[1].session&&!reviewed?'observe':'review'},
+    sandboxPolicy:{resolve:()=>({mode:'workspace-write'})}})
+  assert.equal((await rpc('serving-compare-step','single',inputs)).ok,false)
+  assert.equal((await rpc('serving-compare-step','',inputs,'agent')).ok,false)
+  reviewed=false
+  assert.equal((await rpc('serving-compare-step','',inputs)).ok,false)
+  assert.equal((await rpc('serving-compare-get','single',{comparison_id:inputs.comparison_id})).ok,false)
+  assert.equal((await rpc('serving-compare-list','',{})).ok,true)
+  assert.equal((await rpc('serving-compare-get','',{comparison_id:inputs.comparison_id})).ok,true)
+  reviewed=true
+  assert.equal((await rpc('serving-compare-step','',inputs)).ok,true)
+  assert.deepEqual(delivered,['infra-serving-compare-list','infra-serving-compare-get','infra-serving-authorized'])
 })
 
 test('only the global Owner can list ordinary PD rollout candidates and both native grants precede live verification',async()=>{
@@ -178,6 +209,57 @@ test('only the global Owner can list ordinary PD rollout candidates and both nat
  for(const session of sessions){blocked=session;assert.equal((await rpc('serving-target','',target)).ok,false)}
  blocked='';assert.equal((await rpc('serving-target','',target)).ok,true)
  assert.deepEqual(remote,['infra-serving-candidates','infra-serving-target'])
+})
+
+test('PD standby review inspects both owning sessions and guards only a cold reconcile against settings changes',async()=>{
+ const names=['task-owner','service-owner'],classes=new Map(),calls=[],guard=[]
+ const agents=Object.fromEntries(names.map(id=>[id,{id,status:'idle',session:{header:{}}}]))
+ const tid='a'.repeat(32),base='b'.repeat(32),group={service_id:'elastic',expected_revision:2,task_id:tid}
+ let spareSession=names[0],hasCold=true
+ const rpc=rpcFixture(async(operation,id,role,args)=>{
+  if(operation==='infra-serving-scope'){
+   const row={kind:'distributed_pd',task_id:tid,session_id:spareSession,...(hasCold?{pd_standby:true}:{})}
+   return args.input.task_id?[row]:[{kind:'distributed_pd',task_id:base,session_id:names[1]},...(args.action==='reconcile'?[row]:[])]
+  }
+  calls.push([operation,id,role]);return {}
+ },{sessionController:{resolveAgent:async id=>({agent:agents[id]})},agents:{get:id=>agents[id]},subagents:{listChildren:async()=>[]},
+    agentPresets:{composedPreset:()=>'infra-lead'},permissionPresets:{current:()=> 'review'},
+    sandboxPolicy:{resolve:({session})=>({mode:classes.get(session)??'workspace-write'})},
+    pilotHostSettings:{withDistributedStart:async run=>{guard.push('start');try{return await run()}finally{guard.push('end')}}}})
+ assert.equal((await rpc('distributed-standby-target','',group,'agent')).ok,false)
+ assert.equal((await rpc('distributed-standby-target',spareSession,group)).ok,false)
+ for(const agent of Object.values(agents)){
+  classes.set(agent.session,'read-only')
+  assert.equal((await rpc('distributed-standby-target','',group)).ok,false)
+  assert.equal((await rpc('serving-reconcile','',{service_id:group.service_id})).ok,false)
+  classes.clear()
+ }
+ assert.deepEqual(calls,[]);assert.deepEqual(guard,[])
+ assert.equal((await rpc('distributed-standby-target','',group)).ok,true)
+ spareSession=names[1]
+ assert.equal((await rpc('distributed-standby-target',spareSession,group)).ok,true)
+ assert.equal((await rpc('serving-reconcile','',{service_id:group.service_id})).ok,true)
+ hasCold=false
+ assert.equal((await rpc('serving-reconcile','',{service_id:group.service_id})).ok,true)
+ assert.deepEqual(guard,['start','end'])
+})
+
+test('Owner retirement can withdraw a PD cold start while its reconciliation is still waiting',async()=>{
+ let arrived,finish
+ const started=new Promise(resolve=>{arrived=resolve}),release=new Promise(resolve=>{finish=resolve})
+ const rpc=rpcFixture(async(op,id,role,args)=>{
+  if(op==='infra-serving-scope')return [{kind:'distributed_pd',task_id:'a'.repeat(32),pd_standby:true}]
+  assert.equal(op,'infra-serving-authorized')
+  if(args.action==='reconcile'){arrived();await release}
+  return {action:args.action}
+ },{pilotHostSettings:{withDistributedStart:run=>run()}})
+ const input={service_id:'cold'},running=rpc('serving-reconcile','',input)
+ await started
+ try{
+  assert.equal((await rpc('serving-reconcile','',input)).ok,false)
+  assert.equal((await rpc('serving-retire','',{...input,expected_revision:2,request_id:'withdraw'})).ok,true)
+ }finally{finish()}
+ assert.equal((await running).ok,true)
 })
 
 test('idle settlement reads skip live service verification',async()=>{

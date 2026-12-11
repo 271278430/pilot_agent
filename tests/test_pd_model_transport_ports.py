@@ -195,7 +195,7 @@ def test_port_recheck_fails_after_restart_or_listener_replacement(monkeypatch):
 
 
 @pytest.mark.parametrize("fault", ["none", "wrong_ns", "foreign_pid", "wrong_elf", "foreign_elf", "absent_elf",
-                                  "unlisted", "shared_socket", "changed_ticks"])
+                                  "unlisted", "shared_socket", "changed_ticks", "deleted_elf", "deleted_expected_inode"])
 def test_host_pid_native_maps_and_shared_descriptor_scope(tmp_path, monkeypatch, fault):
     fake_pid, init_pid, other_pid = 4527, 4200, 4540
     process = {"pid": 38, "pid_ns": 411, "net_ns": 512, "start_ticks": 577}
@@ -211,6 +211,9 @@ def test_host_pid_native_maps_and_shared_descriptor_scope(tmp_path, monkeypatch,
         lines.pop()
     if fault == "foreign_elf":
         lines.append("1000-1100 r-xp 0000 00:0c 99 /tmp/mooncake/engine.so\n")
+    if fault in {"deleted_elf", "deleted_expected_inode"}:
+        inode = 99 if fault == "deleted_elf" else immutable["libasio.so"][1]
+        lines.append(f"1000-1100 r-xp 0000 00:0c {inode} /previous/libasio.so (deleted)\n")
     (node / "maps").write_bytes("".join(lines).encode())
     def ident(path):
         if path.name == str(fake_pid):

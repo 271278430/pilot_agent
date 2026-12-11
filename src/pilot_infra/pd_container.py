@@ -742,11 +742,12 @@ def mapped_transfer_processes(engine_pid, identities, proc=Path("/proc")):
             fields = line.split(maxsplit=5)
             if len(fields) != 6 or "x" not in fields[1]:
                 continue
-            name = fields[5].rsplit("/", 1)[-1]
-            if not (name in identities or "/mooncake/" in fields[5] and re.match(r"engine(?:\.cpython-[\w-]+)?\.so\b", name)):
+            path = fields[5].removesuffix(" (deleted)")
+            name = path.rsplit("/", 1)[-1]
+            if not (name in identities or "/mooncake/" in path and re.match(r"(?:engine(?:\.cpython-[\w-]+)?|libasio)\.so\b", name)):
                 continue
             major, minor = (int(n, 16) for n in fields[3].split(":"))
-            if identities.get(name) != (os.makedev(major, minor), int(fields[4])):
+            if path != fields[5] or identities.get(name) != (os.makedev(major, minor), int(fields[4])):
                 raise ValueError("An engine process mapped a different native transfer library")
             mapped.add(name)
         if mapped == set(identities):

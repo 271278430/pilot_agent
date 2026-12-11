@@ -208,7 +208,7 @@ def review_material(raw, *, commands=None, environment=None, site=False):
     if raw.get("ray_site"):
         from .ray_site import source_digests
 
-        material["runtime_sources"] = source_digests()
+        material["runtime_sources"] = source_digests(online=bool(raw.get("ray_online_serving")))
     generated = render_materials(raw)
     if generated:
         material["files"] = generated

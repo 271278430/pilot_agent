@@ -11,7 +11,8 @@ from .deployment_comparison import (
     require,
 )
 from .engine_source import EngineSource
-from .service_profile import review_profile, rms_primary_inputs, validated_operator
+from .service_profile import operator_inputs, review_profile, validated_operator
+from .software_templates import SWIGLU, SWIGLU_MODULE
 from .store import deployment_assets, digest
 
 LOCAL_CHECKS = ("devices", "image", "labels", "command", "mounts", "environment", "isolation", "user", "limits",
@@ -121,8 +122,14 @@ def select_operator(infra, db, task, first, build_id):
     device = first[1][1][task["plan"]["gpu_ids"][0]]
     require(verified["device"] == device[0] and verified["driver"] == device[2], "operator_environment_mismatch")
     target = verified["benchmark_shape"]
-    hits = [hit for hit, dtype in rms_primary_inputs(first[0]["profile"]["traces"])
-            if hit["input_shapes"][0] == target and dtype == verified["benchmark_dtype"]]
+    template = verified["template"]
+    profile = first[0]["profile"]
+    if template == SWIGLU:
+        require({"template": template, "benchmark_shape": target} in profile.get("suggested_operator_recipes", [])
+                and parent["engine_source"]["profile"]["version"] == verified["sglang_version"], "matching_service_hotspot_shape_missing")
+    hits = [hit for hit, dtype, i in operator_inputs(profile["traces"], template)
+            if hit["input_shapes"][i] == target and dtype == verified["benchmark_dtype"]
+            and (template != SWIGLU or verified["native_output_index"] == 1 - i)]
     require(hits, "matching_service_hotspot_shape_missing")
     candidates = []
     for candidate in task["state"]["candidates"]:
@@ -133,6 +140,8 @@ def select_operator(infra, db, task, first, build_id):
         old = parent["engine_source"]["files"]
         files = source.get("files", {})
         changed = [k for k in old.keys() | files.keys() if old.get(k) != files.get(k)]
+        if template == SWIGLU and changed != [SWIGLU_MODULE]:
+            continue
         if source.get("profile_digest") == parent["engine_source"]["profile_digest"] and len(changed) == 1 and files.get(changed[0]) == verified["source_sha256"]:
             candidates.append(candidate)
     require(len(candidates) == 1, "prepare_one_reviewed_source_candidate_matching_operator")

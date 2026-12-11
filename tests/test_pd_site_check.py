@@ -219,6 +219,21 @@ def test_owner_registers_rotates_and_removes_pd_service_identities_offline(tmp_p
     assert enrolled["version"] != blank["version"] and _site_nodes(tmp_path) == {"node": UIDS}
     assert "private-host" not in json.dumps(enrolled) and not enrolled["route_changed"]
     assert "private-host" not in (tmp_path / ".local/pd-site.json").read_text()
+    pins = {"name": "assigned-roce", "boot_id": "12345678-1111-2222-3333-123456789abc", "device": 4, "inode": 9001,
+            "hcas": {"mlx5_0": {"pci": "0000:41:01.0", "port": 1}}}
+    update = change(enrolled, **UIDS, rdma_namespace=pins)
+    bound = write(update)
+    assert bound == write(update) == read() and bound["rdma_namespace"] == pins and bound["has_rdma"]
+    assert _site_nodes(tmp_path, rdma=True) == {"node": pins}
+    assert write(change(bound, **UIDS)) == bound
+    for invalid in ({**pins, "boot_id": "../host"}, {**pins, "inode": 2**64}, {**pins, "hcas": {"mlx5_0": {"pci": "bad", "port": 1}}}):
+        with pytest.raises(ValueError, match="Invalid RDMA"):
+            write(change(bound, **UIDS, rdma_namespace=invalid))
+    assert read() == bound
+    with pytest.raises(ValueError, match="重新读取"):
+        write(change(enrolled, **UIDS, rdma_namespace=None))
+    enrolled = write(change(bound, **UIDS, rdma_namespace=None))
+    assert not enrolled["has_rdma"] and _site_nodes(tmp_path, rdma=True) == {}
     with pytest.raises(ValueError, match="重新读取"):
         write({**command, "observer_uid": 333})
     for replacement in ({"observer_uid": 0}, {"observer_uid": 111}, {"control_uid": True}, {"control_uid": "111"}):

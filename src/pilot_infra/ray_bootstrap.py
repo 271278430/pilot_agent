@@ -15,6 +15,11 @@ def main():
     runtime = Path("/runtime")
     (runtime / "binding.json").write_text(json.dumps(config["binding"]))
     (runtime / "pilot_ray_worker.py").write_text(config["worker"])
+    if config.get("online"):
+        (runtime / "online").mkdir(mode=0o700)
+        (runtime / "online.json").write_text(json.dumps(config["online"]))
+        for name in ("ray_online", "inference_stream"):
+            (runtime / (name + ".py")).write_text(config["online_sources"][name])
     env = {**os.environ, "PYTHONPATH": "/runtime", "HOME": "/tmp", "VLLM_USE_V1": "1", "RAY_ADDRESS": config["gcs"],
            "VLLM_HOST_IP": config["address"], "GLOO_SOCKET_IFNAME": "eth0", "NCCL_SOCKET_IFNAME": "eth0",
            "NCCL_IB_DISABLE": "1", "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}

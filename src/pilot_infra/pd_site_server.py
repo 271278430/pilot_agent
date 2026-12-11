@@ -219,9 +219,17 @@ def main(argv=None):
         from .pd_site_observer_store import main as store_main
 
         return store_main(argv[1:])
+    if argv[:1] == ["check-rdma-holder"]:
+        from .pd_site_rdma_holder import main as rdma_main
+
+        return rdma_main(argv[1:])
+    if argv[:1] in (["qualify-rdma-runtime"], ["restore-rdma-runtime"]):
+        from .pd_site_rdma_runtime import main as qualify_main
+
+        return qualify_main(argv[1:], recover=argv[0] == "restore-rdma-runtime")
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
         "Site administration commands: attest-node, fingerprint-model, install-candidates, check-candidates, "
-        "prepare-packages, prepare-relay, retire-relay, observer-store. "
+        "prepare-packages, prepare-relay, retire-relay, check-rdma-holder, qualify-rdma-runtime, restore-rdma-runtime, observer-store. "
         "Use COMMAND --help for the required local inputs."
     ))
     parser.add_argument("--role", required=True, choices=["control", "observer"])

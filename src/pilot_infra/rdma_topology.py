@@ -2,6 +2,24 @@
 
 import re
 
+PCI = r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]"
+
+
+def validate_pins(pins):
+    if (type(pins) is not dict or set(pins) != {"name", "boot_id", "device", "inode", "hcas"}
+            or not isinstance(pins["name"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}", pins["name"])
+            or not isinstance(pins["boot_id"], str) or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", pins["boot_id"])
+            or any(type(pins[k]) is not int or not 0 < pins[k] < 2**64 for k in ("device", "inode"))
+            or type(pins["hcas"]) is not dict or not 1 <= len(pins["hcas"]) <= 8):
+        raise ValueError("Invalid RDMA namespace registration")
+    addresses = set()
+    for name, value in pins["hcas"].items():
+        if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}", name)
+                or type(value) is not dict or set(value) != {"pci", "port"} or not re.fullmatch(PCI, str(value["pci"]))
+                or type(value["port"]) is not int or not 1 <= value["port"] <= 255 or value["pci"] in addresses):
+            raise ValueError("Invalid RDMA VF registration")
+        addresses.add(value["pci"])
+
 
 def mapped_paths(topology, gpu_ids, devices, active_devices):
     if (not isinstance(topology, dict) or topology.get("source") != "mthreads-gmi topo -m"

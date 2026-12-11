@@ -388,6 +388,55 @@ def test_cuda_bf16_recipe_freezes_registered_shape_on_the_approved_task(tmp_path
     assert registered["benchmark_shape"] == [1, 32]
 
 
+def test_swiglu_recipe_uses_the_registered_module_and_preserves_other_invocations(tmp_path):
+    import ast
+    import hashlib
+    from types import SimpleNamespace
+
+    from pilot_infra.software_templates import SWIGLU, SWIGLU_MODULE, swiglu_module
+
+    domain = service(tmp_path)
+    recipe = {"id": "activation", "label": "CUDA BF16 SwiGLU", "server_id": "fixture-server",
+              "image_digest": "sha256:" + "d" * 64, "template": SWIGLU, "benchmark_shape": [64, 2048]}
+    with pytest.raises(ValueError, match="16"):
+        domain.save_profile({"recipe": {**recipe, "benchmark_shape": [64, 2050]}})
+    saved = domain.save_profile({"recipe": recipe})
+    standalone = domain.materials(saved)
+    assert "def run(x)" in standalone["files"]["kernel.py"] and standalone["profile"]["steps"][0]["argv"][-2:] == ["64", "2048"]
+    old = "from sgl_kernel import silu_and_mul\n\nclass SiluAndMul:\n    def forward_cuda(self, x):\n        return silu_and_mul(x)\n"
+    directory = tmp_path / ".local/operator-modules/prepared"
+    registered = {"id": "prepared", "module": SWIGLU_MODULE, "server_id": recipe["server_id"], "image_digest": recipe["image_digest"],
+                  "backend": "sglang-node-module", "version": "0.5.17", "baseline_sha256": hashlib.sha256(old.encode()).hexdigest()}
+    path = directory / "source" / SWIGLU_MODULE
+    path.parent.mkdir(parents=True)
+    path.write_bytes(old.encode())
+    (directory / "profile.json").write_text(json.dumps(registered))
+    prepared = domain.materials(saved)["files"]["kernel.py"]
+    assert prepared == swiglu_module(old, [64, 2048])
+    module = ast.parse(prepared)
+    module.body = [part for part in module.body if isinstance(part, ast.ClassDef)]
+    torch = SimpleNamespace(bfloat16="bf16", version=SimpleNamespace(cuda="12.4", hip=None),
+                            cuda=SimpleNamespace(get_device_capability=lambda device: device.capability))
+    bindings = {"torch": torch, "silu_and_mul": lambda x: "original", "run": lambda x: "candidate"}
+    exec(compile(module, SWIGLU_MODULE, "exec"), bindings)
+    for device, dtype, shape, contiguous, expected in [
+        ("cuda", "bf16", (64, 2048), True, "candidate"), ("cuda", "bf16", (32, 2048), True, "original"),
+        ("cuda", "fp16", (64, 2048), True, "original"), ("cuda", "bf16", (64, 2048), False, "original"),
+        ("cpu", "bf16", (64, 2048), True, "original")]:
+        x = SimpleNamespace(device=SimpleNamespace(type=device, capability=(8, 0)), dtype=dtype, shape=shape,
+                            is_contiguous=lambda value=contiguous: value)
+        assert bindings["SiluAndMul"]().forward_cuda(x) == expected
+    x = SimpleNamespace(device=SimpleNamespace(type="cuda", capability=(7, 5)), dtype="bf16", shape=(64, 2048), is_contiguous=lambda: True)
+    assert bindings["SiluAndMul"]().forward_cuda(x) == "original"
+    with pytest.raises(ValueError, match="Unsupported"):
+        swiglu_module(old.replace("forward_cuda", "forward_native"), [64, 2048])
+    with pytest.raises(ValueError, match="verify"):
+        swiglu_module(old.replace("silu_and_mul(x)", "silu_and_mul(x * 2)"), [64, 2048])
+    path.write_bytes((old + "\n").encode())
+    with pytest.raises(ValueError, match="source changed"):
+        domain.materials(saved)
+
+
 def test_musa_resource_limits_are_reviewed_and_not_silently_escalated(tmp_path, monkeypatch):
     from pilot_infra.resource_contracts import Authority
     from pilot_infra.resource_registry import ResourceRegistry

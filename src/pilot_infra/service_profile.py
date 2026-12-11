@@ -3,10 +3,12 @@ import gzip
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import stat
 import zlib
+from bisect import bisect_right
 from contextlib import ExitStack, contextmanager
 
 import httpx
@@ -16,12 +18,56 @@ from repopilot.storage import atomic_json
 from . import benchmark
 from .inference_http import GenerationStream
 from .operator_trace import MAX_TRACE_BYTES, observed_operator_shapes, summarize_document
-from .software_templates import valid_bf16_shape
+from .software_templates import (
+    SHAPED_OPERATORS,
+    SWIGLU,
+    SWIGLU_MODULE,
+    operator_shape,
+    swiglu_image,
+)
 from .store import deployment_assets, digest
 
 
 class ProfileRecoveryRequired(RuntimeError):
     pass
+
+
+def swiglu_device_call(events, root):
+    ranges, launches, kernels, repeated = {}, {}, {}, set()
+    for event in events:
+        if not isinstance(event, dict) or event.get("ph") != "X":
+            continue
+        kind, name = event.get("cat"), event.get("name")
+        args = event.get("args")
+        link = args.get("correlation") if isinstance(args, dict) else None
+        begin, duration = event.get("ts"), event.get("dur")
+        timed = all(type(v) in (int, float) and abs(v) <= 2**53 for v in (begin, duration)) and duration > 0 and begin + duration > begin
+        correlated = type(link) is int and link > 0
+        if kind == "kernel" and correlated:
+            if link in kernels:
+                repeated.add(link)
+            kernels[link] = begin if timed and name == "_pilot_swiglu" else None
+            continue
+        thread = (event.get("pid"), event.get("tid"))
+        if any(type(v) is not int for v in thread) or not isinstance(name, str):
+            continue
+        if timed and kind == "python_function" and re.fullmatch(re.escape(root + SWIGLU_MODULE) + r"(?:\(\d+\)|:\d+):?\s+(?:\[)?run(?:\])?", name):
+            ranges.setdefault(thread, []).append((begin, begin + duration))
+        elif kind in {"cuda_driver", "cuda_runtime"} and name in {"cuLaunchKernel", "cuLaunchKernelEx", "cudaLaunchKernel", "cudaLaunchKernelExC"}:
+            if correlated:
+                if link in launches:
+                    repeated.add(link)
+                launches[link] = (thread, begin, begin + duration) if timed else None
+    for intervals in ranges.values():
+        intervals.sort()
+    for link, kernel_start in kernels.items():
+        if link not in repeated and kernel_start is not None and launches.get(link):
+            thread, begin, end = launches[link]
+            intervals = ranges.get(thread, [])
+            index = bisect_right(intervals, (begin, math.inf)) - 1
+            if index >= 0 and begin <= kernel_start and end <= intervals[index][1]:
+                return True
+    return False
 
 
 def trace_contents(path, module_paths=(), *, remote=False, primary_inputs=False):
@@ -49,6 +95,8 @@ def trace_contents(path, module_paths=(), *, remote=False, primary_inputs=False)
     summary = summarize_document(doc, 10)
     linked = {}
     if primary_inputs:
+        if SWIGLU_MODULE in module_paths:
+            linked["swiglu_device_call"] = swiglu_device_call(doc["traceEvents"], "/pilot-packages/" if remote else "/engine/")
         changed = False
         for event in doc["traceEvents"]:
             if not isinstance(event, dict) or event.get("cat") != "cpu_op" or not isinstance(event.get("args"), dict):
@@ -96,7 +144,7 @@ def profiled_modules(candidate):
     return [recipe["module"]] if recipe.get("backend") == "sglang-node-module" else source.get("changed_files", [])
 
 
-def rms_primary_inputs(traces):
+def operator_inputs(traces, template):
     forward = {"aten::rms_norm", "aten::_fused_rms_norm", "aten.rms_norm.default", "aten._fused_rms_norm.default"}
     dtypes = {"half": "torch.float16", "c10::half": "torch.float16", "float16": "torch.float16", "torch.float16": "torch.float16",
               "bfloat16": "torch.bfloat16", "c10::bfloat16": "torch.bfloat16", "torch.bfloat16": "torch.bfloat16"}
@@ -104,10 +152,18 @@ def rms_primary_inputs(traces):
         summary = trace["summary"]
         kernel = next((r["name"] for r in summary["top"] if r["category"] == "kernel"), None)
         for hit in summary.get("operator_shapes", []):
-            if hit["kernel"] == kernel and hit["operator"] in forward:
+            if hit["kernel"] != kernel:
+                continue
+            if template != SWIGLU and hit["operator"] in forward:
                 dtype = dtypes.get(hit["input_dtypes"][0].lower())
                 if dtype:
-                    yield hit, dtype
+                    yield hit, dtype, 0
+            elif template == SWIGLU and hit["operator"] in {"sgl_kernel::silu_and_mul", "sgl_kernel.silu_and_mul.default"}:
+                shapes = hit["input_shapes"]
+                if len(shapes) == 2 and all(dtypes.get(t.lower()) == "torch.bfloat16" for t in hit["input_dtypes"]):
+                    for i, packed in enumerate(shapes):
+                        if operator_shape(template, packed) and shapes[1-i] == [packed[0], packed[1] // 2]:
+                            yield hit, "torch.bfloat16", i
 
 
 def public_trace_labels(traces):
@@ -290,14 +346,16 @@ def validated_operator(db, build_id, task, image):
             and scope.get("image_digest") == image, "operator_environment_mismatch")
     proof = results[-1]["business_evidence"]
     accuracy = {}
-    if build.get("validation_template") == "rmsnorm_bf16_cuda":
+    template = build.get("validation_template")
+    if template in SHAPED_OPERATORS:
         accuracy = {"reference_dtype": proof["reference_dtype"], "compute_capability": proof["compute_capability"],
                     "max_scaled_error": max(case["max_scaled_error"] for r in results for case in r["business_evidence"]["cases"]),
                     "tolerance": 1 / 128}
     return {"task_id": build_id, "candidate_id": frozen["candidate_id"], "source_sha256": frozen["files"]["kernel.py"],
             "numerical": "passed", "microbenchmark": "reproduced", "operations": [r["operation_id"] for r in results],
             "device": results[-1]["benchmark_environment"]["device"], "driver": results[-1]["benchmark_environment"]["driver"],
-            "benchmark_shape": proof["benchmark_shape"], "benchmark_dtype": proof["benchmark_dtype"],
+            "template": template, "benchmark_shape": proof["benchmark_shape"], "benchmark_dtype": proof["benchmark_dtype"],
+            **({k: proof[k] for k in ("native_operator", "native_output_index", "sglang_version")} if template == SWIGLU else {}),
             **({"bf16_accuracy": accuracy} if accuracy else {})}
 
 
@@ -377,6 +435,7 @@ def review_profile(infra, db, task, job, build_id):
     source = candidate.get("engine_source") or {}
     directory = infra.store.path(tid, f"candidates/{candidate['id']}/container-state/profile-{job}")
     traces = collect_traces(directory, profiled_modules(candidate), remote=remote, primary_inputs=True)
+    swiglu_called = any([trace.pop("swiglu_device_call", False) for trace in traces])
     shapes = [trace.pop("service_input_shapes", None) for trace in traces]
     require(traces == profile["traces"], "profile_changed")
     for trace, linked in zip(traces, shapes, strict=True):
@@ -391,11 +450,16 @@ def review_profile(infra, db, task, job, build_id):
               "request_id": sample["client_request_id"], "engine_request_id": ids.pop(), "scope": "service_window", "traces": traces,
               "service_gain": "requires_paired_inference_runs"}
     if image.get("platform") == "cuda" or (image.get("stack_recipe") or {}).get("platform") == "cuda":
-        shapes = {tuple(hit["input_shapes"][0]) for hit, dtype in rms_primary_inputs(traces)
-                  if dtype == "torch.bfloat16" and valid_bf16_shape(hit["input_shapes"][0])}
-        if shapes:
-            answer["suggested_operator_recipes"] = [{"template": "rmsnorm_bf16_cuda", "benchmark_shape": list(shape)}
-                                                    for shape in sorted(shapes)]
+        templates = ["rmsnorm_bf16_cuda"]
+        if swiglu_image(image) and image["digest"] == identity["image"]:
+            templates.append(SWIGLU)
+        suggestions = []
+        for template in templates:
+            shapes = {tuple(hit["input_shapes"][i]) for hit, dtype, i in operator_inputs(traces, template)
+                      if dtype == "torch.bfloat16" and operator_shape(template, hit["input_shapes"][i])}
+            suggestions.extend({"template": template, "benchmark_shape": list(shape)} for shape in sorted(shapes))
+        if suggestions:
+            answer["suggested_operator_recipes"] = suggestions
     if remote and source:
         from .remote_operator import verify_mount
 
@@ -414,4 +478,8 @@ def review_profile(infra, db, task, job, build_id):
                source["files"][name] == wheel["runtime_files"].get(name) == operator["source_sha256"]]
     require(len(matched) == 1, "operator_function_execution_unverified")
     answer["operator"] = {**operator, "module": matched[0], "service_execution": "observed_in_profile"}
+    if operator["template"] == SWIGLU:
+        require(swiglu_image(image) and source["profile"].get("version") == operator["sglang_version"], "operator_environment_mismatch")
+        require(matched == [SWIGLU_MODULE] and swiglu_called, "operator_device_call_unverified")
+        answer["operator"]["device_kernel"] = "_pilot_swiglu"
     return answer

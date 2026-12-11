@@ -17,15 +17,20 @@ class SiteRegistrationChange(ObserveRequest):
     server_revision: int = Field(strict=True, ge=1)
     control_uid: int | None = Field(default=None, strict=True, ge=1, lt=2**32 - 1)
     observer_uid: int | None = Field(default=None, strict=True, ge=1, lt=2**32 - 1)
+    rdma_namespace: dict | None = None
     remove: bool = Field(default=False, strict=True)
 
     @model_validator(mode="after")
     def distinct_roles(self):
         if self.remove:
-            if self.control_uid is not None or self.observer_uid is not None:
+            if self.control_uid is not None or self.observer_uid is not None or "rdma_namespace" in self.model_fields_set:
                 raise ValueError("移除站点登记时不能指定服务 UID")
         elif self.control_uid is None or self.observer_uid is None or self.control_uid == self.observer_uid:
             raise ValueError("请填写两个不同的非 root 服务 UID")
+        if self.rdma_namespace is not None:
+            from .rdma_site import validate_pins
+
+            validate_pins(self.rdma_namespace)
         return self
 
 
@@ -115,6 +120,7 @@ def registration(infra, args, *, save=False):
             return {"server_id": sid, "server_revision": server["revision"], "version": digest([sid, server["revision"], entry]),
                     "control_uid": entry["control_uid"] if entry else None, "observer_uid": entry["observer_uid"] if entry else None,
                     "has_rdma": bool(entry and "rdma_namespace" in entry),
+                    **({"rdma_namespace": entry["rdma_namespace"]} if entry and "rdma_namespace" in entry else {}),
                     "route_changed": bool(entry and entry.get("ssh_route_sha256", route) != route)}
 
         if not save:
@@ -128,6 +134,11 @@ def registration(infra, args, *, save=False):
             expected = {**(current or {}), "control_uid": request.control_uid, "observer_uid": request.observer_uid, "ssh_route_sha256": route}
             if current and current.get("ssh_route_sha256", route) != route and "rdma_namespace" in current:
                 raise ValueError("连接变化后须移除旧的 RDMA 站点登记并重新核验")
+            if "rdma_namespace" in request.model_fields_set:
+                if request.rdma_namespace is None:
+                    expected.pop("rdma_namespace", None)
+                else:
+                    expected["rdma_namespace"] = request.rdma_namespace
         if current == expected:
             return view(current)
         if request.expected_version != view(current)["version"]:

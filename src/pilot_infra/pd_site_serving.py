@@ -12,7 +12,15 @@ import time
 
 from .inference_stream import GenerationStream
 from .pd_site_probe import (
-    ONLINE_PROTOCOL, PATH, _current_netns, _reject_number, _unique, encode_generation, generation_body, generation_protocol, verified_probe_reply,
+    ONLINE_PROTOCOL,
+    PATH,
+    _current_netns,
+    _reject_number,
+    _unique,
+    encode_generation,
+    generation_body,
+    generation_protocol,
+    verified_probe_reply,
 )
 from .pd_site_runtime import observe_runtime, verify_router_connection
 
@@ -109,6 +117,7 @@ class OnlineStream:
                     "ttft_ms": (self.first - self.started) * 1000 if self.first is not None else None,
                     "tpot_estimate_ms": (self.last - self.first) * 1000 / (n - 1) if self.chunks > 1 and type(n) is int and n > 1 else None,
                     "prompt_tokens": usage.get("prompt_tokens"), "completion_tokens": n,
+                    **({"finish_reason": self.stream.finish} if self.stream.finish else {}),
                     **({"generation_protocol": self.protocol} if self.protocol else {})}
 
     def abort(self):
@@ -151,14 +160,12 @@ class OnlineStream:
                 raise ValueError("Router frame limit exceeded")
             with self.lock:
                 if data == b"[DONE]":
-                    usage = self.stream.usage
                     if (not self.stream.response_id or not seen_model or not self.stream.output or not self.stream.finish
-                            or any(type(usage.get(k)) is not int or usage[k] <= 0 for k in ("prompt_tokens", "completion_tokens"))
-                            or usage["completion_tokens"] > limit):
+                            or not self.stream.completed_chat_usage(limit)):
                         raise ValueError("Incomplete router generation")
                     return
                 frame = json.loads(data, object_pairs_hook=_unique, parse_constant=_reject_number)
-                changed = self.stream.accept(frame)
+                changed = self.stream.accept_chat(frame)
                 if "model" in frame:
                     seen_model = seen_model or frame["model"] == model
                 if changed:

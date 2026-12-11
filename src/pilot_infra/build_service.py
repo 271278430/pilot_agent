@@ -22,7 +22,7 @@ from .build_contracts import (
 )
 from .build_validation import with_validation
 from .registered_workbench import RegisteredWorkbench
-from .software_templates import GPU_PROFILE_TEMPLATES, RMS_TEMPLATES
+from .software_templates import GPU_PROFILE_TEMPLATES, OPERATOR_TEMPLATES, SHAPED_OPERATORS, SWIGLU
 from .store import InfraStore, digest
 
 
@@ -208,7 +208,7 @@ class BuildService:
                 **{k: p[k] for k in ("id", "label", "server_id", "image_digest")},
                 "kind": p.get("kind", "build"),
                 "platform": p.get("platform", "cpu"),
-                **({"benchmark_shape": p["benchmark_shape"]} if p.get("template") == "rmsnorm_bf16_cuda" and p.get("benchmark_shape") else {}),
+                **({"benchmark_shape": p["benchmark_shape"]} if p.get("template") in SHAPED_OPERATORS and p.get("benchmark_shape") else {}),
                 "revision": p.get("revision", 0),
             }
             for p in recipes
@@ -294,8 +294,9 @@ class BuildService:
                 if task["plan"] != request.model_dump() or old[1] != session_id:
                     raise ValueError("Build request identity changed")
                 return self.present(task)
-            if profile.get('template') in RMS_TEMPLATES and len(request.gpu_ids) != 1:
-                raise ValueError('RMSNorm 基准需要选择一张卡')
+            if profile.get('template') in OPERATOR_TEMPLATES and len(request.gpu_ids) != 1:
+                name = "SwiGLU" if profile["template"] == SWIGLU else "RMSNorm"
+                raise ValueError(f"{name} 基准需要选择一张卡")
             if (server["policy"]["max_cpu_cores"] < limits["cpu_cores"]
                     or server["policy"]["max_memory_gib"] < limits["memory_gib"]):
                 raise ValueError("节点授权的CPU或内存限额不足，需调整授权后重新审阅")
@@ -387,6 +388,13 @@ class BuildService:
             from .software_templates import material
 
             value = material(profile["template"], profile["python"], profile.get("benchmark_shape"))
+            if profile["template"] == SWIGLU:
+                from .remote_operator import registered_swiglu_source
+                from .software_templates import swiglu_module
+
+                original = registered_swiglu_source(self.root, profile)
+                if original is not None:
+                    value["files"]["kernel.py"] = swiglu_module(original, profile["benchmark_shape"])
             return {
                 "files": value["files"],
                 "checks": value["checks"],

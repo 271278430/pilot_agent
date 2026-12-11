@@ -142,7 +142,7 @@ def online_site(tmp_path, monkeypatch, router):
 
     def generate(*, cancelled=lambda: False, progress=None, deadline=None):
         return state.adapter.online_generate(task, state.request, state.attempt, deadline or time.time() + 10, cancelled,
-                                             progress or state.samples.append, time.monotonic())
+                                             progress or state.samples.append, time.perf_counter())
 
     state.generate = generate
     try:

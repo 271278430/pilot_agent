@@ -9,27 +9,10 @@ from functools import cache
 
 from .node_source import node_source
 from .pd_site_check import ssh_route_status
-from .rdma_topology import port_gids
+from .rdma_topology import PCI, port_gids
+from .rdma_topology import validate_pins as validate_pins
 from .resource_transport import ConnectionFailure
 from .store import digest
-
-PCI = r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]"
-
-
-def validate_pins(pins):
-    if (type(pins) is not dict or set(pins) != {"name", "boot_id", "device", "inode", "hcas"}
-            or not isinstance(pins["name"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}", pins["name"])
-            or type(pins["boot_id"]) is not str or str(uuid.UUID(pins["boot_id"])) != pins["boot_id"]
-            or any(type(pins[k]) is not int or pins[k] <= 0 for k in ("device", "inode"))
-            or type(pins["hcas"]) is not dict or not 1 <= len(pins["hcas"]) <= 8):
-        raise ValueError("Invalid RDMA namespace registration")
-    addresses = set()
-    for name, value in pins["hcas"].items():
-        if (not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}", name)
-                or type(value) is not dict or set(value) != {"pci", "port"} or not re.fullmatch(PCI, str(value["pci"]))
-                or type(value["port"]) is not int or not 1 <= value["port"] <= 255 or value["pci"] in addresses):
-            raise ValueError("Invalid RDMA VF registration")
-        addresses.add(value["pci"])
 
 
 def namespace_capture(request):
@@ -83,16 +66,24 @@ def namespace_capture(request):
                       "verbs": endpoints, "port": selected["port"], "state": text(port / "state"), "gids": port_gids(port)}
     namespace = Path("/proc/self/ns/net").stat()
     interfaces = []
+    bound_routes = {}
+    selected_pci = {row["pci"] for row in hcas.values()}
     for entry in query("ip", "-j", "-4", "address", "show"):
         name = entry["ifname"]
         if name == "lo" or not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", name):
             continue
         device = sys_class / "net" / name / "device"
-        interfaces.append({"name": name, "pci": device.resolve().name if device.is_symlink() else None,
+        pci = device.resolve().name if device.is_symlink() else None
+        interfaces.append({"name": name, "pci": pci,
                            "addresses": [a["local"] for a in entry["addr_info"] if a.get("family") == "inet"]})
+        if len(hcas) > 1 and pci in selected_pci:
+            try:
+                bound_routes[name] = query("ip", "-j", "-4", "route", "get", request["peer"], "oif", name)
+            except subprocess.CalledProcessError:
+                bound_routes[name] = []
     return {"netns": [namespace.st_dev, namespace.st_ino], "system": query("rdma", "-j", "system", "show"),
             "links": query("rdma", "-j", "link", "show"), "hcas": hcas, "interfaces": interfaces,
-            "route": query("ip", "-j", "-4", "route", "get", request["peer"])}
+            "route": query("ip", "-j", "-4", "route", "get", request["peer"]), "bound_routes": bound_routes}
 
 
 def collect(request, inner):
@@ -131,7 +122,7 @@ def collect(request, inner):
             "boot_id": boot, "host_netns": [current.st_dev, current.st_ino], "namespace": json.loads(raw)}
 
 
-def check_capture(raw, pins, local, peer):
+def check_capture(raw, pins, local, peer, *, vf_routes=None):
     result = dict.fromkeys(("namespace_identity", "exclusive_vf", "verbs_devices", "peer_route"), False)
     try:
         ns = raw["namespace"]
@@ -165,16 +156,39 @@ def check_capture(raw, pins, local, peer):
                 endpoints.add((verbs[0]["name"], verbs[0]["sysfs"]))
             else:
                 result["verbs_devices"] = False
+            if link["netdev"] in selected:
+                return result
             selected[link["netdev"]] = actual
         result["verbs_devices"] &= len({v[0] for v in endpoints}) == len(hcas) == len({v[1] for v in endpoints})
         interfaces = {i["name"]: i for i in ns["interfaces"]}
         route, = ns["route"]
-        dev = route["dev"]
-        result["peer_route"] = (dev in selected and dev in interfaces and interfaces[dev]["pci"] == selected[dev]["pci"] and
-            local in interfaces[dev]["addresses"] and route.get("prefsrc", route.get("src")) == local and route["dst"] == peer and
-            not any(route.get(k) for k in ("gateway", "via", "encap", "multipath")) and
-            any(g["type"] == "RoCE v2" and g["netdev"] == dev and str(ipaddress.IPv6Address(g["gid"]).ipv4_mapped) == local
-                for g in selected[dev]["gids"] or []))
+
+        def routed(row, dev, source):
+            return (type(source) is str and dev in selected and dev in interfaces and row.get("dev") == dev and row.get("dst") == peer
+                    and interfaces[dev]["pci"] == selected[dev]["pci"] and source in interfaces[dev]["addresses"]
+                    and row.get("prefsrc", row.get("src")) == source and row.get("type", "unicast") == "unicast"
+                    and not any(row.get(k) for k in ("gateway", "via", "encap", "multipath"))
+                    and any(g["type"] == "RoCE v2" and g["netdev"] == dev and str(ipaddress.IPv6Address(g["gid"]).ipv4_mapped) == source
+                            for g in selected[dev]["gids"] or []))
+
+        checked = []
+        for hca, pin in sorted(pins["hcas"].items()):
+            dev = ports[hca, pin["port"]]["netdev"]
+            bound = ns.get("bound_routes", {}).get(dev)
+            if bound is None and dev == route["dev"]:
+                bound = [route]
+            status = "unobserved"
+            if bound:
+                status = "mismatch"
+                if len(bound) == 1:
+                    source = bound[0].get("prefsrc", bound[0].get("src"))
+                    if (hcas[hca]["pci"] == pin["pci"] and routed(bound[0], dev, source)
+                            and (dev != route["dev"] or routed(route, dev, local))):
+                        status = "verified"
+            checked.append({"hca": hca, "port": pin["port"], "status": status})
+        if vf_routes is not None:
+            vf_routes.extend(checked)
+        result["peer_route"] = routed(route, route["dev"], local) and all(r["status"] == "verified" for r in checked)
     except (AttributeError, IndexError, KeyError, TypeError, ValueError):
         return dict.fromkeys(result, False)
     return result
@@ -264,12 +278,16 @@ def review_site(service, task, plan, check):
                 elif not matches_registration(node, scope, pins, raw["node_identity"]):
                     row.update(status="registration_changed", checks={})
                 else:
-                    verify = check_capture(raw, pins, node.address, peers[node.server_id])
+                    routes = []
+                    verify = check_capture(raw, pins, node.address, peers[node.server_id], vf_routes=routes)
                     row.update(checks=verify, status="verified" if all(verify.values()) else "evidence_incomplete")
+                    if routes:
+                        row["vf_routes"] = routes
             rows.append(row)
         if len({s["raw"]["node_identity"] for s in record["nodes"] if "raw" in s}) == 1 and all("raw" in s for s in record["nodes"]):
             for row in rows:
                 row.update(status="registration_changed", checks={})
+                row.pop("vf_routes", None)
         return rows
 
     if check == "rdma_record":

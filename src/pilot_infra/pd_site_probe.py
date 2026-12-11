@@ -10,6 +10,7 @@ import socket
 import time
 from threading import Timer
 
+from .inference_stream import matches_protocol
 from .pd_site_runtime import observe_runtime, verify_router_connection
 
 PATH = "/v1/chat/completions"
@@ -49,11 +50,6 @@ def generation_protocol(payload, encoded):
 
 def short_answer_body(probe_id, model):
     return generation_body(model, probe_id, f"Reply with exactly the word {expected_word(probe_id)}.", 8, stream=False)
-
-
-def matches_protocol(value, expected):
-    return (type(value) is dict and value == expected
-            and all(type(value[key]) is type(item) for key, item in expected.items()))
 
 
 def verified_probe_reply(http, model, marker, protocol):

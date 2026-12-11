@@ -2,6 +2,7 @@
 
 import hashlib
 import http.client
+import io
 import json
 import os
 import re
@@ -30,6 +31,82 @@ from repopilot.mock_model import ScriptedModel
 from scripts.local_entry import Entry
 from tests.test_goal_applications import new, plan
 from tests.test_projects import machine
+
+
+@pytest.mark.parametrize("pooled", [False, True], ids=["single-request", "read-worker"])
+def test_validation_replies_preserve_product_reason_without_echoing_input(tmp_path, monkeypatch, capsys, pooled):
+    from pilot_host import bridge
+    from pilot_infra.distributed_contracts import DistributedReadiness
+
+    requests = [
+        {"model_asset": "private-marker", "context_length": 512, "input_tokens": 500, "output_tokens": 48},
+        {"private-marker": "private-value"},
+        {"server_ids": ["private-marker", {}]},
+        {"model_asset": "allowed"},
+    ]
+
+    def call(self, operation, arguments):
+        return DistributedReadiness.model_validate(arguments).model_asset
+
+    monkeypatch.setattr(bridge.HostDomain, "call", call)
+    monkeypatch.setattr(sys, "argv", ["bridge", str(tmp_path), *(["--read-worker"] if pooled else [])])
+    frames = [{"operation": "view", "arguments": data} for data in requests]
+    replies = []
+    if pooled:
+        batch = "".join(json.dumps({"id": str(i), "request": frame}) + "\n" for i, frame in enumerate(frames))
+        monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(batch.encode())))
+        bridge.main()
+        ready, *replies = map(json.loads, capsys.readouterr().out.splitlines())
+        assert ready["type"] == "ready"
+        assert [reply.pop("id") for reply in replies] == ["0", "1", "2", "3"]
+    else:
+        for frame in frames:
+            monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(frame)))
+            bridge.main()
+            replies.append(json.loads(capsys.readouterr().out))
+    assert replies == [
+        {"ok": False, "error": "输入 token、输出上限及引擎预留空间超过目标上下文"},
+        {"ok": False, "error": "请求包含未声明的字段"},
+        {"ok": False, "error": "server_ids: 请检查字段类型、格式和取值"},
+        {"ok": True, "value": "allowed"},
+    ]
+
+
+def test_validation_discards_free_form_validator_text_and_dictionary_keys():
+    from pydantic import BaseModel, ValidationError, field_validator
+
+    from pilot_infra.localization import public_error
+
+    class UserInput(BaseModel):
+        named: dict[str, int]
+        value: str
+
+        @field_validator("value")
+        @classmethod
+        def reject(cls, value):
+            raise ValueError("private diagnostic " + value)
+
+    with pytest.raises(ValidationError) as rejected:
+        UserInput(named={"private-label": "private-number"}, value="private-text")
+    assert public_error(rejected.value, locale="en", limit=6) == (
+        "named: Check the field type, format and value.\nvalue: Check the field type, format and value."
+    )
+
+
+def test_owner_cli_uses_the_same_safe_workload_validation(tmp_path, capsys):
+    from pilot_host.business_cli import main
+
+    args = ["--root", str(tmp_path), "distributed", "recommend", "--model-asset", "private-model-value"]
+    for flags, message in [
+        (["--context-length", "512", "--input-tokens", "500", "--output-tokens", "48"],
+         "输入 token、输出上限及引擎预留空间超过目标上下文"),
+        (["--input-tokens", "6"], "input_tokens: 数值超出允许范围 (≥ 16)"),
+    ]:
+        with pytest.raises(SystemExit) as rejected:
+            main([*args, *flags])
+        output = capsys.readouterr()
+        assert rejected.value.code == 2 and not output.out and message in output.err
+        assert "private-model-value" not in output.err and "input_value" not in output.err
 
 
 def test_local_launcher_only_redirects_the_loopback_home(tmp_path):

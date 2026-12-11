@@ -620,7 +620,7 @@ def test_trial_refuses_mismatched_plan_identity(trial, field):
 def test_parallel_rehearsal_uses_only_the_groups_bound_to_its_referenced_review(state_source):
     from tests.test_pd_parallel_trace import parallel_receipts
 
-    task, _ = parallel_receipts()
+    task, _ = parallel_receipts(transport="rdma")
     task["id"] = "c" * 32
     models = {}
     if state_source == "registered_models":

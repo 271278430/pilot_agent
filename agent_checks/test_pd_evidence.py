@@ -21,7 +21,7 @@ def evidence_fixture():
         "ranks": [{"rank": rank, "gpu_id": gpu, "required_types": []}
                   for rank, gpu in enumerate(nodes[0]["gpu_ids"])],
     }
-    plan = {"mode": "sglang_pd", "served_model_name": "model", "nodes": nodes}
+    plan = {"mode": "sglang_pd", "pd_transport": "ssh_tcp", "served_model_name": "model", "nodes": nodes}
     plan_digest = digest(plan)
     scope = {"nodes": reviewed, "plan_digest": plan_digest}
     task = {"run_id": "a" * 32, "acceptance_probe_id": "c" * 32,

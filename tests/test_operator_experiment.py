@@ -14,19 +14,50 @@ from pilot_infra.engine_source import file_manifest
 from pilot_infra.inference_optimization import OptimizationService
 from pilot_infra.operator_experiment import LOCAL_CHECKS
 from pilot_infra.service_profile import collect_traces
+from pilot_infra.software_templates import SWIGLU, SWIGLU_MODULE, swiglu_module
 from pilot_infra.store import digest
 from tests.test_engine_source import approve, artifact, candidate, fixture
 from tests.test_inference_metrics import record_tp_test
 from tests.test_pilot_infra import create, plan, start
 
 MODULE = "sglang/srt/layers/sampler.py"
+ACTIVATION = "from sgl_kernel import silu_and_mul\n\nclass SiluAndMul:\n    def forward_cuda(self, x):\n        return silu_and_mul(x)\n"
 
 
-def fixture_service(root, bf16_shape=None):
+def test_registered_module_wheel_round_trips_in_a_deep_owner_workspace(tmp_path):
+    from pilot_infra.engine_source import artifact_path
+    from pilot_infra.remote_operator import build_module
+
+    base = tmp_path / ("deployment-" * 8) / ("candidate-" * 8)
+    destination = base / "artifacts" / ("c" * 32)
+    source = artifact_path(base / "engine-source" / SWIGLU_MODULE)
+    source.parent.mkdir(parents=True)
+    source.write_bytes(ACTIVATION.encode())
+    artifact_path(destination).mkdir(parents=True)
+    files = {SWIGLU_MODULE: hashlib.sha256(ACTIVATION.encode()).hexdigest()}
+    candidate = {"digest": "1" * 64, "engine_source": {"files": files}}
+    recipe = {"module": SWIGLU_MODULE, "version": "0.5.17", "image_digest": "sha256:" + "a" * 64}
+    saved = build_module(candidate, "c" * 32, recipe, destination, lambda: False)["artifact"]
+    wheel = base / saved["wheel"]
+    assert len(str(wheel)) > 260 and hashlib.sha256(artifact_path(wheel).read_bytes()).hexdigest() == saved["wheel_sha256"]
+    assert file_manifest(base / saved["runtime"]) == files and not saved["wheel"].startswith(("/", "\\"))
+
+
+def fixture_service(root, bf16_shape=None, template=None):
     service, source, _ = fixture(root, create_task=False)
+    module = SWIGLU_MODULE if template == SWIGLU else MODULE
     if bf16_shape is not None:
         assets = service.assets.read()
         assets["images"][0]["platform"] = "cuda"
+        if template == SWIGLU:
+            assets["images"][0]["environment"] = {"packages": {"sglang": "0.5.17"}}
+            path = root / ".local/engine-source-profiles.json"
+            registry = json.loads(path.read_bytes())
+            registration = registry["profiles"][0]
+            original = root / ".local/engine-source-inputs/fixture-engine"
+            (original / module).write_bytes(ACTIVATION.encode())
+            registration.update(version="0.5.17", source_digest=digest(file_manifest(original)))
+            path.write_text(json.dumps(registry))
         service.assets.path.write_text(json.dumps(assets))
     seed = record_tp_test(service, [1, 2])
     seed_task = service.store.get(service.store.operation(seed)["task_id"])
@@ -38,20 +69,24 @@ def fixture_service(root, bf16_shape=None):
     def build(frozen):
         compiled = artifact(service, task, frozen)
         base = service.store.path(task["id"], "candidates/" + frozen["id"])
-        target = base / "runtime" / MODULE
+        target = base / "runtime" / module
         target.parent.mkdir(parents=True)
-        target.write_bytes((base / "engine-source" / MODULE).read_bytes())
+        target.write_bytes((base / "engine-source" / module).read_bytes())
+        compiled["version"] = frozen["engine_source"]["profile"]["version"]
         compiled["runtime_files"] = file_manifest(base / "runtime")
         (base / "engine-artifact.json").write_text(json.dumps(compiled))
         approve(service, source, task, frozen)
     build(first)
-    old = source.read(task, {"path": MODULE})
-    source.patch(task, {"path": MODULE, "expected_sha256": old["sha256"], "old_text": "def sample():", "new_text": "def run(x, eps=1e-6):"})
+    old = source.read(task, {"path": module})
+    patch = {"swiglu_benchmark_shape": bf16_shape} if template == SWIGLU else {"old_text": "def sample():", "new_text": "def run(x, eps=1e-6):"}
+    source.patch(task, {"path": module, "expected_sha256": old["sha256"], **patch})
     second = candidate(service, task, first["id"])
     build(second)
     build_id = uuid.uuid4().hex
-    workbench = operator_benchmark(bf16_shape)
-    workbench["files"]["kernel.py"] = second["engine_source"]["files"][MODULE]
+    workbench = operator_benchmark(bf16_shape, template)
+    workbench["files"]["kernel.py"] = second["engine_source"]["files"][module]
+    if template == SWIGLU:
+        assert workbench["files"]["kernel.py"] == hashlib.sha256(swiglu_module(ACTIVATION, bf16_shape).encode()).hexdigest()
     scope = {"image_digest": second["image_digest"], "platform": "cuda", "gpu_ids": [7], "server_id": task["plan"]["machine_id"]}
     workbench["execution_scope"] = scope
     run = workbench["results"][0]
@@ -67,7 +102,7 @@ def fixture_service(root, bf16_shape=None):
     return service, task, (first, second), raw, build_id
 
 
-def materialize(service, tid, candidate, op, launch, raw, epoch, ttft, defect=None, trace_inputs=None):
+def materialize(service, tid, candidate, op, launch, raw, epoch, ttft, defect=None, trace_inputs=None, swiglu=False):
     from pilot_infra import benchmark
 
     store = service.store
@@ -96,11 +131,22 @@ def materialize(service, tid, candidate, op, launch, raw, epoch, ttft, defect=No
         folder = base / "container-state" / ("profile-" + op)
         folder.mkdir(parents=True)
         shapes, types = trace_inputs or ([[2048, 4096]], ["Half"])
-        events = [{"cat": "cpu_op", "ph": "X", "name": "aten::rms_norm", "args": {"External id": 123,
+        module = SWIGLU_MODULE if swiglu else MODULE
+        operator = "sgl_kernel::silu_and_mul" if swiglu else "aten::rms_norm"
+        gpu_kernel = "silu_and_mul_cuda" if swiglu else "rms_norm_forward_kernel"
+        events = [{"cat": "cpu_op", "ph": "X", "name": operator, "args": {"External id": 123,
                   "Input Dims": shapes, "Input type": types}},
-                  {"cat": "kernel", "ph": "X", "dur": 44, "name": "rms_norm_forward_kernel", "args": {"External id": 123}}]
+                  {"cat": "kernel", "ph": "X", "dur": 44, "name": gpu_kernel, "args": {"External id": 123}}]
         if defect != "unseen_function":
-            events.append({"cat": "python_function", "ph": "X", "dur": 20, "name": "/engine/" + MODULE + "(1): run"})
+            events.append({"cat": "python_function", "ph": "X", "dur": 20, "name": "/engine/" + module + "(1): run",
+                           "ts": 100, "pid": 1, "tid": 2})
+        if swiglu and candidate.get("parent_id"):
+            events.extend([{"cat": "cuda_driver", "ph": "X", "name": "cuLaunchKernel", "ts": 105, "dur": 2, "pid": 1, "tid": 2,
+                            "args": {"correlation": 19}}, {"cat": "kernel", "ph": "X", "ts": 12 if defect == "early_kernel" else 106,
+                            "dur": 0 if defect == "zero_kernel" else 1, "name": "_pilot_swiglu",
+                            "args": {"correlation": 20 if defect == "unlinked_kernel" else 19}}])
+            if defect == "ambiguous_kernel":
+                events.append({**events[-1], "name": "unrelated_kernel"})
         (folder / "rank.json").write_text(json.dumps({"traceEvents": events}))
         descriptor = {"task_id": tid, "job_id": op, "candidate_id": cid, "candidate_digest": candidate["digest"],
                       "container_id": launch, "started_at": launch, "directory": folder.name}
@@ -189,6 +235,58 @@ def test_service_hotspot_workbench_artifact_and_rollback(tmp_path, bf16_shape, d
         check = stage("rollback_test")
         run(first, check, restored, 80, 50)
         assert domain.dispatch("advance", ref, owner=True)["status"] == "restored"
+
+
+@pytest.mark.parametrize("defect", [None, "wrong_abi", "unlinked_kernel", "early_kernel", "zero_kernel", "ambiguous_kernel", "regression"])
+@pytest.mark.pilot_scenario("online_optimization")
+def test_swiglu_service_opt_in_from_profile_to_confirmed_candidate_or_original(tmp_path, defect):
+    shape = [64, 2048]
+    service, task, (original, changed), raw, build = fixture_service(tmp_path, shape, SWIGLU)
+    tid = task["id"]
+    dims = [[64, 1024], shape] if defect != "wrong_abi" else [shape, [64, 1024]]
+    inputs = (dims, ["c10::BFloat16", "c10::BFloat16"])
+    domain = OptimizationService(service)
+
+    def serve(candidate, operation, launch, epoch, latency, fault=None):
+        materialize(service, tid, candidate, operation, launch, raw, epoch, latency, fault, inputs, swiglu=True)
+
+    start_job = service.submit(task, "launch", original["id"])["job_id"]
+    serve(original, start_job, start_job, 10, 50)
+    base = service.submit(task, "test", original["id"])["job_id"]
+    serve(original, base, start_job, 20, 50)
+    review = domain.dispatch("inspect", {"task_id": tid, "profile_job_id": base}, owner=True)
+    assert review["suggested_operator_recipes"] == [{"template": SWIGLU, "benchmark_shape": shape}]
+    request = {"task_id": tid, "baseline_job_id": base, "request_id": "swiglu-service", "factor": "operator_build",
+               "value": build, "objective": "ttft_p95_ms", "minimum_gain_pct": 10.0}
+    if defect == "wrong_abi":
+        with pytest.raises(ValueError, match="matching_service_hotspot_shape_missing"):
+            domain.dispatch("prepare", request, owner=True)
+        return
+    prepared = domain.dispatch("prepare", request, owner=True)
+    ref = {"task_id": tid, "experiment_id": prepared["experiment_id"]}
+
+    def advance(name):
+        return domain.dispatch("advance", ref, owner=True)["jobs"][name]
+
+    launch = advance("launch")
+    serve(changed, launch, launch, 40, 20)
+    serve(changed, advance("test"), launch, 50, 80 if defect == "regression" else 20, defect)
+    if defect is None:
+        serve(changed, advance("confirm"), launch, 70, 20)
+        report = domain.dispatch("advance", ref, owner=True)
+        assert report["status"] == "accepted" and report["assessment"]["cases"][0]["gain_pct"] == 60
+        op = report["assessment"]["operator_execution"]
+        assert (op["template"], op["module"], op["device_kernel"], op["native_operator"]) == (
+            SWIGLU, SWIGLU_MODULE, "_pilot_swiglu", "sgl_kernel::silu_and_mul")
+        return
+    report = domain.dispatch("inspect", ref, owner=True)
+    assert report["status"] == "rollback_required"
+    if defect in {"unlinked_kernel", "early_kernel", "zero_kernel", "ambiguous_kernel"}:
+        assert report["reason"] == "operator_device_call_unverified"
+    restored = advance("rollback")
+    serve(original, restored, restored, 70, 50)
+    serve(original, advance("rollback_test"), restored, 80, 50)
+    assert domain.dispatch("advance", ref, owner=True)["status"] == "restored"
 
 
 def test_registered_sglang_profile_rechecks_approval_launch_and_private_chunks(tmp_path, monkeypatch):

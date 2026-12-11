@@ -124,6 +124,7 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_pd_parallel_trace.py](test_pd_parallel_trace.py) | 验证pd parallel trace相关行为与边界。 |
 | [test_pd_peer_data.py](test_pd_peer_data.py) | 验证两端数据帧的授权、顺序、流量限制、到期关闭及冻结配方。 |
 | [test_pd_peer_report.py](test_pd_peer_report.py) | 验证两端计数的一致性、回执身份校验和未完成测量的保留。 |
+| [test_pd_rdma_candidate.py](test_pd_rdma_candidate.py) | 验证 RDMA 候选的诊断事件、导出边界及原生制品核对。 |
 | [test_pd_rehearsal.py](test_pd_rehearsal.py) | 验证pd rehearsal相关行为与边界。 |
 | [test_pd_relay.py](test_pd_relay.py) | 验证pd 中继相关行为与边界。 |
 | [test_pd_runtime_recipe.py](test_pd_runtime_recipe.py) | 验证pd 运行时 recipe相关行为与边界。 |
@@ -143,9 +144,11 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_pd_site_packages.py](test_pd_site_packages.py) | 验证离线依赖审批、来源、磁盘与时间额度、缓存复用和内容变化的回执。 |
 | [test_pd_site_prefill.py](test_pd_site_prefill.py) | 验证逐块 KV、额外状态与辅助发送各自的结果，以及丢包和未观测的路径。 |
 | [test_pd_site_probe.py](test_pd_site_probe.py) | 用本机 HTTP 服务验证单次模型请求、超时、返回内容和探针作用域。 |
+| [test_pd_site_rdma_holder.py](test_pd_site_rdma_holder.py) | 从导出的运行包检查管理员登记的 RDMA 容器，覆盖设备错配、并用、实例替换和缺项。 |
 | [test_pd_site_server.py](test_pd_site_server.py) | 验证站点连接的 UID、帧与期限，覆盖重连、占用和套接字被替换。 |
 | [test_pd_site_serving.py](test_pd_site_serving.py) | 用实际环回 HTTP 流与双端站点状态核对在线生成、取消、丢失回执与重复派发保护。 |
 | [test_pd_staging_recovery.py](test_pd_staging_recovery.py) | 验证pd staging 恢复相关行为与边界。 |
+| [test_pd_standby.py](test_pd_standby.py) | 核对 PD 冷备用的服务准入、一次启动、验收接流、撤回及失败恢复。 |
 | [test_pd_state_batch_material.py](test_pd_state_batch_material.py) | 验证批量写入程序的导出内容、依赖摘要和运行回执。 |
 | [test_pd_transfer_probe.py](test_pd_transfer_probe.py) | 验证pd transfer 探测相关行为与边界。 |
 | [test_pd_transport_benchmark.py](test_pd_transport_benchmark.py) | 以固定缓冲验证批量写入回执对设备归属、内容、字节数和时序的要求。 |
@@ -172,6 +175,7 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_resource_probe_stream.py](test_resource_probe_stream.py) | 验证资源 探测 流式输出相关行为与边界。 |
 | [test_retrieval.py](test_retrieval.py) | 验证检索相关行为与边界。 |
 | [test_runtime_python.py](test_runtime_python.py) | 验证运行时 Python相关行为与边界。 |
+| [test_serving_comparison.py](test_serving_comparison.py) | 核对两种或三种服务的同负载对照、范围变化、失败与断线回读。 |
 | [test_serving_control.py](test_serving_control.py) | 验证serving 控制相关行为与边界。 |
 | [test_ssh_setup_recovery.py](test_ssh_setup_recovery.py) | 验证 SSH 跳板恢复、主机指纹、认证和总时限，确保已提交命令不会重放。 |
 | [test_storage.py](test_storage.py) | 验证存储相关行为与边界。 |

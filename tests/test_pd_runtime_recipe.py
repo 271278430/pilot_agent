@@ -664,6 +664,9 @@ def test_matching_single_node_baseline_is_visible_from_model_and_future_draft(sa
     model = service.readiness({"model_asset": history["model_asset"], "pd_transport": "rdma"})
     draft = service.inspect_for_agent({"task_id": target["id"]})
     assert model["prior_single_node_baselines"] == draft["prior_single_node_baselines"]
+    selected = service.readiness({"model_asset": history["model_asset"], "single_node_gpu_count": 1})
+    assert selected["prior_single_node_baselines"] == model["prior_single_node_baselines"]
+    assert "prior_single_node_baselines" not in service.readiness({"model_asset": history["model_asset"], "single_node_gpu_count": 2})
     result, = model["prior_single_node_baselines"]
     assert result["first_probe_seconds"] == 19.2 and result["tuning_settings"] == {"loader_threads": None, "gemv_autotune_max_tokens": None}
     assert (result["source_task_id"], result["run_id"], result["gpu_ids"]) == (source["id"], history["run_id"], [0])

@@ -9,6 +9,7 @@ from .distributed_recovery import DistributedRecoveryAdapter
 from .fleet_contracts import require_shared_backend
 from .node_authority import require_operation
 from .pd_site_check import ssh_route_status
+from .ray_online import CHAT, TEXT, engine_request_id
 from .store import digest
 
 
@@ -16,9 +17,11 @@ def source(name):
     return Path(__file__).with_name(name + ".py").read_text(encoding="utf-8")
 
 
-def source_digests():
-    return {name: hashlib.sha256(source(name).encode()).hexdigest() for name in
-            ("ray_node", "ray_bootstrap", "ray_worker_probe", "ray_site")}
+def source_digests(*, online=False):
+    names = ["ray_node", "ray_bootstrap", "ray_worker_probe", "ray_site"]
+    if online:
+        names.extend(["ray_online", "inference_stream"])
+    return {name: hashlib.sha256(source(name).encode()).hexdigest() for name in names}
 
 
 def native_cuda_image(image):
@@ -62,9 +65,11 @@ class RaySiteAdapter(DistributedRecoveryAdapter):
         for operation in ("containers", "inference", "network"):
             require_operation(server, operation)
         result = self.exchange(server, executor, {"action": "inspect", "role": node["role"], "gpu_id": node["gpu_ids"][0],
-            "node_identity": row["node_identity"], "site": plan["ray_site"], "members": [n["server_id"] for n in plan["nodes"]]})
+            "node_identity": row["node_identity"], "site": plan["ray_site"], "members": [n["server_id"] for n in plan["nodes"]],
+            **({"online": True, "online_protocol": plan.get("ray_online_protocol", TEXT)} if plan.get("ray_online_serving") else {})})
         if (not isinstance(result, dict) or result.get("gpu_uuid") != row["ray_gpu_uuid"]
-                or result.get("network_id") != plan["ray_site"]["network_id"]):
+                or result.get("network_id") != plan["ray_site"]["network_id"]
+                or plan.get("ray_online_serving") and result.get("online_protocol") != plan.get("ray_online_protocol", TEXT)):
             raise ValueError("Ray overlay or physical GPU differs from node observation")
         return {**result, "completion_protocol": 2}
 
@@ -72,19 +77,39 @@ class RaySiteAdapter(DistributedRecoveryAdapter):
         if not checked["ready_for_review"] or any(not n.get("ray_site_binding") for n in checked["nodes"]):
             raise ValueError("The Ray site is missing reviewed network or device identity")
 
+    def online_authority(self, node, row):
+        from .distributed_contracts import DistributedNode
+        from .distributed_service import authority_for_node
+
+        current = self.registry.get(node["server_id"])
+        grant = authority_for_node(current, DistributedNode.model_validate(node))
+        if (current["policy_revision"] != row["policy_revision"] or grant["mode"] != "review" or not grant["enabled"]
+                or grant["missing_gpu_ids"] or grant["missing_port_roles"] or grant["missing_operations"] or grant["insufficient_limits"]
+                or not self.assets.executor(node["server_id"])["enabled"]):
+            raise ValueError("Ray online permission changed since review")
+
     def call(self, task, node, action, **extra):
         server, executor, scope = self._binding(task, node)
         require_shared_backend(executor)
         row = next(r for r in task["review"]["scope"]["nodes"] if r["server_id"] == node["server_id"])
-        if action not in {"fence", "settle"}:
+        cleanup = action in {"fence", "settle", "online_cancel", "online_disarm"}
+        if not cleanup:
             for op in ("inference", "containers", "network"):
                 require_operation(self.registry.get(node["server_id"]), op)
+        if action.startswith("online_") and not cleanup:
+            self.online_authority(node, row)
+        timeout = min(600, max(50, int(task["deadline"] - time.time()))) if action == "launch" else 50
+        call_deadline = extra.pop("call_deadline", None)
+        if call_deadline is not None:
+            timeout = min(10, call_deadline - time.time())
+            if timeout <= 0:
+                raise TimeoutError("Original Ray request expired")
         return self.exchange(server, executor, {"action": action, "scope": scope, "deadline": task["deadline"],
             "role": node["role"], "gpu_id": node["gpu_ids"][0], "gpu_uuid": row["ray_site_binding"]["gpu_uuid"],
             "node_identity": row["node_identity"], "image_digest": row["image_digest"], "model_digest": row["model_digest"],
             "model_path": row["model_path"], "limits": node["limits"], "site": task["plan"]["ray_site"],
             "members": [n["server_id"] for n in task["plan"]["nodes"]], **extra},
-            timeout=min(600, max(50, int(task["deadline"] - time.time()))) if action == "launch" else 50)
+            timeout=timeout)
 
     def launch(self, task, node):
         plan, role = task["plan"], node["role"]
@@ -98,12 +123,19 @@ class RaySiteAdapter(DistributedRecoveryAdapter):
                   "gcs": plan["ray_site"]["head_address"] + ":" + str(head["ports"]["gcs"]),
                   "address": plan["ray_site"][role + "_address"], "ray": commands[role],
                   "serve": commands["serve"] if role == "head" else None}
+        if plan.get("ray_online_serving"):
+            config["online"] = {"version": plan.get("ray_online_protocol", TEXT), "role": role, "model": plan["served_model_name"], "port": head["ports"]["api"],
+                                "max_tokens": plan["max_new_tokens"], "max_concurrency": plan["max_concurrency"],
+                                "deadline": task["deadline"], "run_id": task["run_id"]}
+            config["online_sources"] = {name: source(name) for name in ("ray_online", "inference_stream")}
         return self.call(task, node, "launch", bootstrap=source("ray_bootstrap"), config=config)
 
     def verify(self, task):
         nodes = task["plan"]["nodes"]
         head = next(n for n in nodes if n["role"] == "head")
         probe = {"port": head["ports"]["api"], "request": task["acceptance_probe_id"], "model": task["plan"]["served_model_name"]}
+        if task["plan"].get("ray_online_protocol") == CHAT:
+            probe["protocol"] = CHAT
         while time.time() < task["deadline"]:
             health = self.call(task, head, "health", probe=probe)
             if not isinstance(health, dict) or type(health.get("ready")) is not bool:
@@ -133,19 +165,21 @@ def verified_site_workers(task, evidence):
     http, workers = evidence["http"], evidence["ray"]["workers"]
     response_id = http.get("engine_response_id")
     probe = task["acceptance_probe_id"]
-    if (http.get("path") != "/v1/completions" or (http.get("output") or "").strip() != "4" or not isinstance(response_id, str)
-            or response_id != "cmpl-" + probe or type(http.get("prompt_tokens")) is not int or http["prompt_tokens"] <= 0
+    protocol = task["plan"].get("ray_online_protocol", TEXT)
+    chat = protocol == CHAT
+    if (http.get("path") != ("/v1/chat/completions" if chat else "/v1/completions") or (http.get("output") or "").strip() != "4" or not isinstance(response_id, str)
+            or response_id != ("chatcmpl-" if chat else "cmpl-") + probe or type(http.get("prompt_tokens")) is not int or http["prompt_tokens"] <= 0
             or type(http.get("completion_tokens")) is not int or not 1 <= http["completion_tokens"] <= 8):
         return False
     scope = {row["server_id"]: row for row in task["review"]["scope"]["nodes"]}
     protocols = [(row.get("ray_site_binding") or {}).get("completion_protocol") for row in scope.values()]
-    if any(v is not None for v in protocols) or "completion_response" in http:
+    if task["plan"].get("ray_online_serving") or any(v is not None for v in protocols) or "completion_response" in http:
         from .ray_node import completion_receipt
 
         if not all(type(v) is int and v == 2 for v in protocols):
             return False
         try:
-            if completion_receipt({"request": probe, "model": task["plan"]["served_model_name"]}, http.get("completion_response")) != http:
+            if completion_receipt({"request": probe, "model": task["plan"]["served_model_name"], **({"protocol": CHAT} if chat else {})}, http.get("completion_response")) != http:
                 return False
         except (KeyError, TypeError, ValueError):
             return False
@@ -153,7 +187,7 @@ def verified_site_workers(task, evidence):
     for worker in workers:
         expected = scope[worker["server_id"]]
         pg = worker.get("placement_group_id")
-        if (worker.get("engine_request_id") != response_id + "-0"
+        if (worker.get("engine_request_id") != engine_request_id(protocol, probe)
                 or not isinstance(pg, str) or not re.fullmatch("[0-9a-f]{8,128}", pg) or not any(c != "0" for c in pg)
                 or type(worker.get("rank")) is not int or worker["rank"] not in {0, 1}
                 or type(worker.get("bundle_index")) is not int or worker["bundle_index"] not in {0, 1}
@@ -164,6 +198,10 @@ def verified_site_workers(task, evidence):
                 or type(worker.get("scheduled_tokens")) is not int or worker["scheduled_tokens"] <= 0
                 or worker.get("gpu_uuid") != (expected.get("ray_site_binding") or {}).get("gpu_uuid")
                 or worker.get("image_digest") != expected.get("image_digest")):
+            return False
+        if (task["plan"].get("ray_online_serving") and (expected["ray_site_binding"].get("online_protocol") != protocol
+                or type(worker.get("host_gpu_start_ticks")) is not int or worker["host_gpu_start_ticks"] <= 0
+                or not isinstance(worker.get("container_started_at"), str) or not 1 <= len(worker["container_started_at"]) <= 80)):
             return False
         ranks.add(worker["rank"])
         groups.add(pg)

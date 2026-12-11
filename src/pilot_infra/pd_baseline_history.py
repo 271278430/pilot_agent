@@ -91,7 +91,7 @@ def _observed_baseline(run_id, task_id, receipt, plan, stages):
     return observation
 
 
-def matching_baselines(db, targets, *, context_length=None, concurrency=None, state_pool=False):
+def matching_baselines(db, targets, *, context_length=None, concurrency=None, gpu_count=None, state_pool=False):
     """Project only bounded successful Owner observations that still match the selected assets."""
     targets = [target for target in targets if target]
     if not targets:
@@ -112,6 +112,7 @@ def matching_baselines(db, targets, *, context_length=None, concurrency=None, st
         LEFT JOIN pd_runner_batches b ON b.id=r.id AND b.task_id=r.task_id
         WHERE json_extract(t.data,'$.session_id') IS NULL AND json_extract(t.data,'$.plan.mode')='sglang_pd'
           AND (:context_length IS NULL OR json_extract(t.data,'$.plan.context_length')=:context_length)
+          AND (:gpu_count IS NULL OR json_array_length(r.receipt,'$.gpu_ids')=:gpu_count)
           AND (:concurrency IS NULL OR (b.warm_ok=1 AND CASE WHEN json_valid(b.raw)
                THEN json_extract(b.raw,'$.measured.concurrency') END=:concurrency))
           AND json_extract(r.receipt,'$.execution_mode')='single_node_baseline'
@@ -122,7 +123,7 @@ def matching_baselines(db, targets, *, context_length=None, concurrency=None, st
           AND json_type(r.receipt,'$.baseline_assets.runtime_packages_sha256') IS NOT NULL
           AND EXISTS (SELECT 1 FROM json_each(r.receipt,'$.stages') s WHERE s.type='object' AND json_extract(s.value,'$.stage')='generation_observed')
         ORDER BY r.sequence DESC""", {"targets": json.dumps(targets), "context_length": context_length,
-                                   "concurrency": concurrency, "state_pool": int(state_pool)})
+                                   "concurrency": concurrency, "gpu_count": gpu_count, "state_pool": int(state_pool)})
     history = []
     for run_id, task_id, raw, saved, checksum, raw_batch, batch_sha, warm_ok in rows:
         receipt, plan = json.loads(raw), json.loads(saved)
@@ -181,7 +182,7 @@ def performance_experience(service, baselines, platforms_by_server):
             continue
         facts = report["candidate"]
         observations.append({
-            "server_id": server, "image_asset": candidate["image_asset"], "platform": platform,
+            "server_id": server, "image_asset": candidate["image_asset"], "platform": platform, "gpu_ids": candidate["gpu_ids"],
             "setting": change["key"], "baseline_value": change["baseline"], "candidate_value": change["candidate"],
             "baseline_run_id": baseline["run_id"], "candidate_run_id": candidate["run_id"],
             "context_length": candidate["context_length"], "concurrency": facts["concurrency"],

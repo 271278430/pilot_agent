@@ -188,6 +188,19 @@ def rank_trace(plan, geometry, candidate, request_id):
     return {"workers": workers, "gpu_uuids": uuids}
 
 
+def record_layout_probe(plan, geometry, result, launch):
+    candidate = result["candidate_digest"]
+    nonce = "pilot-" + candidate[:16] + "-" + uuid.uuid4().hex
+    sample = {"client_request_id": nonce, "ok": True, "input_tokens": 32, "output_tokens": 2, "started_at": 8, "finished_at": 9,
+              "events": [{"id": "cmpl-" + nonce, "model": plan["model_asset"], "usage": {"prompt_tokens": 32, "completion_tokens": 2}}]}
+    raw = rank_trace(plan, geometry, candidate, nonce)
+    result["parallel_measurement"] = {"job_id": result["job_id"], "candidate_digest": candidate, "container_id": launch["container_id"],
+        "sample": sample, "raw": raw, "raw_sha256": digest(raw), "protocol": "vllm-v1-eager-prefill32-decode1",
+        **verify_layout(plan, geometry, candidate, sample, raw)}
+    result["gates"]["parallel_layout"] = True
+    return result["parallel_measurement"]
+
+
 def test_test_job_uses_separate_forward_after_matrix_and_suggests_new_review(monkeypatch):
     value, model, asset, geometry = ordinary_scope()
     candidate = {"id": "c1", "digest": "f" * 64, "serving": value["serving"]}
@@ -437,17 +450,25 @@ def test_expert_collective_hook_records_completed_tensor_payload_and_restores_or
 @pytest.mark.parametrize("defect,reason", [(None, None), ("wrong-job", "parallel_execution_unverified"),
     ("uuid", "parallel_execution_unverified"), ("stale-receipt", "parallel_execution_unverified"),
     ("activity-summary", "parallel_execution_unverified"), ("legacy-activity", None),
-    ("cache", "workload_mismatch"), ("model", "incomplete_measurements")])
+    ("cache", "workload_mismatch"), ("model", "incomplete_measurements"), ("repeat", "same_layout"),
+    ("memory", "configuration_mismatch"), ("rank-order", None)])
 def test_ordinary_two_job_comparison_rechecks_raw_forward_for_different_layouts_on_identical_gpus(tmp_path, defect, reason):
     from pilot_infra import benchmark
-    from pilot_infra.deployment_comparison import compare_runs
+    from pilot_infra.deployment_comparison import compare_runs, layout_difference, load_run
     from pilot_infra.service import InfraService
     from tests.test_inference_metrics import record_tp_test
 
     service = InfraService(tmp_path)
     jobs = []
     for number, cfg in enumerate(({"tensor_parallel_size": 4}, {"tensor_parallel_size": 2, "pipeline_parallel_size": 2, "pipeline_layers": [2, 2]})):
+        if defect in ("repeat", "rank-order"):
+            cfg = {"tensor_parallel_size": 4}
         value, model, image_asset, geometry = ordinary_scope(cfg)
+        if number and defect == "rank-order":
+            value["gpu_ids"].reverse()
+            geometry = compile_layout(cfg, [(value["machine_id"], i) for i in value["gpu_ids"]], model, image_asset)
+        if number and defect == "memory":
+            value["serving"]["mem_fraction_static"] += .01
         files = [{"path": "model.safetensors", "bytes": 100, "sha256": "a" * 64}, {"path": "tokenizer.json", "bytes": 8, "sha256": "b" * 64}]
         model["manifest"].update(digest=digest(files), files=files)
         model["manifest_digest"] = digest(files)
@@ -462,19 +483,13 @@ def test_ordinary_two_job_comparison_rechecks_raw_forward_for_different_layouts_
         def adapt(plan, tested, launch, number=number, model=model, geometry=geometry):
             tested["identity"]["engine"] = launch["engine"] = "vllm"
             tested["protocol"] = "pilot-quality-smoke-v2+vllm-completions-matrix-v2"
-            candidate = tested["candidate_digest"]
-            nonce = "pilot-" + candidate[:16] + "-" + uuid.uuid4().hex
-            sample = {"client_request_id": nonce, "ok": True, "input_tokens": 32, "output_tokens": 2, "started_at": 8, "finished_at": 9,
-                      "events": [{"id": "cmpl-" + nonce, "model": model["id"], "usage": {"prompt_tokens": 32, "completion_tokens": 2}}]}
-            raw = rank_trace(plan, geometry, candidate, nonce)
+            receipt = record_layout_probe(plan, geometry, tested, launch)
+            raw = receipt["raw"]
             if defect == "legacy-activity" and not number:
                 for worker in raw["workers"]:
                     for stage in worker["stages"]:
                         stage.pop("cuda_activity")
-            receipt = tested["parallel_measurement"] = {"job_id": tested["job_id"], "candidate_digest": candidate,
-                "container_id": launch["container_id"], "sample": sample, "raw": raw, "raw_sha256": digest(raw),
-                "protocol": "vllm-v1-eager-prefill32-decode1", **verify_layout(plan, geometry, candidate, sample, raw)}
-            tested["gates"]["parallel_layout"] = True
+                receipt.update(raw_sha256=digest(raw), **verify_layout(plan, geometry, tested["candidate_digest"], receipt["sample"], raw))
             case, = tested["cases"]
             length, workload = case["input_length"], plan["workload"]
             payload = VLLMEngine.performance_payload(SimpleNamespace(model=model), length, workload)
@@ -500,6 +515,12 @@ def test_ordinary_two_job_comparison_rechecks_raw_forward_for_different_layouts_
         jobs.append(record_tp_test(service, value["gpu_ids"], placement=placement, transform_result=adapt))
     result = compare_runs(service, {"baseline_job_id": jobs[0], "candidate_job_id": jobs[1]})
     assert result["reason"] == reason, result
+    if defect in ("repeat", "memory"):
+        with service.store.db() as db:
+            runs = [load_run(service, db, {"job_id": job}) for job in jobs]
+            assert layout_difference(*runs, compare_recipes=True) == reason
     if reason is None:
         assert result["status"] == "paired_observation" and result["rank_execution_scope"] == "dedicated_forward_probe"
-        assert result["rank_execution_verified"] and result["baseline"]["tp_size"] == 4 and result["candidate"]["tp_size"] == 2
+        assert result["rank_execution_verified"] and result["baseline"]["tp_size"] == 4
+        assert result["candidate"]["tp_size"] == (4 if defect == "rank-order" else 2)
+        assert result["baseline"]["layout_sha256"] != result["candidate"]["layout_sha256"]

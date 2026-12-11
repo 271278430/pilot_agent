@@ -4,9 +4,20 @@ import argparse
 import json
 from pathlib import Path
 
+from pydantic import ValidationError
+
+from pilot_infra.localization import public_error
+
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    try:
+        return run(parser, argv)
+    except ValidationError as error:
+        parser.error(public_error(error))
+
+
+def run(parser, argv):
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("category", choices=["software", "network", "distributed", "deployment", "optimization", "serving"])
     parser.add_argument("action")
@@ -15,9 +26,12 @@ def main(argv=None):
     parser.add_argument("--server-id", action="append", help="Registered node ID; repeat to filter deployment advice")
     parser.add_argument("--model-asset", help="Registered model asset ID for deployment advice")
     parser.add_argument("--context-length", type=int, help="Target context length in tokens")
+    parser.add_argument("--input-tokens", type=int, help="Prompt length for each measured request")
+    parser.add_argument("--output-tokens", type=int, help="Generated token limit for each measured request")
     parser.add_argument("--concurrency", type=int, help="Target concurrent request count")
     parser.add_argument("--objective", choices=["resource_efficiency", "latency", "throughput"])
     parser.add_argument("--comparison-engine", choices=["sglang", "vllm"], help="Compare measured placements using this engine")
+    parser.add_argument("--single-node-gpu-count", type=int, choices=range(1, 9), help="Compare single-node layouts with exactly this many GPUs")
     parser.add_argument("--ttft-slo-ms", type=float, help="First-token latency target for measuring SLO-qualified requests per second")
     parser.add_argument("--pd-transport", choices=["rdma", "ssh_tcp"], help="Filter the PD candidates by transport")
     parser.add_argument("--review-digest", help="Reviewed digest for a distributed start or a saved layout comparison")
@@ -46,10 +60,14 @@ def main(argv=None):
         from pilot_host.owner_rpc import owner_request
 
         actions = ({"inspect", "prepare", "advance"} if args.category == "optimization" else
-                   {"list", "view", "create", "scale", "release", "rollback", "retire", "reconcile", "generate", "cancel"})
+                   {"list", "view", "create", "scale", "release", "rollback", "retire", "reconcile", "generate", "cancel",
+                    "compare", "compare-step", "compare-get", "compare-list"})
         options = {key for key, value in vars(args).items() if value is not None} - {"root", "category", "action"}
         if args.action not in actions or options - {"file", "task_id"}:
             parser.error(f"Choose a supported {args.category} action with --file or --task-id")
+        if args.category == "serving" and args.action.startswith("compare") and (
+                args.task_id or args.action != "compare-list" and not args.file):
+            parser.error("Use serving compare, compare-step or compare-get with --file, or serving compare-list")
         payload = json.loads(args.file.read_text(encoding="utf-8-sig")) if args.file else {}
         if not isinstance(payload, dict) or args.task_id and payload.get("task_id", args.task_id) != args.task_id:
             parser.error("Supply one JSON object for the selected task")
@@ -89,7 +107,8 @@ def main(argv=None):
     advice = args.category == "distributed" and args.action in ("recommend", "readiness")
     filters = {key: value for key, value in (
         ("model_asset", args.model_asset), ("context_length", args.context_length), ("concurrency", args.concurrency),
-        ("objective", args.objective), ("comparison_engine", args.comparison_engine),
+        ("input_tokens", args.input_tokens), ("output_tokens", args.output_tokens),
+        ("objective", args.objective), ("comparison_engine", args.comparison_engine), ("single_node_gpu_count", args.single_node_gpu_count),
         ("pd_transport", args.pd_transport), ("ttft_slo_ms", args.ttft_slo_ms)) if value is not None}
     if filters and not advice:
         parser.error("Deployment advice filters apply to distributed recommend or readiness")
@@ -100,6 +119,30 @@ def main(argv=None):
             parser.error("Supply deployment filters with --file or as command-line options")
         if any((args.task_id, args.run_id, args.phase, args.baseline_id)):
             parser.error("distributed recommend and readiness accept a model, node and workload selection")
+    if (args.category, args.action) == ("distributed", "inspect-rdma-elf"):
+        from pilot_infra.pd_rdma_candidate import inspect_elf
+
+        options = {key for key, value in vars(args).items() if value is not None} - {"root", "category", "action"}
+        if options != {"file", "review_digest"}:
+            parser.error("distributed inspect-rdma-elf requires --file ENGINE.so --review-digest APPROVED_SHA256")
+        try:
+            receipt = inspect_elf(args.file, args.review_digest)
+        except (ValueError, OSError) as exc:
+            parser.error(public_error(exc))
+        print(json.dumps(receipt, ensure_ascii=False, indent=2))
+        return
+    if (args.category, args.action) == ("distributed", "export-rdma-candidate"):
+        from pilot_infra.pd_rdma_candidate import export_candidate
+
+        options = {key for key, value in vars(args).items() if value is not None} - {"root", "category", "action"}
+        if options != {"file", "source_root", "output"}:
+            parser.error("distributed export-rdma-candidate requires --file MOONCAKE.tar.gz --source-root SGLANG_DIR --output NEW.zip")
+        try:
+            receipt = export_candidate(args.file, args.source_root, args.output)
+        except (ValueError, OSError) as exc:
+            parser.error(public_error(exc))
+        print(json.dumps(receipt, ensure_ascii=False, indent=2))
+        return
     if (args.category, args.action) == ("distributed", "export-site-runtime"):
         if args.output is None or any(v is not None for v in (args.task_id, args.file, args.server_id,
                 args.review_digest, args.run_id, args.phase, args.baseline_id, args.source_root)):
@@ -109,7 +152,7 @@ def main(argv=None):
         try:
             receipt = export_site_runtime(args.output)
         except (ValueError, OSError) as exc:
-            parser.error(str(exc))
+            parser.error(public_error(exc))
         print(json.dumps(receipt, ensure_ascii=False, indent=2))
         return
     if (args.category, args.action) == ("distributed", "export-site-candidates"):
@@ -121,7 +164,7 @@ def main(argv=None):
         try:
             receipt = export_site_candidates(args.source_root, args.output)
         except (ValueError, OSError) as exc:
-            parser.error(str(exc))
+            parser.error(public_error(exc))
         print(json.dumps(receipt, ensure_ascii=False, indent=2))
         return
     if args.source_root is not None:
@@ -206,7 +249,7 @@ def main(argv=None):
             try:
                 value = InfraService(args.root).dispatch("infra-distributed-readiness", "", "owner", payload if args.file else filters)
             except ValueError as exc:
-                parser.error(str(exc))
+                parser.error(public_error(exc))
         elif args.action in {"create", "preflight", "adopt"} and args.file and not args.task_id:
             value = InfraService(args.root).dispatch("infra-distributed-" + args.action, "", "owner", payload)
         elif args.action in {"review", "view", "stop", "recover"} and args.task_id and not args.file:

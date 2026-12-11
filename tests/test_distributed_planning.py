@@ -45,6 +45,15 @@ def plan(mode="sglang_pd"):
     }
 
 
+def tcp_plan(topology=None):
+    value = plan() if topology is None else topology
+    value["pd_transport"] = "ssh_tcp"
+    for node in value["nodes"]:
+        node["rdma_device"] = None
+        node.pop("rdma_devices", None)
+    return value
+
+
 def test_preflight_and_agent_report_node_disk_and_lease_gaps_with_executor_disabled(tmp_path):
     from tests.test_resource_authority import fixture
     infra, resources, _ = fixture(tmp_path)
@@ -705,7 +714,7 @@ def _fixture_pd_manifest(node, reviewed):
                       for rank, gpu in enumerate(node["gpu_ids"])]}
 
 
-def preflight_fixture(tmp_path, monkeypatch, *, simulated_state_inspector=True):
+def preflight_fixture(tmp_path, monkeypatch, *, simulated_state_inspector=True, transport="local"):
     now = time.time()
     servers, observations, executors, models, images = {}, {}, {}, [], []
     for index, node in enumerate(plan()["nodes"]):
@@ -716,7 +725,7 @@ def preflight_fixture(tmp_path, monkeypatch, *, simulated_state_inspector=True):
                     "probe": {"executor_epoch": str(index + 1) * 32}}
         executors[key] = executor
         server = {"id": key, "revision": 1, "policy_revision": 1, "enabled": True,
-                  "connection": {"transport": "local"},
+                  "connection": {"transport": transport},
                   "last_node_check": {"ready": True, "server_revision": 1, "received_at": now,
                                       "node_identity": executor["node_identity"],
                                       "paths": {"root": {"ready": True, "path": executor["root"], "device": 42},
@@ -775,6 +784,8 @@ def preflight_fixture(tmp_path, monkeypatch, *, simulated_state_inspector=True):
     service = DistributedService(infra, clock=lambda: now)
     service.registry = SimpleNamespace(get=lambda key: servers[key], db=service.registry.db)
     service.assets = SimpleNamespace(executor=lambda key: executors[key])
+    if transport == "ssh":
+        monkeypatch.setattr("pilot_infra.asset_service.AssetService.executor", lambda self, key: executors[key])
     monkeypatch.setattr("pilot_infra.distributed_service.worker_current", lambda _: True)
     if simulated_state_inspector:
         # Test-only substitute for the future independent engine inspector.
@@ -1388,7 +1399,7 @@ def test_tampered_plan_blocks_before_any_launch(tmp_path, monkeypatch):
 
 
 def evidence_task(mode):
-    value = plan(mode)
+    value = tcp_plan() if mode == "sglang_pd" else plan(mode)
     for node in value["nodes"]:
         node["gpu_ids"].append(node["gpu_ids"][0] + 2)
     reviewed = [{"server_id": node["server_id"], "node_identity": str(index) * 64,
@@ -1537,6 +1548,30 @@ def test_pd_acceptance_can_correlate_different_probe_and_engine_ids():
     assert DistributedService.verified_evidence(task, evidence)
 
 
+@pytest.mark.pilot_scenario("cross_node")
+@pytest.mark.parametrize("explicit_transport", [True, False])
+def test_legacy_mooncake_records_remain_readable_without_attesting_rdma(tmp_path, monkeypatch, explicit_transport):
+    service, *_ = preflight_fixture(tmp_path, monkeypatch)
+    service.adapter = Adapter()
+    task = service.create(plan())
+    if not explicit_transport:
+        task["plan"].pop("pd_transport")
+        task["plan_digest"] = digest(task["plan"])
+        with service.store.db() as db:
+            db.execute("UPDATE pd_tasks SET data=? WHERE id=?", (json.dumps(task), task["id"]))
+    task = service.review(task["id"])["task"]
+    task.update(run_id="a" * 32, acceptance_probe_id="b" * 32, status="stopped")
+    task["evidence"] = simulated_evidence(task)
+    assert not service.verified_evidence(task, task["evidence"])
+    with service.store.db() as db:
+        db.execute("UPDATE pd_tasks SET data=? WHERE id=?", (json.dumps(task), task["id"]))
+    assert service.get(task["id"])["evidence"] == task["evidence"]
+    result = service.inspect_for_agent({"task_id": task["id"], "run_id": task["run_id"]})
+    assert result["integrity"] and not result["ready_for_execution"]
+    assert result["formal_run"] == {"run_id": task["run_id"], "status": "stopped", "request_verified": False,
+                                    "transfer_verification": {"status": "unconfirmed", "reason": "rdma_request_evidence_missing"}}
+
+
 @pytest.mark.parametrize("defect", [
     "old_run", "old_review", "old_worker", "wrong_device", "foreign_identity", "duplicate_worker",
     "same_ray_node", "missing_worker", "other_probe", "old_worker_review", "no_model_forward",
@@ -1580,14 +1615,14 @@ def test_ray_acceptance_rejects_stale_or_unmatched_model_workers(defect):
 
 
 def test_old_acceptance_evidence_fails_start_and_releases_after_cleanup(tmp_path, monkeypatch):
-    service, *_ = preflight_fixture(tmp_path, monkeypatch)
+    service, *_ = preflight_fixture(tmp_path, monkeypatch, transport="ssh")
     class OldEvidenceAdapter(Adapter):
         def verify(self, task):
             evidence = simulated_evidence(task)
             evidence["run_id"] = "c" * 32
             return evidence
     adapter = service.adapter = OldEvidenceAdapter()
-    task = service.create(plan())
+    task = service.create(tcp_plan())
     review = service.review(task["id"])
     result = service.start(task["id"], review["review_digest"])
     assert result["status"] == "failed" and result["restored"]
@@ -1595,9 +1630,9 @@ def test_old_acceptance_evidence_fails_start_and_releases_after_cleanup(tmp_path
 
 
 def test_reviewed_start_reserves_both_nodes_and_stop_releases_locks(tmp_path, monkeypatch):
-    service, *_ = preflight_fixture(tmp_path, monkeypatch)
+    service, *_ = preflight_fixture(tmp_path, monkeypatch, transport="ssh")
     adapter = service.adapter = Adapter()
-    task = service.create(plan())
+    task = service.create(tcp_plan())
     review = service.review(task["id"])
     assert review["review_digest"]
     running = service.start(task["id"], review["review_digest"])
@@ -1695,9 +1730,9 @@ def test_live_pd_role_probe_reports_partial_results_without_mutation(tmp_path, c
 
 
 def test_launch_and_cleanup_follow_roles_even_if_plan_nodes_are_reversed(tmp_path, monkeypatch):
-    service, *_ = preflight_fixture(tmp_path, monkeypatch)
+    service, *_ = preflight_fixture(tmp_path, monkeypatch, transport="ssh")
     adapter = service.adapter = Adapter()
-    value = plan()
+    value = tcp_plan()
     value["nodes"].reverse()
     task = service.create(value)
     review = service.review(task["id"])
@@ -1723,14 +1758,14 @@ def test_ray_head_precedes_worker_when_plan_order_is_reversed(tmp_path, monkeypa
 
 
 def test_expiry_during_acceptance_cleans_instead_of_reporting_running(tmp_path, monkeypatch):
-    service, *_ = preflight_fixture(tmp_path, monkeypatch)
+    service, *_ = preflight_fixture(tmp_path, monkeypatch, transport="ssh")
     class ExpiringAdapter(Adapter):
         def verify(self, task):
             evidence = super().verify(task)
             service.clock = lambda: task["deadline"]
             return evidence
     adapter = service.adapter = ExpiringAdapter()
-    task = service.create(plan())
+    task = service.create(tcp_plan())
     review = service.review(task["id"])
     result = service.start(task["id"], review["review_digest"])
     assert result["status"] == "failed" and result["restored"]
@@ -1739,10 +1774,10 @@ def test_expiry_during_acceptance_cleans_instead_of_reporting_running(tmp_path, 
 
 
 def test_lost_launch_ack_and_unknown_cleanup_keep_all_locks_until_confirmed(tmp_path, monkeypatch):
-    service, *_ = preflight_fixture(tmp_path, monkeypatch)
+    service, *_ = preflight_fixture(tmp_path, monkeypatch, transport="ssh")
     adapter = service.adapter = Adapter()
     adapter.fail_launch, adapter.fail_cleanup = "node-1", True
-    task = service.create(plan())
+    task = service.create(tcp_plan())
     review = service.review(task["id"])
     value = service.start(task["id"], review["review_digest"])
     assert value["status"] == "unknown" and lock_count(service) == 6
@@ -1753,7 +1788,7 @@ def test_lost_launch_ack_and_unknown_cleanup_keep_all_locks_until_confirmed(tmp_
 
 
 def test_recovery_fences_even_unsubmitted_nodes_before_releasing_locks(tmp_path, monkeypatch):
-    service, *_ = preflight_fixture(tmp_path, monkeypatch)
+    service, *_ = preflight_fixture(tmp_path, monkeypatch, transport="ssh")
     entered, resume = threading.Event(), threading.Event()
     class FencedAdapter(Adapter):
         def __init__(self):
@@ -1772,7 +1807,7 @@ def test_recovery_fences_even_unsubmitted_nodes_before_releasing_locks(tmp_path,
             return super().fence_and_stop(task, node)
 
     adapter = service.adapter = FencedAdapter()
-    task = service.create(plan())
+    task = service.create(tcp_plan())
     review = service.review(task["id"])
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(service.start, task["id"], review["review_digest"])
@@ -1787,13 +1822,13 @@ def test_recovery_fences_even_unsubmitted_nodes_before_releasing_locks(tmp_path,
 
 
 def test_recovery_keeps_locks_when_fencing_is_unconfirmed(tmp_path, monkeypatch):
-    service, *_ = preflight_fixture(tmp_path, monkeypatch)
+    service, *_ = preflight_fixture(tmp_path, monkeypatch, transport="ssh")
     class UnconfirmedAdapter(Adapter):
         def fence_and_stop(self, task, node):
             return {"restored": True, "fenced": False}
     adapter = service.adapter = UnconfirmedAdapter()
     adapter.fail_launch = "node-1"
-    task = service.create(plan())
+    task = service.create(tcp_plan())
     review = service.review(task["id"])
     assert service.start(task["id"], review["review_digest"])["status"] == "unknown"
     assert service.recover(task["id"])["status"] == "unknown"
@@ -1804,13 +1839,13 @@ def test_recovery_keeps_locks_when_fencing_is_unconfirmed(tmp_path, monkeypatch)
 
 
 def test_foreign_run_cleanup_receipt_cannot_release_reservations(tmp_path, monkeypatch):
-    service, *_ = preflight_fixture(tmp_path, monkeypatch)
+    service, *_ = preflight_fixture(tmp_path, monkeypatch, transport="ssh")
     class ForeignReceiptAdapter(Adapter):
         def fence_and_stop(self, task, node):
             return {"restored": True, "fenced": True, "run_id": "other", "server_id": node["server_id"]}
     adapter = service.adapter = ForeignReceiptAdapter()
     adapter.fail_launch = "node-1"
-    task = service.create(plan())
+    task = service.create(tcp_plan())
     review = service.review(task["id"])
     assert service.start(task["id"], review["review_digest"])["status"] == "unknown"
     assert lock_count(service) == 6
@@ -1820,9 +1855,9 @@ def test_foreign_run_cleanup_receipt_cannot_release_reservations(tmp_path, monke
 
 
 def test_recovery_takes_over_interrupted_stopping_without_replaying(tmp_path, monkeypatch):
-    service, *_ = preflight_fixture(tmp_path, monkeypatch)
+    service, *_ = preflight_fixture(tmp_path, monkeypatch, transport="ssh")
     adapter = service.adapter = Adapter()
-    task = service.create(plan())
+    task = service.create(tcp_plan())
     review = service.review(task["id"])
     running = service.start(task["id"], review["review_digest"])
     running.update(status="stopping", stop_id="interrupted", stop_failed=False)
@@ -1837,9 +1872,9 @@ def test_recovery_takes_over_interrupted_stopping_without_replaying(tmp_path, mo
 
 
 def test_failed_start_recovery_remains_failed_after_cleanup_retry(tmp_path, monkeypatch):
-    service, *_ = preflight_fixture(tmp_path, monkeypatch)
+    service, *_ = preflight_fixture(tmp_path, monkeypatch, transport="ssh")
     adapter = service.adapter = Adapter()
-    task = service.create(plan())
+    task = service.create(tcp_plan())
     review = service.review(task["id"])
     running = service.start(task["id"], review["review_digest"])
     running.update(status="starting", error=None)
@@ -1853,9 +1888,9 @@ def test_failed_start_recovery_remains_failed_after_cleanup_retry(tmp_path, monk
 
 
 def test_spoofed_success_or_changed_scope_never_leaves_a_running_service(tmp_path, monkeypatch):
-    service, servers, *_ = preflight_fixture(tmp_path, monkeypatch)
+    service, servers, *_ = preflight_fixture(tmp_path, monkeypatch, transport="ssh")
     adapter = service.adapter = Adapter()
-    task = service.create(plan())
+    task = service.create(tcp_plan())
     review = service.review(task["id"])
     servers["node-1"]["revision"] += 1
     with pytest.raises(ValueError, match="重新审阅"):
@@ -1886,9 +1921,9 @@ def test_active_or_uncertain_cross_node_run_keeps_both_nodes_assets_immutable(tm
     from pilot_infra.asset_service import AssetService
     from tests.test_fleet_assets import model_request, recipe
 
-    service, *_ = preflight_fixture(tmp_path, monkeypatch)
+    service, *_ = preflight_fixture(tmp_path, monkeypatch, transport="ssh")
     adapter = service.adapter = Adapter()
-    task = service.create(plan())
+    task = service.create(tcp_plan())
     review = service.review(task["id"])
     assert service.start(task["id"], review["review_digest"])["status"] == "running"
     assets = AssetService(tmp_path)
@@ -1971,13 +2006,13 @@ def test_owner_api_requires_review_digest_and_configured_site_to_start(tmp_path)
 
 
 def test_concurrent_start_admits_only_one_coordinator(tmp_path, monkeypatch):
-    service, *_ = preflight_fixture(tmp_path, monkeypatch)
+    service, *_ = preflight_fixture(tmp_path, monkeypatch, transport="ssh")
     barrier = threading.Barrier(2)
     class CompetingAdapter(Adapter):
         def preflight(self, task, checked):
             barrier.wait(timeout=10)
     adapter = service.adapter = CompetingAdapter()
-    task = service.create(plan())
+    task = service.create(tcp_plan())
     review = service.review(task["id"])
 
     def run():

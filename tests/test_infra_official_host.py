@@ -77,7 +77,7 @@ def seed_browser_image_history(root, draft):
 
 
 def record_browser_pd_runs(root, monkeypatch):
-    from tests.test_distributed_planning import plan as distributed_plan
+    from tests.test_distributed_planning import tcp_plan as distributed_plan
     from tests.test_pd_host_lifecycle import prepare_host_site
 
     examples = []
@@ -261,7 +261,9 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
             )
         client = httpx.Client(follow_redirects=True, timeout=90)
         try:
-            for _ in range(150):
+            html = None
+            startup_deadline = time.monotonic() + 90
+            while time.monotonic() < startup_deadline:
                 assert process.poll() is None, (home / "host.log").read_text(errors="replace")
                 if (home / "entry.json").is_file():
                     try:
@@ -271,6 +273,7 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
                     except httpx.TransportError:
                         pass
                 time.sleep(0.2)
+            assert html is not None and html.status_code == 200, "The isolated Pilot Host did not serve its entry within 90 seconds"
             assert "@pilot/infra-domain" in html.text
             assert "@deepseek-ai/dsh-client-hmr" not in html.text
             if chat_plan == "calibration":

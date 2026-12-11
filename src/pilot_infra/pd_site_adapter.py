@@ -334,6 +334,8 @@ class PDSiteAdapter(PDOnlineClient):
     def preflight(self, task, checked):
         if checked.get("ready_for_review") is not True or checked["nodes"] != task["review"]["scope"]["nodes"]:
             raise ValueError("PD 站点准入需要与审阅一致的预检")
+        if task["plan"].get("pd_transport", "rdma") != "ssh_tcp":
+            raise UnsupportedSiteObservation("当前站点执行器仅支持 SSH/TCP。RDMA 需要已核验的容器接入与逐请求传输采集。")
         nodes = {n["role"]: n for n in task["plan"]["nodes"]}
         if (len(nodes["prefill"]["gpu_ids"]) != len(nodes["decode"]["gpu_ids"])
                 or (task["plan"].get("pd_parallel") or {}).get("dp_size", 1) != 1):
@@ -545,6 +547,9 @@ class PDSiteAdapter(PDOnlineClient):
             publish(dict(saved))
         if diagnostic is not None or destination is not None and "aux_tcp_writes" in destination:
             saved["auxiliary_tcp"] = auxiliary_tcp_result(task, diagnostic, destination)
+        if (task["plan"].get("pd_transport", "rdma") == "rdma" and diagnostic is not None
+                and any("rdma_calls" in row for row in diagnostic["ranks"])):
+            saved["native_capture_sha256"] = collection_digest(saved)
         decision = transfer_verification(task, saved)
         saved["transfer_verification"] = decision
         publish(dict(saved))

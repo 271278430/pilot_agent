@@ -29,6 +29,7 @@ def _quota(limits):
 
 
 def _recent(db, plan, owner, session_id):
+    layout = plan["serving"].get("parallel") or {}
     return db.execute("""
         SELECT o.*, t.plan, json_extract(p.data,'$.recommendation_evidence.calibration') AS calibration_source
         FROM tasks t INDEXED BY deployment_task_placement
@@ -38,6 +39,11 @@ def _recent(db, plan, owner, session_id):
         WHERE json_valid(t.plan) AND json_extract(t.plan,'$.kind')='deploy_verify'
           AND json_extract(t.plan,'$.machine_id')=? AND json_extract(t.plan,'$.model_asset')=?
           AND json_extract(t.plan,'$.image_asset')=? AND json_extract(t.plan,'$.gpu_ids')=json(?)
+          AND json_extract(t.plan,'$.workload.input_lengths')=json(?) AND json_extract(t.plan,'$.workload.max_new_tokens')=?
+          AND json_extract(t.plan,'$.workload.concurrency')=json(?)
+          AND json_extract(t.plan,'$.serving.parallel.tensor_parallel_size') IS ?
+          AND NOT EXISTS (SELECT 1 FROM json_each(?) field
+              WHERE json_extract(t.plan,'$.serving.parallel.' || field.key) IS NOT field.value)
           AND (? OR (p.root_session=? AND json_extract(p.data,'$.root_session')=p.root_session
                AND json_extract(t.state,'$.session_id')=p.root_session AND
                EXISTS(SELECT 1 FROM bindings b WHERE b.task_id=t.id AND b.session_id=p.root_session)))
@@ -46,7 +52,9 @@ def _recent(db, plan, owner, session_id):
                             AND json_extract(j.data,'$.dispatch_state') IS NOT 'not_started'
                           ORDER BY j.rowid DESC LIMIT 8)
         ORDER BY o.rowid DESC LIMIT 8
-        """, (plan["machine_id"], plan["model_asset"], plan["image_asset"], json.dumps(plan["gpu_ids"]), owner, session_id))
+        """, (plan["machine_id"], plan["model_asset"], plan["image_asset"], json.dumps(plan["gpu_ids"]),
+              json.dumps(plan["workload"]["input_lengths"]), plan["workload"]["max_new_tokens"], json.dumps(plan["workload"]["concurrency"]),
+              layout.get("tensor_parallel_size"), json.dumps(layout), owner, session_id))
 
 
 def _observation(service, db, option, model, image, observation, executor, owner, session_id, runs, *, placement=False):
@@ -98,7 +106,7 @@ def _observation(service, db, option, model, image, observation, executor, owner
                 or candidate["image_digest"] != image["digest"]):
             continue
         provenance = {"server_id": plan["machine_id"], "gpu_ids": gpu_ids, "model_manifest_sha256": manifest,
-                      "image_digest": image["digest"], "tp_size": len(gpu_ids), "task_id": task_id,
+                      "image_digest": image["digest"], "tp_size": (plan["serving"].get("parallel") or {}).get("tensor_parallel_size", len(gpu_ids)), "task_id": task_id,
                       "job_id": job_id, "action": job["action"]}
         if source:
             provenance["calibration"] = source
@@ -155,8 +163,9 @@ def attach_observations(service, advice, models, images, observations, executors
     with service.store.db() as db:
         db.execute("BEGIN")
         for option in [advice["preferred"], *advice["alternatives"]]:
-            if (not option or option["topology"] not in {"single_gpu", "single_node_tp"} or
-                    option["engine"] != "sglang" and not (placement and option["engine"] == "vllm")):
+            if (not option or not option.get("proposal_template") or len(option["nodes"]) != 1
+                    or (option["topology"] not in {"single_gpu", "single_node_tp"} and not option.get("rank_capture_available"))
+                    or option["engine"] not in {"sglang", "vllm"}):
                 continue
             node, = option["nodes"]
             server_id = node["server_id"]
@@ -171,7 +180,8 @@ def attach_observations(service, advice, models, images, observations, executors
                         or pid_budget(option["proposal_template"]["limits"].get("pid_limit")) > pid_budget(policy.get("max_pid_limit"))):
                     continue
                 observed = _observation(service, db, option, model, image,
-                                        observations[server_id], executors[server_id], owner is True, session_id, runs, placement=placement)
+                                        observations[server_id], executors[server_id], owner is True, session_id, runs,
+                                        placement=placement or option["engine"] == "vllm")
                 if observed:
                     option["observed_baseline"] = observed
                     if observed["status"] == "measured":
@@ -183,7 +193,7 @@ def attach_observations(service, advice, models, images, observations, executors
     if "experiment_protocol" in advice:
         from .deployment_decision import attach_layout_comparison
 
-        attach_layout_comparison(advice, runs)
+        attach_layout_comparison(advice, runs, server_ids=servers)
 
 
 def optimization_history(infra, db, observed):

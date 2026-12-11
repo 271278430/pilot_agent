@@ -26,7 +26,7 @@ from pilot_infra.pd_site_adapter import (
     load_pd_site_adapter,
 )
 from pilot_infra.store import digest
-from tests.test_distributed_planning import _fixture_pd_manifest, plan, simulated_evidence
+from tests.test_distributed_planning import _fixture_pd_manifest, simulated_evidence, tcp_plan
 
 REMAINING = {"containers", "processes", "listeners", "workspaces", "leases"}
 
@@ -86,7 +86,11 @@ class Site:
             result = simulated_evidence(self.task)["http"]
             result["output"] = body["messages"][0]["content"].split()[-1].rstrip(".")
             if "generation_protocol_version" in body:
-                from pilot_infra.pd_site_probe import encode_generation, generation_protocol, short_answer_body
+                from pilot_infra.pd_site_probe import (
+                    encode_generation,
+                    generation_protocol,
+                    short_answer_body,
+                )
 
                 payload = short_answer_body(body["request_id"], body["model"])
                 result["generation_protocol"] = generation_protocol(payload, encode_generation(payload))
@@ -118,7 +122,7 @@ class Site:
 
 @pytest.fixture
 def site(tmp_path):
-    raw = DistributedPlan.model_validate(plan()).model_dump()
+    raw = DistributedPlan.model_validate(tcp_plan()).model_dump()
     servers, executors, rows = {}, {}, []
     write_config(tmp_path, {n["server_id"]: {"control_uid": 101, "observer_uid": 102} for n in raw["nodes"]})
     for index, node in enumerate(raw["nodes"]):
@@ -248,6 +252,58 @@ def test_lost_reply_is_never_resubmitted_and_diagnostic_is_private(site, action)
     assert "private-site-data" not in str(error.value)
     affected = [node for node, entry, _ in transport.calls if entry == action]
     assert len(affected) == len(set(affected)) == (2 if action == "collect" else 1)
+
+
+@pytest.mark.pilot_scenario("cross_node")
+def test_original_rdma_model_request_correlates_native_writes_without_promoting_receiver(site):
+    from pilot_infra.distributed_service import DistributedService
+    from pilot_infra.pd_site_collection import collection_digest, transfer_verification
+    from tests.test_pd_rdma_candidate import native_call
+
+    adapter, task, transport, _ = site
+    task["plan"]["pd_transport"] = "rdma"
+    task["plan_digest"] = task["review"]["scope"]["plan_digest"] = digest(task["plan"])
+    task["review"]["digest"] = digest(task["review"]["scope"])
+    task["site_readiness"] = adapter.wait_ready(task, lambda: True)
+
+    def publish(action, reply):
+        if action != "collect" or reply["scope"]["role"] != "prefill":
+            return
+        diagnostic = reply["result"]["diagnostic"]
+        room = diagnostic["route"]["bootstrap_room"]
+        for row in diagnostic["ranks"]:
+            expected = row["transfer_source"]
+            row["rdma_calls"] = [native_call(expected["kv_bytes"], room=room, rank=row["rank"])]
+            if expected["state_bytes"]:
+                row["rdma_calls"].append(native_call(expected["state_bytes"], call=2, room=room, rank=row["rank"], component=1, chain=7))
+
+    transport.mutate = publish
+    saved = []
+    result = adapter.verify_and_record(task, lambda item: saved.append(copy.deepcopy(item)))
+    assert result["passed"] is False and result["status"] == "diagnostic_only"
+    collection = saved[-1]
+    decision = collection["transfer_verification"]
+    assert decision["reason"] == "rdma_request_evidence_missing" and decision["application_content_ranks"] == 1
+    assert decision["sender_work_requests"] >= 2 and decision["sender_kv_bytes"] == 32
+    assert "receiver_mr_generation" in decision["missing_evidence"]
+    task.update(execution_backend="pd_site_v1", site_collection=collection, evidence={"site_collection_sha256": collection_digest(collection)})
+    collection["transfer_verification"] = {"status": "verified", "verified_ranks": 1}
+    assert DistributedService._read_record(json.dumps(task))["site_collection"]["transfer_verification"] == decision
+    call = collection["prefill"]["receipt"]["diagnostic"]["ranks"][0]["rdma_calls"][0]
+    call[0][2] += 1
+    assert transfer_verification(task, collection) == {"status": "unconfirmed", "reason": "observation_missing"}
+    del task["evidence"]
+    assert transfer_verification(task, collection)["reason"] == "observation_missing"
+    collection["native_capture_sha256"] = collection_digest(collection)
+    assert transfer_verification(task, collection)["reason"] == "rdma_sender_unconfirmed"
+    call[0][2] -= 1
+    call[2][4] -= 1
+    call[4][5] -= 1
+    collection["native_capture_sha256"] = collection_digest(collection)
+    assert transfer_verification(task, collection)["reason"] == "rdma_sender_mismatch"
+    collection["decode"]["receipt"]["engine_identity"]["runtime_sha256"] = "0" * 64
+    collection["native_capture_sha256"] = collection_digest(collection)
+    assert transfer_verification(task, collection)["reason"] == "request_mismatch"
 
 
 def extend_with_tcp_observations(task, reply, defect):

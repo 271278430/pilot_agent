@@ -1622,16 +1622,33 @@ class InfraService:
             from .serving_control import ServingControl
 
             serving = ServingControl(self)
+            comparison_actions = {"compare", "compare-step", "compare-get", "compare-list"}
             if action in {"candidates", "target"}:
                 if session_id:
                     raise ValueError("Use the global Owner service workbench")
                 return serving.ordinary_targets(args, verify=action == "target")
             if action == "scope":
-                ids = serving.scope(args["action"], args["input"])
+                if args["action"] in comparison_actions:
+                    from .serving_comparison import ServingComparison
+
+                    if session_id:
+                        raise ValueError("Use the global Owner service workbench")
+                    ids = ServingComparison(serving).scope(args["action"], args["input"])
+                else:
+                    ids = serving.scope(args["action"], args["input"])
                 return [serving.task_scope(task_id) for task_id in ids]
             allowed = readable = None
             if action == "authorized":
                 action, args, allowed = args["action"], args["input"], args["allowed_tasks"]
+            if action in comparison_actions:
+                from .serving_comparison import ServingComparison
+
+                if session_id:
+                    raise ValueError("Use the global Owner service workbench")
+                if action in {"compare", "compare-step"} and (
+                        not isinstance(allowed, list) or not allowed or not all(type(task) is str for task in allowed)):
+                    raise ValueError("Review the original tasks for all selected services before comparing")
+                return ServingComparison(serving).call(action, args, allowed_tasks=allowed)
             if session_id:
                 if action in {"list", "view"} and not args.get("task_id") and not args.get("service_id"):
                     return serving.session_view(session_id, args, owner=True)
@@ -1639,9 +1656,9 @@ class InfraService:
                 if action not in {"list", "view", "cancel", "generate"} and args.get("service_id"):
                     ids.update(serving.scope("view", {"service_id": args["service_id"]}))
                 scope = [serving.task_scope(tid) for tid in ids]
-                if any(row.get("kind") == "distributed_pd" for row in scope):
+                if any(row.get("kind") in {"distributed_pd", "distributed_ray"} for row in scope):
                     if any(row["session_id"] != session_id for row in scope):
-                        raise ValueError("Online PD service belongs to another session")
+                        raise ValueError("Distributed online service belongs to another session")
                     allowed = ids if allowed is None else ids.intersection(allowed)
                     readable = ids
             return serving.call(action, args, allowed_tasks=allowed, readable_tasks=readable)
@@ -1672,16 +1689,24 @@ class InfraService:
 
             distributed = DistributedService(self)
             action = endpoint.removeprefix("distributed-")
+            if action == "standby-target":
+                from . import serving_pd_standby
+                from .serving_control import CandidateLookup, ServingControl
+
+                query = CandidateLookup.model_validate(args)
+                if not query.task_id:
+                    raise ValueError("Select a reviewed PD standby draft")
+                return serving_pd_standby.target(ServingControl(self), query, session_id)
             if action == "online-target":
                 from .distributed_contracts import DistributedInspect
-                from .serving_replicas import ServingReplicas
+                from .serving_replicas import ServingReplicas, input_protocol
 
                 task = distributed.get(DistributedInspect.model_validate(args).task_id)
                 if session_id and task.get("session_id") != session_id:
-                    raise ValueError("PD deployment belongs to another session")
+                    raise ValueError("Distributed deployment belongs to another session")
                 frozen = ServingReplicas(self).freeze(task["id"])
-                return {**{k: frozen[k] for k in ("task_id", "run_id", "deadline", "max_concurrency", "max_output_tokens", "allocated_nodes")},
-                        "model_digest": frozen["model"]}
+                return {**{k: frozen[k] for k in ("task_id", "backend", "run_id", "deadline", "max_concurrency", "max_output_tokens", "allocated_nodes")},
+                        "model_digest": frozen["model"], "input_protocol": input_protocol(frozen)}
             if action == "catalog":
                 return distributed.list()
             if action == "readiness":
