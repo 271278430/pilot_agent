@@ -170,7 +170,7 @@ def sglang(local_store):
             pytest.skip("Pinned upstream SGLang materials are unavailable")
     source = json.loads(row[0])
     assert digest(source) == checksum
-    return {name: source[name] for name in rdma.prefill.PREFILL_ORIGINAL}
+    return {name: source[name] for name in rdma.prefill.PREFILL_ORIGINAL.keys() | rdma.decode.ORIGINAL.keys()}
 
 
 def write_sources(root, sources):
@@ -199,12 +199,15 @@ def test_pinned_release_reproducible_cli_export_applies_to_upstream(tmp_path, re
         main(args + [str(target)])
     assert failure.value.code == 2 and sha(target.read_bytes()) == receipt["archive_sha256"] and not owner.exists()
     with zipfile.ZipFile(target) as bundle:
-        assert set(bundle.namelist()) == {"mooncake.patch", "sglang-prefill.patch", "manifest.json"}
+        assert set(bundle.namelist()) == {"mooncake.patch", "sglang-prefill.patch", "sglang-decode.patch", "manifest.json"}
         manifest = json.loads(bundle.read("manifest.json"))
         assert sha(bundle.read("manifest.json")) == receipt["manifest_sha256"]
         assert not any(manifest[k] for k in ("formal_acceptance", "verified_elf", "observed_model_process", "receiver_registration_verified"))
         assert manifest["probes"]["operand_bytes"] == {name: list(widths) for name, widths in rdma.OPERANDS.items()}
-        for name, root, materials in (("mooncake.patch", upstream, "native_sources"), ("sglang-prefill.patch", source_root, "sglang_sources")):
+        receiver = tmp_path / "receiver"
+        write_sources(receiver, sglang)
+        for name, root, materials in (("mooncake.patch", upstream, "native_sources"), ("sglang-prefill.patch", source_root, "sglang_sources"),
+                                      ("sglang-decode.patch", receiver, "decode_sources")):
             data = bundle.read(name)
             assert sha(data) == manifest["files"][name]
             path = tmp_path / name
@@ -216,6 +219,11 @@ def test_pinned_release_reproducible_cli_export_applies_to_upstream(tmp_path, re
                 subprocess.run(["git", "-c", "core.autocrlf=false", "apply", *options, str(path)], cwd=root, check=True)
             for file, hashes in manifest[materials].items():
                 assert sha((root / file).read_bytes()) == hashes["candidate"]
+    sender = tmp_path / "sender-only"
+    write_sources(sender, {key: sglang[key] for key in rdma.prefill.PREFILL_ORIGINAL})
+    rdma.export_candidate(archive, sender, tmp_path / "sender-only.zip")
+    with zipfile.ZipFile(tmp_path / "sender-only.zip") as bundle:
+        assert "sglang-decode.patch" not in bundle.namelist() and not json.loads(bundle.read("manifest.json"))["decode_sources"]
     with pytest.raises(ValueError):
         rdma.export_candidate(archive, source_root, tmp_path / "reused-sources.zip")
     assert not (tmp_path / "reused-sources.zip").exists()
@@ -223,7 +231,7 @@ def test_pinned_release_reproducible_cli_export_applies_to_upstream(tmp_path, re
 
 @pytest.mark.parametrize("component,expected", [("kv", 0), ("state", 1), ("aux", 2)])
 def test_original_sglang_method_preserves_return_exception_and_scope(sglang, monkeypatch, component, expected):
-    source = rdma.prefill_candidate(sglang)[rdma.prefill.CONNECTOR]
+    source = rdma.prefill_candidate({key: sglang[key] for key in rdma.prefill.PREFILL_ORIGINAL})[rdma.prefill.CONNECTOR]
     method = next(n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.FunctionDef) and n.name == "_transfer_data")
     events = []
     def end(status):
@@ -282,6 +290,75 @@ def native_call(size=64, *, call=1, room=71, rank=0, component=0, chain=6):
             ["doorbell", chain, 7, 8, 1, 5, 1, 2, 2, 0],
             ["completion", call, chain, 0, chain, 1, 7, 0, 1, 0],
             ["completion", call, chain, 1, chain, 1, 7, 0, 1, 1], ["end", call, 0]]
+
+
+def target_call(tag, size=64, **arguments):
+    rows = []
+    for row in native_call(size, **arguments):
+        rows.append(row)
+        if row[0] == "work":
+            rows.append(["target", row[1], row[7], row[8], tag, 256 + row[4]])
+    return rows
+
+
+@pytest.mark.parametrize("defect", ["none", "missing", "overlap", "unknown_wr", "foreign_call", "repeated", "cross_bucket", "late"])
+def test_native_destination_replays_only_the_completed_writes(defect):
+    from pilot_infra.pd_rdma_events import sender_writes
+    from pilot_infra.pd_rdma_targets import _pilot_rdma_coverage
+
+    tag = "a" * 64
+    rows = target_call(tag)
+    if defect == "missing":
+        del rows[4]
+    elif defect == "overlap":
+        rows[6][-1] -= 1
+    elif defect == "unknown_wr":
+        rows[4][2] += 1
+    elif defect == "foreign_call":
+        rows[4][1] += 1
+    elif defect == "repeated":
+        rows.insert(5, rows[4])
+    elif defect == "cross_bucket":
+        rows[4][-1] = (1 << 24) - 1
+    elif defect == "late":
+        rows.insert(-1, rows.pop(4))
+    if defect in ("none", "missing"):
+        writes = sender_writes([rows], 71, 0)
+        assert writes.get("kv_target") == (_pilot_rdma_coverage([(tag, 256, 64)]) if defect == "none" else None)
+        assert writes["kv_bytes"] == 64
+    else:
+        with pytest.raises(ValueError):
+            sender_writes([rows], 71, 0)
+
+
+def test_decode_observer_reads_only_selected_suffix_and_rejects_foreign_sizes(monkeypatch):
+    from pilot_infra.pd_rdma_targets import _pilot_decode_mrs, _pilot_rdma_coverage
+
+    calls = []
+    def lookup(room, rank, ranges):
+        calls.append((room, rank, ranges))
+        return [("a" * 64, a, size, 4) for a, size in ranges]
+
+    class Receiver:
+        pilot_receiver_regions = staticmethod(lookup)
+
+    engine = Receiver()
+    monkeypatch.setitem(sys.modules, "mooncake.engine", SimpleNamespace(TransferEngine=Receiver))
+    queue = SimpleNamespace(kv_manager=SimpleNamespace(engine=SimpleNamespace(engine=engine),
+                            kv_args=SimpleNamespace(kv_data_ptrs=[100, 200], kv_item_lens=[8, 8])))
+    event = {"room": 71, "rank": 1, "page_size": 2}
+    def sample(slot=None):
+        return _pilot_decode_mrs(queue, [0, 2, 3], 2, slot, event)
+    first = sample()["receiver_mr"]
+    assert calls == [(71, 1, [(116, 8), (124, 8), (216, 8), (224, 8)])]
+    assert {"coverage_sha256": first["coverage_sha256"], "bytes": first["bytes"]} == _pilot_rdma_coverage(
+        [("a" * 64, 116, 16), ("a" * 64, 216, 16)])
+    assert sample(1) == {} and len(calls) == 1
+    engine.pilot_receiver_regions = lambda _, __, ranges: [("a" * 64, a, size, 5) for a, size in ranges]
+    changed = sample()["receiver_mr"]
+    assert changed["coverage_sha256"] == first["coverage_sha256"] and changed["generation_sha256"] != first["generation_sha256"]
+    engine.pilot_receiver_regions = lambda _, __, ranges: [("a" * 64, a, size - 1, 5) for a, size in ranges]
+    assert not sample()
 
 
 @pytest.mark.parametrize("defect", ["none", "lost", "read", "partial_post", "post_failure", "false_anchor", "foreign_anchor",
@@ -398,6 +475,67 @@ int main() {
     pilot_captures.erase(1);
     pilot_emit(pilot_record, 1, "completion", 1, 3, 0, 3, 0, 1, 0, 1, 1);
     assert(!pilot_captures.count(1));
+}
+""")
+
+
+def test_pinned_cpp_reads_only_live_registered_writable_bytes(tmp_path, release):
+    _, pristine = release
+    patched = rdma.native_candidate(pristine)
+    context = patched[rdma.CONTEXT]
+    start = context.index("bool RdmaContext::pilotRegion")
+    query = context[start:context.index("uint32_t RdmaContext::rkey", start)]
+    allocation = context[context.index("    static std::atomic<uint64_t> pilot_generation"):context.index(
+        "    memory_region_map_[reinterpret_cast<uintptr_t>(mrMeta.addr)]")]
+    compile_program(tmp_path, """
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <map>
+constexpr int IBV_ACCESS_REMOTE_WRITE = 2;
+struct Device { int context; };
+struct MR { Device *pd; int context; unsigned rkey; void *addr; uint64_t length; };
+struct Region { void *addr; uint64_t length; MR *mr; uint64_t pilot_generation = 0; bool pilot_remote_write = false; };
+struct RWSpinlock { struct ReadGuard { explicit ReadGuard(RWSpinlock &) {} }; };
+struct RdmaContext {
+    Device *pd_; RWSpinlock memory_regions_lock_;
+    std::map<uint64_t,Region> memory_region_map_;
+    auto findMemoryRegionContaining(uint64_t address) {
+        auto it = memory_region_map_.upper_bound(address);
+        return it == memory_region_map_.begin() ? memory_region_map_.end() : --it;
+    }
+    void publish(Region mrMeta, int access) {
+""" + allocation + """
+        memory_region_map_[reinterpret_cast<uintptr_t>(mrMeta.addr)] = mrMeta;
+    }
+    bool pilotRegion(uint64_t,uint64_t,uint32_t&,uint64_t&);
+};
+""" + query + """
+int main() {
+    Device device{2}, other{3};
+    char block[64];
+    MR mr{&device, 2, 7, block, 64};
+    Region region{block, 64, &mr};
+    RdmaContext ctx{&device};
+    auto base = reinterpret_cast<uintptr_t>(block);
+    uint32_t key = 0; uint64_t version = 0;
+    auto sample = [&](uint64_t address, uint64_t size) { return ctx.pilotRegion(address,size,key,version); };
+    ctx.publish(region, 0);
+    assert(!sample(base,1));
+    ctx.publish(region, IBV_ACCESS_REMOTE_WRITE);
+    assert(sample(base+32,32) && key == 7 && version);
+    auto first = version;
+    assert(!sample(base+32,33) && !sample(base-1,1) && !sample(base,0) && !sample(base,UINT64_MAX));
+    mr.pd = &other;
+    assert(!sample(base,1));
+    mr.pd = &device;
+    mr.length = 63;
+    assert(!sample(base,1));
+    mr.length = 64;
+    ctx.memory_region_map_.erase(base);
+    assert(!sample(base,1));
+    ctx.publish(region, IBV_ACCESS_REMOTE_WRITE);
+    assert(sample(base,64) && key == 7 && version != first);
 }
 """)
 

@@ -2,6 +2,7 @@
 
 import difflib
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -10,6 +11,8 @@ import stat
 import struct
 import tarfile
 
+from . import pd_rdma_targets as targets
+from . import pd_site_decode as decode
 from . import pd_site_prefill as prefill
 from .native_build_sources import SOURCES
 from .pd_rdma_events import EVENTS, OPERANDS
@@ -19,12 +22,16 @@ TRANSPORT = "mooncake-transfer-engine/include/transport/transport.h"
 PYBIND = "mooncake-integration/transfer_engine/transfer_engine_py.cpp"
 RDMA = "mooncake-transfer-engine/src/transport/rdma_transport/"
 SPLIT, POST, POLL = (RDMA + name + ".cpp" for name in ("rdma_transport", "rdma_endpoint", "worker_pool"))
+CONTEXT = RDMA + "rdma_context.cpp"
+CONTEXT_HEADER = "mooncake-transfer-engine/include/transport/rdma_transport/rdma_context.h"
 PINS = {
     TRANSPORT: "978d949e60be88b02ba37db6837c61eee6833ad6d9a218334eb61dc5c0552daf",
     PYBIND: "e7d258c55bbc90227090b57d313c2dc4b19e54bfb9cb1c5dfe1f00da1daef536",
     SPLIT: "95e2cbc81b6cec156180eb43efc3bc71be937fab3dfafb0399ce48f03517a1b7",
     POST: "3f6bfd378d4230a137c0666fac6277d423c02e2ccfb691f24441e005ca2a7c0b",
     POLL: "c1c3db4725f5568a787ffd8f1abe7b6b701edf10efe8b7735c8c826558512323",
+    CONTEXT: "9bbd7bd1e4c66f0773c3ccb7e6c49122132457774f7678e5465cb05e0b28f3f3",
+    CONTEXT_HEADER: "9cd71a2e25dc76bc8424368f88501b88aed95efe2a205793f7ec6aa5a82c3918",
 }
 
 
@@ -53,6 +60,38 @@ def native_candidate(originals):
     for name, expected in PINS.items():
         if hashlib.sha256(originals[name].encode()).hexdigest() != expected:
             raise ValueError("Mooncake source does not match the approved release")
+    header = _one(originals[CONTEXT_HEADER], "    struct ibv_mr *mr;\n};", """    struct ibv_mr *mr;
+    uint64_t pilot_generation = 0;
+    bool pilot_remote_write = false;
+};""")
+    output[CONTEXT_HEADER] = _one(header, "    int registerMemoryRegion(void *addr, size_t length, int access);",
+                                   """    int registerMemoryRegion(void *addr, size_t length, int access);
+    bool pilotRegion(uint64_t addr, uint64_t bytes, uint32_t &key, uint64_t &generation);""")
+    context = _one(originals[CONTEXT], "    memory_region_map_[reinterpret_cast<uintptr_t>(mrMeta.addr)] = mrMeta;",
+                   """    static std::atomic<uint64_t> pilot_generation{1};
+    if (mrMeta.mr && (access & IBV_ACCESS_REMOTE_WRITE)) {
+        mrMeta.pilot_generation = pilot_generation.fetch_add(1, std::memory_order_relaxed);
+        mrMeta.pilot_remote_write = true;
+    }
+    memory_region_map_[reinterpret_cast<uintptr_t>(mrMeta.addr)] = mrMeta;""")
+    output[CONTEXT] = _one(context, "uint32_t RdmaContext::rkey(void *addr) {", """bool RdmaContext::pilotRegion(uint64_t addr, uint64_t bytes, uint32_t &key, uint64_t &generation) {
+    if (!pd_ || !bytes) return false;
+    RWSpinlock::ReadGuard guard(memory_regions_lock_);
+    auto it = findMemoryRegionContaining(addr);
+    if (it == memory_region_map_.end()) return false;
+    const auto &region = it->second;
+    const auto *mr = region.mr;
+    auto base = reinterpret_cast<uintptr_t>(region.addr);
+    if (!region.pilot_remote_write || !region.pilot_generation || !mr || mr->pd != pd_ ||
+        mr->context != pd_->context || !mr->rkey || reinterpret_cast<uintptr_t>(mr->addr) != base ||
+        mr->length != region.length || addr < base || addr - base >= region.length ||
+        bytes > region.length - (addr - base)) return false;
+    key = mr->rkey;
+    generation = region.pilot_generation;
+    return true;
+}
+
+uint32_t RdmaContext::rkey(void *addr) {""")
     request = """        int nic_hint = -1;
     };"""
     header = _one(originals[TRANSPORT], "class RdmaEndPoint;", """using PilotSink = void (*)(uint64_t, const char*, const uint64_t*, size_t) noexcept;
@@ -83,12 +122,21 @@ class RdmaEndPoint;""")
 #include <array>
 #include <map>
 #include <stdexcept>
+#include "transport/rdma_transport/rdma_context.h"
+#include "transport/rdma_transport/rdma_transport.h"
 
 #if defined(USE_TENT) || !defined(USE_MUSA) || !defined(__linux__) || !defined(__x86_64__)
 #error Pilot RDMA probes require a Linux x86_64 classic MUSA build
 #endif
 
 namespace {
+constexpr uint64_t pilot_bucket = 1UL << 24;
+pybind11::object pilot_tag(uint64_t room, uint64_t rank, uint64_t addr, uint32_t key) {
+    auto value = std::to_string(room) + "/" + std::to_string(rank) + "/" +
+                 std::to_string(addr / pilot_bucket) + "/" + std::to_string(key);
+    return pybind11::module_::import("hashlib").attr("sha256")(pybind11::bytes(value)).attr("hexdigest")();
+}
+thread_local uint64_t pilot_room = 0, pilot_rank = 0;
 thread_local uint64_t pilot_call = 0;
 thread_local uint64_t pilot_submission = 0;
 std::atomic<uint64_t> pilot_next_call{1};
@@ -134,6 +182,8 @@ void pilot_record(uint64_t id, const char* event, const uint64_t* args, size_t c
             pilot_captures.emplace(id, PilotCapture{});
         }
         pilot_call = id;
+        pilot_room = room;
+        pilot_rank = rank;
         pilot_submission = 0;
         STAP_PROBE4(pilot_rdma, begin, pilot_call, room, rank, component);
     });
@@ -153,6 +203,13 @@ void pilot_record(uint64_t id, const char* event, const uint64_t* args, size_t c
         for (const auto& row : rows) {
             py::list record;
             record.append(row.event);
+            if (std::string(row.event) == "target") {
+                for (size_t i = 0; i < 3; ++i) record.append(py::int_(row.args[i]));
+                record.append(pilot_tag(pilot_room, pilot_rank, row.args[3], row.args[4]));
+                record.append(py::int_(row.args[3] % pilot_bucket));
+                result.append(record);
+                continue;
+            }
             for (size_t i = 0; i < row.count; ++i) {
                 const std::string name(row.event);
                 if (PILOT_SIGNED_OPERAND) record.append(py::int_(static_cast<int64_t>(row.args[i])));
@@ -167,6 +224,25 @@ void pilot_record(uint64_t id, const char* event, const uint64_t* args, size_t c
     signed = [f'(name == "{event}" && i == {index})' for event, widths in OPERANDS.items()
               for index, width in enumerate(widths) if width < 0]
     native = _one(native, "PILOT_SIGNED_OPERAND", " || ".join(signed))
+    binding = '            .def("get_local_topology", &TransferEnginePy::getLocalTopology,'
+    native = _one(native, binding, """            .def("pilot_receiver_regions", [](TransferEnginePy &owner, uint64_t room, uint32_t rank, py::list spans) {
+                py::list result;
+                if (!room || rank >= 8 || !spans.size() || spans.size() > 256 || !owner.getEngine()) return result;
+                auto *rdma = dynamic_cast<RdmaTransport *>(owner.getEngine()->getTransport("rdma"));
+                if (!rdma || rdma->getContextList().size() != 1 || !rdma->getContextList().front()) return result;
+                auto ctx = rdma->getContextList().front();
+                for (auto item : spans) {
+                    auto span = py::cast<std::pair<uint64_t,uint64_t>>(item);
+                    auto offset = span.first % pilot_bucket;
+                    uint32_t key = 0;
+                    uint64_t generation = 0;
+                    if (!span.second || span.second > pilot_bucket - offset ||
+                        !ctx->pilotRegion(span.first, span.second, key, generation)) return py::list();
+                    result.append(py::make_tuple(pilot_tag(room, rank, span.first, key), offset, span.second, generation));
+                }
+                return result;
+            })
+""" + binding)
     anchor = "        auto batch_id = engine_->allocateBatchID(batch_size);\n        Status s =\n"
     output[PYBIND] = _one(native, anchor, """        auto batch_id = engine_->allocateBatchID(batch_size);
         if (pilot_call) {
@@ -220,6 +296,9 @@ std::atomic<uint64_t> pilot_next_chain{1};
                 STAP_PROBE10(pilot_rdma, work, trace.pilot_call, trace.pilot_submission, trace.pilot_entry,
                              trace.pilot_offset, sge.length, trace.retry_cnt, pilot_chain, i,
                              static_cast<uint32_t>(signaled), write);
+                if (write && wr.wr.rdma.rkey && sge.length <= (1UL << 24) - wr.wr.rdma.remote_addr % (1UL << 24))
+                    mooncake::pilot_emit(trace.pilot_sink, trace.pilot_call, "target", trace.pilot_call,
+                                         pilot_chain, i, wr.wr.rdma.remote_addr, wr.wr.rdma.rkey);
             }""")
     anchor = "        if (use_fifo && posted > 0) {"
     output[POST] = _one(post, anchor, """        if (pilot_observed) {
@@ -323,6 +402,20 @@ def _read_release(path):
     return originals
 
 
+def decode_candidate(originals):
+    output = decode.build_site_decode_sources(originals)
+    source = output[decode.DECODE]
+    for phase in ("before", "after"):
+        event = '{**event, "kind": "receive_' + phase + '"'
+        source = _one(source, event, event.replace("**event,", "**event, **_pilot_decode_mrs(queue, pages, prefix_len, slot, event),"))
+    source += "\n\n" + inspect.getsource(targets._pilot_rdma_coverage) + "\n\n" + inspect.getsource(targets._pilot_decode_mrs)
+    compile(source, decode.DECODE, "exec")
+    output[decode.DECODE] = source
+    if {name: hashlib.sha256(src.encode()).hexdigest() for name, src in output.items()} != decode.RDMA_SOURCES:
+        raise ValueError("RDMA Decode connector differs from its enrolled source pin")
+    return output
+
+
 def _patch(originals, candidate):
     return "".join(line for name in sorted(candidate) for line in difflib.unified_diff(
         originals[name].splitlines(True), candidate[name].splitlines(True), "a/" + name, "b/" + name)).encode()
@@ -337,6 +430,11 @@ def export_candidate(archive, source_root, output):
     originals = {name: _original(root, name, pin) for name, pin in prefill.PREFILL_ORIGINAL.items()}
     candidate, overlay = native_candidate(native), prefill_candidate(originals)
     entries = {"mooncake.patch": _patch(native, candidate), "sglang-prefill.patch": _patch(originals, overlay)}
+    receiver = {}
+    if os.path.lexists(root / decode.DECODE):
+        decode_originals = {name: _original(root, name, pin) for name, pin in decode.ORIGINAL.items()}
+        receiver = decode_candidate(decode_originals)
+        entries["sglang-decode.patch"] = _patch(decode_originals, receiver)
     def sha(raw):
         return hashlib.sha256(raw).hexdigest()
 
@@ -345,7 +443,8 @@ def export_candidate(archive, source_root, output):
         "source_commit": SOURCES[0]["commit"], "source_archive_sha256": SOURCES[0]["sha256"],
         "native_sources": {name: {"original": PINS[name], "candidate": sha(raw.encode())} for name, raw in candidate.items()},
         "sglang_sources": {name: {"original": prefill.PREFILL_ORIGINAL[name], "candidate": sha(raw.encode())}
-                          for name, raw in overlay.items()}, "files": {name: sha(raw) for name, raw in entries.items()},
+                          for name, raw in overlay.items()}, "decode_sources": {name: {"original": decode.ORIGINAL[name], "candidate": sha(raw.encode())}
+                          for name, raw in receiver.items()}, "files": {name: sha(raw) for name, raw in entries.items()},
         "native_build": {"platform": "Linux x86_64", "accelerator": "MUSA 4", "python": "CPython 3.10",
                          "patch": "git apply mooncake.patch", "required_header": "sys/sdt.h",
                          "flags": ["-DWITH_TE=ON", "-DUSE_MUSA=ON", "-DUSE_TENT=OFF", "-DBUILD_SHARED_LIBS=OFF"],
@@ -355,9 +454,10 @@ def export_candidate(archive, source_root, output):
                    "doorbell": "Only positions below posted reached the queue. The context descriptor is process-local.",
                    "completion": "Only direct identifies the WR in the hardware CQE. A failed CQE cannot attest success.",
                    "retry": "Retries and repeated submissions must not count as additional successful payload."},
-        "evidence_scope": "sender_native_source", "verified_elf": False, "observed_model_process": False,
-        "application_capture": {"channel": "enrolled Prefill rank socket", "max_events_per_call": 1024,
-                                "max_active_calls_per_process": 16, "receiver_mr_observed": False},
+        "evidence_scope": "native_source_candidate" if receiver else "sender_native_source", "verified_elf": False, "observed_model_process": False,
+        "application_capture": {"channel": "enrolled role rank sockets", "max_events_per_call": 1024,
+                                "max_active_calls_per_process": 16, "receiver_mr_observed": False,
+                                "receiver_scope": "one classic RDMA context, ordinary KV, at most 256 advertised segments" if receiver else None},
         "receiver_registration_verified": False,
     }
     entries["manifest.json"] = (json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode()

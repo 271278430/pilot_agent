@@ -12,6 +12,7 @@ import struct
 import time
 
 from . import pd_site_aux
+from .pd_rdma_targets import valid_receiver
 from .pd_site_content import _pilot_pd_content, _pilot_pd_ranges, valid_content, valid_reuse
 from .pd_site_runtime import observe_runtime, validate_watch
 
@@ -27,13 +28,14 @@ LEGACY_CANDIDATE = {
 }
 FULL_TRANSFER_CANDIDATE = {**LEGACY_CANDIDATE, DECODE: "e847302bca699182c515fa0d6d32d20d883d4dd251f0f478d3ab371694f322e5"}
 CANDIDATE = {**LEGACY_CANDIDATE, DECODE: "a16025cda7495e49d3345ad268f85b088299c088a07bda7ba3baf0da52a01cc1"}
+RDMA_SOURCES = {**CANDIDATE, DECODE: "dbea4225a1d7c728eb6417381ab5a4ab7c7ff00330a95b6062129ac8eeee4f7b"}
 LEGACY_AUX_SOURCES = {**LEGACY_CANDIDATE, pd_site_aux.CONNECTOR: pd_site_aux.RECEIVER_PIN,
                       pd_site_aux.CODEC: pd_site_aux.ORIGINAL_CODEC}
 AUX_SOURCES = {**CANDIDATE, pd_site_aux.CONNECTOR: pd_site_aux.RECEIVER_PIN,
                pd_site_aux.CODEC: pd_site_aux.ORIGINAL_CODEC}
 FULL_TRANSFER_AUX = {**FULL_TRANSFER_CANDIDATE, pd_site_aux.CONNECTOR: pd_site_aux.RECEIVER_PIN,
                      pd_site_aux.CODEC: pd_site_aux.ORIGINAL_CODEC}
-CONTENT_PINS = (CANDIDATE, AUX_SOURCES, FULL_TRANSFER_CANDIDATE, FULL_TRANSFER_AUX)
+CONTENT_PINS = (CANDIDATE, AUX_SOURCES, FULL_TRANSFER_CANDIDATE, FULL_TRANSFER_AUX, RDMA_SOURCES)
 AUX_PINS = (AUX_SOURCES, FULL_TRANSFER_AUX, LEGACY_AUX_SOURCES)
 DECODE_PINS = (*CONTENT_PINS, LEGACY_CANDIDATE, LEGACY_AUX_SOURCES)
 
@@ -326,7 +328,8 @@ def _receive_event(event, rank):
     if after:
         fields |= {"changed_segments", "metadata_room"}
     reuse = event.get("reused_prefix", {})
-    if (set(event) not in (fields, fields | {"reused_prefix", "prefix_location_sha256"})
+    if (set(event) - {"receiver_mr"} not in (fields, fields | {"reused_prefix", "prefix_location_sha256"})
+            or "receiver_mr" in event and not valid_receiver(event["receiver_mr"], event["content"])
             or "reused_prefix" in event and (not valid_reuse(reuse, event["content"])
                 or reuse["page_size"] != event["page_size"] or reuse["input_tokens"] != event["input_tokens"]
                 or type(event["prefix_location_sha256"]) is not str or not re.fullmatch("[a-f0-9]{64}", event["prefix_location_sha256"]))
@@ -360,6 +363,7 @@ def _received_content(events, sequence, commit, writes):
             or after["changed_segments"] != after["content"]["segments"]):
         return {}
     return {"received_content": after["content"], "received_location_sha256": after["location_sha256"],
+            **({"receiver_mr": after["receiver_mr"]} if after.get("receiver_mr") and before.get("receiver_mr") == after["receiver_mr"] else {}),
             **({"reused_prefix": after["reused_prefix"]} if "reused_prefix" in after else {})}
 
 
@@ -417,7 +421,8 @@ def collect_site_decode(request, lookup_run, read_window):
             commits.append((pids.index(pid), packet["sequence"], event))
         elif (event.get("kind") in ("receive_before", "receive_after") and pid in pids
               and frozen["loaded_sources"] in CONTENT_PINS
-              and ("reused_prefix" not in event or frozen["loaded_sources"] in (CANDIDATE, AUX_SOURCES))):
+              and ("receiver_mr" not in event or frozen["loaded_sources"] == RDMA_SOURCES)
+              and ("reused_prefix" not in event or frozen["loaded_sources"] in (CANDIDATE, AUX_SOURCES, RDMA_SOURCES))):
             _receive_event(event, pids.index(pid))
             received[pid].append((packet["sequence"], event))
         elif (event.get("kind") == "aux_tcp_written" and pid in pids

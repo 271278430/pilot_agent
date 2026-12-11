@@ -255,6 +255,54 @@ def test_lost_reply_is_never_resubmitted_and_diagnostic_is_private(site, action)
 
 
 @pytest.mark.pilot_scenario("cross_node")
+@pytest.mark.parametrize("defect", ["none", "wrong_target", "missing_receiver", "missing_target"])
+def test_rdma_checked_destination_survives_formal_collection_and_archive(site, defect):
+    from pilot_infra.distributed_service import DistributedService
+    from pilot_infra.pd_rdma_targets import _pilot_rdma_coverage
+    from pilot_infra.pd_site_collection import collection_digest
+    from tests.test_pd_rdma_candidate import target_call
+
+    adapter, task, transport, _ = site
+    task["plan"]["pd_transport"] = "rdma"
+    task["plan_digest"] = task["review"]["scope"]["plan_digest"] = digest(task["plan"])
+    task["review"]["digest"] = digest(task["review"]["scope"])
+    task["site_readiness"] = adapter.wait_ready(task, lambda: True)
+    def publish(action, reply):
+        if action != "collect":
+            return
+        report = reply["result"]
+        if reply["scope"]["role"] == "decode":
+            for row in report["ranks"]:
+                size = row["received_content"]["kv_bytes"]
+                if defect != "missing_receiver":
+                    row["receiver_mr"] = {**_pilot_rdma_coverage([("b" * 64 if defect == "wrong_target" else "a" * 64, 256, size)]),
+                                          "generation_sha256": "c" * 64}
+            return
+        source = report["diagnostic"]
+        for row in source["ranks"]:
+            call = target_call("a" * 64, row["transfer_source"]["kv_bytes"], room=source["route"]["bootstrap_room"], rank=row["rank"])
+            row["rdma_calls"] = [[r for r in call if r[0] != "target" or defect != "missing_target"]]
+    transport.mutate = publish
+    saved = []
+    result = adapter.verify_and_record(task, lambda item: saved.append(copy.deepcopy(item)))
+    assert result["passed"] is False
+    original = saved[-1]
+    decision = original["transfer_verification"]
+    if defect == "none":
+        assert decision["matched_receiver_mr_ranks"] == [0]
+        assert decision["missing_evidence"] == ["loaded_native_elf", "queue_vf_identity"]
+    elif defect == "wrong_target":
+        assert decision["reason"] == "rdma_target_mismatch"
+    else:
+        assert "matched_receiver_mr_ranks" not in decision
+        assert ("receiver_mr_generation" in decision["missing_evidence"]) == (defect == "missing_receiver")
+        assert ("remote_write_range" in decision["missing_evidence"]) == (defect == "missing_target")
+    task.update(execution_backend="pd_site_v1", site_collection=original, evidence={"site_collection_sha256": collection_digest(original)})
+    original["transfer_verification"] = {"status": "verified"}
+    assert DistributedService._read_record(json.dumps(task))["site_collection"]["transfer_verification"] == decision
+
+
+@pytest.mark.pilot_scenario("cross_node")
 def test_original_rdma_model_request_correlates_native_writes_without_promoting_receiver(site):
     from pilot_infra.distributed_service import DistributedService
     from pilot_infra.pd_site_collection import collection_digest, transfer_verification

@@ -88,6 +88,7 @@
 | [pd_peer_report.py](pd_peer_report.py) | 配对核查两端的发送与接收字节、流关闭状态和审阅身份，归档每轮结果。 |
 | [pd_rdma_candidate.py](pd_rdma_candidate.py) | 核对固定源码并导出原生 RDMA 诊断补丁，检查重编库的 ABI 和探针。 |
 | [pd_rdma_events.py](pd_rdma_events.py) | 按原请求检查发送端原生写入、发送队列及完成事件。 |
+| [pd_rdma_targets.py](pd_rdma_targets.py) | 对照请求的写入范围和 Decode 注册内存代次。 |
 | [pd_recommend.py](pd_recommend.py) | 核对登记模型、节点身份、镜像和观测，汇总部署建议与已有 PD 实验证据。 |
 | [pd_rehearsal.py](pd_rehearsal.py) | 冻结单机对照或双机 PD 配方，核对引擎与占卡，通过直连或路由提交有标识的生成请求。 |
 | [pd_relay.py](pd_relay.py) | Ordered, bounded data frames for an authenticated PD channel. |

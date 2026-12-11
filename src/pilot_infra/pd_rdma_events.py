@@ -1,5 +1,7 @@
 from collections import defaultdict
 
+from .pd_rdma_targets import _pilot_rdma_coverage
+
 EVENTS = {
     "begin": ("call", "room", "rank", "component"),
     "end": ("call", "return_code"),
@@ -23,6 +25,13 @@ OPERANDS = {
 
 
 def _event(raw):
+    if type(raw) is list and raw and raw[0] == "target":
+        if (len(raw) != 6 or any(type(n) is not int or not 0 < n < 2**64 for n in raw[1:3])
+                or type(raw[3]) is not int or not 0 <= raw[3] < 1024 or type(raw[4]) is not str
+                or len(raw[4]) != 64 or any(c not in "0123456789abcdef" for c in raw[4])
+                or type(raw[5]) is not int or not 0 <= raw[5] < 1 << 24):
+            raise ValueError("Invalid request-scoped wire target")
+        return "target", dict(zip(("call", "chain", "position", "tag", "start"), raw[1:], strict=True))
     if type(raw) is not list or not raw or type(raw[0]) is not str or raw[0] not in EVENTS:
         raise ValueError("Unknown Mooncake event")
     name = raw[0]
@@ -49,7 +58,7 @@ def _call(records, room, rank, calls, chains, queues):
     by_kind = defaultdict(list)
     for seq, raw in enumerate(records[1:-1]):
         kind, row = _event(raw)
-        if kind not in {"batch", "entry", "work", "doorbell", "completion"} or row.get("call", begin["call"]) != begin["call"]:
+        if kind not in {"batch", "entry", "work", "target", "doorbell", "completion"} or row.get("call", begin["call"]) != begin["call"]:
             raise ValueError("Retried or ambiguous native transfer call")
         by_kind[kind].append(row)
         row["seq"] = seq
@@ -119,7 +128,14 @@ def _call(records, room, rank, calls, chains, queues):
             if completions[chain, pos] != (chain, next_signal):
                 raise ValueError("Indirect completion skipped a signaled WR")
     chains.update(posts)
-    return begin["component"], sum(r["bytes"] for r in entries.values()), len(work)
+    targets = {}
+    for row in by_kind["target"]:
+        key = row["chain"], row["position"]
+        if (key in targets or key not in work or not work[key]["seq"] < row["seq"] < posts[key[0]]["seq"]
+                or row["start"] + work[key]["bytes"] > 1 << 24):
+            raise ValueError("Wire target differs from its posted and completed WR")
+        targets[key] = (row["tag"], row["start"], work[key]["bytes"])
+    return begin["component"], sum(r["bytes"] for r in entries.values()), len(work), list(targets.values()) if targets.keys() == work.keys() else []
 
 
 def sender_writes(records, room, rank):
@@ -128,12 +144,19 @@ def sender_writes(records, room, rank):
         raise ValueError("Native request exceeds its capture budget")
     calls, chains, queues = set(), set(), {}
     result = {"kv_bytes": 0, "state_bytes": 0, "aux_bytes": 0, "work_requests": 0}
+    targets = []
+    complete = True
     for call in records:
-        component, size, work = _call(call, room, rank, calls, chains, queues)
+        component, size, work, intervals = _call(call, room, rank, calls, chains, queues)
+        if component == 0:
+            complete = complete and bool(intervals)
+            targets.extend(intervals)
         result[("kv_bytes", "state_bytes", "aux_bytes")[component]] += size
         result["work_requests"] += work
     if not result["kv_bytes"]:
         raise ValueError("No request-scoped native KV writes")
+    if complete:
+        result["kv_target"] = _pilot_rdma_coverage(targets)
     return result
 
 

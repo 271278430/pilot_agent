@@ -5,6 +5,7 @@ import re
 from .pd_evidence import ready_component_identity
 from .pd_participants import prefill_state_requirements, reviewed_device_partitions
 from .pd_rdma_events import check_records, sender_writes
+from .pd_rdma_targets import valid_receiver
 from .pd_site_aux import FIELDS as SAMPLE
 from .pd_site_aux import received_buffer
 from .pd_site_content import valid_content, valid_reuse
@@ -149,7 +150,8 @@ def check_decode_receipt(value):
     if (type(value) is not dict or set(value) not in (fields, fields | {"aux_tcp_writes"})
             or type(value["route"]) is not dict or set(value["route"]) != route
             or type(value["ranks"]) is not list or not 1 <= len(value["ranks"]) <= 8
-            or any(type(row) is not dict or set(row) - {"reused_prefix"} not in (rank, rank | {"received_content", "received_location_sha256"})
+            or any(type(row) is not dict or set(row) - {"reused_prefix", "receiver_mr"} not in (rank, rank | {"received_content", "received_location_sha256"})
+                   or "receiver_mr" in row and not valid_receiver(row["receiver_mr"], row.get("received_content"))
                    or "reused_prefix" in row and not valid_reuse(row["reused_prefix"], row.get("received_content"))
                    or "received_content" in row and (not valid_content(row["received_content"])
                                                        or not _hash(row["received_location_sha256"])) for row in value["ranks"])):
@@ -244,6 +246,8 @@ def transfer_verification(task, collection):
             return {**missing, "reason": "send_incomplete", "role": "prefill"}
         decode = receipts["decode"]
         check_decode_receipt(decode)
+        if not native and any("receiver_mr" in row for row in decode["ranks"]):
+            return {**missing, "reason": "request_mismatch", "role": "decode"}
         reason = _decode_correlation(task, prefill, decode)
         if reason:
             return {**missing, "reason": {"request_route": "request_mismatch", "rank_map": "rank_mismatch",
@@ -253,6 +257,9 @@ def transfer_verification(task, collection):
         destinations = {r["rank"]: r for r in decode["ranks"]}
         prefix = None
         writes = []
+        receiver_ranks = []
+        target_ranks = []
+        bound_ranks = []
         for rank, src in enumerate(prefill["ranks"]):
             gap = _rank_gap(src, destinations[rank], required[rank])
             if gap:
@@ -269,13 +276,29 @@ def transfer_verification(task, collection):
                     return {**missing, "reason": "rdma_sender_unconfirmed", "role": "prefill", "rank": rank}
                 if any(observed[key] != src["transfer_source"][key] for key in ("kv_bytes", "state_bytes")):
                     return {**missing, "reason": "rdma_sender_mismatch", "role": "prefill", "rank": rank}
+                receiver = destinations[rank].get("receiver_mr")
+                if receiver:
+                    receiver_ranks.append(rank)
+                if observed.get("kv_target"):
+                    target_ranks.append(rank)
+                if receiver and observed.get("kv_target"):
+                    if observed["kv_target"] != {k: receiver[k] for k in ("coverage_sha256", "bytes")}:
+                        return {**missing, "reason": "rdma_target_mismatch", "role": "decode", "rank": rank}
+                    bound_ranks.append(rank)
                 writes.append(observed)
         if native:
             return {**missing, "reason": "rdma_request_evidence_missing", "application_content_ranks": len(writes),
                     "sender_work_requests": sum(row["work_requests"] for row in writes),
                     "sender_kv_bytes": sum(row["kv_bytes"] for row in writes),
                     "sender_state_bytes": sum(row["state_bytes"] for row in writes),
-                    "missing_evidence": ["loaded_native_elf", "queue_vf_identity", "remote_write_range", "receiver_mr_generation"]}
+                    **({"receiver_mr_ranks": receiver_ranks} if receiver_ranks else {}),
+                    **({"sender_kv_target_ranks": target_ranks} if target_ranks else {}),
+                    **({"matched_receiver_mr_ranks": bound_ranks} if bound_ranks else {}),
+                    "missing_evidence": ["loaded_native_elf", "queue_vf_identity"]
+                    + (["remote_write_range"] if len(target_ranks) != len(writes) else [])
+                    + (["receiver_mr_generation"] if len(receiver_ranks) != len(writes) else [])
+                    + (["state_write_target"] if any(row["state_bytes"] for row in writes) else [])
+                    + (["auxiliary_write_target"] if any(row["aux_bytes"] for row in writes) else [])}
         if auxiliary_tcp_result(task, prefill, decode)["status"] != "matched":
             return {**missing, "reason": "auxiliary_unconfirmed"}
         if commitment is not None and commitment != collection_digest(collection):

@@ -14,9 +14,11 @@ import threading
 from pathlib import Path
 
 from .pd_participants import device_partition, prefill_state_requirements
+from .pd_rdma_targets import valid_receiver
 from .pd_site_capture import MAX_PACKETS, SiteDecodeCapture
 from .pd_site_content import valid_content, valid_reuse
 from .pd_site_decode import AUX_PINS, AUX_SOURCES, CANDIDATE, CONTENT_PINS, DECODE_PINS
+from .pd_site_decode import RDMA_SOURCES as DECODE_RDMA
 from .pd_site_observer_store import PDObserverStore, _private, _read, _site_scope
 from .pd_site_prefill import (
     CONNECTOR,
@@ -299,7 +301,9 @@ class PDSiteObserver:
         if (type(ranks) is not list or len(ranks) != len(gpus)
                 or any(type(row) is not dict or row.get("rank") != i or row.get("gpu_id") != gpu
                        or ("received_content" in row) != ("received_location_sha256" in row)
-                       or "reused_prefix" in row and (summary["source_sha256"] not in (CANDIDATE, AUX_SOURCES)
+                       or "receiver_mr" in row and (summary["source_sha256"] != DECODE_RDMA
+                            or not valid_receiver(row["receiver_mr"], row.get("received_content")))
+                       or "reused_prefix" in row and (summary["source_sha256"] not in (CANDIDATE, AUX_SOURCES, DECODE_RDMA)
                             or not valid_reuse(row["reused_prefix"], row.get("received_content")))
                        or "received_content" in row and (summary["source_sha256"] not in CONTENT_PINS
                             or not valid_content(row["received_content"]) or not _sha(row["received_location_sha256"]))

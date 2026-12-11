@@ -154,6 +154,40 @@ def test_previous_receive_pins_stay_readable_without_content(capture, pins):
     assert all("received_content" not in row for row in collect()["ranks"])
 
 
+@pytest.mark.parametrize("defect", ["none", "generation", "range", "partial", "foreign_source", "invalid"])
+def test_bound_receiver_registration_at_advertisement_and_commit(capture, monkeypatch, defect):
+    from tests.test_pd_site_content import decode_content_packets
+
+    _, frozen, window, collect = capture
+    frozen["loaded_sources"] = decode.CANDIDATE if defect == "foreign_source" else decode.RDMA_SOURCES
+    packets, _, _ = decode_content_packets(monkeypatch, frozen, 12, "engine-received")
+    for packet in packets:
+        event = packet["event"]
+        if event["kind"] not in ("receive_before", "receive_after"):
+            continue
+        mr = {"coverage_sha256": "a" * 64, "generation_sha256": "b" * 64, "bytes": event["content"]["kv_bytes"]}
+        if event["kind"] == "receive_after" and event["rank"] == 0:
+            if defect == "partial":
+                continue
+            if defect == "generation":
+                mr["generation_sha256"] = "c" * 64
+            if defect == "range":
+                mr["coverage_sha256"] = "d" * 64
+            if defect == "invalid":
+                mr["bytes"] += 1
+        event["receiver_mr"] = mr
+    window["packets"] = packets
+    for index, pid in enumerate(frozen["rank_pids"]):
+        window["watermarks"][f"rank-{index}"]["attempts"] = sum(p["pid"] == pid for p in packets)
+    if defect in ("foreign_source", "invalid"):
+        with pytest.raises(ValueError):
+            collect()
+        return
+    ranks = collect()["ranks"]
+    assert "receiver_mr" in ranks[1] and all("received_content" in row for row in ranks)
+    assert ("receiver_mr" in ranks[0]) == (defect == "none")
+
+
 @pytest.mark.parametrize("defect", [
     "archive", "unsealed", "generation", "before_generation", "after_generation", "unreviewed_source",
     "foreign_window", "foreign_uid", "foreign_pid", "wrong_rank_process", "extra_dp", "duplicate_room",
