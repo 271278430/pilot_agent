@@ -1,0 +1,551 @@
+import hashlib
+import json
+import uuid
+from copy import deepcopy
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+from types import SimpleNamespace
+
+import pytest
+
+from agent_checks.test_operator_validation import candidate as operator_benchmark
+from pilot_infra.build_service import BuildService
+from pilot_infra.engine_source import file_manifest
+from pilot_infra.inference_optimization import OptimizationService
+from pilot_infra.operator_experiment import LOCAL_CHECKS
+from pilot_infra.service_profile import collect_traces
+from pilot_infra.store import digest
+from tests.test_engine_source import approve, artifact, candidate, fixture
+from tests.test_inference_metrics import record_tp_test
+from tests.test_pilot_infra import create, plan, start
+
+MODULE = "sglang/srt/layers/sampler.py"
+
+
+def fixture_service(root):
+    service, source, _ = fixture(root, create_task=False)
+    seed = record_tp_test(service, [1, 2])
+    seed_task = service.store.get(service.store.operation(seed)["task_id"])
+    raw = json.loads(service.store.path(seed_task["id"], f"jobs/{seed}/result.json").read_bytes())
+    workload = {**seed_task["plan"]["workload"], "operator_profile": True}
+    task = start(service, create(service, plan=plan(engine_source_profile="fixture-engine", workload=workload, ttft_slo_ms=100)))
+    source.prepare(task)
+    first = candidate(service, task)
+    def build(frozen):
+        compiled = artifact(service, task, frozen)
+        base = service.store.path(task["id"], "candidates/" + frozen["id"])
+        target = base / "runtime" / MODULE
+        target.parent.mkdir(parents=True)
+        target.write_bytes((base / "engine-source" / MODULE).read_bytes())
+        compiled["runtime_files"] = file_manifest(base / "runtime")
+        (base / "engine-artifact.json").write_text(json.dumps(compiled))
+        approve(service, source, task, frozen)
+    build(first)
+    old = source.read(task, {"path": MODULE})
+    source.patch(task, {"path": MODULE, "expected_sha256": old["sha256"], "old_text": "def sample():", "new_text": "def run(x, eps=1e-6):"})
+    second = candidate(service, task, first["id"])
+    build(second)
+    build_id = uuid.uuid4().hex
+    workbench = operator_benchmark()
+    workbench["files"]["kernel.py"] = second["engine_source"]["files"][MODULE]
+    scope = {"image_digest": second["image_digest"], "platform": "cuda", "gpu_ids": [7], "server_id": task["plan"]["machine_id"]}
+    workbench["execution_scope"] = scope
+    run = workbench["results"][0]
+    run.update(operation_id=uuid.uuid4().hex, benchmark_environment={"image_digest": scope["image_digest"], "platform": "cuda",
+               "gpu_id": 7, "device": "GPU-test", "driver": "1.0"})
+    workbench["results"].append({**deepcopy(run), "operation_id": uuid.uuid4().hex})
+    BuildService(root)
+    with service.store.db() as db:
+        db.execute("INSERT INTO build_tasks VALUES(?,?,?,?)", (build_id, uuid.uuid4().hex, None, json.dumps(workbench)))
+        for op in workbench["results"]:
+            db.execute("INSERT INTO build_operations VALUES(?,?,?,?,?)",
+                       (op["operation_id"], build_id, uuid.uuid4().hex, json.dumps({"candidate_id": "c1"}), json.dumps(op)))
+    return service, task, (first, second), raw, build_id
+
+
+def materialize(service, tid, candidate, op, launch, raw, epoch, ttft, defect=None):
+    from pilot_infra import benchmark
+
+    store = service.store
+    task = store.get(tid)
+    cid = candidate["id"]
+    base = store.path(tid, f"candidates/{cid}")
+    wheel = json.loads((base / "engine-artifact.json").read_bytes())
+    identity = {"config_digest": candidate["digest"], "started_at": launch, "container_id": launch, "passed": True,
+                "image": candidate["image_digest"], "model_manifest": candidate["model_manifest_digest"], "runtime": "docker",
+                "engine": "sglang", "checks": {**dict.fromkeys(LOCAL_CHECKS, True), "engine_artifact": True},
+                "engine_loaded": {"candidate_digest": candidate["digest"], "wheel_sha256": wheel["wheel_sha256"],
+                    "source_digest": wheel["source_digest"], "launch_nonce": launch, "gpu_ids": "7", "cuda_visible_devices": "GPU-test"}}
+    output = {"identity": identity}
+    if op != launch:
+        output = {**deepcopy(raw), "candidate_digest": candidate["digest"], "candidate_id": cid, "job_id": op, "identity": identity,
+                  "observed_at": epoch + 10, "protocol_digest": benchmark.identity(task["plan"]["workload"])}
+        for case in output["cases"]:
+            for row in [*case["warmup"], *case["rows"]]:
+                row["ttft_ms"] = ttft
+        for row in [*output["quality"], *(r for case in output["cases"] for r in [*case["warmup"], *case["rows"]])]:
+            row["started_at"] += epoch
+            row["finished_at"] += epoch
+            row["client_request_id"] = uuid.uuid4().hex
+            for event in row["events"]:
+                (event["meta_info"] if "meta_info" in event else event)["id"] = uuid.uuid4().hex
+        folder = base / "container-state" / ("profile-" + op)
+        folder.mkdir(parents=True)
+        events = [{"cat": "cpu_op", "ph": "X", "name": "aten::rms_norm", "args": {"External id": 123,
+                  "Input Dims": [[2048, 4096]], "Input type": ["Half"]}},
+                  {"cat": "kernel", "ph": "X", "dur": 44, "name": "rms_norm_forward_kernel", "args": {"External id": 123}}]
+        if defect != "unseen_function":
+            events.append({"cat": "python_function", "ph": "X", "dur": 20, "name": "/engine/" + MODULE + "(1): run"})
+        (folder / "rank.json").write_text(json.dumps({"traceEvents": events}))
+        descriptor = {"task_id": tid, "job_id": op, "candidate_id": cid, "candidate_digest": candidate["digest"],
+                      "container_id": launch, "started_at": launch, "directory": folder.name}
+        (base / (folder.name + ".json")).write_text(json.dumps({**descriptor, "status": "stopped"}))
+        sample = deepcopy(output["cases"][0]["rows"][0])
+        if defect != "reused_request":
+            sample["client_request_id"] = uuid.uuid4().hex
+        for event in sample["events"]:
+            event["meta_info"]["id"] = uuid.uuid4().hex
+        workload = task["plan"]["workload"]
+        length, tokens = workload["input_lengths"][0], workload["max_new_tokens"]
+        payload = benchmark.payload({"sampling_params": {"max_new_tokens": tokens, "temperature": 0, "ignore_eos": True}}, length, workload, "service-profile")
+        output["operator_profile"] = {**descriptor, "status": "captured", "sample": sample, "input_length": length, "scope": "service_window",
+                                      "input_payload_sha256": digest(payload), "output_tokens": tokens,
+                                      "traces": collect_traces(folder, candidate["engine_source"]["changed_files"])}
+    target = store.path(tid, "jobs/" + op)
+    target.mkdir(exist_ok=True, parents=True)
+    (target / "probe.json").write_text(json.dumps({"gpu": {"exit_code": 0, "stdout": "7, GPU-test, Test device, 1.0, 100, 65, 10"}}))
+    blob = json.dumps(output).encode()
+    (target / "result.json").write_bytes(blob)
+    saved = {"evidence_sha256": hashlib.sha256(blob).hexdigest()}
+    store.operation(op, "completed", result=saved, started_epoch=epoch, ended_epoch=epoch + (1 if op == launch else 11))
+    store.update(tid, active_job=None, service_candidate=cid, experiments=task["state"]["experiments"] + ([saved] if op != launch else []))
+
+
+@pytest.mark.parametrize("defect", [None, "unseen_function", "reused_request"])
+def test_service_hotspot_workbench_artifact_and_rollback(tmp_path, defect):
+    service, task, candidates, seed, build = fixture_service(tmp_path)
+    first, changed = candidates
+    tid = task["id"]
+    launch = service.submit(task, "launch", first["id"])["job_id"]
+    materialize(service, tid, first, launch, launch, seed, 10, 50)
+    baseline = service.submit(task, "test", first["id"])["job_id"]
+    materialize(service, tid, first, baseline, launch, seed, 20, 50)
+    domain = OptimizationService(service)
+    report = domain.dispatch("prepare", {"task_id": tid, "baseline_job_id": baseline, "request_id": "operator-test",
+        "factor": "operator_build", "value": build, "objective": "ttft_p95_ms", "minimum_gain_pct": 10.0}, owner=True)
+    assert report["hotspot"]["input_shapes"] == [[2048, 4096]]
+    ref = {"task_id": tid, "experiment_id": report["experiment_id"]}
+    def stage(name):
+        return domain.dispatch("advance", ref, owner=True)["jobs"][name]
+    launch = stage("launch")
+    materialize(service, tid, changed, launch, launch, seed, 40, 20)
+    measured = stage("test")
+    materialize(service, tid, changed, measured, launch, seed, 50, 20, defect)
+    if defect is None:
+        confirm = stage("confirm")
+        materialize(service, tid, changed, confirm, launch, seed, 70, 20)
+        report = domain.dispatch("advance", ref, owner=True)
+        assert report["status"] == "accepted" and report["assessment"]["cases"][0]["gain_pct"] == 60
+        assert report["assessment"]["operator_execution"]["module"] == MODULE
+    else:
+        report = domain.dispatch("inspect", ref, owner=True)
+        assert report["reason"] == ("operator_function_execution_unverified" if defect == "unseen_function" else "profile_request_reused")
+        restored = stage("rollback")
+        materialize(service, tid, first, restored, restored, seed, 70, 50)
+        check = stage("rollback_test")
+        materialize(service, tid, first, check, restored, seed, 80, 50)
+        assert domain.dispatch("advance", ref, owner=True)["status"] == "restored"
+
+
+def test_registered_sglang_profile_rechecks_approval_launch_and_private_chunks(tmp_path, monkeypatch):
+    import base64
+    import gzip
+
+    from tests.test_deployment_advice import (
+        activate_review_template,
+        calibration_fleet,
+        run_calibrated_trial_fixture,
+    )
+
+    domain, _, _, _, _, resources = calibration_fleet(tmp_path, monkeypatch, [0], free_mib=29500)
+    with domain.registry.db() as db:
+        asset = json.loads(db.execute("SELECT data FROM fleet_assets WHERE id='model-0'").fetchone()[0])
+        config = asset["prepared"]["manifest"]["config"]
+        config.update(config.pop("text_config"), layer_types=["full_attention"] * 40)
+        db.execute("UPDATE fleet_assets SET data=? WHERE id='model-0'", (json.dumps(asset),))
+    query = {"model_asset": "model-0", "server_ids": ["node-0"], "context_length": 512, "concurrency": 1}
+    advice = domain.readiness(query, owner=True)["deployment_advice"]
+    assert advice["preferred"], advice["blocking_checks"]
+    template = advice["preferred"]["proposal_template"]
+    template["plan"]["workload"]["operator_profile"] = True
+    with pytest.raises(ValueError, match="SGLang"):
+        resources.propose({**template, "request_id": "missing-collector"}, "missing-collector", owner=True)
+    with domain.registry.db() as db:
+        executor = json.loads(db.execute("SELECT data FROM fleet_executors WHERE server_id='node-0'").fetchone()[0])
+        executor["probe"]["sglang_service_profile"] = 1
+        db.execute("UPDATE fleet_executors SET data=? WHERE server_id='node-0'", (json.dumps(executor),))
+    assert next(m for m in domain.infra.assets.read()["machines"] if m["id"] == "node-0")["service_profile_supported"] is True
+    task = activate_review_template(domain, "profile-approval", template)
+    contents = gzip.compress(json.dumps({"private_source": "/internal/weights", "traceEvents": [{"cat": "kernel", "ph": "X", "name": "norm", "dur": 5}]}).encode())
+    files = [{"file": "rank-00.json.gz", "bytes": len(contents), "sha256": hashlib.sha256(contents).hexdigest()}]
+    calls = []
+    def node(payload):
+        op, scope = payload["op"], payload["scope"]
+        assert scope["grant_id"] == task["plan"]["authorization_id"] and scope["task_id"] == task["id"]
+        calls.append((op, scope))
+        value = files if op == "manifest" else base64.b64encode(contents).decode() if op == "read" else True
+        return {"op": op, "scope": scope, "value": value}
+    job = run_calibrated_trial_fixture(domain, task, monkeypatch, node)
+    assert [op for op, _ in calls] == ["prepare", "manifest", "read", "manifest", "cleanup"]
+    assert all(scope == calls[0][1] and scope["job_id"] == job for _, scope in calls)
+    inspection = {"task_id": task["id"], "profile_job_id": job}
+    def inspect():
+        return domain.infra.dispatch("optimization-inspect", "", "owner", inspection)
+    report = inspect()
+    with monkeypatch.context() as patch:
+        patch.setattr(domain.infra.assets, "read", lambda: {})
+        assert inspect() == report
+    assert report["status"] == "verified_service_profile" and report["traces"][0]["summary"]["top"][0]["name"] == "norm"
+    assert report["service_gain"] == "requires_paired_inference_runs" and "/internal" not in json.dumps(report)
+    with pytest.raises(ValueError, match="remote_operator_artifact_unavailable"):
+        domain.infra.dispatch("optimization-inspect", "", "owner", {**inspection, "operator_build_task_id": "c" * 32})
+    base = domain.store.path(task["id"], f"candidates/{report['candidate_id']}")
+    receipt = base / ("profile-" + job + ".json")
+    original = receipt.read_bytes()
+    value = json.loads(original)
+    assert value["workspace_cleaned"] is True and value["files"] == files
+    receipt.write_text(json.dumps({**value, "workspace_cleaned": False}))
+    with pytest.raises(ValueError, match="profile_cleanup_unverified"):
+        inspect()
+    receipt.write_bytes(original)
+    (base / "container-state" / ("profile-" + job) / "rank-00.json.gz").write_bytes(contents + b"x")
+    with pytest.raises(ValueError):
+        inspect()
+
+
+@pytest.mark.parametrize("observed_function", [True, False])
+@pytest.mark.pilot_scenario
+def test_registered_operator_review_launch_and_rollback_on_missing_execution(tmp_path, monkeypatch, observed_function):
+    import base64
+    import gzip
+
+    from pilot_infra import fleet_worker, remote_operator, worker
+    from pilot_infra.engine_source import EngineSource
+    from pilot_infra.fleet_transport import FleetTransport
+    from tests.test_deployment_advice import (
+        activate_review_template,
+        calibration_fleet,
+        run_calibrated_trial_fixture,
+    )
+
+    domain, server, observation, _, image, _ = calibration_fleet(tmp_path, monkeypatch, [0], free_mib=29500)
+    infra = domain.infra
+    node_root = tmp_path / "fixture-node"
+    temporary = node_root / "stage"
+    original = b"def run(x, eps=1e-6):\n    return x\n"
+    (temporary / MODULE).parent.mkdir(parents=True)
+    (temporary / MODULE).write_bytes(original)
+    signature = fleet_worker.package_manifest(temporary)[0]
+    (node_root / "runtime-packages").mkdir()
+    temporary.rename(node_root / "runtime-packages" / signature)
+    with domain.registry.db() as db:
+        server["policy"]["allow_source_edit"] = True
+        db.execute("UPDATE servers SET data=? WHERE id='node-0'", (json.dumps(server),))
+        executor = json.loads(db.execute("SELECT data FROM fleet_executors WHERE server_id='node-0'").fetchone()[0])
+        executor["probe"].update(sglang_service_profile=1, sglang_operator_module=1, fixed_runtime_packages=1)
+        db.execute("UPDATE fleet_executors SET data=? WHERE server_id='node-0'", (json.dumps(executor),))
+        for asset_id in ("model-0", image["id"]):
+            asset = json.loads(db.execute("SELECT data FROM fleet_assets WHERE id=?", (asset_id,)).fetchone()[0])
+            asset["source"] = {"kind": "existing", "location": asset["prepared"].get("digest") or asset["prepared"]["path"]}
+            if asset_id == "model-0":
+                config = asset["prepared"]["manifest"]["config"]
+                config.update(config.pop("text_config"), layer_types=["full_attention"] * 40)
+            else:
+                asset["prepared"]["environment"]["runtime_packages_sha256"] = signature
+                asset["runtime_packages"] = {"manifest_sha256": signature}
+            db.execute("UPDATE fleet_assets SET data=? WHERE id=?", (json.dumps(asset), asset_id))
+    def registration(self, server, executor, action, args):
+        if action == "probe":
+            return executor["probe"]
+        assert action == "read_operator_module"
+        return fleet_worker.dispatch(node_root, action, args)
+    payload = {"id": "fixture-norm", "label": "Fixture operator", "server_id": "node-0", "image_id": image["id"], "module": MODULE}
+    with monkeypatch.context() as patch:
+        patch.setattr(FleetTransport, "call", registration)
+        saved = remote_operator.register(infra, payload)
+        assert remote_operator.register(infra, payload) == saved and saved["baseline_sha256"] == hashlib.sha256(original).hexdigest()
+        asset_catalog = infra.dispatch("infra-asset-catalog", "", "owner", {})
+        pins = next(a["operator_registration"] for a in asset_catalog["assets"] if a["asset_id"] == image["id"])
+        assert pins == {"expected_image_digest": image["digest"], "expected_runtime_packages_sha256": signature}
+        pinned = {**payload, **pins}
+        assert infra.dispatch("infra-asset-register-operator", "", "owner", pinned) == saved and saved["image_digest"] == image["digest"]
+        with pytest.raises(ValueError, match="digest changed"):
+            remote_operator.register(infra, {**pinned, "expected_image_digest": "sha256:" + "e" * 64})
+        with pytest.raises(ValueError, match="Supply"):
+            remote_operator.register(infra, {**payload, "expected_image_digest": image["digest"]})
+    assets = infra.assets.read()
+    selected = next(p for p in assets["engine_source_profiles"] if p["id"] == saved["id"])
+    assert selected["image_digest"] == image["digest"] and selected["runtime_packages_sha256"] == signature and "source_root" not in selected
+    from pilot_infra.engine_source import catalog
+
+    drifted = [{**a, "digest": "sha256:" + "e" * 64} for a in assets["images"]]
+    assert not catalog(tmp_path, assets["machines"], drifted)
+    query = {"model_asset": "model-0", "server_ids": ["node-0"], "context_length": 512, "concurrency": 1}
+    template = domain.readiness(query, owner=True)["deployment_advice"]["preferred"]["proposal_template"]
+    template["plan"]["engine_source_profile"] = payload["id"]
+    template["plan"]["workload"]["operator_profile"] = True
+    task = activate_review_template(domain, "operator-rollout", template)
+    events = [{"cat": "cpu_op", "ph": "X", "name": "aten::rms_norm", "args": {"External id": 3,
+               "Input Dims": [[2048, 4096]], "Input type": ["Half"]}},
+              {"cat": "kernel", "ph": "X", "dur": 500, "name": "fixture_norm", "args": {"External id": 3}}]
+    baseline_digest = None
+    def trace(args):
+        nonlocal baseline_digest
+        baseline_digest = baseline_digest or args["scope"]["candidate_digest"]
+        observed = list(events)
+        if observed_function or args["scope"]["candidate_digest"] == baseline_digest:
+            observed.append({"cat": "python_function", "ph": "X", "name": "/pilot-packages/" + MODULE + "(1): run", "dur": 5})
+        blob = gzip.compress(json.dumps({"traceEvents": observed}).encode(), mtime=0)
+        value = [{"file": "rank-00.json.gz", "bytes": len(blob), "sha256": hashlib.sha256(blob).hexdigest()}]
+        if args["op"] != "manifest":
+            value = base64.b64encode(blob).decode() if args["op"] == "read" else True
+        return {"op": args["op"], "scope": args["scope"], "value": value}
+    def scenario(task):
+        source = EngineSource(infra)
+        source.prepare(task)
+        def run(job):
+            result = worker.run(infra.root, job)
+            assert infra.store.operation(job)["status"] == "completed", result
+            return result
+        def build(parent=None):
+            frozen = candidate(infra, task, parent)
+            run(infra.submit(task, "engine_build", frozen["id"])["job_id"])
+            with pytest.raises(ValueError, match="Owner approval"):
+                infra.submit(task, "launch", frozen["id"])
+            approve(infra, source, task, frozen)
+            return frozen
+        first = build()
+        run(infra.submit(task, "launch", first["id"])["job_id"])
+        baseline = infra.submit(task, "test", first["id"])["job_id"]
+        run(baseline)
+        source.patch(task, {"path": MODULE, "expected_sha256": saved["baseline_sha256"], "old_text": "return x", "new_text": "return x.contiguous()"})
+        changed = build(first["id"])
+        build_id = uuid.uuid4().hex
+        workbench = operator_benchmark()
+        workbench["files"]["kernel.py"] = changed["engine_source"]["files"][MODULE]
+        scope = {"image_digest": changed["image_digest"], "platform": "musa", "gpu_ids": [0], "server_id": "node-0"}
+        workbench["execution_scope"] = scope
+        result = workbench["results"][0]
+        result.update(operation_id=uuid.uuid4().hex, benchmark_environment={"image_digest": scope["image_digest"], "platform": "musa",
+                      "gpu_id": 0, "device": observation["gpus"][0]["uuid"], "driver": observation["gpus"][0]["driver"]})
+        workbench["results"].append({**deepcopy(result), "operation_id": uuid.uuid4().hex})
+        BuildService(tmp_path)
+        with infra.store.db() as db:
+            db.execute("INSERT INTO build_tasks VALUES(?,?,?,?)", (build_id, uuid.uuid4().hex, None, json.dumps(workbench)))
+            for result in workbench["results"]:
+                db.execute("INSERT INTO build_operations VALUES(?,?,?,?,?)",
+                           (result["operation_id"], build_id, uuid.uuid4().hex, json.dumps({"candidate_id": "c1"}), json.dumps(result)))
+        domain = OptimizationService(infra)
+        report = domain.dispatch("prepare", {"task_id": task["id"], "baseline_job_id": baseline, "request_id": "remote-operator",
+                                 "factor": "operator_build", "value": build_id, "objective": "ttft_p95_ms", "minimum_gain_pct": 1.0,
+                                 "maximum_rollback_regression_pct": 20.0}, owner=True)
+        ref = {"task_id": task["id"], "experiment_id": report["experiment_id"]}
+        for name in ("launch", "test"):
+            run(domain.dispatch("advance", ref, owner=True)["jobs"][name])
+        review = domain.dispatch("inspect", ref, owner=True)
+        if observed_function:
+            assert review["status"] == "confirm_required", review
+            run(domain.dispatch("advance", ref, owner=True)["jobs"]["confirm"])
+            accepted = domain.dispatch("inspect", ref, owner=True)
+            assert accepted["status"] == "accepted" and accepted["assessment"]["operator_execution"]["module"] == MODULE, accepted
+        else:
+            assert review["reason"] == "operator_function_execution_unverified"
+            for name in ("rollback", "rollback_test"):
+                run(domain.dispatch("advance", ref, owner=True)["jobs"][name])
+            restored = domain.dispatch("inspect", ref, owner=True)
+            assert restored["status"] == "restored", restored
+        assert infra.finish(task)["passed"]
+        current = infra.store.get(task["id"])
+        job = infra.control(task["id"], "stop_service", {"request_id": "stop-operator", "expected_revision": current["revision"]})["task"]["state"]["active_job"]
+        assert run(job)["passed"]
+    run_calibrated_trial_fixture(domain, task, monkeypatch, trace, operator_scenario=scenario, node_root=node_root)
+    assert fleet_worker.read_operator_module(node_root, signature, MODULE) == original
+
+
+@pytest.mark.parametrize("field", ["source", "baseline_sha256", "wheel_sha256", "module", "grant", "version"])
+def test_node_checks_operator_blob_pins_before_launch_and_redacts_settlement(tmp_path, field):
+    import base64
+    from copy import deepcopy
+
+    from pilot_infra.fleet_worker import operator_material, operator_wheel, settle_operator_material
+    from pilot_infra.remote_engine import same_node_request
+
+    signature = "d" * 64
+    baseline = tmp_path / "runtime-packages" / signature / MODULE
+    baseline.parent.mkdir(parents=True)
+    baseline.write_bytes(b"def run(x): return x\n")
+    operation = "a" * 32
+    edited = b"def run(x): return x.contiguous()\n"
+    version = "0.5.17"
+    wheel = operator_wheel(MODULE, version, edited)
+    request = {"action": "launch", "profile_grant_id": "a" * 32, "recipe": {"engine": "sglang"},
+               "image": {"environment": {"packages": {"sglang": version}, "runtime_packages_sha256": signature}},
+               "candidate": {"id": "c2", "digest": "e" * 64, "runtime_packages_sha256": signature,
+                             "engine_source": {"source_digest": digest({MODULE: hashlib.sha256(edited).hexdigest()}), "profile_digest": "1" * 64}},
+               "operator_artifact": {"module": MODULE, "version": version, "source": base64.b64encode(edited).decode(),
+                                     "wheel_sha256": hashlib.sha256(wheel).hexdigest(), "baseline_sha256": hashlib.sha256(baseline.read_bytes()).hexdigest(),
+                                     "review_sha256": "2" * 64}}
+    binding, actual = operator_material(tmp_path, request, operation)
+    assert actual == edited and binding["module"] == MODULE and binding["launch_operation"] == operation
+    row = {"request": deepcopy(request), "request_digest": digest(request)}
+    settle_operator_material(row)
+    assert "source" not in row["request"]["operator_artifact"] and same_node_request(row, request)
+    if field == "grant":
+        request.pop("profile_grant_id")
+    else:
+        request["operator_artifact"][field] = {"source": "", "baseline_sha256": "3" * 64, "wheel_sha256": "4" * 64,
+                                              "module": "sglang/srt/../layers/op.py", "version": "other"}[field]
+    assert not same_node_request(row, request)
+    with pytest.raises(ValueError):
+        operator_material(tmp_path, request, operation)
+
+
+def test_operator_mount_recovery_keeps_other_generations_and_cleans_original(tmp_path, monkeypatch):
+    import os
+
+    from pilot_infra import fleet_worker as node
+
+    if os.name != "posix":
+        pytest.skip("Node workspace removal checks POSIX file owner and read-only mode")
+    operation = "a" * 32
+    task = "b" * 32
+    scope = {"launch_operation": operation, "module": MODULE, "source_sha256": hashlib.sha256(b"operator").hexdigest()}
+    path = node.operator_path(tmp_path, scope)
+    path.parent.mkdir()
+    path.write_bytes(b"operator")
+    path.chmod(0o444)
+    receipt = {"name": "owned-container", "labels": {"pilot.infra.launch": operation}, "resources": [], "operator_mount": scope,
+               "operator_path": str(path), "operator_inode": [path.stat().st_dev, path.stat().st_ino], "operator_ready": True}
+    node.atomic(node.state_path(tmp_path, task), receipt)
+    monkeypatch.setattr(node, "inspect", lambda name: None)
+    with pytest.raises(ValueError, match="launch changed"):
+        node.stop_service(tmp_path, task, expected_launch="c" * 32)
+    path.chmod(0o644)
+    with pytest.raises(ValueError, match="workspace changed"):
+        node.stop_service(tmp_path, task, expected_launch=operation)
+    assert path.read_bytes() == b"operator"
+    path.chmod(0o444)
+    assert node.stop_service(tmp_path, task, expected_launch=operation)["passed"] and not path.exists()
+    assert node.stop_service(tmp_path, task, expected_launch=operation)["passed"]
+
+
+def test_operator_container_rechecks_network_and_mounts_before_editable_import(monkeypatch):
+    from pilot_infra import fleet_worker as node
+
+    record = {"container_id": "1" * 64, "network": "private"}
+    obj = {"Id": record["container_id"], "State": {"Status": "created"}, "Mounts": [{"Type": "bind"}],
+           "HostConfig": {"NetworkMode": "private", "PortBindings": {"30000/tcp": [{"HostIp": "127.0.0.1"}]},
+                          "Tmpfs": {"/tmp": "rw", "/jit": "rw", "/pilot-profile": node.PROFILE_MOUNT}}}
+    monkeypatch.setattr(node, "container_contract", lambda *args: {"weights": True, "devices": True, "isolation": True})
+    node.check_operator_container(obj, record)
+    for field, value in (("NetworkMode", "host"), ("PublishAllPorts", True), ("PortBindings", {"30000/tcp": [{"HostIp": "0.0.0.0"}]})):
+        with pytest.raises(ValueError):
+            node.check_operator_container({**obj, "HostConfig": {**obj["HostConfig"], field: value}}, record)
+    monkeypatch.setattr(node, "container_contract", lambda *args: {"weights": False})
+    with pytest.raises(ValueError):
+        node.check_operator_container(obj, record)
+
+
+@pytest.mark.parametrize("change", ["foreign", "missing_value", "oversized", "short_chunk", "changed_manifest", "changed_hash", "cleanup_disconnected", "unknown_start"])
+def test_remote_profile_discards_unverified_bytes_and_preserves_uncertain_control(tmp_path, change):
+    import base64
+
+    from pilot_infra.service_profile import (
+        ProfileRecoveryRequired,
+        download_profile,
+        profile_workspace,
+    )
+
+    data = b"bounded"
+    files = [{"file": "rank-00.json", "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}]
+    scope = {"job_id": "original"}
+    calls = []
+    def node(action, payload):
+        assert action == "service_profile" and payload["scope"] == scope
+        op = payload["op"]
+        calls.append(op)
+        if op == "cleanup" and change == "cleanup_disconnected":
+            raise OSError("connection lost")
+        result = {"op": op, "scope": scope, "value": True}
+        if op == "manifest":
+            result["value"] = [dict(files[0])]
+            if change == "oversized":
+                result["value"][0]["bytes"] = 16 * 1024 * 1024 + 1
+            if change == "changed_manifest" and calls.count(op) > 1 or change == "changed_hash":
+                result["value"][0]["sha256"] = "d" * 64
+        if op == "read":
+            result.update(scope={} if change == "foreign" else scope, value=base64.b64encode(data[1:] if change == "short_chunk" else data).decode())
+            if change == "missing_value":
+                del result["value"]
+        return result
+    engine = SimpleNamespace(call=node)
+    receipt = tmp_path / "receipt.json"
+    receipt.write_text('{"status":"stopped"}')
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    with pytest.raises((ValueError, ProfileRecoveryRequired)):
+        with profile_workspace(engine, scope, receipt, {}):
+            if change == "unknown_start":
+                raise ProfileRecoveryRequired("original start requires inspection")
+            download_profile(engine, scope, folder, SimpleNamespace(check=lambda: None))
+    if change == "unknown_start":
+        assert calls == ["prepare"]
+    else:
+        assert calls[0] == "prepare" and calls[-1] == "cleanup"
+    if change not in {"cleanup_disconnected", "unknown_start"}:
+        assert not list(folder.iterdir()) and json.loads(receipt.read_bytes())["workspace_cleaned"] is True
+    else:
+        assert "workspace_cleaned" not in json.loads(receipt.read_bytes())
+
+
+@pytest.mark.parametrize(("start_code", "stop_code"), [(200, 200), (200, 503), (503, 200), (409, 200)])
+def test_profile_control_request_trace_and_unknown_cleanup(tmp_path, start_code, stop_code):
+    from pilot_infra.service_profile import ProfileRecoveryRequired, profile_service
+
+    calls = []
+    trace = {"traceEvents": [{"cat": "kernel", "ph": "X", "name": "actual-kernel", "dur": 2}]}
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            calls.append(self.path)
+            if self.path == "/start_profile":
+                args = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                assert args["record_shapes"] is True
+                (tmp_path / args["output_dir"].split("/")[-1] / "rank.json").write_text(json.dumps(trace))
+            self.send_response(stop_code if self.path == "/stop_profile" else start_code)
+            self.end_headers()
+        def log_message(self, *args):
+            pass
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        worker = Thread(target=server.serve_forever)
+        worker.start()
+        identity = {"passed": True, "runtime": "docker", "engine": "sglang", "container_id": "one", "started_at": "instant"}
+        job = uuid.uuid4().hex
+        engine = SimpleNamespace(task={"id": "a" * 32, "_operation_id": job}, candidate={"id": "c1", "digest": "b" * 64},
+                paths=lambda: (tmp_path, tmp_path, None), verify_identity=lambda: identity,
+                performance_payload=lambda *args: {}, endpoint=lambda: f"http://127.0.0.1:{server.server_port}",
+                request=lambda *args, **kwargs: {"ok": True, "client_request_id": uuid.uuid4().hex, "input_tokens": 16, "output_tokens": 8})
+        try:
+            workload = {"input_lengths": [16], "max_new_tokens": 8, "timeout_seconds": 5}
+            if start_code == 409:
+                result = profile_service(engine, identity, SimpleNamespace(check=lambda: None), workload, 80)
+                assert result["status"] == "busy_or_rejected"
+            elif start_code == stop_code == 200:
+                result = profile_service(engine, identity, SimpleNamespace(check=lambda: None), workload, 80)
+                assert result["status"] == "captured" and result["traces"][0]["summary"]["top"][0]["name"] == "actual-kernel"
+            else:
+                with pytest.raises(ProfileRecoveryRequired):
+                    profile_service(engine, identity, SimpleNamespace(check=lambda: None), workload, 80)
+            assert calls == (["/start_profile", "/stop_profile"] if start_code == 200 else ["/start_profile"])
+        finally:
+            server.shutdown()
+            worker.join()

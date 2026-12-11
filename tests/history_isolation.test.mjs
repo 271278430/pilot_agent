@@ -25,6 +25,18 @@ test('missing or cyclic parent lineage fails closed, cancellation retained',asyn
   const abort=new AbortController();abort.abort()
   await assert.rejects(scopedArguments({listSessions:async()=>records},'session_search',{}, {...exec,signal:abort.signal}))
 })
+test('deep expert trees resolve each parent once, including unrelated incomplete trees',()=>{
+  let reads=0
+  const tree=Array.from({length:3000},(_,i)=>({header:{id:String(i),get parentSession(){
+    reads++
+    return i ? String(i-1) : null
+  }}})).reverse()
+  tree.push({header:{id:'orphan',parentSession:'missing'}})
+  const family=familyHeaders(tree,tree[0].header)
+  assert.equal(family.size,3000)
+  assert.equal(family.has('orphan'),false)
+  assert.ok(reads <= 3000)
+})
 test('official query implementation receives narrowed filters and unchanged tool contracts',async()=>{
   const defs=[], seen=[]
   const query={listSessions:async()=>records,readTitleSnapshots:async()=>[],searchSessions:async request=>{seen.push(request);return{items:[]}}}

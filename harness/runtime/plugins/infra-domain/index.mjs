@@ -25,18 +25,17 @@ export function apply(ctx) {
       && ctx.permissionPresets.current(agent.session) === 'review' && ctx.sandboxPolicy.resolve({session:agent.session}).mode !== 'read-only'
   }
   async function open(taskId, signal) {
-    const catalog = await bridge('catalog', '', {verify_service:false}, signal)
-    const view = catalog.tasks.find(v => v.task.id === taskId)
-    if (!view) throw new Error('Unknown Infra task')
-    let id = view.task.state.session_id
-    if (!id) {
-      // Bind planning and execution to one native root; no extra chat runtime.
-      const workspace = await ctx.workspaceRegistry.create(view.cwd, view.task.plan.title)
-      const created = await ctx.sessionController.create({ workspaceId: workspace.id, agentPreset: 'infra-lead' })
-      id = String(created.sessionId)
-      await bridge('bind', id, { task_id: taskId }, signal)
-      await ctx.sessionController.rename({ sessionId: created.sessionId, title: view.task.plan.title })
-    } else await ctx.sessionController.resolveAgent(SessionId(id))
+    const entry = await bridge('operation-session', '', {task_id:taskId, open_workspace:true}, signal)
+    if (entry?.task_id !== taskId) throw new Error('Unknown Infra task')
+    if (entry.session_id) {
+      await resolveAgent(entry.session_id)
+      return entry.session_id
+    }
+    const workspace = await ctx.workspaceRegistry.create(entry.cwd, entry.title)
+    const created = await ctx.sessionController.create({ workspaceId: workspace.id, agentPreset: 'infra-lead' })
+    const id = String(created.sessionId)
+    await bridge('bind', id, {task_id:taskId}, signal)
+    await ctx.sessionController.rename({sessionId:created.sessionId, title:entry.title})
     return id
   }
   async function work(endpoint, payload, signal) {
@@ -45,6 +44,27 @@ export function apply(ctx) {
     if (endpoint==='runtime-diagnostics') return ctx.pilotWorkspace.runtimeDiagnostics()
     if (endpoint==='workspace-create') return ctx.pilotWorkspace.createWorkspace(args)
     if (endpoint==='workspace-session') return ctx.pilotWorkspace.newWorkspaceSession(args)
+    if (endpoint.startsWith('optimization-') || endpoint.startsWith('serving-')) {
+      const serving=endpoint.startsWith('serving-'), action=endpoint.slice(endpoint.indexOf('-')+1)
+      const allowed=serving?['list','view','create','scale','release','rollback','retire','reconcile','generate','cancel']:['inspect','prepare','advance']
+      if(!allowed.includes(action))throw new Error('Unsupported Infra operation')
+      const read=action==='inspect'||action==='list'||action==='view'
+      if(read&&!id)return bridge(endpoint,'',args,signal)
+      const scope=serving
+        ? await bridge('serving-scope','',{action,input:args},signal)
+        : [await bridge('operation-session','',{task_id:args.task_id},signal)]
+      if(!Array.isArray(scope)||!scope.length||scope.some(item=>!item?.session_id)
+          || id&&!scope.some(item=>item.session_id===id))
+        throw new Error('Select the owning Pilot task Session')
+      if(!read&&action!=='cancel'){
+        for(const session of new Set(scope.map(item=>item.session_id))){
+          if(!await canTestCurrentService(await resolveAgent(session),signal))
+            throw new Error('Service changes require an idle reviewed Pilot root Session')
+        }
+      }
+      if(serving&&!read)return bridge('serving-authorized',id,{action,input:args,allowed_tasks:scope.map(row=>row.task_id)},signal)
+      return bridge(endpoint,id,args,signal)
+    }
     if (endpoint.startsWith('asset-') || endpoint==='resource-executor') {
       return bridge(endpoint,'',args,signal)
     }
@@ -240,8 +260,9 @@ export function apply(ctx) {
   ctx.effect(() => ctx.connection.rpc.handle('/pilot-infra-api', async (endpoint, payload, signal, peer) => {
     if (peer.principal.kind !== 'owner') return { ok: false, error: { code: 'pilot/forbidden', message: 'Owner required', details: {} } }
     const key = endpoint.startsWith('workspace-') ? 'workspace-'+payload?.request_id :
+      endpoint.startsWith('serving-') && payload?.service_id ? 'serving-'+payload.service_id :
       endpoint.startsWith('distributed-') && payload?.task_id ? 'distributed-'+payload.task_id : payload?.session_id ?? payload?.task_id ?? 'new-task'
-    const mutation = !['workspace-catalog','runtime-diagnostics','catalog', 'view', 'evidence', 'evidence-download', 'report', 'probe', 'guide', 'architecture', 'evaluation-catalog', 'compare-deployments', 'layout-decision-list', 'layout-decision-get', 'resource-catalog', 'resource-review', 'resource-assess','asset-catalog','asset-match','asset-review-retirement','asset-refresh','network-catalog','network-view','distributed-catalog','distributed-view','distributed-readiness','distributed-preflight','distributed-inspect','distributed-probe','distributed-site-check','distributed-workload-result','distributed-paired-settings'].includes(endpoint)
+    const mutation = !['optimization-inspect','distributed-view','serving-list','serving-view','serving-generate','serving-cancel','workspace-catalog','runtime-diagnostics','catalog', 'view', 'evidence', 'evidence-download', 'report', 'probe', 'guide', 'architecture', 'evaluation-catalog', 'compare-deployments', 'layout-decision-list', 'layout-decision-get', 'resource-catalog', 'resource-review', 'resource-assess','asset-catalog','asset-match','asset-review-retirement','asset-refresh','network-catalog','network-view','distributed-catalog','distributed-readiness','distributed-preflight','distributed-inspect','distributed-probe','distributed-site-check','distributed-workload-result','distributed-paired-settings'].includes(endpoint)
     const cleanup = endpoint==='distributed-stop'||endpoint==='distributed-recover'
     let claimed = false
     try {
@@ -306,13 +327,26 @@ export function apply(ctx) {
     ctx.pilotWorkspace.waitTree(agent, abort.signal).then(() => check(agent, true)).catch(() => {})
   })
   ctx.effect(() => {
-    let sweeping = false
+    let sweeping = false, nextMaintenance = 0
+    const maintaining = new Set()
     // Reconcile persisted grants even when their native Session is unloaded
     // or the accepted task has finished. The domain only stops owned services.
     const sweep = async () => {
       if (sweeping || abort.signal.aborted) return
       sweeping = true
-      try { await bridge('authority-reconcile', '', {}, abort.signal) }
+      try {
+        const include=Date.now()>=nextMaintenance
+        if(include)nextMaintenance=Date.now()+15000
+        const result=await bridge('authority-reconcile','',include?{include_services:true}:{},abort.signal)
+        for(const id of result?.maintenance??[]){
+          if(maintaining.has(id)||pending.has('serving-'+id))continue
+          maintaining.add(id)
+          work('serving-reconcile',{service_id:id},abort.signal).catch(error=>{
+            if(!abort.signal.aborted&&error.message!=='Service changes require an idle reviewed Pilot root Session')
+              ctx.logger.warn('Serving lifecycle: '+String(error.message).slice(0,200))
+          }).finally(()=>maintaining.delete(id))
+        }
+      }
       catch (error) { if (!abort.signal.aborted) ctx.logger.warn('Resource lifecycle: ' + String(error.message).slice(0,200)) }
       finally { sweeping = false }
     }

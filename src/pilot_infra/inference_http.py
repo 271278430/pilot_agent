@@ -160,12 +160,12 @@ async def _stream(url, payload, sglang_native, timeout, guard, client_request_id
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-def request(url, payload, *, sglang_native=False, timeout=90, guard=None):
+def request(url, payload, *, sglang_native=False, timeout=90, guard=None, client_request_id=None):
     if guard is None:
         with RequestGuard() as own_guard:
-            return request(url, payload, sglang_native=sglang_native, timeout=timeout, guard=own_guard)
+            return request(url, payload, sglang_native=sglang_native, timeout=timeout, guard=own_guard, client_request_id=client_request_id)
     guard.check()
-    client_request_id = uuid.uuid4().hex
+    client_request_id = client_request_id or uuid.uuid4().hex
     started_at = time.time()
     result = asyncio.run(_stream(url, payload, sglang_native, timeout, guard, client_request_id))
     return {**result, "client_request_id": client_request_id,

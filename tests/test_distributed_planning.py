@@ -1288,21 +1288,30 @@ def test_tampered_review_content_blocks_before_any_launch(tmp_path, monkeypatch)
     assert adapter.launched == [] and lock_count(service) == 0
 
 
-def test_preflight_memory_fraction_matches_recipe_and_old_review_goes_stale(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["sglang_pd", "sglang_ray", "vllm_ray"])
+def test_preflight_memory_fraction_matches_recipe_and_old_review_goes_stale(tmp_path, monkeypatch, mode):
     from pilot_infra.distributed_recipes import render_environment
 
-    service, *_ = preflight_fixture(tmp_path, monkeypatch)
+    service, servers, _, _, images = preflight_fixture(tmp_path, monkeypatch)
+    raw = plan(mode)
+    for node, image in zip(raw["nodes"], images, strict=True):
+        servers[node["server_id"]]["policy"]["network_ports"] = list(node["ports"].values())
+        if mode == "vllm_ray":
+            image["engine"] = "vllm"
     fractions = []
     monkeypatch.setattr("pilot_infra.distributed_service.check_capacity",
                         lambda _observation, mini_plan, *_, **_kwargs: fractions.append(mini_plan["serving"]["mem_fraction_static"]))
-    task = service.create(plan())
+    task = service.create(raw)
+    assert "ray_gpu_memory_utilization" not in task["plan"]
+    assert service.create(task["plan"])["plan_digest"] == task["plan_digest"]
     review = service.review(task["id"])
     assert review["review_digest"] and fractions == [0.18, 0.18]
     old_commands = render_commands(task["plan"])
-    for role in ("prefill", "decode"):
-        command = old_commands[role]
-        index = command.index("--mem-fraction-static")
-        del command[index:index + 2]
+    for role in (("prefill", "decode") if mode == "sglang_pd" else ("serve",)):
+        for flag in (("--gpu-memory-utilization", "--max-num-seqs") if mode == "vllm_ray" else ("--mem-fraction-static",)):
+            command = old_commands[role]
+            index = command.index(flag)
+            del command[index:index + 2]
     changed = service.get(task["id"])
     scope = changed["review"]["scope"]
     scope["commands_digest"] = digest({"commands": old_commands, "environment": render_environment(task["plan"])})
@@ -1313,6 +1322,40 @@ def test_preflight_memory_fraction_matches_recipe_and_old_review_goes_stale(tmp_
     with pytest.raises(ValueError, match="请重新审阅"):
         service.start(task["id"], changed["review"]["digest"])
     assert adapter.launched == [] and lock_count(service) == 0
+    assert service.review(task["id"])["review_digest"] != changed["review"]["digest"]
+
+
+@pytest.mark.parametrize("mode", ["sglang_ray", "vllm_ray"])
+def test_ray_capacity_uses_cross_node_tensor_width_and_checks_each_local_gpu(tmp_path, monkeypatch, mode):
+    service, servers, observations, models, images = preflight_fixture(tmp_path, monkeypatch)
+    raw = {**plan(mode), "max_concurrency": 3}
+    fraction = 0.25 if mode == "vllm_ray" else 0.18
+    if mode == "vllm_ray":
+        raw["ray_gpu_memory_utilization"] = fraction
+    for node, model, image in zip(raw["nodes"], models, images, strict=True):
+        servers[node["server_id"]]["policy"]["network_ports"] = list(node["ports"].values())
+        model["manifest"]["files"][0]["bytes"] = 8 * 1024**3
+        image["engine"] = "vllm" if mode == "vllm_ray" else "sglang"
+    ready = service.preflight(raw)
+    assert ready["ready_for_review"], ready["issues"]
+    for node in ready["nodes"]:
+        assert node["capacity_inputs"] == {"attention_tp_size": 2, "context_length": 512,
+                                           "max_running_requests": 3, "mem_fraction_static": fraction}
+    observations["node-1"]["gpus"][0]["free_mib"] = 2048
+    blocked = service.preflight(raw)
+    assert not blocked["ready_for_review"] and not blocked["nodes"][0]["issues"]
+    assert any("GPU 1" in issue for issue in blocked["nodes"][1]["issues"])
+    flags = ("--gpu-memory-utilization", "--max-num-seqs") if mode == "vllm_ray" else ("--mem-fraction-static", "--max-running-requests")
+    argv = render_commands(raw)["serve"]
+    for flag, value in zip(flags, [str(fraction), "3"], strict=True):
+        assert argv.count(flag) == 1 and argv[argv.index(flag) + 1] == value
+
+
+@pytest.mark.parametrize(("mode", "fraction"), [("sglang_pd", 0.7), ("sglang_ray", 0.7),
+                         *(("vllm_ray", v) for v in (0, 1, True, -0.01, "0.3", float("nan"), float("inf")))])
+def test_ray_gpu_memory_utilization_rejects_invalid_values_and_engines(mode, fraction):
+    with pytest.raises(ValidationError):
+        DistributedPlan.model_validate({**plan(mode), "ray_gpu_memory_utilization": fraction})
 
 
 def test_tampered_plan_blocks_before_any_launch(tmp_path, monkeypatch):

@@ -10,6 +10,20 @@ try{
   page.setDefaultTimeout(20000)
   const errors=[]
   page.on('pageerror',e=>errors.push(e.message))
+  if(input.recordedJob)await page.addInitScript(()=>{
+    let latest=null,opened=0
+    const Original=window.WebSocket
+    window.WebSocket=class extends Original{
+      constructor(...args){
+        super(...args)
+        this.addEventListener('open',()=>{latest=this;opened++})
+      }
+    }
+    window.pilotReconnectProbe={
+      opened:()=>opened,
+      disconnect:()=>{if(latest?.readyState!==Original.OPEN)throw new Error('No active Host connection');latest.close(4000,'test reconnect');return opened},
+    }
+  })
   await page.goto(input.url)
   await page.getByRole('button',{name:/^(Inference tasks|推理任务)$/}).click()
   const main=page.locator('.infra-workspace main')
@@ -18,6 +32,10 @@ try{
     const receipt=main.getByRole('heading',{name:/^(已记录的独立验收|Recorded service acceptance)$/}).locator('..')
     await receipt.getByText(input.recordedJob,{exact:true}).waitFor()
     assert.equal(await receipt.locator('time').count(),1)
+    const controls=main.locator('details').filter({has:page.locator('summary').filter({hasText:/^(在线服务与优化实验|Online serving and optimization experiments)$/})}).first()
+    await controls.locator('summary').first().click()
+    await controls.getByText(/^(诊断与占卡时间|Diagnostics and GPU allocation time)$/).waitFor()
+    assert.equal(await controls.getByRole('alert').count(),0)
     await receipt.getByRole('button',{name:/^(核验当前实例|Verify running instance)$/}).click()
     await receipt.getByRole('alert').filter({hasText:/当前实例身份未核验通过|The running instance could not be verified/}).waitFor()
     assert.equal(await receipt.locator('time').count(),1)
@@ -56,6 +74,15 @@ try{
         assert.equal(await field.evaluate(element=>element.checkValidity()),valid)
       }
     }
+    const draft=page.getByLabel('JIT 编译并发（1–4，可留空）',{exact:true})
+    await draft.fill('2')
+    await page.waitForFunction(()=>window.pilotReconnectProbe.opened()>0)
+    const generation=await page.evaluate(()=>window.pilotReconnectProbe.disconnect())
+    await page.waitForFunction(previous=>window.pilotReconnectProbe.opened()>previous,generation)
+    assert.equal(await draft.inputValue(),'2')
+    await page.getByRole('button',{name:'历史记录',exact:true}).click()
+    await page.locator('[data-pilot-history]').waitFor()
+    assert.equal(await page.locator('form.infra-editor').count(),0)
   }
   assert.deepEqual(errors,[])
 }finally{await browser.close()}

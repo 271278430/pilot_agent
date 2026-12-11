@@ -14,6 +14,7 @@ from .engine import machine_probe
 from .fleet_worker import ADAPTER_RUNNER, validate_adapter_options
 from .process_engine import engine_for
 from .service import InfraService
+from .service_profile import ProfileRecoveryRequired
 
 
 def compact(result):
@@ -21,6 +22,7 @@ def compact(result):
         return result
     value = dict(result)
     value.pop("measurement_evidence", None)
+    value.pop("speculative_probe", None)
     if "artifact" in value:
         value["artifact"] = {k: v for k, v in value["artifact"].items() if k != "runtime_files"}
     if "quality" in value:
@@ -29,6 +31,13 @@ def compact(result):
         value["cases"] = [
             {k: v for k, v in c.items() if k not in {"rows", "warmup"}} for c in value["cases"]
         ]
+    if "operator_profile" in value:
+        value["operator_profile"] = {k: v for k, v in value["operator_profile"].items() if k not in {"sample", "traces"}}
+    if value.get("parallel_measurement"):
+        report = value["parallel_measurement"]
+        value["parallel_measurement"] = {k: v for k, v in report.items() if k not in {"raw", "sample", "proposal_template"}}
+        if request_id := (report.get("sample") or {}).get("client_request_id"):
+            value["parallel_measurement"]["request_id"] = request_id
     return value
 
 
@@ -116,12 +125,19 @@ def save_engine_log(directory, engine, failure_action=None, *, final=False):
 
 def calibration_outcome(service, task, job):
     from .asset_service import AssetService
-    from .calibration_evidence import calibration_scope, checked_calibration
+    from .calibration_evidence import (
+        calibration_scope,
+        checked_calibration,
+        checked_calibration_request,
+        failure_log_summary,
+        read_failure_archive,
+    )
     from .remote_engine import node_operation_id
     from .store import digest
 
     binding = job["data"].get("calibration_binding")
-    failed = {"passed": False, "capacity_verified": False, "cleanup_confirmed": True, "failure_layer": "calibration"}
+    failed = {"passed": False, "capacity_verified": False, "cleanup_confirmed": True, "failure_layer": "calibration",
+              "failure_log": {"status": "unavailable"}}
     if not binding:
         return "failed", {**failed, "error": "Calibration ended before node dispatch"}
     op = node_operation_id(job["id"], "calibrate")
@@ -136,7 +152,8 @@ def calibration_outcome(service, task, job):
     current = calibration_scope(executor, probe, recovering=True)
     if binding["scope"] != {**current, "boot_id": binding["scope"]["boot_id"]}:
         raise ValueError("Original calibration executor unavailable")
-    row = assets.transport.call(server, executor, "recover_calibration", {"operation_id": op, "request_sha256": binding["request_sha256"]})
+    target = {"operation_id": op, "request_sha256": binding["request_sha256"]}
+    row = assets.transport.call(server, executor, "recover_calibration", target)
     if row.get("operation_id") != op or row.get("request_digest") != binding["request_sha256"]:
         raise ValueError("Calibration recovery receipt changed")
     if row["status"] == "completed":
@@ -144,9 +161,30 @@ def calibration_outcome(service, task, job):
     if (row.get("cleanup_confirmed") is not True or row["status"] not in {"absent", "cancelled", "failed"}
             or row["status"] != "absent" and digest(row.get("request")) != binding["request_sha256"]):
         raise ValueError("Original calibration cleanup unconfirmed")
-    return ("cancelled" if row["status"] == "cancelled" else "failed",
-            {**failed, "node_operation_id": op, "node_request_sha256": binding["request_sha256"],
-             "error": str(row.get("error") or "Calibration ended before node dispatch")[:800]})
+    descriptor = row.get("failure_log")
+    if (row["status"] != "absent" and isinstance(descriptor, dict) and set(descriptor) == {"status", "sha256"}
+            and descriptor["status"] == "captured" and isinstance(descriptor["sha256"], str) and len(descriptor["sha256"]) == 64):
+        try:
+            checked_calibration_request(row, binding)
+            recovered = assets.transport.call(server, executor, "recover_calibration", {**target, "include_failure_log": True})
+            if (any(recovered[k] != row[k] for k in ("operation_id", "status", "request_digest", "failure_log"))
+                    or row.get("boot_id") != binding["scope"]["boot_id"] or recovered.get("boot_id") != row["boot_id"]
+                    or recovered.get("cleanup_confirmed") is not True or digest(recovered["request"]) != binding["request_sha256"]):
+                raise ValueError("Calibration diagnostic receipt changed")
+            archive = recovered["failure_archive"]
+            summary = failure_log_summary(archive, binding, descriptor["sha256"])
+            path = service.store.path(task["id"], f"jobs/{job['id']}/calibration-failure.json")
+            if path.exists():
+                if read_failure_archive(path) != archive:
+                    raise ValueError("Local calibration diagnostic differs from the original")
+            else:
+                atomic_json(path, archive, private=True)
+            failed["failure_log"] = summary
+        except Exception:
+            pass
+    status = "cancelled" if row["status"] == "cancelled" else "failed"
+    return status, {**failed, "node_operation_id": op, "node_request_sha256": binding["request_sha256"],
+                    "error": "Calibration ended before node dispatch" if row["status"] == "absent" else f"Original calibration node operation {status}"}
 
 
 def recover_calibration(service, task, job):
@@ -235,6 +273,11 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
         atomic_json(directory / "probe.json", probe)
         action = job["action"]
         if action == "stop":
+            if job["data"].get("serving_generation"):
+                observed = engine.verify_identity(ready=False)
+                expected = job["data"]["serving_generation"]
+                if not observed.get("passed") or any(observed.get(key) != expected[key] for key in ("container_id", "started_at")):
+                    raise ValueError("Replica generation changed before stopping")
             engine.stop()
             store.update(owner["id"], service_candidate=None)
             result = {"passed": True, "stopped": candidate["id"]}
@@ -275,12 +318,14 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
                 result = engine.launch(cancelled)
                 store.update(owner["id"], service_candidate=candidate["id"])
                 if action == "rollback":
+                    restored_identity = result["identity"]
                     options = adapter_loader(service, owner, candidate)
                     result = engine.test(options, cancelled, task["plan"])
                     result.update(
                         job_id=operation_id,
                         observed_at=time.time(),
                         rollback={"from": previous, "to": candidate["id"], "retested": True},
+                        restored_launch_identity=restored_identity,
                     )
             elif action == "adapter_check":
                 failure_layer = "adapter"
@@ -312,6 +357,9 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
         if action != "stop" and cancelled():
             raise InterruptedError("Task stopped before result commit")
         state = "completed"
+    except ProfileRecoveryRequired as exc:
+        state, result = "unknown", {"passed": False, "error": str(exc), "failure_layer": "operator_profile"}
+        store.update(task["id"], status="paused", error=str(exc))
     except InterruptedError as exc:
         if (job["action"] in {"launch", "rollback"} or authority_lost and job["action"] != "calibrate") and engine is not None:
             save_engine_log(directory, engine, job["action"])
@@ -379,15 +427,29 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
                         result = {"passed": False, "capacity_verified": False, "cleanup_confirmed": True,
                                   "node_operation_id": receipt["node_operation_id"], "error": "Calibration cancelled before result commit"}
                 else:
-                    result = {**receipt, "error": result.get("error") or receipt["error"]}
+                    if not receipt.get("node_operation_id"):
+                        receipt["error"] = result.get("error") or receipt["error"]
+                    result = receipt
                     if state != "cancelled":
                         state = terminal
             except Exception as cleanup:
                 state = "unknown"
-                result.update(capacity_verified=False, cleanup_confirmed=False, cleanup_error=str(cleanup)[:1000])
+                if store.operation(operation_id)["data"].get("calibration_binding"):
+                    result = {"passed": False, "failure_layer": "calibration", "error": "Original calibration requires recovery",
+                              "cleanup_error": "Original calibration cleanup unconfirmed", "failure_log": {"status": "unavailable"}}
+                else:
+                    result["cleanup_error"] = str(cleanup)[:1000]
+                result.update(capacity_verified=False, cleanup_confirmed=False)
                 store.update(task["id"], status="paused", error="校准容器回收待核对，请恢复原作业。")
         if job["action"] not in {"engine_build", "calibrate"}:
             save_engine_log(directory, engine, job["action"] if state != "completed" else None, final=True)
+        if state in {"failed", "unknown"} and job["action"] in {"launch", "rollback", "engine_build"}:
+            from .deployment_comparison import read_artifact
+            from .inference_optimization import LOG_LIMIT
+
+            with suppress(OSError, ValueError):
+                content = read_artifact(store.path(task["id"], f"jobs/{operation_id}/engine.log"), LOG_LIMIT)
+                result["engine_log_sha256"] = hashlib.sha256(content).hexdigest()
         if job["action"] in {"launch", "rollback"} and hasattr(engine, "startup_cgroup_v2"):
             result["startup_cgroup_v2"] = engine.startup_cgroup_v2
         if engine is not None and hasattr(engine, "close"):

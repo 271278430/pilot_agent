@@ -333,6 +333,17 @@ class ResourceRegistry:
             )
         return self.get(request.server_id)
 
+    @staticmethod
+    def operator_registration_supported(server, executor):
+        from .fleet_transport import worker_current
+
+        probe = (executor or {}).get("probe") or {}
+        capabilities = (probe.get("sglang_service_profile"), probe.get("sglang_operator_module"))
+        return bool(executor and server["enabled"] and server["connection"]["transport"] == "ssh"
+                    and server["policy"]["mode"] == "review" and server["policy"].get("allow_source_edit")
+                    and executor["enabled"] and executor["server_revision"] == server["revision"]
+                    and all(type(v) is int and v == 1 for v in capabilities) and worker_current(executor))
+
     def asset_machines(self, legacy):
         from .fleet_transport import worker_current
         from .node_authority import allowed_operations
@@ -373,6 +384,11 @@ class ResourceRegistry:
                         cfg["enabled"] and cfg["server_revision"] == server["revision"]
                     )
                     item["worker_version_current"] = worker_current(cfg)
+                    marker = (cfg.get("probe") or {}).get("sglang_service_profile")
+                    if item["executor_available"] and item["worker_version_current"] and type(marker) is int and marker == 1:
+                        item["service_profile_supported"] = True
+                        if self.operator_registration_supported(server, cfg):
+                            item["operator_module_supported"] = True
             result[server["id"]] = item
         return list(result.values())
 

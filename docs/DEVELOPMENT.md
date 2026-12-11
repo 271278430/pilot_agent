@@ -21,6 +21,8 @@ node harness/runtime/session-repair-store.mjs --apply
 
 模型设置单独评测使用 `python scripts/check_model_settings.py`。测试范围见 [模型设置评测](../model_tests/README.md)。
 
+运行 `python scripts/full_project_check.py --scenarios` 可复跑部署选型、跨机请求与在线优化三个组合案例。加上 `--report-dir 新目录` 会保留 JUnit 逐项结果、汇总及日志。任何跳过都会使本次组合验收返回非零状态。现场模型、GPU 和性能记录见[目标与验收计划](PLAN.md#已有证据和边界)。
+
 - 评测覆盖模型供应商设置、对话选模与协议；不代表其他业务或真实供应商已验收。
 - 业务使用说明以 `src/pilot_infra/usage_guide.json` 为源，运行 `python scripts/update_usage_guide.py` 更新文档。
 - 架构目录以 `src/pilot_infra/architecture.json` 为源，运行 `python scripts/update_architecture.py` 更新图册和 SVG。

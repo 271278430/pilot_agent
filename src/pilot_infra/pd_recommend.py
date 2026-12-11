@@ -11,7 +11,8 @@ from .asset_service import validated_runtime_fingerprint
 from .deployment_advice import advice_result, image_import_checks, pd_option, single_node_candidates
 from .deployment_knowledge import lookup
 from .distributed_contracts import DistributedPlan
-from .distributed_preparation import current_observation
+from .distributed_preparation import current_observation, device_preparation
+from .distributed_recipes import pd_site_check
 from .fleet_transport import worker_current
 from .node_authority import allowed_operations, current_node_check
 from .pd_baseline_history import baseline_target, matching_baselines, performance_experience
@@ -22,7 +23,7 @@ from .resource_assessment import (
     gpu_occupancy_known,
     hybrid_capacity,
     model_requirements,
-    sglang_static_mib,
+    rank_static_mib,
     suggested_host_limits,
     workspace_disk,
 )
@@ -198,7 +199,7 @@ def _seed_roles(request, inventory, observations, servers, executors, matches, i
             if lowest <= 0:
                 continue
             try:
-                fraction = max(0.18, math.ceil(1000 * sglang_static_mib(requirements, tp) / lowest) / 1000)
+                fraction = max(0.18, math.ceil(1000 * rank_static_mib(requirements, tp) / lowest) / 1000)
                 seed = {"gpu_ids": gpu_ids, "serving": {"context_length": context, "mem_fraction_static": fraction},
                         "workload": {"concurrency": [concurrency]}}
                 check_capacity(obs, seed, limits, model, executor["root"], "sglang")
@@ -208,9 +209,16 @@ def _seed_roles(request, inventory, observations, servers, executors, matches, i
         if not any(key[0] == node_id for key in viable):
             findings.add("verify_rank_capacity")
     images_by_id = {image["id"]: image for image in images}
+    musa_ssh_nodes = {node for node, observation in observations.items()
+                      if (observation or {}).get("accelerator_platform") == "musa"
+                      and servers[node]["connection"]["transport"] in {"ssh", "ssh_chain", "existing_tunnel"}}
+    fallback = None
     for tp in range(1, 9):
         nodes = sorted((k for k, size in viable if size == tp), key=lambda k: (-viable[k, tp][2], k))
         for left, right in combinations(nodes, 2):
+            musa_tcp_pair = left in musa_ssh_nodes and right in musa_ssh_nodes
+            if fallback and not musa_tcp_pair:
+                continue
             if executors[left].get("node_identity") == executors[right].get("node_identity"):
                 findings.add("verify_node")
                 continue
@@ -235,31 +243,38 @@ def _seed_roles(request, inventory, observations, servers, executors, matches, i
                     fingerprints = [validated_runtime_fingerprint(i.get("runtime_fingerprint"), i["digest"]) for i in pair]
                     if ids[0] != ids[1] and (not all(fingerprints) or fingerprints[0]["runtime_sha256"] != fingerprints[1]["runtime_sha256"]):
                         continue
-                    return {"basis": "registered_asset_estimate", "tensor_ranks_per_node": tp, "context_length": context,
+                    transport = request.pd_transport or ("ssh_tcp" if musa_tcp_pair else None)
+                    backend = pd_site_check(transport, (i.get("platform") for i in pair))
+                    suggestion = {"basis": "registered_asset_estimate", "tensor_ranks_per_node": tp, "context_length": context,
                             "max_concurrency": concurrency, "mem_fraction_static": fraction,
                             "limits_per_node": {k: min(node_limits[left][k], node_limits[right][k]) for k in node_limits[left]},
-                            "requested_transport": request.pd_transport,
+                            "requested_transport": request.pd_transport, "proposed_transport": transport,
                             "roles": [{**p, "role": "prefill", "image_asset": a},
                                       {**d, "role": "decode", "image_asset": b}],
-                            "next_checks": ["review_peer_network", "review_runtime_limits", "compose_pair_draft"]}, []
+                            "next_checks": [backend, "review_peer_network", "review_runtime_limits", "compose_pair_draft"]}
+                    if backend == "review_musa_tcp_site" or request.pd_transport == "rdma":
+                        return suggestion, []
+                    if fallback is None:
+                        fallback = suggestion
             findings.add("verify_matching_images")
-    return None, sorted(findings)
+    return (fallback, []) if fallback else (None, sorted(findings))
 
 
-def _owner_drafts(db, request, matches):
+def _owner_drafts(db, request, matches, mode="sglang_pd"):
     """Filter by exact asset identities before loading and ranking a bounded set of distinct recipes."""
     selected = json.dumps(list(matches))
     rows = db.execute("""
         SELECT id, json_extract(data,'$.plan'), json_extract(data,'$.plan_digest') FROM pd_tasks
-        WHERE json_extract(data,'$.status')='draft' AND json_extract(data,'$.plan.mode')='sglang_pd'
+        WHERE json_extract(data,'$.status')='draft' AND json_extract(data,'$.plan.mode')=?
+          AND (?='sglang_pd' OR json_type(data,'$.plan.ray_site')='object')
           AND json_extract(data,'$.session_id') IS NULL
           AND json_extract(data,'$.plan.nodes[0].model_asset') IN (SELECT value FROM json_each(?))
           AND json_extract(data,'$.plan.nodes[1].model_asset') IN (SELECT value FROM json_each(?))
           AND (? IS NULL OR coalesce(json_extract(data,'$.plan.pd_transport'),'rdma')=?)
           AND coalesce(json_extract(data,'$.plan.context_length'),4096)>=?
           AND coalesce(json_extract(data,'$.plan.max_concurrency'),2)>=?
-        ORDER BY rowid DESC""", (selected, selected, request.pd_transport, request.pd_transport,
-                                  request.context_length or 0, request.concurrency or 0))
+        ORDER BY rowid DESC""", (mode, mode, selected, selected, request.pd_transport, request.pd_transport,
+                                  request.context_length or (1024 if mode == "vllm_ray" else 0), request.concurrency or 0))
     seen, drafts = set(), []
     for index, (task_id, raw, checksum) in enumerate(rows):
         if index == 1000:
@@ -280,6 +295,58 @@ def _owner_drafts(db, request, matches):
             drafts.append((task_id, plan))
             seen.add(identity)
     return drafts, False
+
+
+def _ray_advice(service, drafts, matches, images, observations, executors, locks):
+    if not drafts and sum((obs or {}).get("accelerator_platform") == "cuda" for obs in observations.values()) < 2:
+        return [], set()
+    from .ray_site import native_cuda_image
+
+    options, checks = [], set()
+    for task_id, plan in drafts:
+        raw = plan.model_dump()
+        if locks.intersection(service.resources({"plan": raw})):
+            checks.add("wait_ray_reservation")
+            continue
+        if any(matches[n.model_asset]["basis"] != "current" or (n.server_id, n.image_asset) not in images for n in plan.nodes):
+            checks.add("verify_ray_assets")
+            continue
+        pending = {row["action"] for node in plan.nodes for row in device_preparation(node, observations[node.server_id])
+                   if row["status"] != "passed"}
+        if pending:
+            checks.update(pending)
+            continue
+        checked = service.preflight(raw)
+        if (not checked["ready_for_review"] or
+                any(row.get("model_digest") != matches[n.model_asset]["manifest"]["digest"]
+                    or row.get("image_digest") != images[n.server_id, n.image_asset].get("digest")
+                    for n, row in zip(plan.nodes, checked["nodes"], strict=True))):
+            checks.add("inspect_ray_draft")
+            continue
+        options.append({"topology": "vllm_ray", "engine": "vllm", "basis": "reviewed_draft", "source_task_id": task_id,
+                        "static_review_passed": True, "ready_for_execution": False, "required_checks": ["review_ray_site"],
+                        "nodes": [n.model_dump(include={"role", "server_id", "gpu_ids", "model_asset", "image_asset"}) for n in plan.nodes],
+                        "context_length": plan.context_length, "max_concurrency": plan.max_concurrency,
+                        "tensor_parallel_size": plan.ray_tensor_parallel_size, "total_gpus": sum(len(n.gpu_ids) for n in plan.nodes),
+                        "mem_fraction_static": plan.ray_memory_fraction, "memory_parameter": "--gpu-memory-utilization"})
+    if options or drafts:
+        return options, checks if not options else set()
+    current = {m["server_id"]: m["manifest"]["config"] for m in matches.values() if m["basis"] == "current"}
+    peers = {}
+    for (server, _), image in images.items():
+        config = current.get(server)
+        recipe = image.get("stack_recipe") or {}
+        quantization = (config or {}).get("quantization_config") or {}
+        if (not config or (observations.get(server) or {}).get("accelerator_platform") != "cuda" or not native_cuda_image(image)
+                or config.get("model_type") not in recipe.get("model_types", []) or "tensor_parallel" not in recipe.get("capabilities", [])
+                or not isinstance(quantization, dict) or quantization.get("quant_method", "none") not in recipe.get("quantizations", ["none"])):
+            continue
+        identity = executors[server].get("node_identity")
+        if re.fullmatch(r"[a-f0-9]{64}", str(identity)) and re.fullmatch(r"sha256:[a-f0-9]{64}", str(image.get("digest"))):
+            peers.setdefault(image["digest"], set()).add(identity)
+    if any(len(nodes) >= 2 for nodes in peers.values()):
+        checks.add("prepare_ray_site")
+    return options, checks
 
 
 def _observed_platform(resources, server, observation):
@@ -378,6 +445,9 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
     with service.store.db() as db:
         locks = {key for (key,) in db.execute("SELECT resource FROM locks")}
         drafts, result["scan_truncated"] = _owner_drafts(db, request, matches)
+        ray_drafts, ray_scan_truncated = [], False
+        if not request.pd_transport and len({m["server_id"] for m in matches.values()}) >= 2:
+            ray_drafts, ray_scan_truncated = _owner_drafts(db, request, matches, "vllm_ray")
         failures = _native_trial_history(db, model_digest, matches, request.pd_transport)
         if failures:
             result["prior_native_failures"] = failures
@@ -416,13 +486,14 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
                               images_by_node.get((n.server_id, n.image_asset))) for n in plan.nodes]
         gaps = sum(len(n["next_checks"]) for n in roles)
         checked = not gaps and service.preflight(plan.model_dump())["ready_for_review"]
+        backend = pd_site_check(plan.pd_transport, ((observations[n.server_id] or {}).get("accelerator_platform") for n in plan.nodes))
         path_advice = advice_for_draft(plan, result.get("prior_transport_benchmarks", []))
         candidates.append({"source_task_id": task_id, "title": plan.title, "pd_transport": plan.pd_transport,
                            "context_length": plan.context_length, "max_concurrency": plan.max_concurrency,
                            "roles": roles, "condition_gaps": gaps, "static_review_passed": bool(checked),
-                           "next_checks": [] if checked else ["inspect_saved_plan"],
+                           "backend_check": backend, "next_checks": [backend] if checked else ["inspect_saved_plan", backend],
                            **({"transport_advice": path_advice} if path_advice else {})})
-    candidates.sort(key=lambda c: (not c["static_review_passed"],
+    candidates.sort(key=lambda c: (not c["static_review_passed"], c["backend_check"] != "review_musa_tcp_site",
                                    any("static_budget_below_weights" in role["next_checks"] for role in c["roles"]),
                                    c["condition_gaps"]))
     result["candidate_count"] = len(candidates)
@@ -444,7 +515,7 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
                 break
     has_peer_model = len({m["server_id"] for m in matches.values()}) >= 2
     result["next_checks"] = ["inspect_saved_plan"] if candidates else ["verify_peer_model"]
-    if has_peer_model and not any(c["static_review_passed"] for c in candidates):
+    if has_peer_model and not any(c["static_review_passed"] and (request.pd_transport or c["backend_check"] == "review_musa_tcp_site") for c in candidates):
         proposal, steps = _seed_roles(request, inventory, observations, registered, executors, matches, images)
         result["asset_proposal"] = proposal
         result["next_checks"] = ["inspect_saved_plan"] if candidates else []
@@ -452,6 +523,11 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
     current_model = next((model for model in matches.values() if model["basis"] == "current"), None)
     capacity = hybrid_capacity(current_model, request.context_length or 1024, request.concurrency or 1)
     options, exploratory, blocked, calibration = [], [], set(), []
+    ray_checks = set()
+    if not request.pd_transport and has_peer_model:
+        ray_options, ray_checks = _ray_advice(service, ray_drafts, matches, images_by_node, observations, executors, locks)
+        options.extend(ray_options)
+        blocked.update(ray_checks)
     for node_id, row in inventory.items():
         single, checks, measurements = single_node_candidates(request, registered[node_id], row, observations[node_id],
                                                              executors[node_id], matches, images, service.root)
@@ -461,14 +537,17 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
     for draft in candidates:
         if (draft["static_review_passed"] and draft["context_length"] >= (request.context_length or 1024)
                 and draft["max_concurrency"] >= (request.concurrency or 1)):
-            options.append(pd_option(draft["roles"], "reviewed_draft", source_task_id=draft["source_task_id"],
-                                     pd_transport=draft["pd_transport"], context_length=draft["context_length"],
-                                     max_concurrency=draft["max_concurrency"]))
+            target = options if draft["backend_check"] == "review_musa_tcp_site" else exploratory
+            target.append(pd_option(draft["roles"], "reviewed_draft", source_task_id=draft["source_task_id"],
+                                    pd_transport=draft["pd_transport"], context_length=draft["context_length"],
+                                    max_concurrency=draft["max_concurrency"], required_checks=[draft["backend_check"]]))
+            if target is exploratory:
+                blocked.add(draft["backend_check"])
         else:
             blocked.update(step for role in draft["roles"] for step in role["next_checks"])
     if proposal := result.get("asset_proposal"):
         roles = [{**r, "draft_mem_fraction_static": proposal["mem_fraction_static"]} for r in proposal["roles"]]
-        exploratory.append(pd_option(roles, "capacity_estimate", pd_transport=request.pd_transport,
+        exploratory.append(pd_option(roles, "capacity_estimate", pd_transport=proposal["proposed_transport"],
                                      required_checks=proposal["next_checks"]))
         blocked.update(proposal["next_checks"])
     if not registered:
@@ -478,7 +557,7 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
         from .deployment_advice import calibrated_trial
         from .deployment_history import attach_calibration_observations
 
-        attach_calibration_observations(service, measurement_plan, observations, executors, owner=owner, session_id=session_id)
+        attach_calibration_observations(service, measurement_plan, observations, executors, images_by_node, owner=owner, session_id=session_id)
         for target in measurement_plan["targets"]:
             option, gap = calibrated_trial(target, matches[target["model_asset"]], observations[target["server_id"]], request.ttft_slo_ms)
             if option:
@@ -487,6 +566,13 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
                 target["trial_blocker"] = gap
                 blocked.add(gap)
     advice = advice_result(request, options, blocked, exploratory, hybrid_capacity=capacity, calibration=measurement_plan)
+    if ray_scan_truncated:
+        advice["ray_scan_truncated"] = True
+    if advice["preferred"]:
+        if advice["preferred"]["topology"] == "vllm_ray":
+            advice["next_experiment"] = "review_ray_site"
+        if ray_checks:
+            advice["ray_preparation"] = sorted(ray_checks)
     from .deployment_history import attach_observations
 
     attach_observations(service, advice, matches, images_by_node, observations, executors, registered,
@@ -527,10 +613,6 @@ def _native_trial_history(db, model_digest, matches, transport):
 
 def _paired_transfer_history(db, targets, model_digest, transport, namespace):
     """Carry settled two-node request evidence into planning for the same physical nodes and base images."""
-    from .pd_owned_run import _stored_run
-    from .pd_transfer_material import read_transfer_material
-    from .pd_trial import followup
-
     selected = {(t["server_id"], t["model_asset"], t["image_asset"], t["node_identity"], t["image_id"])
                 for t in targets if t}
     if len({item[0] for item in selected}) < 2:
@@ -547,7 +629,13 @@ def _paired_transfer_history(db, targets, model_digest, transport, namespace):
           AND json_extract(p.data,'$.plan.nodes[0].server_id') IN (SELECT value FROM json_each(?))
           AND json_extract(p.data,'$.plan.nodes[1].server_id') IN (SELECT value FROM json_each(?))
           AND (? IS NULL OR coalesce(json_extract(p.data,'$.plan.pd_transport'),'rdma')=?)
-        ORDER BY t.rowid DESC LIMIT 48""", (model_digest, nodes, nodes, transport, transport))
+        ORDER BY t.rowid DESC LIMIT 48""", (model_digest, nodes, nodes, transport, transport)).fetchall()
+    if not rows:
+        return [], []
+    from .pd_owned_run import _stored_run
+    from .pd_transfer_material import read_transfer_material
+    from .pd_trial import followup
+
     history, requests = [], []
     for run_id, task_id, raw, saved, checksum in rows:
         summary, plan = json.loads(raw), json.loads(saved)

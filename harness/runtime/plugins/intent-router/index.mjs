@@ -18,7 +18,7 @@ const CLARIFICATION_FIELDS={
   input:['示例输入','an example input'],error:['错误现象','the observed error'],
   metric:['验收指标','the acceptance metric'],source:['资源来源','the asset source'],
 }
-export const MANUAL_MUTATIONS=new Set(['source_write','candidate','engine_source_prepare','engine_source_patch','engine_build','launch','test','adapter_check','finish','engine_rollback','asset_request_prepare','asset_propose','stack_propose'].map(n=>'pilot_infra_'+n))
+export const MANUAL_MUTATIONS=new Set(['source_write','candidate','engine_source_prepare','engine_source_patch','engine_build','launch','test','adapter_check','finish','engine_rollback','optimization_prepare','optimization_advance','asset_request_prepare','asset_propose','stack_propose'].map(n=>'pilot_infra_'+n))
 const sha=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const messageOf=event=>event.data?.message??event.data
 const visibleRequest=text=>text.replace(/```[\s\S]*?(?:```|$)/g,'[日志或代码数据]')

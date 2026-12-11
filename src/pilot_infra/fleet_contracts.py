@@ -19,19 +19,37 @@ from .fleet_worker import (
 )
 
 
+class DedicatedImageStore(Contract):
+    root: str = Field(pattern=r"^/(?:[A-Za-z0-9_.-]+/)+pilot-[A-Za-z0-9_.-]+$", max_length=200)
+    daemon_id: str = Field(pattern=r"^[A-Za-z0-9:-]{12,128}$")
+
+
+def require_shared_backend(executor):
+    if executor.get("image_store"):
+        raise ValueError("该配方尚未接入登记的独立镜像仓；当前执行器支持受管推理工作流")
+    return executor
+
+
 class ExecutorInspect(Contract):
     server_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
     expected_revision: int = Field(ge=1)
     root: str | None = Field(default=None, min_length=8, max_length=240)
     asset_root: str | None = Field(default=None, min_length=8, max_length=240)
+    image_store: DedicatedImageStore | None = None
 
     @model_validator(mode="after")
     def private_root(self):
         if self.root is None:
-            if self.asset_root:
+            if self.asset_root or self.image_store:
                 raise ValueError("填写资源目录时也需提供执行根")
             return self
         path = PurePosixPath(self.root)
+        if self.image_store:
+            store = PurePosixPath(self.image_store.root)
+            assets = PurePosixPath(self.asset_root or self.root + "/assets")
+            if (store.parent != path.parent or store == path or ".." in store.parts
+                    or store.is_relative_to(assets) or assets.is_relative_to(store)):
+                raise ValueError("独立镜像仓必须与执行根同属已审阅的节点数据目录，且与执行根、资产根互不覆盖")
         if (
             not path.is_absolute()
             or ".." in path.parts
@@ -233,7 +251,7 @@ class StackRecipe(Contract):
     quantizations: list[str] = Field(default_factory=lambda: ["none"], min_length=1, max_length=30)
     runtime_versions: list[RuntimeConstraint] = Field(default_factory=list, max_length=10)
     python_path: str | None = Field(default=None, max_length=240)
-    image_probe_profile: Literal["standard", "sglang_pd"] = "standard"
+    image_probe_profile: Literal["standard", "sglang_pd", "sglang_ngram", "vllm_parallel"] = "standard"
     attention_backends: list[str] = Field(min_length=1, max_length=4)
     device_templates: list[str] = Field(default_factory=list, max_length=8)
     shared_devices: list[str] = Field(default_factory=list, max_length=8)
@@ -248,6 +266,10 @@ class StackRecipe(Contract):
             raise ValueError("兼容配方需要可追溯HTTPS支持资料，不在URL中放凭据")
         if self.image_probe_profile == "sglang_pd" and (self.engine != "sglang" or "pd" not in self.capabilities):
             raise ValueError("SGLang PD完整导入核验仅适用于声明PD能力的SGLang兼容栈")
+        if self.image_probe_profile == "sglang_ngram" and (self.engine != "sglang" or self.platform != "cuda"):
+            raise ValueError("NGRAM 镜像核验需要 CUDA SGLang 兼容栈")
+        if self.image_probe_profile == "vllm_parallel" and self.engine != "vllm":
+            raise ValueError("vLLM 并行参数核验需要 vLLM 镜像")
         if self.python_path is not None:
             paths = self.python_path.split(":")
             reserved = {"dev", "jit", "model", "pilot-driver", "pilot-packages", "proc", "runtime", "sys", "tmp"}

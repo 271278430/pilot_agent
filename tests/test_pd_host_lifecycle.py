@@ -243,6 +243,7 @@ def test_site_result_is_recomputed_from_the_original_generation_and_both_receipt
 
 
 @pytest.mark.parametrize("hybrid", [False, True])
+@pytest.mark.pilot_scenario
 def test_formal_host_accepts_the_two_sealed_collectors_after_a_device_buffer_copy(host_site, monkeypatch, tmp_path, hybrid):
     from pilot_infra import pd_site_capture, pd_site_decode, pd_site_prefill
     from pilot_infra.pd_site_docker import freeze_recipe

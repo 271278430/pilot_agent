@@ -38,6 +38,46 @@ def test_deployment_comparison_uses_the_same_owner_contract_in_cli_and_domain(tm
         main([*command, "--task-id", "another-task"])
 
 
+def test_task_tools_and_owner_cli_reuse_the_measured_optimization_after_restart(tmp_path, monkeypatch, capsys):
+    from pilot_host.business_cli import main
+    from pilot_infra.deployment_history import optimization_history
+    from pilot_infra.service import InfraService
+    from tests.test_inference_optimization import prepare_lab, settle
+
+    infra, args = prepare_lab(tmp_path, monkeypatch)
+    session, task_id = "session-lab", args["task_id"]
+    experiment = infra.call_tool("optimization_prepare", session, "infra-lead", args)
+    target = {"task_id": task_id, "experiment_id": experiment["experiment_id"]}
+    for stage in ("launch", "test", "confirm"):
+        job = infra.call_tool("optimization_advance", session, "infra-lead", target)
+        settle(infra, job, stage)
+    restored = InfraService(tmp_path, spawn_jobs=False)
+    accepted = restored.call_tool("optimization_inspect", session, "infra-expert", target)
+    assert accepted["status"] == "accepted"
+    for name, role, root, params in [("optimization_advance", "infra-expert", session, target),
+                                      ("optimization_inspect", "infra-lead", "another", target),
+                                      ("serving_status", "infra-lead", session, {"task_id": task_id})]:
+        with pytest.raises(ValueError):
+            restored.call_tool(name, root, role, params)
+    assert restored.call_tool("serving_status", session, "infra-lead", {}) == {"services": []}
+    observed = {"task_id": task_id, "job_id": args["baseline_job_id"], "evidence_sha256": accepted["baseline_sha256"]}
+    with restored.store.db() as db:
+        item, = optimization_history(restored, db, observed)
+        assert item["holdout"]["holdout_job_id"] == accepted["jobs"]["confirm"] and item["cases"]
+        assert optimization_history(restored, db, {**observed, "evidence_sha256": "a" * 64}) == []
+    records = []
+    def host(root, name, action, payload, **_):
+        assert root == tmp_path and name == "pilot-infra-api"
+        records.append(action)
+        return restored.dispatch(action, session, "owner", payload)
+    monkeypatch.setattr("pilot_host.owner_rpc.owner_request", host)
+    main(["--root", str(tmp_path), "optimization", "inspect", "--task-id", task_id])
+    assert json.loads(capsys.readouterr().out)["experiments"][0]["status"] == accepted["status"]
+    main(["--root", str(tmp_path), "serving", "view", "--task-id", task_id])
+    assert json.loads(capsys.readouterr().out) == {"services": []}
+    assert records == ["optimization-inspect", "serving-view"]
+
+
 @pytest.fixture
 def fleet(tmp_path, monkeypatch):
     service, servers, observations, models, images = make_plan_catalog(tmp_path, monkeypatch)
@@ -154,6 +194,7 @@ def test_three_node_inventory_selects_by_resources_and_results_are_stable(fleet)
     assert first["preferred"]["nodes"][0]["server_id"] == third and first["next_experiment"] == "compare_ttft"
     assert {c["topology"] for c in first["alternatives"]} == {"single_gpu", "prefill_decode"}
     exploratory = next(c for c in first["alternatives"] if c["topology"] == "prefill_decode")
+    assert exploratory["pd_transport"] == "ssh_tcp" and "review_musa_tcp_site" in exploratory["required_checks"]
     assert "compose_pair_draft" in exploratory["required_checks"] and exploratory["basis"] == "capacity_estimate"
     assert all(n["server_id"] != "node-0" for c in first["alternatives"] for n in c["nodes"])
 
@@ -300,12 +341,12 @@ def activate_review_template(domain, session, template):
     return resources.activate(target, owner=True)["task"]
 
 
-def run_calibrated_trial_fixture(domain, task, monkeypatch):
+def run_calibrated_trial_fixture(domain, task, monkeypatch, profile=None, *, operator_scenario=None, node_root=None):
     import base64
     import hashlib
     import threading
     import uuid
-    from itertools import count
+    from itertools import count, cycle
 
     import httpx
 
@@ -315,11 +356,13 @@ def run_calibrated_trial_fixture(domain, task, monkeypatch):
 
     service = domain.infra
     jobs, live = {}, {}
-    answers = iter(["A", "4", "猫", '{"ok":true}'])
+    reference_digest = None
+    answers = cycle(["A", "4", "猫", '{"ok":true}'])
     native_requests = count()
     batch = threading.Barrier(task["plan"]["workload"]["concurrency"][0])
 
     def node_call(self, server, executor, action, payload):
+        nonlocal reference_digest
         if action == "probe":
             return {**executor["probe"], "node_identity": executor["node_identity"]}
         if action == "identity":
@@ -328,6 +371,8 @@ def run_calibrated_trial_fixture(domain, task, monkeypatch):
             return domain.infra.assets.validate(task["plan"])[1]["manifest"]
         if action == "logs":
             return {"text": ""}
+        if action == "service_profile" and profile is not None:
+            return profile(payload)
         operation = payload["operation_id"]
         if action == "cancel":
             assert operation == live[task["id"]]["launch_operation"]
@@ -339,10 +384,14 @@ def run_calibrated_trial_fixture(domain, task, monkeypatch):
             assert req["task_id"] == task["id"] and operation not in jobs
             selected = req["gpu_ids"]
             if req["action"] == "launch":
-                reviewed = req["trial_devices"]
-                assert reviewed["boot_id"] == req["boot_id"]
-                assert reviewed["gpu_uuids"] == [f"musa-{i + 1:02x}:00.0" for i in selected]
-                assert len(reviewed["min_free_mib"]) == len(selected) and min(reviewed["min_free_mib"]) > 0
+                assert req.get("reviewed_weight_load_mode") == req["candidate"]["serving"].get("weight_load_mode") == task["plan"]["serving"].get("weight_load_mode")
+                if profile is None:
+                    reviewed = req["trial_devices"]
+                    assert reviewed["boot_id"] == req["boot_id"]
+                    assert reviewed["gpu_uuids"] == [f"musa-{i + 1:02x}:00.0" for i in selected]
+                    assert len(reviewed["min_free_mib"]) == len(selected) and min(reviewed["min_free_mib"]) > 0
+                else:
+                    assert req["profile_grant_id"] == task["plan"]["authorization_id"]
                 instance = {"passed": True, "runtime": "remote-docker", "engine": "sglang", "container_id": digest(operation),
                             "started_at": operation, "launch_operation": operation, "model_manifest": req["model"]["manifest_digest"],
                             "image": req["image"]["digest"], "config_digest": req["candidate"]["digest"],
@@ -350,6 +399,13 @@ def run_calibrated_trial_fixture(domain, task, monkeypatch):
                             "checks": dict.fromkeys(("devices", "command", "container", "node", "weights", "environment",
                                                       "cpu", "memory", "isolation", "running", "lease", "labels", "image"), True)}
                 live[task["id"]] = instance
+                if req.get("operator_artifact"):
+                    from pilot_infra.fleet_worker import operator_material
+
+                    assert "source_root" not in json.dumps(req)
+                    instance["operator_mount"], _ = operator_material(node_root, req, operation)
+                    instance["checks"]["operator_mount"] = True
+                    reference_digest = reference_digest or req["candidate"]["digest"]
                 result = {"passed": True, "identity": instance}
             elif req["action"] == "adapter_check":
                 result = {"options": {}, "source_sha256": hashlib.sha256(base64.b64decode(req["adapter_source"])).hexdigest(),
@@ -370,6 +426,10 @@ def run_calibrated_trial_fixture(domain, task, monkeypatch):
                      "usage": {"completion_tokens": 1}}
         else:
             assert request.url.path == "/generate"
+            if operator_scenario:
+                import time
+
+                time.sleep(0.08 if live[task["id"]]["config_digest"] == reference_digest else 0.01)
             if next(native_requests) >= 2:
                 batch.wait(timeout=15)
             event = {"text": "sample", "meta_info": {"id": identifier, "prompt_tokens": len(payload["input_ids"]),
@@ -379,9 +439,18 @@ def run_calibrated_trial_fixture(domain, task, monkeypatch):
     with monkeypatch.context() as patch:
         original, transport = httpx.AsyncClient, httpx.MockTransport(inference)
         patch.setattr(httpx, "AsyncClient", lambda **args: original(transport=transport, **args))
+        if profile is not None:
+            sync = httpx.Client
+            def control(request):
+                if request.url.path == "/start_profile":
+                    assert json.loads(request.content)["output_dir"].startswith("/pilot-profile/")
+                return httpx.Response(200 if request.url.path in {"/start_profile", "/stop_profile"} else 404, json={})
+            patch.setattr(httpx, "Client", lambda **kwargs: sync(transport=httpx.MockTransport(control), **kwargs))
         patch.setattr(FleetTransport, "call", node_call)
         patch.setattr(RemoteEngine, "endpoint", lambda self: "http://inference.invalid")
         task = service.control(task["id"], "start", {"request_id": "start-trial", "expected_revision": task["revision"]})["task"]
+        if operator_scenario:
+            return operator_scenario(task)
         candidate = service.candidate(task, {"request_id": "measured-trial", "serving": task["plan"]["serving"],
                                              "reason": "Measure the approved calibrated settings"})
         for action in ("launch", "test"):
@@ -452,6 +521,123 @@ def test_calibrated_layouts_require_new_approval_and_complete_independent_servin
     saved = domain.infra.dispatch("layout-decision-save", "", "owner", {"query": query, "expected_sha256": key})
     assert saved["id"] == key and saved["report"] == report and saved["source_status"] == "verified"
     assert domain.infra.dispatch("layout-decision-get", "", "owner", {"id": key}) == saved
+
+
+def test_available_calibration_or_deployment_remains_the_next_step_after_another_retry_failed():
+    from pilot_infra.deployment_advice import advice_result
+
+    request = DistributedReadiness(model_asset="model", objective="latency")
+    blocked = {"gpu_ids": [0], "review_blocker": "review_weight_loading_retry"}
+    other = {"gpu_ids": [1], "proposal_template": {"plan": {}}}
+    mixed = {"targets": [blocked, other], "execution_blockers": []}
+    assert advice_result(request, calibration=mixed)["next_experiment"] == "measure_state_pool"
+    baseline = {"topology": "single_gpu", "total_gpus": 1, "engine": "sglang", "nodes": [{"server_id": "other", "gpu_ids": [1], "image_asset": "image"}]}
+    exhausted = {"targets": [blocked], "execution_blockers": ["review_weight_loading_retry"]}
+    ready = advice_result(request, [baseline], calibration=exhausted)
+    assert ready["next_experiment"] == "compare_ttft" and ready["blocking_checks"] == []
+
+
+@pytest.mark.parametrize("archive_changed_before_dispatch", [False, True])
+def test_thread_failure_requires_an_independent_sequential_calibration_and_retains_mode_in_trial(reviewable_calibration, monkeypatch, archive_changed_before_dispatch):
+    from pilot_infra import worker
+    from pilot_infra.contracts import ServingConfig
+    from pilot_infra.fleet_transport import FleetTransport
+    from tests.test_capacity_calibration import (
+        WEIGHT_LOADER_STDERR,
+        calibration_failure_archive,
+        eligible_calibration_traces,
+        install_calibration_node,
+        log_tail,
+        start,
+    )
+
+    assert "weight_load_mode" not in ServingConfig().model_dump()
+    with pytest.raises(ValidationError):
+        ServingConfig(weight_load_mode="parallel")
+    domain, _, observation, _, _, resources = reviewable_calibration
+    query = {"model_asset": "model-0", "server_ids": ["node-0"], "context_length": 512, "concurrency": 1}
+    def advice(**scope):
+        return domain.readiness(query, **scope)["deployment_advice"]
+    base = advice(owner=True)["calibration"]["targets"][0]["proposal_template"]
+    failed = activate_review_template(domain, "failed-weights", base)
+    job = start(domain.infra, failed)["task"]["state"]["active_job"]
+    install_calibration_node(monkeypatch)
+    original = FleetTransport.call
+    def report_failure(transport, server, executor, action, payload):
+        row = original(transport, server, executor, action, payload)
+        if action not in {"status", "recover_calibration"}:
+            return row
+        binding = domain.store.operation(job)["data"]["calibration_binding"]
+        archive = {**calibration_failure_archive(binding), "exit_code": 247, "stderr": log_tail(WEIGHT_LOADER_STDERR)}
+        return {**row, "status": "failed", "cleanup_confirmed": True, "failure_log": {"status": "captured", "sha256": digest(archive)},
+                **({"failure_archive": archive} if payload.get("include_failure_log") else {})}
+    monkeypatch.setattr(FleetTransport, "call", report_failure)
+    result = worker.run(domain.root, job)
+    assert not result["passed"] and result["cleanup_confirmed"] and result["failure_log"]["failure_layer"] == "weight_loader_thread_creation"
+    assert advice(owner=True)["calibration"]["targets"][0]["proposal_template"] == base
+    with domain.registry.db() as db:
+        executor = json.loads(db.execute("SELECT data FROM fleet_executors WHERE server_id='node-0'").fetchone()[0])
+        boot = executor["probe"]["boot_id"]
+        executor["probe"].update(executor_epoch="d" * 32, sglang_sequential_weight_load=1, boot_id="00000000-0000-4000-8000-000000000008")
+        db.execute("UPDATE fleet_executors SET data=? WHERE server_id='node-0'", (json.dumps(executor),))
+    assert "calibration_failure" not in advice(owner=True)["calibration"]["targets"][0]["proposal_template"]["recommendation_evidence"]
+    with domain.registry.db() as db:
+        executor["probe"]["boot_id"] = boot
+        db.execute("UPDATE fleet_executors SET data=? WHERE server_id='node-0'", (json.dumps(executor),))
+    gpu = observation["gpus"][0]
+    original_uuid = gpu["uuid"]
+    gpu["uuid"] = "musa-ff:00.0"
+    resources.observe({"server_id": "node-0"})
+    assert "calibration_failure" not in advice(owner=True)["calibration"]["targets"][0]["proposal_template"]["recommendation_evidence"]
+    gpu["uuid"] = original_uuid
+    resources.observe({"server_id": "node-0"})
+    retry = advice(owner=True)["calibration"]["targets"][0]["proposal_template"]
+    reference = retry["recommendation_evidence"]["calibration_failure"]
+    assert reference == {"task_id": failed["id"], "job_id": job, "evidence_sha256": domain.store.operation(job)["data"]["result"]["evidence_sha256"],
+                         "failure_log_sha256": result["failure_log"]["sha256"]}
+    assert retry["plan"] == {**base["plan"], "serving": {**base["plan"]["serving"], "weight_load_mode": "sequential"}}
+    assert retry["limits"] == base["limits"] and retry["recommendation_evidence"]["executor_binding_sha256"] != base["recommendation_evidence"]["executor_binding_sha256"]
+    assert "calibration_failure" not in advice(session_id="unrelated")["calibration"]["targets"][0]["proposal_template"]["recommendation_evidence"]
+    assert advice(session_id="failed-weights")["calibration"]["targets"][0]["proposal_template"] == retry
+    different_load = domain.readiness({**query, "context_length": 1024}, owner=True)["deployment_advice"]["calibration"]["targets"]
+    assert all("calibration_failure" not in target.get("proposal_template", {}).get("recommendation_evidence", {}) for target in different_load)
+    for key in ("job_id", "failure_log_sha256", "evidence_sha256"):
+        changed = copy.deepcopy(retry)
+        changed["recommendation_evidence"]["calibration_failure"][key] = "e" * len(reference[key])
+        with pytest.raises(ValueError):
+            resources.propose({**changed, "request_id": "changed-provenance"}, "other-review", owner=True)
+    archive_path = domain.store.path(failed["id"], f"jobs/{job}/calibration-failure.json")
+    saved = archive_path.read_bytes()
+    archive_path.write_bytes(b"{}")
+    assert "calibration_failure" not in advice(owner=True)["calibration"]["targets"][0]["proposal_template"]["recommendation_evidence"]
+    with pytest.raises(ValueError):
+        resources.propose({**retry, "request_id": "tampered-archive"}, "other-review", owner=True)
+    archive_path.write_bytes(saved)
+    calls = install_calibration_node(monkeypatch, eligible_calibration_traces)
+    task = activate_review_template(domain, "sequential-calibration", retry)
+    assert task["plan"]["authorization_id"] != failed["plan"]["authorization_id"]
+    good_job = start(domain.infra, task)["task"]["state"]["active_job"]
+    pending = advice(owner=True)["calibration"]["targets"]
+    assert all("proposal_template" not in t for t in pending)
+    if archive_changed_before_dispatch:
+        archive_path.write_bytes(b"{}")
+    measured = worker.run(domain.root, good_job)
+    if archive_changed_before_dispatch:
+        assert not measured["passed"] and measured["cleanup_confirmed"] and "submit" not in calls
+        archive_path.write_bytes(saved)
+        blocked = advice(owner=True)
+        assert blocked["next_experiment"] == "review_weight_loading_retry" and "review_weight_loading_retry" in blocked["blocking_checks"]
+        assert "measure_state_pool" not in blocked["blocking_checks"]
+        current = blocked["calibration"]
+        assert current["execution_blockers"] == ["review_weight_loading_retry"] and "proposal_template" not in current["targets"][0]
+        return
+    assert measured["passed"], measured
+    template = advice(owner=True)["preferred"]["proposal_template"]
+    assert template["plan"]["serving"]["weight_load_mode"] == "sequential" and template["limits"] == retry["limits"]
+    assert template["recommendation_evidence"]["calibration"]["job_id"] == good_job and "calibration_failure" not in template["recommendation_evidence"]
+    trial = activate_review_template(domain, "trial-after-retry", template)
+    assert advice(session_id="trial-after-retry")["preferred"]["proposal_template"] == template
+    run_calibrated_trial_fixture(domain, trial, monkeypatch)
 
 
 def test_calibrated_trial_fences_changed_resources_protocol_and_evidence(reviewable_calibration, monkeypatch):
@@ -813,14 +999,21 @@ def test_incomplete_or_unsupported_hybrid_models_have_no_numeric_report(case):
 
 
 def test_vllm_emits_total_device_utilization_and_checked_load(fleet):
-    service, _, _, _, images = fleet
+    from pilot_infra.resource_assessment import check_capacity
+
+    service, _, observations, models, images = fleet
     image = images[0]
     image["engine"] = image["stack_recipe"]["engine"] = "vllm"
     image["environment"]["modules"] = {"vllm": True}
+    observations["node-0"]["gpus"][0]["free_mib"] = 13 * 1024
+    models[0]["manifest"]["files"][0]["bytes"] = 8 * 1024**3
     result = service.readiness({"server_ids": ["node-0"], "model_asset": "model-0", "objective": "throughput"})
     choice = result["deployment_advice"]["preferred"]
     assert choice["engine"] == "vllm" and choice["memory_parameter"] == "--gpu-memory-utilization"
-    assert choice["mem_fraction_static"] * 32768 >= 1024 + 2048
+    assert 8 * 1024 * 1.1 + 2048 <= choice["mem_fraction_static"] * 32768 <= 13 * 1024
+    template = choice["proposal_template"]
+    assert check_capacity(observations["node-0"], template["plan"], template["limits"], models[0],
+                          service.assets.executor("node-0")["root"], "vllm")["known"]
     assert result["deployment_advice"]["experiment_protocol"]["needs_ttft_slo"]
 
 
@@ -852,12 +1045,27 @@ def test_higher_memory_pd_recipe_can_be_a_reviewable_baseline(fleet):
     service, _, _, models, _ = fleet
     for model in models:
         model["manifest"]["files"][0]["bytes"] = 18 * 1024**3
-    draft = service.create({**plan(), "pd_memory_fraction": 0.76})
+    rdma = {**plan(), "pd_memory_fraction": 0.76}
+    service.create(rdma)
+    checked = service.readiness({"model_asset": "model-0", "context_length": 512, "pd_transport": "rdma"})
+    assert checked["candidates"][0]["static_review_passed"]
+    assert checked["deployment_advice"]["preferred"] is None
+    assert "verify_rdma_site_backend" in checked["deployment_advice"]["blocking_checks"]
+    assert checked["deployment_advice"]["next_experiment"] == "verify_rdma_site_backend"
+    inferred = service.readiness({"model_asset": "model-0", "context_length": 512})
+    assert inferred["asset_proposal"]["proposed_transport"] == "ssh_tcp"
+    assert inferred["deployment_advice"]["next_experiment"] == "compose_pair_draft"
+    tcp = {**rdma, "request_id": "supported-pd-pair", "pd_transport": "ssh_tcp",
+           "nodes": [{**node, "rdma_device": None} for node in rdma["nodes"]]}
+    draft = service.create(tcp)
     result = service.readiness({"model_asset": "model-0", "context_length": 512})
     choice = result["deployment_advice"]["preferred"]
     assert choice["topology"] == "prefill_decode" and choice["total_gpus"] == 2
     assert choice["source_task_id"] == draft["id"] and choice["basis"] == "reviewed_draft"
     assert choice["mem_fraction_static"] == 0.76 and not result["ready_for_execution"]
+    assert choice["required_checks"] == ["review_musa_tcp_site"]
+    assert result["candidates"][0]["source_task_id"] == draft["id"]
+    assert service.readiness({"model_asset": "model-0", "pd_transport": "rdma"})["deployment_advice"]["preferred"] is None
 
 
 @pytest.mark.parametrize("params", [{"ttft_slo_ms": -1}, {"ttft_slo_ms": True}, {"ttft_slo_ms": float("nan")},

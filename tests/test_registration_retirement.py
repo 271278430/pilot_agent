@@ -107,6 +107,15 @@ def test_same_root_retains_legacy_receipt_after_ordinary_grant_expires(experimen
     assert receipt["retired"] and "consumer_review" not in receipt
 
 
+def test_failed_ordinary_deployment_still_requires_settlement(experiment):
+    _, fleet, (registration, _, _), add = experiment
+    add("pilot-experiment", "failed")
+    with pytest.raises(ValueError, match="已结算"):
+        fleet.review_retirement(registration)
+    with pytest.raises(ValueError, match="未结算"):
+        fleet.retire_registration(registration)
+
+
 def test_stack_receipt_must_bind_the_original_job_and_image(experiment):
     infra, fleet, (model, image, stack), add = experiment
     task_id = add("job-owner")

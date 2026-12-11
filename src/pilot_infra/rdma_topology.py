@@ -40,3 +40,29 @@ def mapped_paths(topology, gpu_ids, devices, active_devices):
         result.append({"gpu_id": gpu, "logical_gpu": logical, "rdma_device": device,
                        "distance": distance, "closer_active_devices": closer})
     return result
+
+
+def port_gids(port):
+    import ipaddress
+    import re
+    from itertools import islice
+
+    result = []
+    try:
+        gids = list(islice((port / "gids").iterdir(), 257))
+        if len(gids) > 256:
+            return None
+        for gid in gids:
+            if not gid.name.isdecimal():
+                continue
+            address = ipaddress.IPv6Address(gid.read_text().strip())
+            if int(address) == 0:
+                continue
+            name = (port / "gid_attrs/ndevs" / gid.name).read_text().strip()
+            kind = (port / "gid_attrs/types" / gid.name).read_text().strip()
+            if re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", name):
+                canonical = f"::ffff:{address.ipv4_mapped}" if address.ipv4_mapped is not None else str(address)
+                result.append({"index": int(gid.name), "netdev": name, "gid": canonical, "type": kind[:40]})
+        return sorted(result, key=lambda item: item["index"])
+    except (OSError, ValueError):
+        return None

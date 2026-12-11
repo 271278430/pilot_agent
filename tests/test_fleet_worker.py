@@ -19,6 +19,27 @@ import pytest
 from pilot_infra import fleet_worker as worker
 
 
+@pytest.mark.parametrize("case", ["supported", "different_version", "missing_flag", "broken_import"])
+def test_ngram_image_probe_checks_the_pinned_server_cli_and_algorithm_without_pd(tmp_path, case):
+    version = "0.5.16" if case == "different_version" else "0.5.17"
+    metadata = tmp_path / ("sglang-" + version + ".dist-info")
+    metadata.mkdir()
+    (metadata / "METADATA").write_text("Metadata-Version: 2.1\nName: sglang\nVersion: " + version + "\n")
+    package = tmp_path / "sglang"
+    corpus = package / "srt/speculative/cpp_ngram"
+    corpus.mkdir(parents=True)
+    (package / "__init__.py").write_text("")
+    flags = "--speculative-algorithm" + ("" if case == "missing_flag" else " --speculative-num-draft-tokens")
+    (package / "launch_server.py").write_text("import sys\nassert sys.argv[1:] == ['--help']\nprint(" + repr(flags) + ")")
+    (corpus.parent / "spec_info.py").write_text("class SpeculativeAlgorithm:\n    class NGRAM:\n        is_ngram = staticmethod(lambda: True)")
+    (corpus / "ngram_corpus.py").write_text("raise ImportError('extension missing')" if case == "broken_import" else "class NgramCorpus: pass")
+    env = {**os.environ, "PYTHONPATH": str(tmp_path), "PILOT_IMAGE_PROBE_PROFILE": "sglang_ngram"}
+    result = subprocess.run([sys.executable, "-B", "-c", worker.IMAGE_PROBE], capture_output=True, env=env, check=True, timeout=45)
+    environment = json.loads(result.stdout)
+    assert worker.ngram_supported({"engine": "sglang", "platform": "cuda", "environment": environment}) == (case == "supported")
+    assert environment["cli_diagnostics"]["sglang_rdma_map_import"]["status"] == "not_checked"
+
+
 @pytest.mark.parametrize("case", ["native", "missing_export", "python_only", "dynamic_export", "untrusted_root", "absent"])
 def test_model_import_reports_only_the_files_loaded_by_its_interpreter(tmp_path, case):
     root = tmp_path / "packages"
@@ -506,7 +527,8 @@ def test_image_probe_runs_with_configured_image_path_and_records_it(tmp_path, mo
     assert result["runtime_fingerprint"] == worker.image_runtime_fingerprint(image_fixture())
 
 
-def test_extended_pd_probe_is_bounded_and_never_gets_gpu_or_network(tmp_path, monkeypatch):
+@pytest.mark.parametrize("profile", ["sglang_pd", "sglang_ngram"])
+def test_extended_pd_probe_is_bounded_and_never_gets_gpu_or_network(tmp_path, monkeypatch, profile):
     from types import SimpleNamespace
 
     op = uuid.uuid4().hex
@@ -524,16 +546,16 @@ def test_extended_pd_probe_is_bounded_and_never_gets_gpu_or_network(tmp_path, mo
     monkeypatch.setattr(worker, "docker", docker)
     deadline = time.time() + 180
     result = worker.image_asset(tmp_path, {"source": {"kind": "existing", "location": image["Id"]},
-        "max_bytes": 1024, "probe_profile": "sglang_pd", "deadline": deadline}, op)
+        "max_bytes": 1024, "probe_profile": profile, "deadline": deadline}, op)
     command, options = next((args, kwargs) for args, kwargs in calls if args[0] == "run")
     assert capacity_checks == [deadline, deadline]
     assert command[command.index("--network") + 1] == "none" and "--read-only" in command
     assert command[command.index("--memory") + 1] == "4g"
     assert command[command.index("--cpus") + 1] == "2" and command[command.index("--pids-limit") + 1] == "128"
     assert "--gpus" not in command and "--device" not in command
-    assert "MUSA_VISIBLE_DEVICES=-1" in command and "PILOT_IMAGE_PROBE_PROFILE=sglang_pd" in command
+    assert "MUSA_VISIBLE_DEVICES=-1" in command and "PILOT_IMAGE_PROBE_PROFILE=" + profile in command
     assert any(item.startswith("/jit:rw,nosuid,nodev,exec,") for item in command)
-    assert options["timeout"] == 150 and result["environment"]["probe_profile"] == "sglang_pd"
+    assert options["timeout"] == 150 and result["environment"]["probe_profile"] == profile
 
 
 @pytest.mark.parametrize("available,cpus,remaining,accepted", [
@@ -597,6 +619,86 @@ def test_remote_launch_rejects_path_not_checked_with_image(tmp_path, monkeypatch
                "candidate": {"serving": {}}, "image": {"environment": {"python_path": checked}}}
     with pytest.raises(ValueError, match="differs from its non-root probe"):
         worker.launch(tmp_path, request, uuid.uuid4().hex)
+
+
+@pytest.mark.parametrize("mode", ["resume", "ignored", "wrong_range", "corrupt_prefix", "expired"])
+def test_interrupted_model_download_resumes_only_approved_pinned_content(tmp_path, monkeypatch, mode):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    data = b'{"model_type":"llama"}'
+    material = {"config.json": data, "tokenizer.json": b"{}", "model.safetensors": b"weights" * 200}
+    files = [{"path": name, "bytes": len(blob), "hash": hashlib.sha256(blob).hexdigest()} for name, blob in material.items()]
+    revision = "a" * 40
+    manifest = {"files": files, "revision": revision, "bytes": sum(map(len, material.values()))}
+    monkeypatch.setattr(worker, "resolve_model", lambda *_: manifest)
+    requests = []
+
+    class Source(BaseHTTPRequestHandler):
+        def do_GET(self):
+            name = self.path.rsplit("/", 1)[-1]
+            byte_range = self.headers.get("Range")
+            requests.append((name, byte_range))
+            blob = material[name]
+            if byte_range and mode != "ignored":
+                self.send_response(206)
+                start = 3 if mode == "wrong_range" else 4
+                self.send_header("Content-Range", f"bytes {start}-{len(blob)-1}/{len(blob)}")
+                blob = blob[4:]
+            else:
+                self.send_response(200)
+            self.send_header("Content-Length", str(len(blob)))
+            self.end_headers()
+            self.wfile.write(blob[:4] if len(requests) == 1 else blob)
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Source) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            source = {"kind": "huggingface", "endpoint": f"http://127.0.0.1:{server.server_port}",
+                      "location": "owner/model", "revision": revision}
+            request = {"source": source, "asset_id": "model", "max_bytes": 2048, "allow_download": True,
+                       "deadline": time.time() + 30}
+            def prepare(**changes):
+                op = uuid.uuid4().hex
+                worker.atomic(worker.journal(tmp_path, op), {"operation_id": op})
+                return worker.download_model(tmp_path, {**request, **changes}, op)
+
+            with pytest.raises(EOFError):
+                prepare()
+            partial, = (tmp_path / "assets").rglob("*.part")
+            assert partial.read_bytes() == data[:4]
+            with pytest.raises(worker.AssetUnavailable):
+                prepare(allow_download=False)
+            with pytest.raises(ValueError, match="scope"):
+                prepare(max_bytes=manifest["bytes"]-1)
+            if mode == "expired":
+                with pytest.raises(InterruptedError):
+                    prepare(deadline=time.time()-1)
+                assert len(requests) == 1
+                return
+            if mode == "wrong_range":
+                with pytest.raises(worker.AssetIntegrityError, match="range"):
+                    prepare()
+                assert partial.read_bytes() == data[:4]
+                return
+            if mode == "corrupt_prefix":
+                partial.write_bytes(b"xxxx")
+                with pytest.raises(worker.AssetIntegrityError, match="hash mismatch"):
+                    prepare()
+                assert not partial.exists()
+            result = prepare()
+            assert (Path(result["path"]) / "config.json").read_bytes() == data
+            assert requests[:2] == [("config.json", None), ("config.json", "bytes=4-")]
+            assert result["resumed_bytes"] == (4 if mode == "resume" else 0)
+            assert result["downloaded_bytes"] == manifest["bytes"] - result["resumed_bytes"]
+            assert not list((tmp_path / "assets").rglob("*.part"))
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 @pytest.mark.parametrize(("corrupt", "slow"), [(False, False), (True, False), ("low_disk", False), (False, True)])

@@ -102,7 +102,9 @@ class BuildService:
                 or server["policy"]["max_memory_gib"] < limits["memory_gib"]):
             reasons.append("节点授权的CPU或内存限额不足，需调整授权后重新审阅")
         try:
-            AssetService(self.root).executor(server["id"])
+            from .fleet_contracts import require_shared_backend
+
+            require_shared_backend(AssetService(self.root).executor(server["id"]))
         except ValueError as error:
             reasons.append(str(error))
         try:
@@ -256,7 +258,9 @@ class BuildService:
         from .resource_registry import ResourceRegistry
 
         server = ResourceRegistry(self.root).get(profile["server_id"])
-        executor = AssetService(self.root).executor(server["id"])
+        from .fleet_contracts import require_shared_backend
+
+        executor = require_shared_backend(AssetService(self.root).executor(server["id"]))
         limits = execution_limits(profile)
         gpu = profile.get("platform", "cpu") != "cpu"
         if profile.get("kind") == "pd" and len(request.gpu_ids) != 2:
@@ -571,7 +575,7 @@ class BuildService:
                     ).fetchone()
                     if holder and holder[0] != current["id"]:
                         raise ValueError("设备已由其他Pilot任务预留")
-                    db.execute("INSERT OR REPLACE INTO locks VALUES(?,?)", (key, current["id"]))
+                    db.execute("INSERT OR IGNORE INTO locks VALUES(?,?)", (key, current["id"]))
             db.execute(
                 "INSERT INTO build_operations VALUES(?,?,?,?,NULL)",
                 (operation_id, task["id"], request.request_id, json.dumps(request.model_dump())),

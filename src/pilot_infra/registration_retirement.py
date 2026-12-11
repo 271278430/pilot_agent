@@ -75,14 +75,16 @@ def check_build_references(db, root, tables, origins):
                     "构建任务材料缺失或仍在引用资产")
 
 
-def task_summary(db, row, origins, stack, receipts, closed_task, now):
+def task_summary(store, db, row, origins, stack, receipts, closed_task, now):
+    from .calibration_evidence import verify_calibration_outcome
     from .deployment_comparison import approved_environment
 
     task_id = row["id"]
     plan, state = json.loads(row["plan"]), json.loads(row["state"])
     root = state.get("session_id")
-    require(root and plan.get("kind") == "deploy_verify" and closed_task(db, task_id, root),
-            "仅可确认已结算且无锁、无服务的普通部署任务")
+    calibration = plan.get("kind") == "capacity_calibration"
+    require(root and (calibration or plan.get("kind") == "deploy_verify") and closed_task(db, task_id, root),
+            "仅可确认已结算且无锁、无服务的部署或容量校准任务")
     joined = db.execute("""SELECT g.data grant_data,p.id,p.root_session,p.data FROM resource_grants g
         JOIN resource_proposals p ON p.id=g.proposal_id WHERE g.task_id=? AND g.id=?""",
                         (task_id, plan["authorization_id"])).fetchone()
@@ -113,22 +115,37 @@ def task_summary(db, row, origins, stack, receipts, closed_task, now):
         task_id=? OR json_extract(data,'$.consumer_task_id')=? ORDER BY id LIMIT 1025""", (task_id, task_id)).fetchall()
     require(len(jobs) <= 1024 and all(j["task_id"] == task_id == j["consumer"] for j in jobs),
             "任务 Job 超出审阅范围或还关联其他任务")
+    if calibration:
+        if jobs:
+            require(len(jobs) == 1 and jobs[0]["action"] == "calibrate", "校准任务仅允许一个原始校准 Job")
+            verify_calibration_outcome(store, db, task_id, state)
+        else:
+            cancelled = db.execute("""SELECT 1 FROM controls c JOIN events e ON e.task_id=c.task_id AND e.kind='control'
+                AND e.data=c.payload WHERE c.task_id=? AND json_extract(c.payload,'$.action')='cancel'
+                AND c.request_id=json_extract(c.payload,'$.request_id')""", (task_id,)).fetchone()
+            submitted = db.execute("SELECT 1 FROM events WHERE task_id=? AND kind IN ('job_submitted','job_settled','job_start_failed')",
+                                   (task_id,)).fetchone()
+            require(state["status"] == "cancelled" and state.get("cancel_requested") is True and not state.get("outcome")
+                    and not state.get("candidates") and cancelled and not submitted, "校准任务缺少提交前取消的原始记录")
     for receipt in receipts:
         check_stack_receipt(db, receipt, state, assets)
     return {"task_id": task_id, "status": state["status"], "revision": row["revision"], "root_session": root,
+            **({"kind": "capacity_calibration", "calibration_job_id": jobs[0]["id"] if jobs else None,
+                "calibration_settlement": "cleanup_confirmed" if (state.get("outcome") or {}).get("cleanup_confirmed") else "not_dispatched"}
+               if calibration else {}),
             "server_id": plan["machine_id"], "model_asset": plan["model_asset"], "image_asset": plan["image_asset"],
             "proposal_id": approved["id"], "grant_id": grant["id"], "lease_status": "revoked" if grant["revoked"] else "expired",
             "approval_digest": approved["digest"], "lease_digest": digest(grant), "job_count": len(jobs),
             "task_digest": digest({"state": state, "jobs": [dict(j) for j in jobs]})}
 
 
-def reviewed_consumers(db, proposal, record, closed_task, root, *, explicit=True):
+def reviewed_consumers(db, proposal, record, closed_task, store, *, explicit=True):
     origins = registration_assets(db, proposal)
     ids = json.dumps(list(origins))
     stack = record.get("recipe") if proposal["kind"] == "stack" else None
     stack_id = stack["id"] if stack else None
     tables = {r[0] for r in db.execute("SELECT name FROM main.sqlite_master WHERE type='table'")}
-    check_build_references(db, root, tables, origins)
+    check_build_references(db, store.root, tables, origins)
     if "pd_tasks" in tables:
         pending = db.execute("""SELECT 1 FROM pd_tasks,json_each(pd_tasks.data,'$.plan.nodes') node
             WHERE json_extract(node.value,'$.model_asset') IN (SELECT value FROM json_each(?1))
@@ -156,8 +173,10 @@ def reviewed_consumers(db, proposal, record, closed_task, root, *, explicit=True
     if not explicit:
         require(all(closed_task(db, row["id"], owner) for row in rows), "资产仍被未结算任务引用或已由其他实验使用")
     authorized = rows if explicit else [row for row in rows if json.loads(row["plan"]).get("authorization_id")]
+    require(all(json.loads(row["plan"]).get("kind") != "capacity_calibration" or json.loads(row["plan"]).get("authorization_id")
+                for row in rows), "校准任务缺少原始审批")
     require(not authorized or {"resource_proposals", "resource_grants", "resource_observations"} <= tables, "任务缺少资源审批记录")
-    tasks = [task_summary(db, row, origins, stack, receipts.get(row["id"], []), closed_task, now) for row in authorized]
+    tasks = [task_summary(store, db, row, origins, stack, receipts.get(row["id"], []), closed_task, now) for row in authorized]
     task_ids = {row["id"] for row in rows}
     checked = {(t["proposal_id"], t["root_session"], t["task_id"], t["grant_id"]) for t in tasks}
     verified_tasks = {t["task_id"] for t in tasks}

@@ -50,6 +50,12 @@ def test_launch_failure_keeps_original_log_after_container_cleanup(tmp_path, dee
         == "ROOT CAUSE: missing compiler before warmup"
     )
     assert service.store.operation(job["job_id"])["status"] == "failed"
+    finding = service.dispatch("infra-optimization-inspect", "", "owner", {"task_id": task["id"]})["diagnostics"][0]
+    assert finding["job_id"] == job["job_id"] and finding["finding"] == "compilation"
+    assert finding["next_check"] == "verify_pinned_build_toolchain"
+    service.store.path(task["id"], f"jobs/{job['job_id']}/engine.log").write_text("CUDA out of memory")
+    changed = service.dispatch("infra-optimization-inspect", "", "owner", {"task_id": task["id"]})["diagnostics"][0]
+    assert changed["finding"] == "unverified" and changed["reason"] == "failure_log_changed"
 
 
 def remote_failure(action):

@@ -11,7 +11,8 @@ from pilot_infra.inference_http import request
 from pilot_infra.metrics import compare_measurements, summarize, target_assessment
 
 
-def record_tp_test(service, gpu_ids, defect=None, *, placement=None, concurrency=1, requests=2):
+def record_tp_test(service, gpu_ids, defect=None, *, placement=None, concurrency=1, requests=2, runtime_settings=None, transform_result=None,
+                   ttft_slo_ms=100):
     import hashlib
     import uuid
 
@@ -27,7 +28,7 @@ def record_tp_test(service, gpu_ids, defect=None, *, placement=None, concurrency
         return uuid.uuid4().hex
 
     task, launch, job, auth, proposal, observation = (ident() for _ in range(6))
-    plan = make_plan(gpu_ids=gpu_ids, authorization_id=auth, ttft_slo_ms=100, workload={
+    plan = make_plan(gpu_ids=gpu_ids, authorization_id=auth, ttft_slo_ms=ttft_slo_ms, workload={
         "input_lengths": [32], "concurrency": [concurrency], "requests_per_case": requests, "max_new_tokens": 8})
     if placement:
         plan = InfraPlan.model_validate({**placement["template"]["plan"], "authorization_id": auth}).model_dump()
@@ -46,6 +47,8 @@ def record_tp_test(service, gpu_ids, defect=None, *, placement=None, concurrency
     image_id = "sha256:" + "f" * 64
     stack = {"id": ident(), "label": "different registration " + task, "platform": "musa", "architecture": "x86_64",
              "engine": "sglang", "device_templates": ["/dev/test.{index}"], "shared_devices": [], "python_path": ""}
+    if runtime_settings:
+        stack["attention_backends"] = ["triton", "torch_native"]
     image = {"id": plan["image_asset"], "server_id": plan["machine_id"], "digest": image_id, "stack_recipe": stack,
              "engine": "sglang", "platform": "musa", "backend": "docker", "environment": {
                  "probe_model": {"manifest_digest": digest(files)}, "probe_accelerator": "musa",
@@ -188,10 +191,14 @@ def record_tp_test(service, gpu_ids, defect=None, *, placement=None, concurrency
               "protocol_digest": benchmark.identity(workload), "adapter_digest": digest({}),
               "cache_policy": {"mode": workload["cache_mode"], "seed": workload["seed"], "server_prefix_cache": "not_queried"}}
     launch_identity = identity.copy()
+    if runtime_settings:
+        tested["runtime_settings"] = runtime_settings
     if defect == "restarted":
         launch_identity["started_at"] = "different"
     if defect == "page_launch_bool":
         launch_identity["effective_page_size"] = True
+    if transform_result:
+        transform_result(plan, tested, launch_identity)
     with service.store.db() as db:
         for op, action, raw in [(launch, "launch", {"identity": launch_identity}),
                                 (job, "test", tested)]:

@@ -1,12 +1,12 @@
 """Host protocol for administrator-managed PD control and observation services."""
 
-import inspect
 import json
 import math
 import re
 import stat
 import time
 import uuid
+from functools import cache
 from pathlib import Path
 
 from .asset_service import AssetService
@@ -14,6 +14,7 @@ from .distributed_recipes import review_material
 from .distributed_recovery import node_restoration
 from .fleet_transport import FleetTransport
 from .node_authority import require_operation
+from .node_source import node_source
 from .pd_site_check import ssh_route_status
 from .pd_site_probe import expected_word, probe_body
 from .pd_site_protocol import (
@@ -55,7 +56,7 @@ def _unique_dict(pairs):
     return result
 
 
-def _site_nodes(root):
+def _site_nodes(root, *, rdma=False):
     path = Path(root) / ".local" / "pd-site.json"
     if path.parent.is_symlink() or path.is_symlink():
         raise ValueError("PD 站点配置路径不能使用符号链接")
@@ -76,13 +77,21 @@ def _site_nodes(root):
                 or type(value["schema_version"]) is not int or value["schema_version"] != 1
                 or type(value["nodes"]) is not dict or not 1 <= len(value["nodes"]) <= 64):
             raise ValueError
+        from .rdma_site import validate_pins
+
+        result = {}
         for name, pins in value["nodes"].items():
             if (not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) or type(pins) is not dict
-                    or set(pins) != {"control_uid", "observer_uid"}
-                    or any(type(uid) is not int or not 1 <= uid < 2**32 - 1 for uid in pins.values())
+                    or set(pins) not in ({"control_uid", "observer_uid"}, {"control_uid", "observer_uid", "rdma_namespace"})
+                    or any(type(pins[k]) is not int or not 1 <= pins[k] < 2**32 - 1 for k in ("control_uid", "observer_uid"))
                     or pins["control_uid"] == pins["observer_uid"]):
                 raise ValueError
-        return value["nodes"]
+            if rdma and "rdma_namespace" in pins:
+                validate_pins(pins["rdma_namespace"])
+                result[name] = pins["rdma_namespace"]
+            if not rdma:
+                result[name] = {k: pins[k] for k in ("control_uid", "observer_uid")}
+        return result
     except (TypeError, ValueError, RecursionError):
         raise ValueError("PD 站点配置无效，须登记节点及两个不同的非 root 服务 UID") from None
 
@@ -173,6 +182,12 @@ def _relay():
     sys.stdout.write(json.dumps(reply, allow_nan=False, separators=(",", ":")))
 
 
+@cache
+def relay_source():
+    return "\n".join(node_source(fn) for fn in
+                     (site_socket_path, checked_socket_directory, checked_socket_path, check_peer_uid, _exchange_frame, _socket_exchange, _relay)) + "\n_relay()"
+
+
 class PDSiteAdapter:
     """Dispatch only reviewed PD recipes through the registered SSH route."""
 
@@ -187,12 +202,15 @@ class PDSiteAdapter:
         self.monotonic = monotonic
 
     def _binding(self, node, row, *, cleanup=False):
+        from .fleet_contracts import require_shared_backend
+
         server_id = node["server_id"]
         pins = _site_nodes(self.root).get(server_id)
         if not pins:
             raise ValueError("该节点尚未配置正式 PD 站点服务")
         server = self.registry.get(server_id)
         executor = self.assets.executor(server_id, cleanup=True) if cleanup else self.assets.executor(server_id)
+        require_shared_backend(executor)
         epoch = executor.get("probe", {}).get("executor_epoch")
         connection = server["connection"]
         if (server["id"] != server_id or executor.get("server_id") != server_id
@@ -231,10 +249,7 @@ class PDSiteAdapter:
                    "scope": scope, "body": body, "expires_at": expires}
         if len(json.dumps(request, allow_nan=False, separators=(",", ":")).encode()) > 128 * 1024:
             raise ValueError("PD 站点请求超过大小上限")
-        client = "\n".join(inspect.getsource(fn) for fn in
-                           (site_socket_path, checked_socket_directory, checked_socket_path, check_peer_uid,
-                            _exchange_frame, _socket_exchange, _relay)) + "\n_relay()"
-        command = ["python3", "-I", "-B", "-c", client]
+        command = ["python3", "-I", "-B", "-c", relay_source()]
         try:
             # The fixed relay receives no Docker credentials and spawns no site program.
             reply = self.transport.observe_files(server, command,

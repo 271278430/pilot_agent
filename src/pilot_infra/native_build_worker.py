@@ -201,7 +201,7 @@ def validate_scope(scope, machine_id=Path("/etc/machine-id")):
     if not hardware or set(hardware.replace("-", "")) <= {"0", "f"}:
         hardware = ""
     if (
-        any(marker.get(k) != scope[k] for k in marker_keys)
+        marker.get("image_store") or any(marker.get(k) != scope[k] for k in marker_keys)
         or marker["source_sha256"] != scope["executor_worker_sha256"]
         or checksum(root / "worker.py") != marker["source_sha256"]
         or sha(machine.encode()) != marker["machine_identity"]

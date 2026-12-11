@@ -46,6 +46,14 @@ Linux 上每台节点运行两个进程。控制服务根据站点预先核定�
 | 验收 | 维持已批准的服务 | `probe` 发出一次短答请求。两端的 `collect` 各自核对路由、rank 进程、序号和最终发送计数，Prefill 保留逐块观测，Decode 核查输出提交。 | Host 先归档 Decode，再保存 Prefill 诊断。辅助缓冲区的 TCP 对账独立于完整 KV 验收。 |
 | 退出 | Host 先对两端分别执行 `fence`、`settle`，核对原运行的容器回收 | `close_observation` 关闭本次观察窗口，随后 `restoration` 根据独立样本复核现场 | 两端恢复证据齐全后释放 Host 资源锁。缺失节点恢复连通后可用 `recover` 继续核对 |
 
+### 核验站点已分配的 RDMA 网络
+
+站点已在两端分配 Linux 命名网络空间和 SR-IOV VF 时，Owner 可以在同一份本地站点配置的节点对象中添加 `rdma_namespace`。登记该空间的名称 `name`、内核启动代次 `boot_id`、命名空间挂载的设备号 `device` 与 inode `inode`，以及每个 HCA 对应的 VF PCI 地址与物理端口，例如 `"hcas":{"mlx5_0":{"pci":"0000:41:01.0","port":1}}`。设备号与 inode 取自节点上的 `stat -Lc '%d %i' /run/netns/名称`，启动代次取自 `/proc/sys/kernel/random/boot_id`。启用该诊断需要既有 SSH 账户能够进入指定命名空间读取状态。
+
+在 RDMA 草稿中运行站点核验，或执行 `pilot-harness business --root . distributed probe-rdma-site --task-id ID`。固定程序从两端读取命名空间身份、内核 RDMA 的 exclusive 模式、SR-IOV 的 PF/VF 双向关系、HCA 端口与 GID、uverbs 字符设备号，以及查询对端地址时所选的路由。当前路由核对覆盖 IPv4 RoCE v2 直连。每个角色的四组检查分别显示结果。最近一批原件保存在该任务的本机数据库中。`distributed rdma-record --task-id ID` 离线核对采集时对应的身份、原件摘要和结论。[站点诊断](../src/pilot_infra/rdma_site.py)
+
+站点诊断通过后，正式 RDMA 执行仍需站点控制服务就该代次和本次租约限定容器可访问的设备与连接。请求级验收还需将固定 Mooncake/verbs 实现发出的传输操作、队列对、完成记录和字节区间关联到同一模型请求，对上对端实际写入内容及 Decode 提交。端口计数器由共享流量累计；其增量只能作为链路观测。
+
 ### 安装控制与观察服务
 
 在 Owner 电脑从项目根目录导出运行包。目标文件须尚未存在。导出回执包含包和各源码文件的 SHA-256。管理员将同一包分发到两台 Linux 节点，核对摘要，以 Python 3.10 或更高版本运行。包内只含节点程序和清单。

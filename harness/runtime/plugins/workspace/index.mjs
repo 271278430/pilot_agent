@@ -7,7 +7,7 @@ import { resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import * as Intent from '../../../plugin/intent.mjs'
 import { ManagedWorkspaces } from './managed-workspaces.mjs'
-import { ReadPool, READ_OPERATIONS } from './read-pool.mjs'
+import { ReadPool, canPoolRead } from './read-pool.mjs'
 import { RuntimeDiagnostics } from './diagnostics.mjs'
 import { appliedRoot } from '../host-settings/config.mjs'
 
@@ -106,7 +106,7 @@ export class PilotWorkspace extends Service {
   newWorkspaceSession(args) { return this.managedWorkspaces.session(args) }
   async request(operation, sessionId, role, arguments_ = {}, signal) {
     signal?.throwIfAborted()
-    if (READ_OPERATIONS.has(operation)) return this.readPool.request(operation, sessionId, role, arguments_, signal)
+    if (canPoolRead(operation,role)) return this.readPool.request(operation, sessionId, role, arguments_, signal)
     return await new Promise((done, fail) => {
       const child = spawn(this.config.python, ['-m', 'pilot_host.bridge', this.config.root], {
         cwd: this.config.root, windowsHide: true,
@@ -270,7 +270,7 @@ export function registerTools(ctx, config) {
       const rootId = workspace.rootId(agent)
       const operation = tool.name.startsWith('infra_') ? 'infra-tool' : ({ plan: 'plan', resources: 'resources', revise_plan: 'revise-plan', feedback: 'feedback' })[tool.name] ?? 'tool'
       await workspace.ensure(agent, exec.signal)
-      if (operation === 'infra-tool' && !['infra_status','infra_assets','infra_probe','infra_evidence','infra_source_read','infra_strategy','infra_resource_catalog','infra_resource_observe','infra_resource_assess','infra_resource_review','infra_distributed_readiness','infra_distributed_inspect','infra_distributed_probe','infra_workbench_profiles','infra_workbench_status','infra_workbench_read','infra_engine_source_status','infra_engine_source_read','infra_engine_source_search','infra_asset_catalog','infra_asset_discover','infra_asset_status','infra_stack_candidates','infra_model_metadata','infra_compatibility_docs'].includes(tool.name)
+      if (operation === 'infra-tool' && !['infra_status','infra_assets','infra_probe','infra_evidence','infra_source_read','infra_strategy','infra_resource_catalog','infra_resource_observe','infra_resource_assess','infra_resource_review','infra_serving_status','infra_optimization_inspect','infra_distributed_readiness','infra_distributed_inspect','infra_distributed_probe','infra_workbench_profiles','infra_workbench_status','infra_workbench_read','infra_engine_source_status','infra_engine_source_read','infra_engine_source_search','infra_asset_catalog','infra_asset_discover','infra_asset_status','infra_stack_candidates','infra_model_metadata','infra_compatibility_docs'].includes(tool.name)
         && ctx.sandboxPolicy.resolve({ session: agent.session }).mode === 'read-only')
         throw new Error('This Session is observation-only; the owner must change permission before execution planning')
       let value = await workspace.request(operation, rootId, config.role,
@@ -297,8 +297,11 @@ export function registerTools(ctx, config) {
       }
       if (tool.name === 'infra_resource_request_approval' && !value.decision) {
         const pageSize=value.plan.serving?.page_size===1?'\nSGLang KV cache page size: 1 token':''
+        const loader=value.plan.serving?.weight_load_mode==='sequential'?'\nSGLang weight loader: sequential':''
+        const failedJob=value.recommendation_evidence?.calibration_failure?.job_id
+        const provenance=loader&&/^[a-f0-9]{32}$/.test(failedJob??'')?'\nWeight-loader failure job: '+failedJob:''
         const pidLimit=value.limits?.pid_limit??'512 (default)'
-        const reason = `Pilot resource proposal ${value.id} / SHA256 ${value.digest}\n${value.reason}\nServer: ${value.server_id}; GPUs: ${value.plan.gpu_ids.join(', ')}\nLimits: ${JSON.stringify(value.limits)}\nContainer PID limit: ${pidLimit}\nModel/engine: ${value.plan.model_asset} / ${value.plan.image_asset}${pageSize}\nOne task draft only; Owner Start remains required. No host administration.`
+        const reason = `Pilot resource proposal ${value.id} / SHA256 ${value.digest}\n${value.reason}\nServer: ${value.server_id}; GPUs: ${value.plan.gpu_ids.join(', ')}\nLimits: ${JSON.stringify(value.limits)}\nContainer PID limit: ${pidLimit}\nModel/engine: ${value.plan.model_asset} / ${value.plan.image_asset}${pageSize}${loader}${provenance}\nOne task draft only; Owner Start remains required. No host administration.`
         const decision = await ctx.approval.request({ agent, toolName: 'pilot_' + tool.name,
           callId: exec.callId, reason, displayReason: reason, signal: exec.signal })
         // Commit the actual native outcome, including cancellation, even when

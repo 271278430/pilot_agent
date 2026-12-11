@@ -71,6 +71,8 @@ READ_ONLY = {
     "distributed_readiness",
     "distributed_inspect",
     "distributed_probe",
+    "serving_status",
+    "optimization_inspect",
     "workbench_status",
     "workbench_read",
     "engine_source_status",
@@ -107,6 +109,8 @@ ROLES = {
         "engine_build",
         "engine_request_approval",
         "engine_rollback",
+        "optimization_prepare",
+        "optimization_advance",
     },
     "infra-expert": READ_ONLY | {"diagnose"},
     "repo-expert": READ_ONLY
@@ -245,6 +249,17 @@ class InfraService:
         task = self.store.get(task["id"])
         owner = self.owner(task)
         state = task["state"]
+        events = self.store.events(task["id"])[-100:]
+        if task["plan"]["kind"] == "capacity_calibration" and "failure_log" in (state.get("outcome") or {}):
+            from .calibration_evidence import verify_calibration_outcome
+
+            with self.store.db() as db:
+                failure_log = verify_calibration_outcome(self.store, db, task["id"], state)
+            state["outcome"]["failure_log"] = failure_log
+            for event in events:
+                if (event["kind"] == "job_settled" and event["data"]["id"] == state["outcome"]["job_id"]
+                        and event["data"]["status"] == state["status"]):
+                    event["data"]["result"]["failure_log"] = failure_log
         meter_path = self.root / "runs/harness-policy" / str(state.get("session_id")) / "meter.json"
         meter = json.loads(meter_path.read_text()) if meter_path.is_file() else {}
         used = meter.get("input_tokens", 0) + meter.get("output_tokens", 0)
@@ -268,7 +283,7 @@ class InfraService:
             },
             "candidates": [self.compact_candidate(c) for c in owner["state"]["candidates"]],
             "actions": self.actions(task, can_test=bool(test_launch), executable=authority["valid"]),
-            "events": self.store.events(task["id"])[-100:],
+            "events": events,
             "cwd": str(self.workspace(owner)),
             "budget": {
                 "max_tokens": state["max_tokens"],
@@ -290,6 +305,7 @@ class InfraService:
         with self.store.db() as db:
             row = db.execute(
                 "SELECT id,action,status,json_extract(data,'$.candidate_id') AS candidate_id, "
+                "json_extract(data,'$.optimization_id') AS optimization_id, "
                 "CASE WHEN json_type(data,'$.result.identity')='object' "
                 "THEN json_extract(data,'$.result.identity') END AS identity, "
                 "rowid > (SELECT rowid FROM operations WHERE task_id=? AND id=?) AS after_test "
@@ -491,6 +507,7 @@ class InfraService:
                 "cleanup_confirmed",
                 "capacity_verified",
                 "missing_measurements",
+                "failure_log",
                 "dispatch_state",
                 "dispatch_stage",
                 "error",
@@ -799,15 +816,15 @@ class InfraService:
         candidates = owner["state"]["candidates"]
         if request.parent_id and request.parent_id not in {c["id"] for c in candidates}:
             raise ValueError("Unknown parent candidate")
-        if request.parent_id and task["state"]["repairs"] >= 3:
-            raise ValueError(
-                "Three repair candidates exhausted; inspect evidence before manual replanning"
-            )
         source = (self.workspace(owner) / "adapter.py").read_text(encoding="utf-8")
         _, model, image = self.assets.validate(owner["plan"])
         from .container_runtime import admit_backend, runtime_digest
 
         admit_backend(image, request.serving.attention_backend)
+        if request.serving.speculative_algorithm:
+            from .fleet_worker import scheduler_args
+
+            scheduler_args(request.serving.model_dump(), image.get("engine"), image)
         identity = {
             "serving": request.serving.model_dump(),
             "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
@@ -825,37 +842,41 @@ class InfraService:
 
             engine_source = EngineSource(self)
             identity["engine_source"] = engine_source.freeze(owner)
-        for previous in candidates:
-            if previous["request_id"] == request.request_id:
-                if previous["digest"] != digest(identity):
-                    raise ValueError("Candidate request key reused for changed source/config")
-                return previous
-        candidate = {
-            "id": "c" + str(len(candidates) + 1),
-            "parent_id": request.parent_id,
-            "request_id": request.request_id,
-            "reason": request.reason,
-            **identity,
-            "digest": digest(identity),
-            "created": now(),
-        }
         if grant and grant.get("calibration"):
-            self.resources.check_task(owner, "candidate", candidate)
-        if engine_source:
-            engine_source.freeze(owner, candidate["id"])
-        atomic_json(
-            self.store.path(owner["id"], f"candidates/{candidate['id']}/candidate.json"), candidate
-        )
-        self.store.path(owner["id"], f"candidates/{candidate['id']}/adapter.py").write_bytes(
-            source.encode("utf-8")
-        )
-        self.store.update(owner["id"], candidates=[*candidates, candidate])
-        if request.parent_id:
-            self.store.update(task["id"], repairs=task["state"]["repairs"] + 1)
-        self.store.event(task["id"], "candidate", self.compact_candidate(candidate))
+            self.resources.check_task(owner, "candidate", identity)
+        with self.store.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            states = {row["id"]: json.loads(row["state"]) for row in db.execute(
+                "SELECT id,state FROM tasks WHERE id IN (?,?)", (owner["id"], task["id"]))}
+            candidates = states[owner["id"]]["candidates"]
+            for previous in candidates:
+                if previous["request_id"] == request.request_id:
+                    if previous["digest"] != digest(identity) or previous.get("parent_id") != request.parent_id:
+                        raise ValueError("Candidate request key reused for changed source/config")
+                    return previous
+            if any(state.get("active_job") for state in states.values()) or states[task["id"]]["status"] != "running":
+                raise ValueError("Task or active operation changed before freezing the candidate")
+            if request.parent_id and states[task["id"]]["repairs"] >= 3:
+                raise ValueError("Three repair candidates exhausted; review the original task")
+            candidate = {"id": "c" + str(len(candidates) + 1), "parent_id": request.parent_id,
+                         "request_id": request.request_id, "reason": request.reason, **identity,
+                         "digest": digest(identity), "created": now()}
+            if engine_source:
+                snapshot = engine_source.freeze(owner, candidate["id"])
+                if snapshot != identity["engine_source"]:
+                    raise ValueError("Engine source changed during candidate freeze")
+            atomic_json(self.store.path(owner["id"], f"candidates/{candidate['id']}/candidate.json"), candidate)
+            self.store.path(owner["id"], f"candidates/{candidate['id']}/adapter.py").write_bytes(source.encode())
+            candidates.append(candidate)
+            if request.parent_id:
+                states[task["id"]]["repairs"] += 1
+            for task_id, state in states.items():
+                db.execute("UPDATE tasks SET state=? WHERE id=?", (json.dumps(state), task_id))
+            db.execute("INSERT INTO events(task_id,kind,data,created) VALUES(?,?,?,?)",
+                       (task["id"], "candidate", json.dumps(self.compact_candidate(candidate)), now()))
         return candidate
 
-    def submit(self, task, action, candidate_id):
+    def submit(self, task, action, candidate_id, *, optimization=None):
         task = self.store.get(task["id"])
         if task["plan"]["kind"] == "capacity_calibration":
             raise ValueError("Capacity calibration uses its approved fixed Job")
@@ -885,17 +906,9 @@ class InfraService:
                 raise ValueError("Frozen engine source is missing or already built")
         if task["state"]["active_job"] or owner["state"]["active_job"]:
             raise ValueError("Existing job must settle before another operation")
-        self.store.acquire(owner)
         operation = self.store.claim(
-            owner["id"], action, {"consumer_task_id": task["id"], "candidate_id": candidate_id}
-        )
-        self.store.update(owner["id"], active_job=operation)
-        if task["id"] != owner["id"]:
-            self.store.update(task["id"], active_job=operation)
-        self.store.event(
-            task["id"],
-            "job_submitted",
-            {"id": operation, "action": action, "candidate_id": candidate_id},
+            owner["id"], action, {"consumer_task_id": task["id"], "candidate_id": candidate_id},
+            owner=owner, optimization=optimization,
         )
         return self.start_worker(task, operation)
 
@@ -918,10 +931,14 @@ class InfraService:
                 with log.open("wb") as stream:
                     stage = "environment"
                     environment = {**self.worker_environment(), "PYTHONPATH": str(self.root / "src")}
+                    interpreter = sys.executable
+                    if os.name == "nt" and sys.implementation.name == "cpython" and sys.prefix != sys.base_prefix:
+                        interpreter = sys._base_executable
+                        environment["__PYVENV_LAUNCHER__"] = sys.executable
                     group = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
                     stage = "spawn"
                     process = subprocess.Popen(
-                        [sys.executable, "-m", "pilot_infra.worker", str(self.root), operation],
+                        [interpreter, "-m", "pilot_infra.worker", str(self.root), operation],
                         cwd=self.root,
                         stdout=stream,
                         stderr=subprocess.STDOUT,
@@ -956,7 +973,7 @@ class InfraService:
                 job["status"] in {"running", "submitted"}
                 and time.time() - job["data"].get("submitted_epoch", time.time()) > 15
                 and (not process_running(job["data"]["pid"], job["data"].get("worker_start_id")) if job["data"].get("pid")
-                     else self.spawn_jobs and job["action"] == "calibrate")
+                     else self.spawn_jobs)
             ):
                 self.store.reconcile_worker(job_id, missing=True, expected_worker=(
                     job["status"], job["data"].get("pid"), job["data"].get("worker_start_id")))
@@ -1001,13 +1018,25 @@ class InfraService:
                 continue
             previous = state.get("authority_cleanup_job")
             if previous:
-                settled.append(
-                    {"task_id": task["id"], "status": "cleanup_requires_review", "job_id": previous}
-                )
+                prior = self.store.operation(previous)
+                if prior["data"].get("dispatch_state") != "not_started":
+                    settled.append({"task_id": task["id"], "status": "cleanup_requires_review", "job_id": previous})
+                    continue
+                if time.time() < prior["data"].get("ended_epoch", 0) + 60:
+                    settled.append({"task_id": task["id"], "status": "cleanup_retry_pending", "job_id": previous})
+                    continue
+            operation = self.store.claim(task["id"], "stop", {"consumer_task_id": task["id"],
+                "candidate_id": state["service_candidate"]}, owner=task, cleanup=(previous, reason))
+            if operation is None:
                 continue
-            job = self.submit(task, "stop", state["service_candidate"])
-            self.store.update(task["id"], authority_cleanup_job=job["job_id"])
-            self.store.event(task["id"], "authority_cleanup_submitted", {**job, "reason": reason})
+            try:
+                job = self.start_worker(task, operation)
+            except (OSError, ValueError):
+                prior = self.store.operation(operation)
+                if prior["data"].get("dispatch_state") != "not_started":
+                    raise
+                settled.append({"task_id": task["id"], "status": "cleanup_retry_pending", "job_id": operation})
+                continue
             settled.append({**job, "task_id": task["id"], "status": "cleanup_submitted"})
         return {"tasks": settled}
 
@@ -1060,7 +1089,7 @@ class InfraService:
         return {"path": name, "sha256": sha, "text": content.decode("utf-8")[-chars:], "bytes": len(content), "display_limit_chars": chars}
 
     def calibration_status(self, task_id):
-        from .deployment_comparison import read_result
+        from .calibration_evidence import verify_calibration_outcome
 
         task = self.reconcile(task_id)
         if task["plan"]["kind"] != "capacity_calibration":
@@ -1069,23 +1098,34 @@ class InfraService:
         outcome = state.get("outcome")
         if outcome:
             with self.store.db() as db:
-                job = db.execute("SELECT * FROM operations WHERE id=? AND task_id=? AND action='calibrate'",
-                                 (outcome["job_id"], task_id)).fetchone()
-                if not job or job["status"] != state["status"]:
-                    raise ValueError("Original calibration Job differs from its report")
-                data = json.loads(job["data"])
-                if data.get("dispatch_state") == "not_started":
-                    if any(data.get(k) != outcome.get(k) for k in ("dispatch_state", "dispatch_stage", "error")):
-                        raise ValueError("Calibration dispatch differs from its report")
-                else:
-                    value = read_result(self.store, task_id, job, 2 * 1024 * 1024)
-                    if (data["result"]["evidence_sha256"] != outcome["evidence_sha256"] or value.get("cleanup_confirmed") is not True):
-                        raise ValueError("Calibration evidence differs from its report")
+                failure_log = verify_calibration_outcome(self.store, db, task_id, state)
+                if failure_log is not None:
+                    outcome = {**outcome, "failure_log": failure_log}
         return {"task_id": task_id, "status": state["status"], "active_job": state["active_job"], "outcome": outcome}
 
     def call_tool(self, name, session_id, role, args):
         if name not in ROLES.get(role, set()):
             raise ValueError("Tool outside this Infra role")
+        if name == "serving_status":
+            from .serving_control import ServingControl, ServingQuery
+
+            if "task_id" in args:
+                raise ValueError("Service status uses the current task")
+            query = ServingQuery.model_validate(args).model_dump(exclude_none=True)
+            return ServingControl(self).call("view", {**query, "task_id": self.task(session_id)["id"]})
+        if name.startswith("optimization_"):
+            from .inference_optimization import OptimizationService
+
+            task = self.task(session_id)
+            if args.get("task_id") != task["id"]:
+                raise ValueError("Experiment belongs to another task")
+            if name != "optimization_inspect" and task["state"].get("execution_mode") == "manual":
+                raise ValueError("Task is under manual control")
+            result = OptimizationService(self).dispatch(name.removeprefix("optimization_"), args, session_id=session_id)
+            if name == "optimization_advance" and result["status"].endswith("_pending"):
+                stage = result["status"].removesuffix("_pending")
+                return {**result, "job_id": result["jobs"][stage]}
+            return result
         if name in {"distributed_readiness", "distributed_inspect", "distributed_probe"}:
             from .distributed_service import DistributedService
 
@@ -1375,18 +1415,45 @@ class InfraService:
             or not path.is_file()
         ):
             raise ValueError("Acceptance has no completed independent test Job")
-        if hashlib.sha256(path.read_bytes()).hexdigest() != result["evidence_sha256"]:
+        evidence = path.read_bytes()
+        if hashlib.sha256(evidence).hexdigest() != result["evidence_sha256"]:
             raise ValueError("Acceptance evidence changed")
         if result.get("candidate_id") != current:
             raise ValueError("Acceptance belongs to another service candidate")
+        change = self.latest_service_change(owner["id"], job["id"])
+        if change and change.get("optimization_id"):
+            from .inference_optimization import OptimizationService
+
+            experiment = change["optimization_id"]
+            with self.store.db() as db:
+                report = OptimizationService(self).review(db, owner, experiment)
+            status = report["status"]
+            if (change.get("after_test") or status not in {"accepted", "restored"}
+                    or report["jobs"]["rollback" if status == "restored" else "launch"] != change["id"]
+                    or report["baseline_candidate" if status == "restored" else "candidate_id"] != current):
+                reason = report.get("reason", status)
+                raise ValueError(f"The live optimization experiment still needs independent confirmation or verified recovery ({reason})")
+        reviewed_profile = None
+        if task["plan"]["workload"].get("operator_profile"):
+            from .inference_optimization import OptimizationService
+
+            reviewed_profile = OptimizationService(self).dispatch("inspect", {"task_id": task["id"], "profile_job_id": job["id"]}, owner=True)
         from .process_engine import engine_for
 
         candidate = next(c for c in owner["state"]["candidates"] if c["id"] == current)
+        if candidate["serving"].get("speculative_algorithm") == "NGRAM":
+            from .speculative_decoding import review_ngram
+
+            review_ngram(json.loads(evidence), candidate["digest"], job["id"], result["identity"]["container_id"], job["data"]["started_epoch"])
         if candidate.get("engine_source"):
             from .engine_source import EngineSource
 
             EngineSource(self).admitted(owner, candidate)
-            if not result["identity"].get("checks", {}).get("engine_artifact"):
+            recipe = candidate["engine_source"]["profile"]
+            if recipe.get("backend") == "sglang-node-module":
+                if not reviewed_profile or not any(recipe["module"] in t["observed_run_modules"] for t in reviewed_profile["traces"]):
+                    raise ValueError("The fixed service request did not execute the approved operator module")
+            elif not result["identity"].get("checks", {}).get("engine_artifact"):
                 raise ValueError("No actual engine artifact load evidence")
         source = self.store.path(owner["id"], f"candidates/{current}/adapter.py")
         if (
@@ -1453,18 +1520,11 @@ class InfraService:
                 and (e["data"]["status"] == "failed" or e["data"]["result"].get("passed") is False)
             ]
             if task["state"]["repairs"]:
-                if (
-                    not failures
-                    or not task["state"]["hypotheses"]
-                    or candidate.get("parent_id") not in {r["candidate_id"] for r in failures}
-                ):
-                    raise ValueError(
-                        "Repair requires observed failing baseline, an evidence-linked hypothesis and a tested descendant"
-                    )
+                from .inference_optimization import repair_evidence
+
                 diagnosis = {
                     "result": "controlled_repair_verified",
-                    "baseline": candidate["parent_id"],
-                    "accepted": current,
+                    **repair_evidence(self, task, owner, candidate),
                     "causal_limit": "A controlled change followed by passing retest supports this repair; it does not prove an arbitrary kernel/root-cause claim",
                 }
             else:
@@ -1532,17 +1592,51 @@ class InfraService:
         ]
         if not changes or not failures or not task["state"]["hypotheses"]:
             return None
+        from .inference_optimization import RECORD_ERRORS, repair_evidence
+
+        try:
+            evidence = repair_evidence(self, task, self.owner(task), candidate)
+        except RECORD_ERRORS:
+            return None
         return {
             "result": "controlled_engine_change_retested",
-            "baseline": parent["id"],
-            "accepted": candidate["id"],
+            **evidence,
             "changed_files": changes,
-            "baseline_evidence": [e["data"]["evidence"] for e in failures],
+            "baseline_evidence": [f"jobs/{job}/result.json" for job in evidence["baseline_jobs"]],
             "causal_limit": "A known failing candidate and a tested source descendant support this bounded repair; they do not prove a blind diagnosis or arbitrary kernel correctness.",
         }
 
     def dispatch(self, operation, session_id, role, args):
         endpoint = operation.removeprefix("infra-")
+        if endpoint.startswith(("optimization-", "serving-")):
+            if role != "owner":
+                raise ValueError("Service and optimization control requires Owner")
+            domain, action = endpoint.split("-", 1)
+            if domain == "optimization":
+                if action not in {"inspect", "prepare", "advance"}:
+                    raise ValueError("Unknown optimization operation")
+                from .inference_optimization import OptimizationService
+
+                if session_id and self.task(session_id)["id"] != args.get("task_id"):
+                    raise ValueError("Experiment belongs to another task")
+                return OptimizationService(self).dispatch(action, args, session_id=session_id or None, owner=True)
+            from .serving_control import ServingControl
+
+            serving = ServingControl(self)
+            if action == "scope":
+                ids = serving.scope(args["action"], args["input"])
+                return [{"task_id": task_id, "session_id": self.store.get(task_id)["state"].get("session_id")} for task_id in ids]
+            if action == "authorized":
+                return serving.call(args["action"], args["input"], allowed_tasks=args["allowed_tasks"])
+            return serving.call(action, args)
+        if endpoint == "operation-session":
+            if role != "owner":
+                raise ValueError("Reading task ownership requires Owner")
+            task = self.store.get(args["task_id"])
+            entry = {"task_id": task["id"], "session_id": task["state"].get("session_id")}
+            if not entry["session_id"] and args.get("open_workspace") is True:
+                entry.update(cwd=str(self.workspace(self.owner(task))), title=task["plan"]["title"])
+            return entry
         if endpoint in {"catalog", "view"}:
             verify_service = args.get("verify_service", True)
             if type(verify_service) is not bool:
@@ -1613,6 +1707,8 @@ class InfraService:
                     return task
                 # The legacy worker can only account for resources it managed itself.
                 nodes = (task.get("review") or {}).get("scope", {}).get("nodes", [])
+                if task.get("execution_backend") == "vllm_ray_cuda_v1" and task["plan"].get("ray_site"):
+                    return {"stop": distributed.stop, "recover": distributed.recover}[action](target.task_id)
                 if not task.get("execution_backend") and not any("pd_site_binding" in n for n in nodes):
                     distributed.adapter = DistributedRecoveryAdapter(self.root)
                 elif task.get("execution_backend") not in {None, "pd_site_v1"} or not distributed.adapter:
@@ -1644,6 +1740,10 @@ class InfraService:
         if endpoint.startswith("asset-") or endpoint == "resource-executor":
             if role != "owner":
                 raise ValueError("资产、栈配方与执行器管理只允许Owner")
+            if endpoint == "asset-register-operator":
+                from .remote_operator import register
+
+                return register(self, args)
             from .asset_service import AssetService
 
             fleet = AssetService(self.root)
@@ -1782,7 +1882,15 @@ class InfraService:
         if endpoint == "authority-reconcile":
             if role != "owner":
                 raise ValueError("Only the owner lifecycle can reconcile resource authority")
-            return self.reconcile_authority()
+            result = self.reconcile_authority()
+            if args.get("include_services") is True:
+                with self.store.db() as db:
+                    present = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='serving_services'").fetchone()
+                if present:
+                    from .serving_control import ServingControl
+
+                    result["maintenance"] = ServingControl(self).maintenance_candidates()
+            return result
         if endpoint.startswith("resource-"):
             return self.resources.dispatch(endpoint, session_id, role, args)
         if endpoint.startswith("workbench-"):

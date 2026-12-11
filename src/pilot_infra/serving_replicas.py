@@ -1,0 +1,161 @@
+import json
+import time
+import uuid
+from contextlib import contextmanager
+
+from repopilot.storage import now
+
+from .process_engine import engine_for
+
+
+def close(engine):
+    if callable(getattr(engine, "close", None)):
+        engine.close()
+
+
+class ServingReplicas:
+    def __init__(self, infra):
+        self.infra = infra
+
+    @staticmethod
+    def snapshot(task, candidate):
+        return {"task_id": task["id"], "candidate_id": candidate["id"], "digest": candidate["digest"],
+                "model": candidate["model_manifest_digest"], "machine_id": task["plan"]["machine_id"],
+                "gpus": len(task["plan"]["gpu_ids"]), "gpu_ids": task["plan"]["gpu_ids"],
+                "max_output_tokens": candidate["serving"]["max_new_tokens"]}
+
+    def freeze(self, task_id, *, allow_cold=False):
+        task = self.infra.store.get(task_id)
+        if task["plan"]["kind"] != "deploy_verify" or task["state"].get("active_job"):
+            raise ValueError("An idle registered deployment task is required")
+        if not task["state"].get("service_candidate") and allow_cold:
+            self.infra.running(task)
+            candidates = task["state"]["candidates"]
+            if not candidates:
+                raise ValueError("A cold replica needs a frozen candidate and an approved running task")
+            candidate = candidates[-1]
+            self.infra.resources.check_task(task, "launch", candidate)
+            self.infra.resources.check_task(task, "test", candidate)
+            if candidate.get("engine_source"):
+                raise ValueError("Deploy and accept a custom engine before attaching it")
+            return self.snapshot(task, candidate)
+        owner, _, result, candidate, engine = self.infra.verified_acceptance(task)
+        try:
+            identity = result["identity"]
+            launch = self.infra.latest_service_change(owner["id"], result["job_id"])
+            if (not identity.get("passed") or not identity.get("container_id") or not identity.get("started_at")
+                    or not launch or not launch.get("id") or launch["status"] != "completed"
+                    or launch["action"] not in {"launch", "rollback"} or launch.get("after_test")
+                    or launch.get("candidate_id") != candidate["id"] or launch.get("identity") != identity
+                    or identity.get("model_manifest") != candidate["model_manifest_digest"]
+                    or identity.get("config_digest") != candidate["digest"]):
+                raise ValueError("Live acceptance does not identify this managed container generation")
+            return {**self.snapshot(owner, candidate), "launch_id": launch["id"], "test_id": result["job_id"],
+                    "container_id": identity["container_id"], "started_at": identity["started_at"]}
+        finally:
+            close(engine)
+
+    def candidate(self, task, frozen):
+        candidate = next((c for c in task["state"]["candidates"] if c["id"] == frozen["candidate_id"]), None)
+        binding = self.snapshot(task, candidate) if candidate else {}
+        if "gpu_ids" not in frozen:
+            binding.pop("gpu_ids", None)
+        if not candidate or any(frozen.get(k) != v for k, v in binding.items()):
+            raise ValueError("Replica candidate or resource binding changed")
+        return candidate
+
+    def authority(self, frozen):
+        task = self.infra.store.get(frozen["task_id"])
+        if (task["state"].get("service_candidate") != frozen["candidate_id"] or task["state"].get("active_job")
+                or task["state"]["status"] in {"cancelled", "failed"} or task["state"].get("authority_stop_reason")
+                or time.time() >= task["state"].get("deadline_epoch", 0)):
+            raise ValueError("Replica is no longer eligible for inference")
+        candidate = self.candidate(task, frozen)
+        grant = self.infra.resources.check_task(task, "execute", candidate)
+        return task, candidate, grant
+
+    @contextmanager
+    def engine(self, frozen):
+        task, candidate, grant = self.authority(frozen)
+        change = self.infra.latest_service_change(task["id"], frozen["test_id"])
+        if not change or change["id"] != frozen["launch_id"] or change.get("after_test"):
+            raise ValueError("Deployment generation changed")
+        execution = {**task, "_resource_limits": self.infra.resources.execution_limits(task, grant)}
+        engine = (self.infra.engine_factory or engine_for)(self.infra.assets, execution, candidate)
+        try:
+            self.identity(engine, frozen)
+            yield engine
+        finally:
+            close(engine)
+
+    @staticmethod
+    def identity(engine, frozen):
+        live = engine.verify_identity(ready=False)
+        if (live.get("passed") is not True or live.get("container_id") != frozen["container_id"]
+                or live.get("started_at") != frozen["started_at"] or live.get("config_digest") != frozen["digest"]
+                or live.get("model_manifest") != frozen["model"]):
+            raise ValueError("The accepted container identity changed")
+
+    def dispatch(self, service_id, member, action):
+        frozen = json.loads(member["snapshot"])
+        task = self.infra.store.get(member["task_id"])
+        candidate = self.candidate(task, frozen)
+        if action != "stop":
+            self.infra.running(task)
+        elif member["phase"] == "uncertain":
+            engine = (self.infra.engine_factory or engine_for)(self.infra.assets, {**task, "_cleanup": True}, candidate)
+            try:
+                live = engine.verify_identity(ready=False)
+                if not live.get("passed") or any(live.get(k) != frozen.get(k) for k in ("container_id", "started_at")):
+                    raise ValueError("Original replica no longer matches the owned generation")
+            finally:
+                close(engine)
+        self.infra.resources.check_task(task, action, candidate, consumer_plan=task["plan"])
+        job_id = uuid.uuid4().hex
+        data = {"consumer_task_id": task["id"], "candidate_id": candidate["id"], "submitted_epoch": time.time(),
+                "serving_service_id": service_id}
+        with self.infra.store.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current = db.execute("SELECT * FROM serving_members WHERE service_id=? AND task_id=?",
+                                 (service_id, task["id"])).fetchone()
+            state = json.loads(db.execute("SELECT state FROM tasks WHERE id=?", (task["id"],)).fetchone()[0])
+            if (not current or dict(current) != dict(member) or state != task["state"] or state.get("active_job")
+                    or db.execute("SELECT 1 FROM operations WHERE task_id=? AND status IN ('submitted','running','unknown')",
+                                  (task["id"],)).fetchone()):
+                return
+            if action == "launch":
+                if state.get("service_candidate") or member["phase"] != "cold":
+                    raise ValueError("Cold start cannot replace an existing deployment")
+                for gpu in task["plan"]["gpu_ids"]:
+                    resource = f"{task['plan']['machine_id']}:gpu:{gpu}"
+                    row = db.execute("SELECT task_id FROM locks WHERE resource=?", (resource,)).fetchone()
+                    if row and row[0] != task["id"]:
+                        raise ValueError("Target device is already reserved")
+                    db.execute("INSERT OR IGNORE INTO locks VALUES(?,?)", (resource, task["id"]))
+            else:
+                latest = db.execute("SELECT id,action,status,data FROM operations WHERE task_id=? "
+                                    "AND action IN ('launch','rollback','stop') AND json_extract(data,'$.dispatch_state') "
+                                    "IS NOT 'not_started' ORDER BY rowid DESC LIMIT 1", (task["id"],)).fetchone()
+                if (not latest or latest["id"] != frozen.get("launch_id") or latest["status"] != "completed"
+                        or latest["action"] not in {"launch", "rollback"} or state.get("service_candidate") != candidate["id"]):
+                    raise ValueError("Original service generation changed before replica operation")
+                original = json.loads(latest["data"]).get("result", {}).get("identity", {})
+                if any(original.get(key) != frozen.get(key) for key in ("container_id", "started_at")):
+                    raise ValueError("Original launch receipt differs")
+                if action == "stop" and db.execute(
+                    "SELECT 1 FROM serving_requests WHERE service_id=? AND task_id=? AND status='running'",
+                    (service_id, task["id"])
+                ).fetchone():
+                    return
+                if action == "stop":
+                    data["serving_generation"] = {key: frozen[key] for key in ("container_id", "started_at")}
+            phase = {"launch": "launching", "test": "testing", "stop": "stopping"}[action]
+            db.execute("INSERT INTO operations VALUES(?,?,?,?,?)",
+                       (job_id, task["id"], action, "submitted", json.dumps(data)))
+            db.execute("UPDATE tasks SET state=json_set(state,'$.active_job',?) WHERE id=?", (job_id, task["id"]))
+            db.execute("INSERT INTO events(task_id,kind,data,created) VALUES(?,?,?,?)",
+                       (task["id"], "job_submitted", json.dumps({**data, "id": job_id, "action": action}), now()))
+            db.execute("UPDATE serving_members SET phase=?,job_id=?,reason=NULL,"
+                       "activated=CASE WHEN ?='launch' THEN ? ELSE activated END WHERE service_id=? AND task_id=?",
+                       (phase, job_id, action, data["submitted_epoch"], service_id, task["id"]))
+        self.infra.start_worker(task, job_id)

@@ -49,11 +49,12 @@ def atomic_temp_path(target: Path) -> Path:
     return Path(parent, name)
 
 
-def atomic_json(path: Path, value: object) -> None:
+def atomic_json(path: Path, value: object, *, private: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = atomic_temp_path(path)
     try:
-        with temporary.open("w", encoding="utf-8", newline="\n") as f:
+        opener = (lambda name, flags: os.open(name, flags, 0o600)) if private else None
+        with open(temporary, "x" if private else "w", encoding="utf-8", newline="\n", opener=opener) as f:
             json.dump(value, f, ensure_ascii=False, indent=2)
             f.write("\n")
             f.flush()

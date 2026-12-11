@@ -4,7 +4,12 @@ import { resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
 export const READ_OPERATIONS = new Set(['view', 'context', 'infra-routing-context'])
+const OWNER_CATALOGS = new Set(['infra-resource-catalog', 'infra-asset-catalog'])
 const MAX_FRAME = 1_000_000, MAX_RESPONSE = 4_000_000
+
+export function canPoolRead(operation,role) {
+  return READ_OPERATIONS.has(operation) || role==='owner' && OWNER_CATALOGS.has(operation)
+}
 
 export class ReadPool {
   constructor(config, { size = 2, maxQueue = 64, maxPerSession = 16, timeoutMs = 30_000, spawnProcess = spawn, diagnostics = null } = {}) {
@@ -66,7 +71,7 @@ export class ReadPool {
   }
 
   request(operation, sessionId, role, arguments_ = {}, signal) {
-    if (!READ_OPERATIONS.has(operation)) return Promise.reject(new Error('Operation is not admitted to the read worker'))
+    if (!canPoolRead(operation,role)) return Promise.reject(new Error('Operation is not admitted to the read worker'))
     if (this.closed) return Promise.reject(new Error('Read worker pool is closed'))
     if (signal?.aborted) return Promise.reject(signal.reason)
     if (this.queue.length >= this.maxQueue || this.queue.filter(job=>job.sessionId===sessionId).length >= this.maxPerSession) {

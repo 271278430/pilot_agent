@@ -84,8 +84,10 @@ def verify_prepared_create(argv, run_id, server_id, image_id):
 
 
 def node_layout(service, node, run_id):
+    from .fleet_contracts import require_shared_backend
+
     server = service.registry.get(node.server_id)
-    executor = service.assets.executor(node.server_id)
+    executor = require_shared_backend(service.assets.executor(node.server_id))
     root = executor["root"]
     ExecutorInspect(
         server_id=node.server_id,
@@ -252,7 +254,7 @@ def executor_marker(path):
     if len(content) > 16384:
         raise ValueError("Original executor marker exceeds its read budget")
     value = json.loads(content)
-    if not isinstance(value, dict):
+    if not isinstance(value, dict) or value.get("image_store"):
         raise ValueError("Original executor marker cannot be verified")
     return value
 

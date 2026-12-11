@@ -118,7 +118,7 @@ class Transport:
         self.calls.append((action, payload))
         if action == "probe":
             return {"boot_id": "boot", "local_asset_reuse": 1, "fixed_runtime_packages": 1,
-                    "musa_pd_device_probe": 1, "sglang_model_import_probe": 1}
+                    "musa_pd_device_probe": 1, "sglang_model_import_probe": 1, "sglang_ngram": 1}
         if action == "submit":
             self.jobs[payload["operation_id"]] = {
                 "status": "running",
@@ -550,29 +550,34 @@ def test_asset_review_binds_model_import_to_a_current_local_manifest(tmp_path, c
     assert service.asset(image["asset_id"]).get("operation_id") is None
 
 
-def test_extended_image_probe_is_reviewed_and_bound_to_the_stack(tmp_path):
+@pytest.mark.parametrize("profile", ["sglang_pd", "sglang_ngram"])
+def test_extended_image_probe_is_reviewed_and_bound_to_the_stack(tmp_path, profile):
     service, transport, server = fleet(tmp_path)
-    configured = {**recipe(), "capabilities": ["chat", "pd"], "image_probe_profile": "sglang_pd"}
+    configured = {**recipe(), "capabilities": ["chat", "pd"], "image_probe_profile": profile}
+    if profile == "sglang_ngram":
+        with pytest.raises(ValueError, match="CUDA SGLang"):
+            StackRecipe.model_validate(configured)
+        configured.update(platform="cuda", device_templates=[], capabilities=["chat"])
     service.save_stack({"expected_revision": 0, "recipe": configured})
     image = service.save({"request_id": uuid.uuid4().hex, "asset_id": "pd-image", "server_id": server["id"],
                           "label": "PD image", "kind": "image", "stack_id": configured["id"],
                           "source": {"kind": "existing", "location": "sha256:" + "a" * 64}})
     args = {"asset_id": image["asset_id"], "expected_revision": 1, "request_id": uuid.uuid4().hex}
     review = service.request_prepare(args, "root-a")
-    assert review["scope"]["image_probe_profile"] == "sglang_pd"
+    assert review["scope"]["image_probe_profile"] == profile
     assert review["scope"]["image_probe_limits"] == {"cpu_cores": 2, "memory_gib": 4, "duration_seconds": 150,
                                                     "gpu_count": 0, "network": "none"}
     result = service.decide_prepare({"review_id": review["id"], "expected_digest": review["digest"],
                                      "decision": "allowed-once"}, "root-a")
     submitted = next(payload for action, payload in transport.calls if action == "submit")
-    assert submitted["request"]["probe_profile"] == "sglang_pd"
+    assert submitted["request"]["probe_profile"] == profile
     op = result["operation"]["id"]
-    environment = {"modules": {"sglang": True}, "packages": {}, "probe_profile": "sglang_pd",
-                   "cli_checks": {"sglang_rdma_map_import": True}}
+    check = "sglang_ngram" if profile == "sglang_ngram" else "sglang_rdma_map_import"
+    environment = {"modules": {"sglang": True}, "packages": {}, "probe_profile": profile, "cli_checks": {check: True}}
     transport.jobs[op] = {"status": "completed", "result": {"digest": "sha256:" + "a" * 64,
                                                                 "environment": environment}}
     service.refresh(op)
-    assert service.projected()[1][0]["environment"]["cli_checks"]["sglang_rdma_map_import"] is True
+    assert service.projected()[1][0]["environment"]["cli_checks"][check] is True
     service.save_stack({"expected_revision": 1, "recipe": {**configured, "image_probe_profile": "standard"}})
     assert service.projected()[1] == []
 

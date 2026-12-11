@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import {randomUUID} from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import vm from 'node:vm'
@@ -18,6 +19,27 @@ function rpcFixture(handler, additions = {}) {
   vm.runInNewContext(code + '\napply(ctx)', { ctx, AbortController, setInterval: () => ({ unref() {} }), clearInterval() {} })
   return (endpoint, session = 'root', args = {}, kind = 'owner') => rpc(endpoint, { ...args, session_id: session }, undefined, { principal: { kind } })
 }
+
+test('opening a task resolves only its own workspace and root',async()=>{
+  let bound=null,created=0,deleted=false
+  const calls=[]
+  const rpc=rpcFixture(async(op,id,role,args)=>{
+    calls.push(op);assert.equal(role,'owner');assert.equal(args.task_id,'target')
+    if(op==='infra-operation-session'){
+      assert.equal(args.open_workspace,true)
+      return {task_id:'target',session_id:bound,title:'Task title',cwd:'task-workspace'}
+    }
+    assert.equal(op,'infra-bind');bound=id
+  },{workspaceRegistry:{create:async(cwd,title)=>{assert.equal(cwd,'task-workspace');assert.equal(title,'Task title');return {id:'w'}}},
+    sessionController:{create:async()=>{created++;return {sessionId:'original'}},rename:async()=>{},
+      resolveAgent:async id=>deleted?{error:new Error('missing native root')}:{agent:{id}}}})
+  assert.equal((await rpc('open','',{task_id:'target'})).value.sessionId,'original')
+  assert.equal((await rpc('open','',{task_id:'target'})).value.sessionId,'original')
+  deleted=true
+  assert.equal((await rpc('open','',{task_id:'target'})).ok,false)
+  assert.equal(created,1)
+  assert.deepEqual(calls,['infra-operation-session','infra-bind','infra-operation-session','infra-operation-session'])
+})
 
 test('current service checks admit only an idle reviewed Owner root and the exact launch',async()=>{
   const root={id:'root',ctx:{},status:'idle',session:{header:{}}},child={id:'child',status:'idle'}
@@ -58,6 +80,43 @@ test('current service checks admit only an idle reviewed Owner root and the exac
   release()
   assert.equal((await pending).value.job_id,'original-job')
   assert.equal(submissions,1);assert.equal(prompts,0)
+})
+
+test('service and optimization controls enforce the actual task Sessions and preserve request concurrency',async()=>{
+  const ids=['one','two'],tasks=['a'.repeat(32),'b'.repeat(32)]
+  const agents=Object.fromEntries(ids.map(id=>[id,{id,ctx:{},status:'idle',session:{header:{}}}]))
+  let observed=new Set(),release
+  const calls=[]
+  const rpc=rpcFixture(async(op,id,role,payload)=>{
+    calls.push([op,id,payload])
+    if(op==='infra-serving-scope')return ids.map((session_id,i)=>({task_id:tasks[i],session_id}))
+    if(op==='infra-operation-session')return {task_id:tasks[0],session_id:ids[0]}
+    if(op==='infra-serving-authorized'){
+      assert.deepEqual(Array.from(payload.allowed_tasks),tasks)
+      if(payload.action==='generate')await new Promise(done=>{release=done})
+      return {action:payload.action}
+    }
+    assert.equal(op,'infra-optimization-prepare')
+    return {task_id:tasks[0]}
+  },{sessionController:{resolveAgent:async id=>({agent:agents[id]})},agents:{get:id=>agents[id]},
+    subagents:{listChildren:async()=>[]},agentPresets:{composedPreset:()=>'infra-lead'},
+    permissionPresets:{current:()=> 'review'},sandboxPolicy:{resolve:({session})=>({mode:observed.has(session)?'read-only':'workspace-write'})}})
+  const target={service_id:'service',request_id:'original'}
+  assert.equal((await rpc('serving-scope','one',{},'owner')).ok,false)
+  assert.equal((await rpc('serving-authorized','one',{},'owner')).ok,false)
+  assert.equal((await rpc('serving-generate','one',target,'agent')).ok,false)
+  assert.equal((await rpc('optimization-prepare','two',{task_id:tasks[0]})).ok,false)
+  observed.add(agents.two.session)
+  assert.equal((await rpc('serving-release','one',target)).ok,false)
+  assert.ok(!calls.some(c=>c[0]==='infra-serving-authorized'))
+  observed.clear()
+  assert.ok((await rpc('optimization-prepare','one',{task_id:tasks[0]})).ok)
+  const running=rpc('serving-generate','one',target)
+  await new Promise(setImmediate)
+  observed.add(agents.two.session)
+  assert.equal((await rpc('serving-cancel','one',target)).value.action,'cancel')
+  release()
+  assert.equal((await running).value.action,'generate')
 })
 
 test('idle settlement reads skip live service verification',async()=>{
@@ -438,6 +497,7 @@ function receiptFixture({ handler, selected = null, navigation = new AbortContro
     },
   }
   vm.runInNewContext(readFileSync(new URL('../harness/runtime/plugins/infra-domain/client.js', import.meta.url), 'utf8'), {
+    crypto:{randomUUID},
     window: { __pilotEnglish:english, __ModuleLoader__: { load: value => { plugin = value } } },
     document: { createElement: () => ({ remove() {} }), head: { append() {} },
       addEventListener: (name, fn) => listeners.set(name, fn), removeEventListener: name => listeners.delete(name) },
@@ -553,6 +613,158 @@ test('periodic refresh lets a slow task read finish',async()=>{
   assert.ok(ui.requests.every(r=>r.payload.verify_service===false))
   unblock();await settleUi()
   assert.equal(nodes(body.render()).find(n=>n.type?.name==='Task').props.view.task.id,'original-task')
+})
+
+test('rapid task selections keep the latest verified detail without a second catalog read',async()=>{
+  const views=['a','b','c'].map(id=>({task:{...task,id,state:{status:'draft',session_id:'root-'+id}}}))
+  const pending=new Map()
+  const ui=receiptFixture({handler:async(method,args)=>{
+    if(method==='catalog')return {assets:{ready:true},tasks:views}
+    if(method==='open')return {sessionId:'root-'+args.task_id}
+    assert.equal(method,'view')
+    return new Promise(resolve=>pending.set(args.session_id,resolve))
+  }})
+  const body=ui.mount(ui.main());await settleUi()
+  const records=()=>nodes(body.render()).filter(n=>n.props.className==='infra-task-record')
+  const finish=(index)=>pending.get(views[index].task.state.session_id)(views[index])
+  assert.match(text(body.render()),/正在读取任务与资产/)
+  assert.doesNotMatch(text(body.render()),/还没有任务方案/)
+  const first=records()[1].props.onClick();await settleUi()
+  await records()[1].props.onClick()
+  const last=records()[2].props.onClick();await settleUi()
+  for(const poll of ui.timers)poll()
+  finish(2);await last;body.render()
+  finish(1);finish(0);await first;await settleUi()
+  const detail=nodes(body.render()).find(n=>n.type?.name==='Task')
+  assert.equal(detail.props.view.task.id,'c')
+  assert.equal(detail.props.sessionId,'root-c')
+  assert.equal(ui.storage.get('pilot-infra-selected'),'root-c')
+  assert.equal(ui.requests.filter(r=>r.method==='catalog').length,1)
+  assert.equal(ui.requests.filter(r=>r.method==='open').length,2)
+  assert.equal(ui.requests.filter(r=>r.method==='view').length,3)
+})
+test('deployment operations load on demand, retry the original experiment and use the selected baseline',async()=>{
+  for(const language of ['zh','en']){
+    const session='ops-root',job='e'.repeat(32),tid='f'.repeat(32)
+    const view={task:{...task,id:tid,plan:{...task.plan,kind:'deploy_verify',gpu_ids:[1],serving:{context_length:512},
+      workload:{input_lengths:[16],concurrency:[1]}},state:{status:'running',session_id:session,experiments:[
+        {candidate_id:'c1',job_id:job,passed:true,identity:{runtime:'remote-docker'},runtime_settings:{mem_fraction_static:0.2,speculative_algorithm:'disabled'},cases:[]}],hypotheses:[],strategy:{mode:'single'},strategy_history:[]}},
+      service_candidate:'c1',actions:[],candidates:[],events:[],budget:{used_tokens:0,requests:0}}
+    const attempts=[]
+    const ui=receiptFixture({selected:session,locale:{getSnapshot:()=>({active:language})},handler:async(method,payload)=>{
+      if(method==='catalog')return {assets:{ready:true},tasks:[view]}
+      if(method==='view')return view
+      assert.equal(payload.session_id,session)
+      assert.equal(payload.task_id,tid)
+      if(method==='optimization-inspect')return {task_id:tid,experiments:[{experiment_id:'prior',factor:'max_running_requests',value:4,
+        status:'restoration_failed',restoration:{configuration_verified:true,objective_recovered:false,maximum_rollback_regression_pct:2}}],
+        allocation:{},diagnostics:[]}
+      if(method==='serving-view')return {services:[]}
+      assert.equal(method,'optimization-prepare')
+      attempts.push({...payload})
+      if(attempts.length===1)throw new Error('response lost')
+      return {task_id:tid,status:'prepared'}
+    }})
+    const body=ui.mount(ui.main());await settleUi()
+    const taskPanel=ui.mount(nodes(body.render()).find(n=>n.type?.name==='Task'))
+    const ops=ui.mount(nodes(taskPanel.render()).find(n=>n.type?.name==='DeploymentOperations'))
+    assert.equal(ui.requests.some(r=>r.method==='optimization-inspect'),false)
+    ops.tree().props.onToggle({currentTarget:{open:true}});await settleUi()
+    const translation=key=>language==='zh'?key:english[key]
+    const input=nodes(ops.render()).find(el=>el.type==='label'&&el.children[0]===translation('候选值')).children[1]
+    input.props.onChange({target:{value:'0.33'}})
+    const freeze=()=>nodes(ops.render()).find(n=>n.type==='button'&&text(n)===translation('冻结实验方案'))
+    assert.equal(freeze().props.disabled,false)
+    await freeze().props.onClick()
+    assert.match(text(ops.render()),/response lost/)
+    await freeze().props.onClick()
+    assert.equal(attempts.length,2)
+    assert.deepEqual(attempts[0],attempts[1])
+    assert.equal(attempts[0].value,0.33)
+    assert.equal(attempts[0].baseline_job_id,job)
+    assert.equal(attempts[0].maximum_rollback_regression_pct,undefined)
+    assert.ok(text(ops.render()).includes(translation('回滚后的目标指标超出容差')))
+    const select=label=>nodes(ops.render()).find(el=>el.type==='label'&&el.children[0]===translation(label)).children[1]
+    select('回滚允许的指标退化（%，默认 0）').props.onChange({target:{value:'100'}})
+    assert.equal(freeze().props.disabled,true)
+    select('回滚允许的指标退化（%，默认 0）').props.onChange({target:{value:'2.5'}})
+    select('待验证因素').props.onChange({target:{value:'speculative_algorithm'}})
+    assert.deepEqual(nodes(select('候选值')).filter(n=>n.type==='option').map(n=>n.props.value),['','NGRAM'])
+    select('候选值').props.onChange({target:{value:'NGRAM'}})
+    await freeze().props.onClick();assert.equal(attempts.at(-1).value,'NGRAM');assert.equal(attempts.at(-1).factor,'speculative_algorithm')
+    assert.equal(attempts.at(-1).maximum_rollback_regression_pct,2.5)
+    view.task.state.experiments[0].runtime_settings.speculative_algorithm='NGRAM'
+    assert.ok(!nodes(select('待验证因素')).some(n=>n.props.value==='speculative_algorithm'))
+  }
+})
+test('the service panel follows an alert to the original request and clears stale lookup results',async()=>{
+  const session='serve-root',tid='a'.repeat(32),job='b'.repeat(32)
+  const view={task:{...task,id:tid,plan:{...task.plan,kind:'deploy_verify',gpu_ids:[0],serving:{context_length:512},workload:{input_lengths:[16],concurrency:[1]}},
+    state:{status:'running',session_id:session,experiments:[{job_id:job,candidate_id:'c1',passed:true,cases:[]}],hypotheses:[],strategy:{mode:'single'},strategy_history:[]}},
+    service_candidate:'c1',actions:[],candidates:[],events:[],budget:{used_tokens:0,requests:0}}
+  for(const language of ['zh','en']){
+    const service={service_id:'bound',members:[{task_id:tid,phase:'ready',role:'baseline'}],policy:{},
+      release:{state:'rolled_back',percent:0,reason:'quality_sample_shortfall,ttft_sample_shortfall'},metrics:{sample_count:1},
+      alerts:[{kind:'stream_interrupted',request_id:'one',occurrences:1}]}
+    let respond
+    const ui=receiptFixture({selected:session,locale:{getSnapshot:()=>({active:language})},handler:async(method,payload)=>{
+      if(method==='catalog')return {assets:{ready:true},tasks:[view]}
+      if(method==='view')return view
+      if(method==='optimization-inspect')return {task_id:tid,experiments:[]}
+      assert.equal(method,'serving-view');assert.equal(payload.session_id,session)
+      if(payload.request_id)return new Promise(resolve=>{respond=receipt=>resolve({service_id:'bound',receipt})})
+      return payload.service_id?service:{services:[service]}
+    }})
+    const body=ui.mount(ui.main());await settleUi()
+    const child=(parent,name)=>ui.mount(nodes(parent.render()).find(n=>n.type?.name===name))
+    const ops=child(child(body,'Task'),'DeploymentOperations')
+    ops.tree().props.onToggle({currentTarget:{open:true}});await settleUi()
+    const control=child(ops,'ServiceControlPanel')
+    assert.ok(text(control.render()).includes(language==='zh'?'质量对照样本不足 / 首 token 样本不足':'Insufficient referenced quality samples / Insufficient first-token samples'))
+    const panel=child(control,'ServingObservation')
+    const click=label=>nodes(panel.render()).find(n=>n.type==='button'&&text(n)===label).props.onClick()
+    const setQuery=value=>nodes(panel.render()).find(n=>n.type==='input').props.onChange({target:{value}})
+    const lookup=language==='zh'?'查询请求回执':'Look up request'
+    const old=click('one');await settleUi();setQuery('two')
+    const finishOld=respond
+    const fresh=click(lookup);await settleUi()
+    respond({request_id:'two',service_id:'bound',status:'succeeded',deployment:{machine_id:'node-two',candidate_id:'c2',allocated_gpu_ids:[3]}})
+    await fresh;finishOld({request_id:'one',service_id:'bound',status:'failed'});await old
+    assert.match(text(panel.render()),/node-two.*GPU 3/)
+    setQuery('absent');const missing=click(lookup);await settleUi();respond(null);await missing
+    assert.ok(!text(panel.render()).includes('node-two'))
+    assert.ok(text(panel.render()).includes(language==='zh'?'未找到这条请求的回执。':'No receipt was found for this request.'))
+    setQuery('third');const wrong=click(lookup);await settleUi();respond({request_id:'other',service_id:'bound'});await wrong
+    assert.ok(nodes(panel.render()).some(n=>n.props.role==='alert'))
+  }
+})
+
+test('source deployment can review its captured service trace and bind the selected operator build',async()=>{
+  const session='source-root',tid='a'.repeat(32),job='b'.repeat(32),build='c'.repeat(32)
+  const view={task:{...task,id:tid,plan:{...task.plan,kind:'deploy_verify',gpu_ids:[0],serving:{context_length:512},
+    engine_source_profile:'source',workload:{input_lengths:[16],concurrency:[1],operator_profile:true}},
+    state:{status:'running',session_id:session,experiments:[{candidate_id:'c1',job_id:job,passed:true,cases:[],operator_profile:{status:'captured'}}],
+      hypotheses:[],strategy:{mode:'single'},strategy_history:[]}},
+    service_candidate:'c1',actions:[],candidates:[],events:[],budget:{used_tokens:0,requests:0}}
+  const ui=receiptFixture({selected:session,handler:async(method,payload)=>{
+    if(method==='catalog')return {assets:{ready:true},tasks:[view]}
+    if(method==='view')return view
+    if(method==='serving-view')return {services:[]}
+    assert.equal(method,'optimization-inspect')
+    if(!payload.profile_job_id)return {task_id:tid,experiments:[]}
+    assert.deepEqual([payload.session_id,payload.task_id,payload.profile_job_id,payload.operator_build_task_id],[session,tid,job,build])
+    return {task_id:tid,job_id:job,status:'verified_service_profile',operator:{task_id:build},request_id:'profile-sample'}
+  }})
+  const body=ui.mount(ui.main());await settleUi()
+  const taskPanel=ui.mount(nodes(body.render()).find(n=>n.type?.name==='Task'))
+  const ops=ui.mount(nodes(taskPanel.render()).find(n=>n.type?.name==='DeploymentOperations'))
+  ops.tree().props.onToggle({currentTarget:{open:true}});await settleUi()
+  const factors=nodes(ops.render()).find(n=>n.type==='label'&&n.children[0]==='待验证因素').children[1]
+  assert.deepEqual(nodes(factors).filter(n=>n.type==='option').map(n=>n.props.value),['operator_build'])
+  const sample=ui.mount(nodes(ops.render()).find(n=>n.type?.name==='ServiceProfileEvidence'))
+  nodes(sample.render()).find(n=>n.type==='input').props.onChange({target:{value:build}})
+  await nodes(sample.render()).find(n=>n.type==='button').props.onClick()
+  assert.match(text(sample.render()),/profile-sample/)
 })
 test('an explicit service verification follows the selected receipt and discards stale answers',async()=>{
   for(const language of ['zh','en']){
@@ -818,7 +1030,11 @@ test('deployment editor selects supported node-local images and updates memory, 
   assert.equal(field('目标机器').props.value,'host')
   assert.equal(field('静态显存比例','input').props.value,.22)
   change('任务内引擎源码配方','source')
+  const profile=nodes(editor.tree()).find(n=>n.type==='label'&&text(n).trim()==='独立采样服务算子热点')
+  nodes(profile).find(n=>n.type==='input').props.onChange({target:{checked:true}})
+  editor.render()
   change('目标机器','peer')
+  assert.doesNotMatch(text(editor.tree()),/独立采样服务算子热点/)
   assert.equal(field('模型资产').props.value,'remote-model')
   assert.deepEqual(nodes(field('Docker引擎镜像')).filter(n=>n.type==='option').map(n=>n.props.value),['remote-first','shared'])
   assert.equal(field('静态显存比例','input').props.value,.31)
@@ -830,6 +1046,7 @@ test('deployment editor selects supported node-local images and updates memory, 
   submit()
   assert.equal(saved[0].serving.attention_backend,'flash_attn')
   assert.equal(saved[0].engine_source_profile,null)
+  assert.equal(saved[0].workload.operator_profile,false)
   assert.deepEqual(Array.from(saved[0].gpu_ids),[4])
   change('目标机器','unsupported')
   assert.equal(field('Docker引擎镜像').props.value,'')
@@ -841,6 +1058,42 @@ test('deployment editor selects supported node-local images and updates memory, 
   assert.equal(saved.length,1)
 })
 
+test('remote service profiling follows the verified SGLang capability when switching images',async()=>{
+  const sources=[{id:'source',image_id:'checked',label:'Baseline',version:'1'}]
+  const assets={machines:[{id:'peer',transport:'ssh',allowed_gpu_ids:[2],service_profile_supported:true},{id:'old',transport:'ssh',allowed_gpu_ids:[2]}],
+    models:[{id:'weights',server_id:'peer'},{id:'weights-old',server_id:'old'}],engine_source_profiles:sources,
+    images:[{id:'checked',engine:'sglang',server_id:'peer'},{id:'other',engine:'vllm',server_id:'peer'},{id:'checked',engine:'sglang',server_id:'old'}]}
+  for(const language of ['zh','en']){
+    const {editor,change,submit,saved}=await mountNewEditor(assets,language)
+    const tr=k=>language==='zh'?k:english[k]
+    const profile=()=>nodes(editor.tree()).find(n=>n.type==='label'&&text(n).trim()===tr('独立采样服务算子热点'))
+    for(const unsupported of ['other','old']){
+      change(tr('目标机器'),'peer');change(tr('Docker引擎镜像'),'checked')
+      assert.ok(!text(editor.tree()).includes(tr('任务内引擎源码配方')))
+      nodes(profile()).find(n=>n.type==='input').props.onChange({target:{checked:true}});editor.render()
+      submit();assert.equal(saved.at(-1).workload.operator_profile,true)
+      change(tr(unsupported==='old'?'目标机器':'Docker引擎镜像'),unsupported)
+      assert.equal(profile(),undefined);submit();assert.equal(saved.at(-1).workload.operator_profile,false)
+    }
+  }
+})
+
+test('a node operator profile only attaches to its registered image and requires service profiling',async()=>{
+  const profile={id:'node-source',backend:'sglang-node-module',server_id:'peer',image_id:'image',version:'1',label:'Layer'}
+  const assets={machines:[{id:'peer',transport:'ssh',allowed_gpu_ids:[0],service_profile_supported:true,operator_module_supported:true}],
+    models:[{id:'model',server_id:'peer'}],images:[{id:'image',engine:'sglang',server_id:'peer',environment:{runtime_packages_sha256:'6'.repeat(64)}},
+      {id:'other',engine:'sglang',server_id:'peer'}],engine_source_profiles:[profile,{...profile,id:'other-owner',server_id:'elsewhere'}]}
+  const {editor,change,field,submit,saved}=await mountNewEditor(assets)
+  const options=nodes(field('任务内引擎源码配方')).filter(n=>n.type==='option').map(n=>n.props.value)
+  assert.deepEqual(options,['','node-source'])
+  change('任务内引擎源码配方','node-source')
+  const capture=nodes(editor.tree()).find(n=>n.type==='label'&&text(n).trim()==='独立采样服务算子热点')
+  assert.equal(nodes(capture).find(n=>n.type==='input').props.disabled,true)
+  submit();assert.equal(saved.at(-1).workload.operator_profile,true)
+  change('Docker引擎镜像','other')
+  submit();assert.equal(saved.at(-1).engine_source_profile,null)
+})
+
 test('SGLang KV page size uses an explicit one-token option, clears on vLLM, and follows the selected node',async()=>{
   const assets={machines:[{id:'local',transport:'local',allowed_gpu_ids:[0]},{id:'remote',transport:'ssh',allowed_gpu_ids:[0]}],
     models:[{id:'a'},{id:'b'},{id:'remote',server_id:'remote'}],
@@ -849,6 +1102,13 @@ test('SGLang KV page size uses an explicit one-token option, clears on vLLM, and
     const {editor,field,change,saved,submit}=await mountNewEditor(assets,language)
     const translated=key=>language==='zh'?key:english[key]
     const label=translated('SGLang KV 缓存页大小')
+    const running=()=>field(translated('最大在途请求数'),'input').props
+    assert.equal(running().min,1);assert.equal(running().max,256);assert.equal(running().value,'')
+    running().onChange({target:{value:'8'}});editor.render()
+    submit();assert.equal(saved.at(-1).serving.max_running_requests,8)
+    running().onChange({target:{value:''}});editor.render()
+    submit();assert.ok(!Object.hasOwn(saved.at(-1).serving,'max_running_requests'))
+    running().onChange({target:{value:'16'}});editor.render()
     assert.deepEqual(nodes(field(label)).filter(n=>n.type==='option').map(n=>[n.props.value,text(n)]),
       [['',translated('沿用镜像默认值')],['1','1 token']])
     assert.equal(field(label).props.value,'')
@@ -858,6 +1118,7 @@ test('SGLang KV page size uses an explicit one-token option, clears on vLLM, and
     change(label,'');submit();assert.ok(!Object.hasOwn(saved.at(-1).serving,'page_size'))
     change(label,'1');change(translated('Docker引擎镜像'),'vllm')
     submit();assert.ok(!Object.hasOwn(saved.at(-1).serving,'page_size'));assert.ok(!text(editor.tree()).includes(label))
+    assert.ok(!Object.hasOwn(saved.at(-1).serving,'max_running_requests'))
     change(translated('Docker引擎镜像'),'sglang');assert.equal(field(label).props.value,'')
     change(label,'1');change(translated('目标机器'),'remote')
     submit();assert.ok(!Object.hasOwn(saved.at(-1).serving,'page_size'));assert.ok(!text(editor.tree()).includes(label))
@@ -1111,8 +1372,11 @@ test('resource approval shows the reviewed container PID limit and SGLang KV pag
   const request=()=>tool.execute({}, {agent:{id:'root'},callId:'call',concludeTurn(){}})
   await request();assert.doesNotMatch(reason,/KV cache page size/);assert.match(reason,/Container PID limit: 512 \(default\)/)
   review.plan.serving.page_size=1;review.limits.pid_limit=768
+  review.plan.serving.weight_load_mode='sequential'
+  review.recommendation_evidence={calibration_failure:{job_id:'a'.repeat(32)}}
   await request();assert.match(reason,/SGLang KV cache page size: 1 token/);assert.match(reason,/Container PID limit: 768\n/)
   review.limits.pid_limit=512;await request();assert.match(reason,/Container PID limit: 512\n/)
+  assert.match(reason,/SGLang weight loader: sequential/);assert.match(reason,/Weight-loader failure job: a{32}/)
 })
 
 test('asset approval shows the exact source to the Owner but redacts the model result', async () => {

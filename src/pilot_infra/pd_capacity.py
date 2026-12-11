@@ -28,6 +28,9 @@ def frozen_fractions(receipt, task_id, plan_digest):
 
 
 def role_capacity_inputs(plan, node):
+    if plan.mode != "sglang_pd":
+        return {"context_length": plan.context_length, "mem_fraction_static": plan.ray_memory_fraction,
+                "max_running_requests": plan.max_concurrency, "attention_tp_size": plan.ray_tensor_parallel_size}
     parallel = plan.pd_parallel if plan.pd_runtime else None
     prefill = node.role == "prefill"
     fraction = (parallel.prefill_memory_fraction if prefill else parallel.decode_memory_fraction) if parallel else (plan.pd_memory_fraction or 0.18)

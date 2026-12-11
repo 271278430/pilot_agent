@@ -1,5 +1,6 @@
 """Lifecycle effects are owned, bounded and recoverable; scripted GPU reads."""
 
+import base64
 import copy
 import hashlib
 import json
@@ -14,7 +15,11 @@ from types import SimpleNamespace
 import pytest
 
 from pilot_infra import fleet_worker as worker
-from pilot_infra.calibration_evidence import calibration_scope, checked_calibration
+from pilot_infra.calibration_evidence import (
+    calibration_scope,
+    checked_calibration,
+    failure_log_summary,
+)
 from pilot_infra.remote_engine import RemoteEngine, launch_cgroup_receipt
 
 
@@ -79,6 +84,18 @@ def test_node_rejects_unapproved_or_wrong_engine_page_size_before_inspection(tmp
         payload["recipe"]["engine"] = engine
         with pytest.raises(ValueError, match="page_size"):
             worker.launch(tmp_path, {**payload, "reviewed_page_size": approved}, "launch")
+
+
+@pytest.mark.parametrize(("selected", "approved", "engine"), [
+    ("sequential", None, "sglang"), (None, "sequential", "sglang"),
+    ("sequential", "sequential", "vllm"), ("custom", "custom", "sglang"),
+])
+def test_weight_load_policy_fails_before_opening_docker(tmp_path, monkeypatch, selected, approved, engine):
+    monkeypatch.setattr(worker, "docker", lambda *_: pytest.fail("unreviewed Docker operation"))
+    request = {"task_id": "task", "limits": {}, "image": {"environment": {}}, "recipe": {"engine": engine},
+               "candidate": {"serving": {"weight_load_mode": selected}}, "reviewed_weight_load_mode": approved}
+    with pytest.raises(ValueError, match="[Ww]eight load"):
+        worker.launch(tmp_path, request, "launch")
 
 
 @pytest.mark.parametrize(("limit", "grant", "distributed", "engine"), [
@@ -157,7 +174,8 @@ def test_remote_identity_requires_exact_types_for_approved_cpu_settings(cpus, jo
 
 @pytest.mark.parametrize(("cores", "expected", "jobs"), [(2, "1", None), (8, "4", None), (4, "2", 1)])
 @pytest.mark.parametrize("calibration", [False, True])
-def test_launch_bounds_each_rank_blas_threads_to_the_cpu_allocation(tmp_path, monkeypatch, cores, expected, jobs, calibration):
+@pytest.mark.parametrize("serial_load", [False, True])
+def test_launch_bounds_each_rank_blas_threads_to_the_cpu_allocation(tmp_path, monkeypatch, cores, expected, jobs, calibration, serial_load):
     """The saved launch contract must constrain pools before any container is created."""
     task, op = uuid.uuid4().hex, uuid.uuid4().hex
     image_id = "sha256:" + "a" * 64
@@ -171,6 +189,8 @@ def test_launch_bounds_each_rank_blas_threads_to_the_cpu_allocation(tmp_path, mo
         "model": {"id": "model", "path": "/fixture/model"},
         "limits": {"cpu_cores": cores, "memory_gib": 8},
     }
+    if serial_load:
+        request["candidate"]["serving"]["weight_load_mode"] = request["reviewed_weight_load_mode"] = "sequential"
     if jobs is not None:
         request["candidate"]["serving"]["jit_compile_jobs"] = jobs
         request["candidate"]["serving"]["page_size"] = 1
@@ -242,14 +262,20 @@ def test_launch_bounds_each_rank_blas_threads_to_the_cpu_allocation(tmp_path, mo
         assert args[args.index("--network") + 1] == "none" and "-p" not in args
         assert all("network" != line[0] for line in effects)
         assert "--no-healthcheck" in args and args[args.index("--log-driver") + 1] == "local"
+        assert {args[n + 1] for n, arg in enumerate(args) if arg == "--log-opt"} == {"max-size=512k", "max-file=1", "compress=false"}
         command = records[0]["command"]
         assert "sglang.launch_server" not in command and "0.0.0.0" not in command
         assert worker.CALIBRATION_RUNNER in command and worker.LEASE_SUPERVISOR in command
         settings, load, run = json.loads(command[-1])
         assert load == request["workload"] and run == op and settings["tp_size"] == 2
         assert settings.get("page_size") == (1 if jobs is not None else None)
+        assert settings.get("model_loader_extra_config") == ('{"enable_multithread_load":false}' if serial_load else None)
     else:
         assert ("--page-size" in records[0]["command"]) is (jobs is not None)
+        command = records[0]["command"]
+        assert ("--model-loader-extra-config" in command) is serial_load
+        if serial_load:
+            assert json.loads(command[command.index("--model-loader-extra-config") + 1]) == {"enable_multithread_load": False}
     if jobs is not None and not calibration:
         args = records[0]["command"]
         assert records[0]["page_size"] == 1 and args[args.index("--page-size") + 1] == "1"
@@ -405,6 +431,187 @@ def contract(root, monkeypatch):
     monkeypatch.setattr(worker, "inspect", lambda _: obj)
     monkeypatch.setattr(worker, "network_info", lambda _: network)
     return task, obj, record, network
+
+
+@pytest.fixture
+def failed_calibration(tmp_path, monkeypatch):
+    task, obj, record, _ = contract(tmp_path, monkeypatch)
+    operation = record["labels"]["pilot.infra.launch"]
+    request = {"action": "calibrate", "task_id": task, "candidate": {"id": "sample", "digest": "a" * 64},
+               "boot_id": "boot", "machine_identity": "machine", "gpu_ids": [7], "recipe": {"platform": "cuda"}, "deadline": time.time() + 60}
+    record.update(kind="capacity_calibration", container_id="b" * 64, network=None,
+                  labels=worker.launch_labels(tmp_path, task, request["candidate"]["digest"], operation),
+                  candidate_digest=request["candidate"]["digest"], space=worker.calibration_space({"disk_gib": 0.2, "memory_gib": 1}))
+    obj.update(Id=record["container_id"], NetworkSettings={"Ports": None}, State={"Running": False, "Status": "exited", "ExitCode": 137,
+                                                                                  "OOMKilled": True, "StartedAt": "first-start"})
+    obj["Config"]["Labels"] = dict(record["labels"])
+    obj["HostConfig"].update(NetworkMode="none", Runtime="runc", IpcMode="private", Tmpfs=record["space"]["tmpfs"], ShmSize=record["space"]["shm"],
+                             LogConfig={"Type": "local", "Config": {"max-size": "512k", "max-file": "1", "compress": "false"}})
+    worker.atomic(worker.state_path(tmp_path, task), record)
+    row = {"operation_id": operation, "request_digest": worker.digest(request), "request": request, "status": "submitted", "pid": 88}
+    worker.atomic(worker.journal(tmp_path, operation), row)
+    worker.atomic(tmp_path / "pilot-executor.json", {"executor_epoch": "c" * 32})
+    monkeypatch.setattr(worker, "fcntl", SimpleNamespace(flock=lambda *_: None, LOCK_EX=1))
+    return request, row, record, obj
+
+
+@pytest.mark.parametrize("mode", ["exit", "empty", "running", "expired_watchdog", "recovery", "docker_failure", "foreign", "restart", "changed_state"])
+def test_node_reclaims_calibration_and_only_explicit_recovery_returns_original_private_log(tmp_path, monkeypatch, failed_calibration, mode):
+    request, row, record, obj = failed_calibration
+    op, task, container = row["operation_id"], request["task_id"], record["container_id"]
+    state = worker.state_path(tmp_path, task)
+    journal = worker.journal(tmp_path, op)
+    running = mode in {"running", "expired_watchdog"}
+    if running:
+        obj["State"].update(Running=True, Status="running", OOMKilled=False, ExitCode=0)
+    if mode == "foreign":
+        obj["Config"]["Labels"]["pilot.infra.launch"] = "d" * 32
+    if mode == "expired_watchdog":
+        record["deadline"] = 0
+        worker.atomic(state, record)
+        assert not worker.calibration_container(obj, record)
+    stdout = "" if mode == "empty" else "界" * 7000
+    stderr = "" if mode == "empty" else "x" * 17000 + "private model diagnostic"
+    actions = []
+
+    def docker(args, **options):
+        actions.append(args[0])
+        if args == ["logs", container]:
+            assert options == {"check": False, "encoding": "utf-8", "errors": "replace", "timeout": 8}
+            if mode == "restart":
+                obj["State"]["StartedAt"] = "later-start"
+            if mode == "changed_state":
+                worker.atomic(state, {**record, "updated": True})
+            return SimpleNamespace(returncode=int(mode == "docker_failure"), stdout=stdout, stderr=stderr)
+        if args == ["stop", "--time", "10", container]:
+            obj["State"]["Running"] = False
+        elif args == ["rm", container]:
+            obj.clear()
+        else:
+            pytest.fail("Unexpected Docker action " + str(args))
+
+    def fail(*_):
+        raise ValueError("Node Docker operation failed (exit 1): private model diagnostic")
+
+    monkeypatch.setattr(worker, "docker", docker)
+    monkeypatch.setattr(worker, "perform", fail)
+    assert worker.dispatch(tmp_path, "logs", {"task_id": task}) == {"text": ""}
+    payload = {"operation_id": op, "request_sha256": row["request_digest"]}
+    if mode == "expired_watchdog":
+        worker.watch_service(tmp_path, task, op)
+    if mode in {"recovery", "expired_watchdog"}:
+        monkeypatch.setattr(worker, "alive", lambda receipt: "pilot.infra.launch" in receipt)
+        public = worker.dispatch(tmp_path, "recover_calibration", payload)
+        assert public["status"] == "cancelled"
+    else:
+        worker.run_operation(tmp_path, op)
+        public = json.loads(journal.read_bytes())
+        assert public["error"] == "Node Docker operation failed (exit 1)"
+    if mode == "foreign":
+        assert not actions and public["status"] == "unknown" and not public.get("cleanup_confirmed")
+        assert not json.loads(state.read_bytes()).get("stopped")
+        assert public["failure_log"] == {"status": "unavailable"}
+        return
+    assert actions == ["logs", *(["stop"] if running else []), "rm"]
+    assert public["cleanup_confirmed"] and json.loads(state.read_bytes())["stopped"]
+    assert worker.dispatch(tmp_path, "recover_calibration", payload) == public
+    assert worker.dispatch(tmp_path, "recover_calibration", {**payload, "include_failure_log": "true"}) == public
+    assert worker.dispatch(tmp_path, "lookup", payload) == public
+    assert worker.dispatch(tmp_path, "export", {})["operations"] == [public]
+    assert "failure_archive" not in public and "private model diagnostic" not in json.dumps(public)
+    private = worker.dispatch(tmp_path, "recover_calibration", {**payload, "include_failure_log": True})
+    path = journal.with_suffix(".failure")
+    if mode in {"restart", "changed_state", "docker_failure"}:
+        assert private == public and private["failure_log"] == {"status": "unavailable"} and not path.exists()
+        return
+    archive = private["failure_archive"]
+    assert json.loads(path.read_bytes()) == archive
+    if os.name == "posix":
+        assert path.stat().st_mode & 0o077 == 0
+    assert public["failure_log"] == {"status": "captured", "sha256": worker.digest(archive)}
+    assert archive == {"task_id": task, "node_operation_id": op, "node_request_sha256": worker.digest(request),
+                       "candidate_digest": record["candidate_digest"], "machine_identity": "machine", "boot_id": "boot",
+                       "container_id": container, "started_at": "first-start", "container_state": "running" if running else "exited",
+                       "exit_code": None if running else 137, "oom_killed": not running,
+                       **{k: {"tail_b64": base64.b64encode(data[-16384:]).decode("ascii"), "tail_bytes": min(len(data), 16384), "limited": len(data) > 16384}
+                          for k, data in (("stdout", stdout.encode()), ("stderr", stderr.encode()))}}
+    binding = {"task_id": task, "operation_id": op, "request_sha256": row["request_digest"], "candidate_digest": record["candidate_digest"],
+               "scope": {"machine_identity": request["machine_identity"], "boot_id": request["boot_id"]}}
+    summary = failure_log_summary(archive, binding, public["failure_log"]["sha256"])
+    assert summary["oom_killed"] is (not running) and "private model diagnostic" not in json.dumps(summary)
+    for changed in [json.dumps({**archive, "started_at": "replacement"}).encode(), b"x" * 65537, None]:
+        if changed is None:
+            path.unlink()
+        else:
+            path.write_bytes(changed)
+        reply = worker.dispatch(tmp_path, "recover_calibration", {**payload, "include_failure_log": True})
+        assert reply == {**public, "failure_log": {"status": "unavailable"}}
+
+
+def test_remote_profile_only_reads_the_approved_generation_and_reclaims_after_expiry(tmp_path, monkeypatch):
+    task, obj, record, _ = contract(tmp_path, monkeypatch)
+    launch = record["labels"]["pilot.infra.launch"]
+    record.update(profile_grant_id="c" * 32, container_id="a" * 64, candidate_digest="b" * 64,
+                  labels=worker.launch_labels(tmp_path, task, "b" * 64, launch))
+    obj.update(Id=record["container_id"])
+    obj["Config"]["Labels"] = record["labels"]
+    obj["HostConfig"]["Tmpfs"] = {"/pilot-profile": worker.PROFILE_MOUNT}
+    worker.atomic(worker.state_path(tmp_path, task), record)
+    worker.atomic(tmp_path / "pilot-executor.json", {"executor_epoch": "e" * 32})
+    monkeypatch.setattr(worker, "fcntl", SimpleNamespace(flock=lambda *_: None, LOCK_EX=1))
+    scope = {"task_id": task, "job_id": "d" * 32, "candidate_digest": record["candidate_digest"], "container_id": obj["Id"],
+             "started_at": obj["State"]["StartedAt"], "launch_operation": launch, "machine_identity": "machine", "boot_id": "boot",
+             "grant_id": record["profile_grant_id"], "worker_sha256": worker.sha(Path(worker.__file__)), "executor_epoch": "e" * 32}
+    calls = []
+    def docker(args, **options):
+        assert args[:6] == ["exec", obj["Id"], "python3", "-I", "-B", "-c"] and args[6] == worker.PROFILE_FILES
+        op = args[7]
+        calls.append(op)
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"prepare": [1, 2], "manifest": [], "cleanup": True}[op]))
+    monkeypatch.setattr(worker, "docker", docker)
+    def perform(op, target=scope, **extras):
+        return worker.dispatch(tmp_path, "service_profile", {"op": op, "scope": target, **extras})
+    assert perform("prepare")["value"] is True
+    for key in ("started_at", "executor_epoch", "container_id", "grant_id", "candidate_digest"):
+        with pytest.raises(ValueError):
+            perform("manifest", {**scope, key: "f" * len(scope[key])})
+    with pytest.raises(ValueError, match="already exists"):
+        perform("prepare")
+    with pytest.raises(ValueError, match="Invalid"):
+        perform("read", index=0, offset=-1)
+    assert perform("manifest") == {"scope": scope, "op": "manifest", "value": []}
+    def timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired("private arguments", 20)
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "docker", timeout)
+        with pytest.raises(ValueError, match="^Original profile file operation timed out$"):
+            perform("manifest")
+    record["deadline"] = 0
+    worker.atomic(worker.state_path(tmp_path, task), record)
+    with pytest.raises(ValueError):
+        perform("manifest")
+    assert perform("cleanup")["value"] is True and perform("cleanup")["value"] is True
+    assert calls == ["prepare", "manifest", "cleanup"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux container uses directory descriptors")
+def test_node_trace_reader_preserves_bytes_and_refuses_links(tmp_path):
+    program = worker.PROFILE_FILES.replace("os.open('/pilot-profile',with_mount)", "os.open(" + repr(str(tmp_path)) + ",with_mount)")
+    job = "b" * 32
+    def run(op, anchor=None, index=0, offset=0):
+        result = subprocess.run([sys.executable, "-I", "-B", "-c", program, op, job, json.dumps(anchor), str(index), str(offset)],
+                                capture_output=True, text=True, timeout=5)
+        return json.loads(result.stdout) if result.returncode == 0 else None
+    original = run("prepare")
+    content = b"z" * (512 * 1024 + 37)
+    native = tmp_path / job / "private-hostname.trace.json"
+    native.write_bytes(content)
+    assert run("manifest", original) == [{"file": "rank-00.json", "bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()}]
+    assert base64.b64decode(run("read", original, offset=512 << 10)) == content[512 << 10:]
+    assert run("manifest", [0, 0]) is None
+    os.link(native, native.with_name("link.json"))
+    assert run("manifest", original) is None
+    assert run("cleanup", original) is True and not (tmp_path / job).exists()
 
 
 def calibration_rank_evidence(gpu_ids, gpu_uuids, container_id, operation_id):
@@ -622,7 +829,8 @@ def test_rank_capture_joins_vendor_memory_to_the_live_container_process(tmp_path
 
 
 @pytest.mark.parametrize("actual_rank,actual_gpu,expected", [(1, 1, True), (0, 1, False), (1, 0, False)])
-def test_calibration_scheduler_emits_native_rank_only_at_matching_ready_handshake(tmp_path, monkeypatch, actual_rank, actual_gpu, expected):
+@pytest.mark.parametrize("lazy", [False, True])
+def test_calibration_scheduler_emits_native_rank_only_at_matching_ready_handshake(tmp_path, monkeypatch, actual_rank, actual_gpu, expected, lazy):
     init, emitted = [], []
     server = SimpleNamespace(device="musa")
     op = "b" * 32
@@ -645,7 +853,20 @@ def test_calibration_scheduler_emits_native_rank_only_at_matching_ready_handshak
     monkeypatch.setitem(sys.modules, "sglang.srt.distributed.parallel_state", SimpleNamespace(get_tensor_model_parallel_rank=lambda: actual_rank))
     device_module = SimpleNamespace(current_device=lambda: actual_gpu)
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(get_device_module=lambda device: device_module))
-    engine = program["observed_engine"](Engine, op)
+    class LazyImport:
+        def __init__(self, module_name, class_name):
+            self.module_name, self.class_name = module_name, class_name
+
+        def __getattr__(self, name):
+            return getattr(Engine, name)
+
+    monkeypatch.setitem(sys.modules, "sglang.utils", SimpleNamespace(LazyImport=LazyImport))
+    monkeypatch.setitem(sys.modules, "sglang.srt.entrypoints.engine", SimpleNamespace(Engine=Engine))
+    exported = LazyImport("sglang.srt.entrypoints.engine", "Engine") if lazy else Engine
+    other = LazyImport("vendor.engine", "Engine")
+    assert program["observed_engine"](other, op) is other
+    engine = program["observed_engine"](exported, op)
+    assert issubclass(engine, Engine)
     assert engine.run_scheduler_process_func(server, 1, 1, SimpleNamespace(send=init.append)) == 42
     assert init == [{"status": "starting"}, {"status": "ready"}]
     assert bool(emitted) is expected
@@ -787,7 +1008,7 @@ def test_calibration_program_checks_exact_token_batch_and_shuts_down(monkeypatch
     assert closed == [True]
 
 
-@pytest.mark.parametrize("mode", ["success", "ranked", "port", "volume", "expired", "replacement", "cancel_during_sample", "timed_out"])
+@pytest.mark.parametrize("mode", ["success", "ranked", "port", "volume", "compressed_log", "expired", "replacement", "cancel_during_sample", "timed_out"])
 def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp_path, monkeypatch, mode):
     task, obj, record, _ = contract(tmp_path, monkeypatch)
     op, container = record["labels"]["pilot.infra.launch"], "a" * 64
@@ -803,7 +1024,9 @@ def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp
     worker.atomic(worker.state_path(tmp_path, task), record)
     obj.update(Id=container, State={"Running": False, "Status": "created"}, NetworkSettings={"Ports": None})
     obj["HostConfig"].update(NetworkMode="none", Runtime="runc", IpcMode="private", Tmpfs=space["tmpfs"], ShmSize=space["shm"],
-                             LogConfig={"Type": "local", "Config": {"max-size": "512k", "max-file": "1"}})
+                             LogConfig={"Type": "local", "Config": {"max-size": "512k", "max-file": "1", "compress": "false"}})
+    if mode == "compressed_log":
+        obj["HostConfig"]["LogConfig"]["Config"]["compress"] = "true"
     if mode == "port":
         obj["HostConfig"]["PortBindings"] = {"30000/tcp": [{"HostIp": "127.0.0.1"}]}
     if mode == "volume":

@@ -16,9 +16,14 @@ from . import benchmark
 from .fleet_worker import (
     checked_page_size,
     container_pid_limit,
+    layout_observer_available,
+    observed_layout_command,
+    parallel_args,
+    parallel_environment,
     pid_budget,
     pid_limit_matches,
     read_effective_page_size,
+    scheduler_args,
     sglang_page_size,
     waiting_for_page_size,
 )
@@ -130,6 +135,8 @@ class SGLangEngine:
 
     def command(self):
         s = self.candidate["serving"]
+        if s.get("weight_load_mode") != self.task["plan"].get("serving", {}).get("weight_load_mode"):
+            raise ValueError("Weight loading mode differs from the reviewed task")
         page = checked_page_size(s, self.task["plan"].get("serving", {}).get("page_size"), "sglang")
         args = [
             "python3",
@@ -143,8 +150,7 @@ class SGLangEngine:
             "30000",
             "--dtype",
             "bfloat16",
-            "--tp-size",
-            str(len(self.task["plan"]["gpu_ids"])),
+            *parallel_args(s.get("parallel"), len(self.task["plan"]["gpu_ids"]), "sglang"),
             "--context-length",
             str(s["context_length"]),
             "--mem-fraction-static",
@@ -158,7 +164,7 @@ class SGLangEngine:
             args.extend(["--page-size", str(page)])
         if s["disable_cuda_graph"]:
             args.append("--disable-cuda-graph")
-        return args
+        return args + scheduler_args(s, "sglang", getattr(self, "image", None))
 
     def labels(self):
         return {
@@ -200,6 +206,7 @@ class SGLangEngine:
 
         base, state, auth = self.paths()
         devices, drivers, env = gpu_spec(self.image, self.task["plan"]["gpu_ids"])
+        env.update(parallel_environment(self.candidate["serving"].get("parallel")))
         jobs = jit_compile_jobs(self.candidate["serving"], self.limits().get("cpu_cores", 8))
         if jobs is not None:
             env["MAX_JOBS"] = str(jobs)
@@ -219,6 +226,10 @@ class SGLangEngine:
             *drivers,
         ]
         command = self.command()
+        if layout_observer_available(self.image, self.candidate["serving"]):
+            from .parallel_measurement import observer_source
+
+            command = observed_layout_command(command, self.candidate, self.image, observer_source())
         if (
             self.image.get("engine") == "vllm"
             and self.candidate["serving"]["attention_backend"] == "torch_native"
@@ -379,6 +390,7 @@ class SGLangEngine:
             "config_digest": self.candidate["digest"],
             "runtime": "docker",
             "engine": self.image.get("engine", "sglang"),
+            **({"device_uuid_digest": digest(env["PILOT_GPU_UUIDS"].split(","))} if receipt.get("device_binding_schema") == 1 else {}),
         }
         if self.limits().get("cpu_ids") is not None:
             result["effective_cpu_ids"] = container_cpu_ids(obj)
@@ -504,7 +516,7 @@ class SGLangEngine:
             (auth / "allow.json").unlink(missing_ok=True)
             record = base / "container.json"
             limits = self.limits()
-            intent = {"name": self.name, "launch_nonce": nonce, "candidate_digest": self.candidate["digest"]}
+            intent = {"name": self.name, "launch_nonce": nonce, "candidate_digest": self.candidate["digest"], "device_binding_schema": 1}
             if limits.get("pid_limit") is not None:
                 intent["pid_limit"] = pid_budget(limits["pid_limit"])
             atomic_json(record, intent)
@@ -598,6 +610,17 @@ class SGLangEngine:
         result = docker(["logs", "--tail", "1000", obj["Id"]], check=False)
         return result.stdout[-150000:] + result.stderr[-150000:]
 
+    def layout_trace(self, nonce, identity):
+        from .fleet_worker import LAYOUT_READ
+
+        obj = self.inspect()
+        if not obj or not obj["State"]["Running"] or obj["Id"] != identity["container_id"]:
+            raise ValueError("Parallel trace container generation changed")
+        self.receipt(obj)
+        rows = json.loads(docker(["exec", obj["Id"], "python3", "-I", "-B", "-c", LAYOUT_READ, nonce]).stdout)
+        visible = next(item.split("=", 1)[1] for item in obj["Config"]["Env"] if item.startswith("CUDA_VISIBLE_DEVICES="))
+        return {"workers": rows, "gpu_uuids": visible.split(",")}
+
     def performance_payload(self, length, workload):
         return {
             "input_ids": [1024] * length,
@@ -663,7 +686,13 @@ class SGLangEngine:
                 begin = time.perf_counter()
                 executor = concurrent.futures.ThreadPoolExecutor(max_workers=concurrency)
                 try:
-                    rows = list(executor.map(send, payloads))
+                    interval = workload.get("burst_interval_ms")
+                    rows = []
+                    batch_size = concurrency if interval is not None else len(payloads)
+                    for start in range(0, len(payloads), batch_size):
+                        if start and guard.stopped.wait(interval / 1000):
+                            guard.check()
+                        rows.extend(executor.map(send, payloads[start:start + batch_size]))
                 except BaseException:
                     guard.cancel()
                     raise
@@ -690,6 +719,35 @@ class SGLangEngine:
                         **summarize(rows, elapsed, ttft_slo_ms=plan.get("ttft_slo_ms")),
                     }
                 )
+        runtime_settings = {}
+        if before.get("runtime") in {"docker", "remote-docker"} and before.get("engine") == "sglang":
+            from .inference_optimization import read_runtime_settings
+
+            runtime_settings = read_runtime_settings(self.endpoint(), self.image, self.candidate["serving"])
+        ngram_requested = self.candidate["serving"].get("speculative_algorithm") == "NGRAM"
+        speculative_probe, ngram_verified = None, False
+        if ngram_requested and runtime_settings.get("speculative_algorithm") == "NGRAM":
+            from .speculative_decoding import measure_ngram, measured_drafts, verified_ngram
+
+            started = time.time()
+            speculative_probe = measure_ngram(self, before, guard)
+            try:
+                verified_ngram(speculative_probe, self.candidate["digest"], self.task.get("_operation_id"), before["container_id"], set(),
+                               started, time.time())
+                measured_drafts(cases)
+                ngram_verified = True
+            except ValueError:
+                pass
+        profile = None
+        if workload.get("operator_profile"):
+            from .service_profile import profile_service
+
+            profile = profile_service(self, before, guard, workload, vocabulary)
+        parallel = None
+        if self.candidate["serving"].get("parallel"):
+            from .parallel_measurement import measure_layout
+
+            parallel = measure_layout(self, before, guard, vocabulary)
         after = self.verify_identity()
         identity = before["passed"] and after["passed"] and before == after
         count = allocated_gpu_count(after, (self.task.get("plan") or {}).get("gpu_ids")) if identity else None
@@ -715,6 +773,10 @@ class SGLangEngine:
             "cache_policy": {"mode": workload.get("cache_mode", "legacy_repeated"),
                              "seed": workload.get("seed"), "server_prefix_cache": "not_queried"},
             "adapter_digest": digest(adapter),
+            **({"runtime_settings": runtime_settings} if runtime_settings and identity else {}),
+            **({"speculative_probe": speculative_probe} if speculative_probe and identity else {}),
+            **({"operator_profile": profile} if profile and identity else {}),
+            **({"parallel_measurement": parallel} if parallel and identity else {}),
             "identity": after,
             "quality": quality,
             "cases": cases,
@@ -722,11 +784,17 @@ class SGLangEngine:
             "performance_target": target,
             "gates": {
                 "identity": identity,
+                **({"speculative_decoding": identity and ngram_verified} if ngram_requested else {}),
+                **({"operator_profile": profile["status"] == "captured"} if profile else {}),
+                **({"parallel_layout": parallel["status"] == "captured"} if parallel else {}),
                 "quality": all(q["passed"] for q in quality),
                 "test_complete": complete,
                 "performance": perf,
             },
             "passed": identity
+            and (not ngram_requested or ngram_verified)
+            and (not profile or profile["status"] == "captured")
+            and (not parallel or parallel["status"] == "captured")
             and all(q["passed"] for q in quality)
             and (perf if plan["performance_required"] else complete),
             "limits": [
@@ -753,8 +821,7 @@ class VLLMEngine(SGLangEngine):
             "30000",
             "--dtype",
             "bfloat16",
-            "--tensor-parallel-size",
-            str(len(self.task["plan"]["gpu_ids"])),
+            *parallel_args(s.get("parallel"), len(self.task["plan"]["gpu_ids"]), "vllm"),
             "--max-model-len",
             str(s["context_length"]),
             "--gpu-memory-utilization",
@@ -764,7 +831,7 @@ class VLLMEngine(SGLangEngine):
         ]
         if s["disable_cuda_graph"]:
             args.append("--enforce-eager")
-        return args
+        return args + scheduler_args(s, "vllm")
 
     def performance_payload(self, length, workload):
         return {

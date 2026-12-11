@@ -6,19 +6,26 @@ export const inject = NativeHistory.inject
 export function familyHeaders(records, caller) {
   const headers = new Map(records.map(row => [String(row.header.id), row.header]))
   headers.set(String(caller.id), caller)
+  const roots = new Map()
   function rootOf(id) {
-    const seen = new Set()
-    for (;;) {
-      if (seen.has(id) || !headers.has(id)) throw new Error('History lineage unavailable')
-      seen.add(id)
+    const path = new Set()
+    while (!roots.has(id) && headers.has(id) && !path.has(id)) {
+      path.add(id)
       const parent = headers.get(id).parentSession
-      if (!parent) return id
+      if (!parent) {
+        roots.set(id, id)
+        break
+      }
       id = String(parent)
     }
+    const root = roots.get(id) ?? null
+    for (const item of path) roots.set(item, root)
+    return root
   }
   const root = rootOf(String(caller.id)), ids = new Set()
+  if (!root) throw new Error('History lineage unavailable')
   for (const id of headers.keys()) {
-    try { if (rootOf(id) === root) ids.add(id) } catch { /* unrelated incomplete family is invisible */ }
+    if (rootOf(id) === root) ids.add(id)
   }
   return ids
 }
@@ -26,7 +33,9 @@ export function familyHeaders(records, caller) {
 export async function scopedArguments(query, name, args, exec) {
   if (!exec.agent) throw new Error('History requires an official Agent')
   exec.signal?.throwIfAborted()
-  const family = familyHeaders(await query.listSessions(exec.signal), exec.agent.session.header)
+  const sessions = await query.listSessions(exec.signal)
+  exec.signal?.throwIfAborted()
+  const family = familyHeaders(sessions, exec.agent.session.header)
   const allowed = id => {
     if (!family.has(String(id))) throw new Error('History access is limited to this root Session and its experts')
   }

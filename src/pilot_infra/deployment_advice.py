@@ -6,11 +6,13 @@ import re
 from .contracts import Workload
 from .distributed_preparation import runtime_preparation
 from .node_authority import allowed_operations
+from .parallel_layout import candidate_layouts, single_layout
 from .resource_assessment import (
     check_capacity,
     hybrid_capacity,
     model_requirements,
-    sglang_static_mib,
+    rank_static_mib,
+    suggested_fraction_bounds,
     suggested_host_limits,
     workspace_disk,
 )
@@ -23,6 +25,7 @@ def advice_result(request, candidates=(), checks=(), exploratory=(), *, hybrid_c
     ordered = sorted(candidates, key=lambda c: (
         c["total_gpus"], len(c["nodes"]), -c.get("min_free_mib", 0), c["engine"],
         tuple((n["server_id"], n["gpu_ids"], n["image_asset"]) for n in c["nodes"]),
+        (c["mem_fraction_static"], c["context_length"], c["max_concurrency"]) if c["topology"] == "vllm_ray" else (),
         c.get("source_task_id", ""),
     ))
     preferred = ordered[0] if ordered else None
@@ -37,6 +40,15 @@ def advice_result(request, candidates=(), checks=(), exploratory=(), *, hybrid_c
         request.objective, "measure_baseline")
     if not preferred:
         experiment = "measure_state_pool" if calibration and calibration["targets"] else "verify_capacity"
+        if experiment == "verify_capacity":
+            if any("review_musa_tcp_site" in option.get("required_checks", []) for option in exploratory):
+                experiment = "compose_pair_draft"
+            else:
+                experiment = next((option["required_checks"][0] for option in exploratory
+                                   if option["basis"] == "reviewed_draft" and option.get("required_checks")), experiment)
+        if calibration and calibration.get("execution_blockers") == ["review_weight_loading_retry"]:
+            experiment = "review_weight_loading_retry"
+            checks = (set(checks) - {"measure_state_pool"}) | {experiment}
     metric = {"resource_efficiency": "gpu_seconds_per_success",
               "latency": "ttft_p95_ms", "throughput": "ttft_goodput.requests_per_second"}[request.objective]
     return {
@@ -56,10 +68,10 @@ def advice_result(request, candidates=(), checks=(), exploratory=(), *, hybrid_c
     }
 
 
-def _gpu_group(image, devices, requirements, ranks):
+def _gpu_group(image, devices, requirements, ranks, tensor_ranks=None):
     """Find a group that can share one engine memory setting on every rank."""
     try:
-        static = sglang_static_mib(requirements, ranks)
+        static = rank_static_mib(requirements, tensor_ranks or ranks)
     except ValueError:
         return None
     engine = image["engine"]
@@ -68,16 +80,9 @@ def _gpu_group(image, devices, requirements, ranks):
         free, total = gpu.get("free_mib"), gpu.get("total_mib")
         if not all(type(v) in (float, int) and math.isfinite(v) for v in (free, total)) or not 2048 < free <= total:
             continue
-        if engine == "sglang":
-            low, high = max(0.18, static / free), 1 - 2048 / free
-        else:
-            # vLLM's utilization is a fraction of total device memory, including
-            # model state and engine workspace. Also obey Pilot admission's reserve.
-            low = max(0.05, (static + 2048) / total)
-            high = (free - requirements["weights_bytes"] / (1024**2 * ranks) - 2048) / total
-        lower = math.ceil(low * 1000) / 1000
-        if lower <= min(0.6, high):
-            ranges.append((lower, high, gpu))
+        bounds = suggested_fraction_bounds(engine, static, free, total)
+        if bounds:
+            ranges.append((*bounds, gpu))
     # GPUs need one common value. Pick the group with the most free memory at
     # its weakest rank, then the lowest sufficient fraction and stable card IDs.
     best = None
@@ -126,7 +131,8 @@ def calibration_binding(executor):
         return None
     return digest({key: executor.get(key) for key in ("node_identity", "machine_identity", "platform", "root", "asset_root",
                   "storage_devices", "owner_namespace", "resource_owner_namespace", "cuda_runtime")} |
-                  {key: probe[key] for key in ("boot_id", "executor_epoch", "worker_sha256")})
+                  {key: probe[key] for key in ("boot_id", "executor_epoch", "worker_sha256")} |
+                  ({"image_store": executor["image_store"]} if executor.get("image_store") else {}))
 
 
 def calibration_static_mib(model, capacity, ranks):
@@ -136,7 +142,7 @@ def calibration_static_mib(model, capacity, ranks):
         raise ValueError("Hybrid attention heads cannot be evenly sharded across the selected ranks")
     known = {"weights_bytes": capacity["weights_bytes"], "kv_bytes": capacity["full_attention_kv_bytes_at_load_fp16"],
              "query_heads": text["num_attention_heads"], "kv_heads": text["num_key_value_heads"]}
-    return sglang_static_mib(known, ranks)
+    return rank_static_mib(known, ranks)
 
 
 def _calibration_targets(image, model, asset, observation, devices, capacity, executor, limits):
@@ -237,7 +243,8 @@ def calibrated_trial(target, model, observation, ttft_slo_ms):
              "kind": "deploy_verify", "performance_required": True, "workload": workload}
     if ttft_slo_ms is not None:
         trial["ttft_slo_ms"] = ttft_slo_ms
-    evidence = {**template["recommendation_evidence"], "calibration": {k: source[k] for k in ("task_id", "job_id", "evidence_sha256")}}
+    evidence = {k: v for k, v in template["recommendation_evidence"].items() if k != "calibration_failure"}
+    evidence["calibration"] = {k: source[k] for k in ("task_id", "job_id", "evidence_sha256")}
     return {"topology": "single_gpu" if len(ids) == 1 else "single_node_tp", "engine": target["engine"],
             "basis": "calibrated_trial", "nodes": [{**{k: target[k] for k in ("server_id", "gpu_ids", "model_asset", "image_asset")}, "role": "serve"}],
             "tensor_parallel_size": len(ids), "total_gpus": len(ids), "min_free_mib": min(devices[i]["free_mib"] for i in ids),
@@ -301,8 +308,12 @@ def single_node_candidates(request, server, row, observation, executor, matches,
         if context_headroom:
             reason += " The SGLang baseline leaves at least 2 context tokens free for its fixed-length generation test."
         max_ranks = min(len(devices), 8) if "tensor_parallel" in stack["capabilities"] else 1
-        for ranks in range(1, max_ranks + 1):
-            group = _gpu_group(image, devices, requirements, ranks)
+        layouts = ((ranks, topology, layout) for ranks in range(1, max_ranks + 1)
+                   for topology, layout in candidate_layouts(ranks, config, context)
+                   if layout is None or (image["engine"] == "vllm" and image.get("environment", {}).get("cli_checks", {}).get("vllm_server_help") is True))
+        for ranks, topology, layout in layouts:
+            tensor_ranks = layout["tensor_parallel_size"] if layout else ranks
+            group = _gpu_group(image, devices, requirements, ranks, tensor_ranks)
             if not group:
                 continue
             min_free, fraction, ids = group
@@ -318,7 +329,10 @@ def single_node_candidates(request, server, row, observation, executor, matches,
             }
             if request.ttft_slo_ms is not None:
                 plan["ttft_slo_ms"] = request.ttft_slo_ms
+            if layout:
+                plan["serving"]["parallel"] = layout
             try:
+                geometry = single_layout(plan, model, image)
                 check_capacity(observation, plan, limits, model, root, image["engine"])
             except ValueError:
                 continue
@@ -329,10 +343,11 @@ def single_node_candidates(request, server, row, observation, executor, matches,
             if image.get("fleet_asset_revision") is not None:
                 evidence["image_revision"] = image["fleet_asset_revision"]
             results.append({
-                "topology": "single_gpu" if ranks == 1 else "single_node_tp", "engine": image["engine"],
+                "topology": topology, "engine": image["engine"],
                 "nodes": [{"server_id": server["id"], "gpu_ids": ids, "model_asset": asset,
                            "image_asset": image["id"], "role": "serve"}],
-                "basis": "capacity_estimate", "tensor_parallel_size": ranks, "total_gpus": ranks,
+                "basis": "capacity_estimate", "tensor_parallel_size": tensor_ranks, "total_gpus": ranks,
+                **({"parallel_layout": geometry} if geometry else {}),
                 "mem_fraction_static": fraction, "min_free_mib": min_free,
                 "memory_parameter": "--mem-fraction-static" if image["engine"] == "sglang" else "--gpu-memory-utilization",
                 "proposal_template": {"plan": plan, "limits": limits, "reason": reason,

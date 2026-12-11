@@ -1,6 +1,5 @@
 """Owner API to exercise two already provisioned SGLang containers over their existing authenticated channels."""
 
-import inspect
 import json
 import os
 import re
@@ -16,6 +15,7 @@ from . import fleet_worker
 from .distributed_contracts import DistributedPlan
 from .distributed_service import authority_for_node
 from .fleet_worker import docker, model_tree_snapshot, musa_device_bindings, package_manifest
+from .node_source import node_source
 from .pd_cpu_affinity import cpu_ranges, engine_cpu_policy, rank_cpu_plan
 from .pd_rehearsal import exercise, freeze_container_recipe, selected_roles
 from .pd_sandbox import (
@@ -38,7 +38,7 @@ from .pd_workspace import (
 from .resource_probe import probe_machine
 from .store import digest
 
-ENGINE_CPU_PROGRAM = inspect.getsource(engine_cpu_policy) + "\nimport json;print(json.dumps(engine_cpu_policy()))"
+ENGINE_CPU_PROGRAM = node_source(engine_cpu_policy) + "\nimport json;print(json.dumps(engine_cpu_policy()))"
 
 
 def check_node(request, *, require_boot):
@@ -405,7 +405,7 @@ def created_admission_source():
         *(name + " = " + str(getattr(fleet_worker, name)) for name in
           ("MAX_PACKAGE_BYTES", "MAX_PACKAGE_FILES", "MAX_PACKAGE_FILE_BYTES", "MAX_PACKAGE_ENTRIES",
            "DEFAULT_PACKAGE_FILES", "DEFAULT_PACKAGE_FILE_BYTES")),
-        *(inspect.getsource(fn) for fn in functions),
+        *(node_source(fn) for fn in functions),
     ])
 
 
@@ -414,7 +414,7 @@ def _remote_program():
     functions = (fleet_worker.docker_access, fleet_worker.docker_environment, fleet_worker.docker,
                  container_inventory, missing_staging_parent, cpu_ranges, rank_cpu_plan, kernel_identity,
                  probe_machine, inspect_container)
-    return "\n".join(["import subprocess,sys", created_admission_source(), *(inspect.getsource(fn) for fn in functions),
+    return "\n".join(["import subprocess,sys", created_admission_source(), *(node_source(fn) for fn in functions),
                       "ENGINE_CPU_PROGRAM = " + repr(ENGINE_CPU_PROGRAM),
                       "print(json.dumps(inspect_container(json.load(sys.stdin))))"])
 
@@ -989,7 +989,7 @@ def remove_bound_container(request):
 def _removal_program():
     functions = (fleet_worker.docker_access, fleet_worker.docker_environment, fleet_worker.docker,
                  check_node, container_inventory, remove_bound_container)
-    return "\n".join(["import json,os,subprocess,sys", *(inspect.getsource(func) for func in functions),
+    return "\n".join(["import json,os,subprocess,sys", *(node_source(func) for func in functions),
                       "print(json.dumps(remove_bound_container(json.load(sys.stdin))))"])
 
 
@@ -1112,8 +1112,6 @@ def settle_prepared(service, task_id, run_id):
     return history
 
 
-# Keep the node programs paired with this Owner process throughout a run, including recovery.
-# inspect.getsource() consults files on disk, which can be replaced while a trial is running.
 for _node_program in (created_admission_source, _remote_program, _removal_program, workspace_program):
     compile(_node_program(), f"<pilot:{_node_program.__name__}>", "exec")
 del _node_program

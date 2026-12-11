@@ -1,5 +1,6 @@
 """Reviewable two-node topology and evidence-based admission checks."""
 
+import copy
 import ipaddress
 import json
 import re
@@ -23,11 +24,18 @@ from .distributed_preparation import (
     prepare_node,
     runtime_preparation,
 )
-from .distributed_recipes import render_commands, render_environment, review_material
+from .distributed_recipes import (
+    PD_SITE_CHECKS,
+    pd_site_check,
+    render_commands,
+    render_environment,
+    review_material,
+)
 from .distributed_recovery import node_restoration
 from .fleet_transport import worker_current
 from .fleet_worker import validate_image_python_path
 from .node_authority import allowed_operations, current_node_check, require_operation
+from .parallel_layout import ray_layout, verified_ray_layout
 from .pd_baseline_history import baseline_target, matching_baselines
 from .pd_capacity import (
     frozen_fractions,
@@ -73,6 +81,7 @@ class DistributedService:
     def __init__(self, infra, clock=time.time, adapter=_CONFIGURED_ADAPTER):
         self.infra, self.root, self.store = infra, Path(infra.root), infra.store
         self.registry = ResourceRegistry(self.root)
+        self.select_site_adapter = adapter is _CONFIGURED_ADAPTER
         self.assets = AssetService(self.root)
         self.clock = clock
         self.adapter_error = None
@@ -114,6 +123,16 @@ class DistributedService:
             db.execute("CREATE TABLE IF NOT EXISTS pd_weight_contents(sha256 TEXT PRIMARY KEY,raw TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS pd_weight_brackets(id TEXT PRIMARY KEY,task_id TEXT NOT NULL,"
                        "content_sha256 TEXT NOT NULL,sha256 TEXT NOT NULL,raw TEXT NOT NULL)")
+
+    def ray_service(self, task):
+        if task["plan"].get("ray_site") and self.select_site_adapter:
+            from .ray_site import RaySiteAdapter
+
+            service = copy.copy(self)
+            service.select_site_adapter = False
+            service.adapter = RaySiteAdapter(self.root, assets=self.assets, registry=self.registry)
+            return service
+        return None
 
     @property
     def execution_blocker(self):
@@ -257,6 +276,9 @@ class DistributedService:
                 server = self.registry.get(node.server_id)
                 report["authority"] = authority_for_node(server, node)
                 executor = self.assets.executor(node.server_id)
+                from .fleet_contracts import require_shared_backend
+
+                require_shared_backend(executor)
                 if not re.fullmatch(r"[a-f0-9]{64}", executor.get("node_identity", "")):
                     problems.append("节点硬件身份未知，不能绑定跨机任务")
                 if not worker_current(executor):
@@ -281,7 +303,9 @@ class DistributedService:
                     "serving": {"context_length": plan.context_length, "mem_fraction_static": sizing["mem_fraction_static"]},
                     "workload": {"concurrency": [sizing["max_running_requests"]]},
                 }
-                if plan.pd_runtime is not None:
+                if plan.mode != "sglang_pd":
+                    mini_plan["serving"]["parallel"] = plan.ray_parallel.model_dump() if plan.ray_parallel else {"tensor_parallel_size": attention_tp}
+                if plan.pd_runtime is not None or plan.mode != "sglang_pd":
                     report["capacity_inputs"] = sizing
                 try:
                     self.infra.resources.within_policy(server, mini_plan, limits)
@@ -308,10 +332,14 @@ class DistributedService:
                              if item.get("address") == node.address}
                     devices = node.rdma_devices or [node.rdma_device]
                     active = [item for item in check.get("rdma_hcas", []) if item.get("state") == "4: ACTIVE"]
+                    selected_ports = [item for item in active if item.get("device") in devices]
+                    exact_port = any(names.intersection(item.get("port_interfaces") or []) for item in selected_ports)
+                    report["rdma_address_port_match"] = exact_port if exact_port or all(
+                        isinstance(item.get("port_interfaces"), list) for item in selected_ports) else None
                     if (check.get("rdma_inventory_known") is not True
                             or not set(devices).issubset({item.get("device") for item in active})
-                            or (len(devices) == 1 and not any(item.get("device") == devices[0]
-                                and names.intersection(item.get("interfaces") or []) for item in active))):
+                            or (len(devices) == 1 and (report["rdma_address_port_match"] is False or
+                                not any(names.intersection(item.get("interfaces") or []) for item in selected_ports)))):
                         problems.append("RDMA设备不可用或与所选网络接口不匹配，请重新核验")
                     if len(devices) > 1:
                         problems.append("多RDMA设备与GPU的映射及两节点通信尚未独立核验")
@@ -343,6 +371,17 @@ class DistributedService:
                               and m.get("server_id") == node.server_id), None)
                 image = next((i for i in projected["images"] if i["id"] == node.image_asset
                               and i.get("server_id") == node.server_id), None)
+                if plan.ray_site:
+                    from .ray_site import site_issues
+
+                    problems.extend(site_issues(plan, image, server, node, current))
+                    if current:
+                        report["ray_gpu_uuid"] = next((gpu.get("uuid") for gpu in current["gpus"] if gpu["index"] in node.gpu_ids), None)
+                if plan.ray_parallel:
+                    try:
+                        report["parallel_layout"] = ray_layout(plan, model, image)
+                    except ValueError as exc:
+                        problems.append(str(exc))
                 if plan.mode == "sglang_pd":
                     layout = sglang_attention_layout(plan, node, model, image)
                     if layout:
@@ -478,6 +517,10 @@ class DistributedService:
                 if (key == "node_identity" and len(set(values)) != 2) or (key != "node_identity" and len(set(values)) != 1):
                     issues.append(f"两节点{label}不符合固定拓扑要求")
         image_ids = [node.get("image_digest") for node in nodes]
+        if plan.ray_site:
+            uuids = [node.get("ray_gpu_uuid") for node in nodes]
+            if all(isinstance(uuid, str) for uuid in uuids) and len({uuid.lower() for uuid in uuids}) != len(uuids):
+                issues.append("两端 Ray 角色须分别绑定不同的物理 CUDA 卡")
         if all(image_ids) and len(set(image_ids)) != 1:
             fingerprints = [node.get("image_runtime_fingerprint") for node in nodes]
             valid = all(value is not None for value in fingerprints)
@@ -489,9 +532,14 @@ class DistributedService:
             limitations.append("此草稿使用 SSH/TCP。试跑前需核验本次运行的专用通道与端点身份。RDMA 配方需要独立验收。")
         if plan.mode != "sglang_pd" and any(node.get("platform") == "musa" for node in nodes):
             limitations.append("Ray 模型推理需要核对设备映射、实际调度与请求执行。")
-        blockers = self._planning_blockers()
         if plan.mode == "sglang_pd":
-            blockers.append("PD 试跑需要核验本次模型的额外状态清单和各设备的传输回执。")
+            backend_check = pd_site_check(plan.pd_transport, (node.get("platform") for node in nodes))
+            blockers = [PD_SITE_CHECKS[backend_check], *self._planning_blockers(),
+                        "PD 试跑需要核验本次模型的额外状态清单和各设备的传输回执。"]
+        elif plan.ray_site:
+            blockers = ["启动前由登记节点核对独占加密网络和物理 CUDA 卡。"]
+        else:
+            blockers = ["Ray 模型推理需要选用已登记的 CUDA Ray 站点。"]
         if plan.pd_parallel is not None:
             blockers.append("执行并行配方需要核验本次环境、角色分组及每个请求实际参与的设备。")
         return {"plan": plan.model_dump(), "nodes": nodes, "issues": issues,
@@ -660,6 +708,12 @@ class DistributedService:
                     or not re.fullmatch(r"[a-f0-9]{64}", str(projection.get("manifest_digest")))):
                 projection = None
             image_projection = projected.get((node.server_id, "image", node.image_asset))
+            parallel = {}
+            if plan.ray_parallel:
+                try:
+                    parallel["parallel_layout"] = ray_layout(plan, projection, image_projection)
+                except ValueError as exc:
+                    parallel["parallel_layout_issue"] = str(exc)
             layout = sglang_attention_layout(plan, node, projection, image_projection)
             advice = pd_capacity_advice(plan, node, projection, observation, attention_layout=layout)
             model_sha = projection.get("manifest_digest") if projection else None
@@ -677,6 +731,7 @@ class DistributedService:
                     assets.get((node.server_id, "image", node.image_asset)), node.gpu_ids))
             nodes.append({"server_id": node.server_id, "role": node.role, "gpu_ids": node.gpu_ids,
                           "authority": authority,
+                          **parallel,
                           **({"capacity_advice": advice} if advice else {}),
                           "preparation": prepare_node(node, authority, server, executor, assets, projected,
                                                       commands, observation, self.clock()),
@@ -689,6 +744,14 @@ class DistributedService:
         with self.store.db() as db:
             baselines = matching_baselines(db, baseline_targets)
         archived = self._archived_observations(request, task, plan)
+        ray_result = {}
+        if plan.ray_site and self.verified_evidence(task, task.get("evidence")):
+            records = task["evidence"]["ray"]["workers"]
+            http = task["evidence"]["http"]
+            ray_result["ray_model_run"] = {"run_id": task["run_id"], "request_id": task["acceptance_probe_id"],
+                "prompt_tokens": http["prompt_tokens"], "completion_tokens": http["completion_tokens"],
+                "restored": task.get("restored") is True, "workers": [{k: r[k] for k in
+                    ("rank", "server_id", "gpu_id", "bundle_index", "scheduled_tokens")} for r in records]}
         return {
             "task_id": request.task_id,
             "title": plan.title,
@@ -700,13 +763,17 @@ class DistributedService:
             "served_model_name": plan.served_model_name,
             "pd_transport": plan.pd_transport if plan.mode == "sglang_pd" else None,
             "nodes": nodes,
+            **ray_result,
             **archived,
             **({"formal_run": formal} if formal else {}),
             **({"prior_single_node_baselines": baselines} if baselines else {}),
             "pd_parallel": plan.pd_parallel.model_dump() if plan.pd_parallel else None,
             "pd_runtime": plan.pd_runtime.model_dump() if plan.pd_runtime else None,
+            **({"ray_parallel": plan.ray_parallel.model_dump()} if plan.ray_parallel else {}),
+            **({"ray_capacity": role_capacity_inputs(plan, plan.nodes[0])} if plan.mode != "sglang_pd" else {}),
             "ready_for_execution": False,
-            "formal_execution_blocker": ("Ray 模型推理仍待接入正式执行器。" if plan.mode != "sglang_pd"
+            "formal_execution_blocker": ("需要审阅独占 Ray 网络和 CUDA 卡。" if plan.ray_site else
+                                         "Ray 模型推理需要选用已登记的 CUDA Ray 站点。" if plan.mode != "sglang_pd"
                                           else self.execution_blocker),
             "limitations": ["准备检查使用已登记资产和整机观测；模型标签是当前登记名称。",
                             "试跑回执用于诊断；正式部署还需受管启动和独立请求验收。"],
@@ -836,6 +903,13 @@ class DistributedService:
 
     def _inspect_site(self, task, checked):
         """Add independent observations only after local preflight, outside the DB transaction."""
+        if task["plan"].get("ray_site") and checked["ready_for_review"]:
+            observer = getattr(self.adapter, "observe_binding", None)
+            if not callable(observer):
+                raise ValueError("The selected site has no enrolled Ray observer")
+            by_id = {n["server_id"]: n for n in task["plan"]["nodes"]}
+            return {**checked, "nodes": [{**row, "ray_site_binding": observer(task["plan"], by_id[row["server_id"]], row)}
+                                         for row in checked["nodes"]]}
         inspect = getattr(self.adapter, "inspect_node", None)
         if not checked["ready_for_review"] or task["plan"]["mode"] != "sglang_pd" or not callable(inspect):
             return checked
@@ -858,6 +932,8 @@ class DistributedService:
     def review(self, task_id):
         from .pd_site_adapter import SiteAdmissionPending
 
+        if service := self.ray_service(self.get(task_id)):
+            return service.review(task_id)
         with self.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT data FROM pd_tasks WHERE id=?", (task_id,)).fetchone()
@@ -881,6 +957,9 @@ class DistributedService:
         review_digest = digest(scope)
         review = {"digest": review_digest, "scope": scope, "created_at": self.clock()}
         enrollment = None
+        if task["plan"].get("ray_site") and checked["ready_for_review"]:
+            self.adapter.preflight({**task, "review": review}, checked)
+            checked = {**checked, "ready_for_execution": True, "execution_blockers": []}
         if any("pd_site_binding" in row for row in scope["nodes"]):
             candidate = {**task, "review": review}
             if (self.reviewed_pd_state_requirements(candidate) is None
@@ -918,6 +997,7 @@ class DistributedService:
         return sorted({
             *(f"{node['server_id']}:gpu:{gpu}" for node in task["plan"]["nodes"] for gpu in node["gpu_ids"]),
             *(f"{node['server_id']}:port:{port}" for node in task["plan"]["nodes"] for port in node["ports"].values()),
+            *(["ray-network:" + task["plan"]["ray_site"]["network_id"]] if task["plan"].get("ray_site") else []),
         })
 
     @staticmethod
@@ -1193,7 +1273,7 @@ class DistributedService:
         workers = ray["workers"]
         if len(workers) != len(expected):
             return False
-        seen, worker_ids, ray_nodes = set(), set(), {}
+        seen, worker_ids, ray_nodes, engine_ids = set(), set(), {}, set()
         for worker in workers:
             if not isinstance(worker, dict):
                 return False
@@ -1215,9 +1295,18 @@ class DistributedService:
             ray_nodes[server_id] = ray_node_id
             seen.add((server_id, gpu))
             worker_ids.add(worker_id)
-        return seen == expected and len(set(ray_nodes.values())) == len(nodes)
+            engine_ids.add(engine_id)
+        if seen != expected or len(set(ray_nodes.values())) != len(nodes) or len(engine_ids) != 1:
+            return False
+        if task["plan"].get("ray_site"):
+            from .ray_site import verified_site_workers
+
+            return verified_site_workers(task, evidence)
+        return not task["plan"].get("ray_parallel") or verified_ray_layout(task, evidence)
 
     def start(self, task_id, expected_digest):
+        if service := self.ray_service(self.get(task_id)):
+            return service.start(task_id, expected_digest)
         if self.adapter is None:
             raise ValueError(self.execution_blocker)
         if not callable(getattr(self.adapter, "fence_and_stop", None)):
@@ -1275,6 +1364,8 @@ class DistributedService:
                            deadline=self.clock() + current["plan"]["duration_seconds"])
             if any("pd_site_binding" in row for row in current_scope["nodes"]):
                 current["execution_backend"] = "pd_site_v1"
+            if current["plan"].get("ray_site"):
+                current["execution_backend"] = "vllm_ray_cuda_v1"
             db.execute("UPDATE pd_tasks SET data=? WHERE id=?", (json.dumps(current), task_id))
         try:
             if current.get("execution_backend") == "pd_site_v1":
@@ -1292,7 +1383,12 @@ class DistributedService:
                     raise TimeoutError("分布式任务已到期")
                 current["started_nodes"].append(node["server_id"])
                 self._save(current, expected="starting")
-                self.adapter.launch(current, node)
+                launched = self.adapter.launch(current, node)
+                if current.get("execution_backend") == "vllm_ray_cuda_v1":
+                    if not isinstance(launched, dict) or not re.fullmatch("[0-9a-f]{64}", str(launched.get("container_id"))):
+                        raise ValueError("Ray 启动没有返回本次容器身份")
+                    current.setdefault("ray_containers", {})[node["server_id"]] = launched["container_id"]
+                    self._save(current, expected="starting")
                 if current.get("execution_backend") == "pd_site_v1":
                     current.setdefault("site_submissions", []).append(node["server_id"])
                     self._save(current, expected="starting")
@@ -1466,6 +1562,8 @@ class DistributedService:
 
     def stop(self, task_id):
         task = self.get(task_id)
+        if service := self.ray_service(task):
+            return service.stop(task_id)
         if task["status"] in {"stopped", "failed"} and task.get("restored"):
             return task
         if self.adapter is None:
@@ -1481,6 +1579,8 @@ class DistributedService:
         for *both* nodes. The registered recovery adapter cannot launch services.
         """
         task = self.get(task_id)
+        if service := self.ray_service(task):
+            return service.recover(task_id)
         if task["status"] in {"stopped", "failed"} and task.get("restored"):
             return task
         if (not callable(getattr(self.adapter, "fence_and_stop", None))

@@ -93,6 +93,7 @@ class RegisteredWorkbench:
 from pathlib import Path
 v=json.load(sys.stdin);base=Path(v['root']);marker=json.loads((base/'pilot-executor.json').read_text())
 assert marker['owner_namespace']==v['owner_namespace']
+assert v['subdir']!='workspaces' or not marker.get('image_store'),'Build recipe cannot use the registered dedicated store'
 assert hashlib.sha256((base/'worker.py').read_bytes()).hexdigest()==v['executor_worker_sha256']
 p=base/v['subdir']/(v['prefix']+v['task_id'])
 for x in [p,*p.parents]:assert not x.is_symlink()
@@ -156,6 +157,7 @@ print(json.dumps({'ok':True,'value':{'prepared':True,'root':str(p)}}))
 from pathlib import Path
 v=json.load(sys.stdin);p=Path(v['directory']);action=v['action']
 if action=='cleanup' and not p.exists():print(json.dumps({'ok':True,'value':{'restored':True,'scope':'owned workspace absent'}}));sys.exit()
+if p.parent.name=='workspaces':assert not json.loads((p.parent.parent/'pilot-executor.json').read_text()).get('image_store'),'Build recipe cannot use the registered dedicated store'
 if action=='cleanup' and not (p/'worker.py').exists():
  assert not p.is_symlink() and p.resolve()==p
  assert json.loads((p/'lease.json').read_text())=={'task_id':v['task_id'],'root':str(p)}

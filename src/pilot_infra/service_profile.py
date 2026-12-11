@@ -1,0 +1,368 @@
+import base64
+import gzip
+import hashlib
+import io
+import json
+import os
+import re
+import stat
+import zlib
+from contextlib import ExitStack, contextmanager
+
+import httpx
+
+from repopilot.storage import atomic_json
+
+from . import benchmark
+from .inference_http import stream_frame
+from .operator_trace import MAX_TRACE_BYTES, summarize_document
+from .store import deployment_assets, digest
+
+
+class ProfileRecoveryRequired(RuntimeError):
+    pass
+
+
+def trace_contents(path, module_paths=(), *, remote=False):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= MAX_TRACE_BYTES:
+        raise ValueError("Trace file is outside the admitted scope")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+    with os.fdopen(fd, "rb") as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise ValueError("Trace file changed")
+        content = stream.read(MAX_TRACE_BYTES + 1)
+    if len(content) != info.st_size:
+        raise ValueError("Trace size changed")
+    with ExitStack() as stack:
+        source = io.BytesIO(content)
+        if path.suffix == ".gz":
+            source = stack.enter_context(gzip.GzipFile(fileobj=source))
+        try:
+            data = source.read(MAX_TRACE_BYTES + 1)
+        except (EOFError, zlib.error) as error:
+            raise ValueError("Invalid compressed service trace") from error
+    if len(data) > MAX_TRACE_BYTES:
+        raise ValueError("Trace exceeds the uncompressed size limit")
+    doc = json.loads(data)
+    summary = summarize_document(doc, 10)
+    observed = set()
+    if module_paths:
+        for event in doc["traceEvents"]:
+            if not isinstance(event, dict) or event.get("cat") != "python_function" or event.get("ph") != "X":
+                continue
+            root = "/pilot-packages/" if remote else "/engine/"
+            match = re.fullmatch(root + r"([^():\s]{1,240})(?:\(\d+\)|:\d+):?\s+(?:\[)?run(?:\])?", str(event.get("name", "")))
+            if match and match[1] in module_paths:
+                observed.add(match[1])
+    return {"sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content), "summary": summary, "observed_run_modules": sorted(observed)}
+
+
+def collect_traces(directory, module_paths=(), *, remote=False):
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError("Profile directory changed")
+    files = []
+    for entry in directory.iterdir():
+        if entry.is_symlink() or not entry.is_file() or not re.fullmatch(r"[\w.-]{1,180}\.json(?:\.gz)?", entry.name):
+            raise ValueError("Unexpected entry in the service profile directory")
+        files.append(entry)
+        if len(files) > 8:
+            raise ValueError("Profile exceeds the rank trace file limit")
+    if not files:
+        raise ValueError("Engine produced no trace files")
+    return [{"file": path.name, **trace_contents(path, module_paths, remote=remote)} for path in sorted(files)]
+
+
+def profiled_modules(candidate):
+    source = candidate.get("engine_source") or {}
+    recipe = source.get("profile") or {}
+    return [recipe["module"]] if recipe.get("backend") == "sglang-node-module" else source.get("changed_files", [])
+
+
+def public_trace_labels(traces):
+    for item in traces:
+        labels = [point["name"] for point in item["summary"]["top"]]
+        for shape in item["summary"].get("operator_shapes", []):
+            labels.extend([shape["operator"], shape["kernel"], *shape["input_dtypes"]])
+        if any(re.search(r"[/\\]", label) for label in labels):
+            return False
+    return True
+
+
+def profile_exchange(engine, scope, op, **options):
+    result = engine.call("service_profile", {"scope": scope, "op": op, **options})
+    if not isinstance(result, dict) or set(result) != {"op", "scope", "value"} or result["scope"] != scope or result["op"] != op:
+        raise ValueError("Remote service profile belongs to a different operation")
+    return result["value"]
+
+
+def download_profile(engine, scope, directory, guard):
+    files = profile_exchange(engine, scope, "manifest")
+    if (not isinstance(files, list) or not 1 <= len(files) <= 8 or any(
+            not isinstance(item, dict) or set(item) != {"file", "bytes", "sha256"}
+            or item["file"] not in (f"rank-{i:02}.json", f"rank-{i:02}.json.gz")
+            or type(item["bytes"]) is not int or not 0 < item["bytes"] <= MAX_TRACE_BYTES
+            or not re.fullmatch(r"[0-9a-f]{64}", str(item["sha256"])) for i, item in enumerate(files))
+            or sum(item["bytes"] for item in files) > MAX_TRACE_BYTES):
+        raise ValueError("Remote service trace exceeds its admitted scope")
+    written = []
+    try:
+        for index, item in enumerate(files):
+            hashed = hashlib.sha256()
+            path = directory / item["file"]
+            with open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
+                written.append(path)
+                for offset in range(0, item["bytes"], 512 << 10):
+                    guard.check()
+                    size = min(512 << 10, item["bytes"] - offset)
+                    encoded = profile_exchange(engine, scope, "read", index=index, offset=offset)
+                    if not isinstance(encoded, str) or len(encoded) != 4 * ((size + 2) // 3):
+                        raise ValueError("Incomplete remote trace transfer")
+                    block = base64.b64decode(encoded, validate=True)
+                    if len(block) != size:
+                        raise ValueError("Remote trace chunk has incorrect size")
+                    hashed.update(block)
+                    stream.write(block)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if hashed.hexdigest() != item["sha256"]:
+                raise ValueError("Remote service trace changed during transfer")
+        if profile_exchange(engine, scope, "manifest") != files:
+            raise ValueError("Remote trace generation changed")
+    except BaseException:
+        for path in written:
+            path.unlink(missing_ok=True)
+        raise
+    return files
+
+
+@contextmanager
+def profile_workspace(engine, scope, receipt, descriptor):
+    if not scope:
+        yield
+        return
+    try:
+        if profile_exchange(engine, scope, "prepare") is not True:
+            raise ValueError("Unconfirmed profile workspace")
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+        raise ProfileRecoveryRequired("Original remote profile preparation must be reconciled") from error
+    cleanup = True
+    try:
+        yield
+    except ProfileRecoveryRequired:
+        cleanup = False
+        raise
+    finally:
+        if cleanup:
+            try:
+                if profile_exchange(engine, scope, "cleanup") is not True:
+                    raise ValueError("Unconfirmed profile cleanup")
+                current = json.loads(receipt.read_bytes())
+                if not all(current.get(k) == v for k, v in descriptor.items()):
+                    raise ValueError("Profile receipt changed")
+                atomic_json(receipt, {**current, "workspace_cleaned": True}, private=True)
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+                raise ProfileRecoveryRequired("Original remote profile workspace cleanup is unconfirmed") from error
+
+
+def profile_service(engine, identity, guard, workload, vocabulary):
+    job = engine.task.get("_operation_id")
+    remote = identity.get("runtime") == "remote-docker"
+    if (identity.get("runtime") not in {"docker", "remote-docker"} or identity.get("engine") != "sglang" or not identity.get("passed")
+            or not re.fullmatch(r"[a-f0-9]{32}", str(job))):
+        raise ValueError("Only a managed SGLang container can collect this service trace")
+    base, state, _ = engine.paths()
+    name = "profile-" + job
+    directory = state / name
+    directory.mkdir(mode=0o700)
+    receipt = base / (name + ".json")
+    descriptor = {"job_id": job, "task_id": engine.task["id"], "candidate_id": engine.candidate["id"],
+                  "candidate_digest": engine.candidate["digest"], "container_id": identity["container_id"],
+                  "started_at": identity["started_at"], "directory": name}
+    scope = None
+    if remote:
+        scope = {k: descriptor[k] for k in ("job_id", "task_id", "candidate_digest", "container_id", "started_at")}
+        scope.update({k: identity[k] for k in ("machine_identity", "boot_id", "launch_operation")}, grant_id=engine.task["plan"]["authorization_id"])
+        scope.update({k: engine.executor["probe"][k] for k in ("worker_sha256", "executor_epoch")})
+        descriptor["remote_scope"] = scope
+    guard.check()
+    length = workload["input_lengths"][0]
+    payload = benchmark.payload(engine.performance_payload(length, workload), length, workload, "service-profile", vocabulary)
+    control = {"output_dir": "/pilot-profile/" + job if remote else "/state/" + name, "activities": ["CPU", "GPU"], "record_shapes": True, "with_stack": True}
+    endpoint = engine.endpoint()
+    if engine.verify_identity() != identity:
+        raise ValueError("Service changed before profiling")
+    atomic_json(receipt, {**descriptor, "status": "starting"})
+    with profile_workspace(engine, scope, receipt, descriptor), httpx.Client(timeout=5, trust_env=False, follow_redirects=False) as client:
+        try:
+            with client.stream("POST", endpoint + "/start_profile", json=control) as response:
+                if response.status_code in {400, 404, 405, 409, 422}:
+                    status = "busy_or_rejected" if response.status_code in {400, 409} else "unsupported"
+                    atomic_json(receipt, {**descriptor, "status": status})
+                    return {**descriptor, "status": status}
+                response.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise ProfileRecoveryRequired("Check whether the original profiler started before changing the service") from exc
+        try:
+            guard.check()
+            sample = engine.request(payload, native=True, timeout=workload["timeout_seconds"], guard=guard)
+        finally:
+            try:
+                if engine.verify_identity() != identity:
+                    raise ValueError("Service changed while profiling")
+                with client.stream("POST", endpoint + "/stop_profile") as response:
+                    response.raise_for_status()
+                atomic_json(receipt, {**descriptor, "status": "stopped"})
+            except (OSError, ValueError, RuntimeError, httpx.HTTPError) as exc:
+                raise ProfileRecoveryRequired("Check the original profile operation before further changes") from exc
+        if (not sample.get("ok") or sample.get("input_tokens") != length or sample.get("output_tokens") != workload["max_new_tokens"]
+                or engine.verify_identity() != identity):
+            return {**descriptor, "status": "request_or_identity_unverified"}
+        if remote:
+            try:
+                files = download_profile(engine, scope, directory, guard)
+                atomic_json(receipt, {**descriptor, "status": "stopped", "files": files}, private=True)
+            except InterruptedError:
+                raise
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                return {**descriptor, "status": "trace_unverified", "reason": "remote_trace_unverified"}
+    try:
+        traces = collect_traces(directory, profiled_modules(engine.candidate), remote=remote)
+        if remote and not public_trace_labels(traces):
+            raise ValueError("Unsupported remote service trace labels")
+    except (OSError, ValueError, EOFError, RecursionError, zlib.error) as exc:
+        if remote:
+            for item in files:
+                (directory / item["file"]).unlink(missing_ok=True)
+        return {**descriptor, "status": "trace_unverified", "reason": "remote_trace_unverified" if remote else str(exc)[:180]}
+    return {**descriptor, "status": "captured", "sample": sample, "input_length": length, "input_payload_sha256": digest(payload),
+            "output_tokens": workload["max_new_tokens"], "traces": traces, "scope": "service_window"}
+
+
+def validated_operator(db, build_id, task, image):
+    from .build_validation import build_validation
+    from .deployment_comparison import require
+
+    require(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='build_tasks'").fetchone(), "operator_build_not_found")
+    row = db.execute("SELECT data FROM build_tasks WHERE id=?", (build_id,)).fetchone()
+    require(row, "operator_build_not_found")
+    build = json.loads(row[0])
+    validation = build_validation(build)
+    require(validation.get("operator_retest") == "reproduced" and validation.get("gpu_numerical") == "passed", "operator_retest_missing")
+    frozen = next(c for c in build["candidates"] if c["candidate_id"] == validation["candidate_id"])
+    results = [r for r in build["results"] if r["candidate_id"] == frozen["candidate_id"]][-2:]
+    for result in results:
+        op = db.execute("SELECT result FROM build_operations WHERE id=? AND task_id=?", (result["operation_id"], build_id)).fetchone()
+        require(op and json.loads(op[0]) == result, "operator_build_receipt_changed")
+    scope = build["execution_scope"]
+    require(scope.get("server_id") == task["plan"]["machine_id"] and scope.get("gpu_ids") == task["plan"]["gpu_ids"]
+            and scope.get("image_digest") == image, "operator_environment_mismatch")
+    return {"task_id": build_id, "candidate_id": frozen["candidate_id"], "source_sha256": frozen["files"]["kernel.py"],
+            "numerical": "passed", "microbenchmark": "reproduced", "operations": [r["operation_id"] for r in results],
+            "device": results[-1]["benchmark_environment"]["device"], "driver": results[-1]["benchmark_environment"]["driver"],
+            "benchmark_shape": results[-1]["business_evidence"]["benchmark_shape"], "benchmark_dtype": "torch.float16"}
+
+
+def review_profile(infra, db, task, job, build_id):
+    from .deployment_comparison import approved_environment, read_artifact, read_result, require
+    from .remote_engine import node_operation_id
+
+    tid = task["id"]
+    row = db.execute("SELECT * FROM operations WHERE task_id=? AND id=? AND action IN ('test','rollback') AND status='completed'",
+                     (tid, job)).fetchone()
+    require(row and task["plan"]["workload"].get("operator_profile"), "profile_job_not_eligible")
+    data = json.loads(row["data"])
+    raw = read_result(infra.store, tid, row, 16 << 20)
+    candidate = next((c for c in task["state"]["candidates"] if c["id"] == data.get("candidate_id")), None)
+    profile, identity = raw.get("operator_profile", {}), raw.get("identity", {})
+    require(candidate and data.get("consumer_task_id") == tid and raw.get("job_id") == job and profile.get("task_id") == tid
+            and profile.get("job_id") == job and profile.get("candidate_id") == raw.get("candidate_id") == candidate["id"]
+            and profile.get("candidate_digest") == raw.get("candidate_digest") == identity.get("config_digest") == candidate["digest"]
+            and profile.get("status") == "captured" and profile.get("container_id") == identity["container_id"]
+            and profile.get("started_at") == identity["started_at"] and identity.get("runtime") in {"docker", "remote-docker"}
+            and identity.get("engine") == "sglang" and identity.get("passed") is True and raw["gates"].get("identity") is True
+            and profile["sample"].get("ok") is True and profile["directory"] == "profile-" + job, "profile_binding_mismatch")
+    receipt = infra.store.path(tid, f"candidates/{candidate['id']}/profile-{job}.json")
+    stopped = json.loads(read_artifact(receipt, 16384))
+    binding = ("job_id", "task_id", "candidate_id", "candidate_digest", "container_id", "started_at", "directory")
+    expected = {**{k: profile[k] for k in binding}, "status": "stopped"}
+    remote = identity["runtime"] == "remote-docker"
+    if remote:
+        require(not build_id or candidate.get("engine_source", {}).get("profile", {}).get("backend") == "sglang-node-module",
+                "remote_operator_artifact_unavailable")
+        assets, _, original = approved_environment(db, tid, task["plan"], raw["observed_at"])
+        change = row if row["action"] == "rollback" else db.execute("""
+            SELECT * FROM operations WHERE task_id=? AND rowid<(SELECT rowid FROM operations WHERE id=?)
+            AND action IN ('launch','rollback','stop') AND json_extract(data,'$.dispatch_state') IS NOT 'not_started'
+            ORDER BY rowid DESC LIMIT 1
+            """, (tid, job)).fetchone()
+        require(change and change["action"] in {"launch", "rollback"} and change["status"] == "completed"
+                and json.loads(change["data"])["candidate_id"] == candidate["id"] and data["result"] in task["state"]["experiments"]
+                and read_result(infra.store, tid, change, 16 << 20).get("identity" if change["action"] == "launch" else "restored_launch_identity") == identity
+                and identity["launch_operation"] == node_operation_id(change["id"], "launch")
+                and original["identity"]["machine_fingerprint"] == identity["machine_identity"]
+                and identity["image"] == candidate["image_digest"] == assets["image"]["digest"]
+                and identity["model_manifest"] == candidate["model_manifest_digest"] == assets["model"]["manifest_digest"],
+                "remote_profile_launch_unverified")
+        scope = {k: profile[k] for k in ("job_id", "task_id", "candidate_digest", "container_id", "started_at")}
+        scope.update({k: identity[k] for k in ("machine_identity", "boot_id", "launch_operation")},
+                     grant_id=task["plan"]["authorization_id"], **assets["service_profile_executor"])
+        require(profile.get("remote_scope") == scope and isinstance(profile.get("traces"), list), "remote_profile_scope_changed")
+        expected.update(remote_scope=scope, workspace_cleaned=True, files=[{k: entry[k] for k in ("file", "bytes", "sha256")} for entry in profile["traces"]])
+    require(stopped == expected, "profile_cleanup_unverified")
+    workload = task["plan"]["workload"]
+    length, tokens = workload["input_lengths"][0], workload["max_new_tokens"]
+    if remote:
+        model = assets["model"]
+    else:
+        _, model, _ = deployment_assets(infra.assets.read(), task["plan"]["machine_id"], task["plan"]["model_asset"], task["plan"]["image_asset"])
+    require(model and model["manifest_digest"] == candidate["model_manifest_digest"], "profile_model_changed")
+    payload = benchmark.payload({"sampling_params": {"max_new_tokens": tokens, "temperature": 0, "ignore_eos": True}},
+                                length, workload, "service-profile", benchmark.model_vocabulary(model))
+    sample = profile["sample"]
+    text, usage = "", {}
+    ids = set()
+    for event in sample["events"]:
+        text, usage, _ = stream_frame(event, True, text, usage)
+        ids.add((event.get("meta_info") or {}).get("id"))
+    require(profile["scope"] == "service_window" and profile["input_payload_sha256"] == digest(payload)
+            and profile["input_length"] == sample["input_tokens"] == usage.get("prompt_tokens") == length
+            and profile["output_tokens"] == sample["output_tokens"] == usage.get("completion_tokens") == tokens
+            and text and text == sample["output"] and data["started_epoch"] <= sample["started_at"] <= sample["finished_at"] <= raw["observed_at"]
+            and re.fullmatch(r"[a-f0-9]{12}4[a-f0-9]{3}[89ab][a-f0-9]{15}", sample["client_request_id"])
+            and len(ids) == 1 and all(isinstance(i, str) and 0 < len(i) <= 200 for i in ids), "profile_request_unverified")
+    other = [*raw.get("quality", []), *(r for case in raw.get("cases", []) for group in ("warmup", "rows") for r in case.get(group, []))]
+    require(all(r.get("client_request_id") != sample["client_request_id"] and all(
+                e.get("id") not in ids and (e.get("meta_info") or {}).get("id") not in ids for e in r.get("events", []))
+                for r in other), "profile_request_reused")
+    source = candidate.get("engine_source") or {}
+    directory = infra.store.path(tid, f"candidates/{candidate['id']}/container-state/profile-{job}")
+    traces = collect_traces(directory, profiled_modules(candidate), remote=remote)
+    require(traces == profile["traces"], "profile_changed")
+    if remote:
+        require(all(entry["file"] in (f"rank-{i:02}.json", f"rank-{i:02}.json.gz") for i, entry in enumerate(traces))
+                and sum(entry["bytes"] for entry in traces) <= MAX_TRACE_BYTES
+                and public_trace_labels(traces),
+                "remote_profile_unsupported_trace")
+    answer = {"task_id": tid, "job_id": job, "candidate_id": candidate["id"], "status": "verified_service_profile",
+              "request_id": sample["client_request_id"], "engine_request_id": ids.pop(), "scope": "service_window", "traces": traces,
+              "service_gain": "requires_paired_inference_runs"}
+    if remote and source:
+        from .remote_operator import verify_mount
+
+        verify_mount(infra, task, candidate, identity, assets)
+    if not build_id:
+        return answer
+    operator = validated_operator(db, build_id, task, identity["image"])
+    wheel = json.loads(infra.store.path(tid, f"candidates/{candidate['id']}/engine-artifact.json").read_bytes())
+    if not remote:
+        loaded = identity.get("engine_loaded") or {}
+        require(identity["checks"].get("engine_artifact") is True and loaded.get("candidate_digest") == candidate["digest"]
+                and loaded.get("wheel_sha256") == wheel["wheel_sha256"] and loaded.get("source_digest") == source["source_digest"],
+                "service_build_unverified")
+    observed = {name for trace in traces for name in trace["observed_run_modules"]}
+    matched = [name for name in source["changed_files"] if name in observed and
+               source["files"][name] == wheel["runtime_files"].get(name) == operator["source_sha256"]]
+    require(len(matched) == 1, "operator_function_execution_unverified")
+    answer["operator"] = {**operator, "module": matched[0], "service_execution": "observed_in_profile"}
+    return answer

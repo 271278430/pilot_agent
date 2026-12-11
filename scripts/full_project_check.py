@@ -171,6 +171,23 @@ def node_counts(log: Path) -> dict | None:
     return {key: int(found[key]) for key in ("tests", "pass", "fail", "skipped")} if len(found) == 4 else None
 
 
+def scenario_run(report: Path) -> int:
+    files = [str(path) for path in discover(ROOT / "tests")["python"]
+             if "pytest.mark.pilot_scenario" in path.read_text(encoding="utf-8")]
+    if not files:
+        raise RuntimeError("No marked product scenarios were found")
+    report.mkdir(parents=True, exist_ok=False)
+    result = run_command("scenarios", [sys.executable, "-B", "-m", "pytest", "-v", "-rs", "--tb=short",
+                         "--strict-markers", "-m", "pilot_scenario", *files, f"--junitxml={report / 'pytest.xml'}"], report)
+    counts = pytest_counts(report)
+    complete = bool(result["exit_code"] == 0 and counts and counts["tests"] and counts["passed"] == counts["tests"])
+    result.update(counts=counts, passed=complete, scope="local_host_browser_and_simulated_accelerators")
+    (report / "summary.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    if counts and counts["skipped"]:
+        print("Scenario acceptance is incomplete. See the reported skip reasons and docs/DEVELOPMENT.md.")
+    return 0 if complete else 1
+
+
 def full_run(report: Path) -> int:
     inventory = discover(ROOT / "tests")
     if not inventory["python"] or not inventory["node"]:
@@ -246,10 +263,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--list", action="store_true", help="List automatically discovered test scripts")
+    action.add_argument("--scenarios", action="store_true", help="Run the cross-module product scenarios and require every selected case to pass")
     action.add_argument("--update-catalog", action="store_true", help="Regenerate the test catalogue")
     action.add_argument("--check-catalog", action="store_true", help="Fail if the test catalogue is stale")
     parser.add_argument("--report-dir", type=Path, help="New report directory; existing directories are never overwritten")
     args = parser.parse_args()
+    if args.scenarios:
+        return run_with_reports(ROOT, "scenarios", args.report_dir, scenario_run)
     if args.list:
         listed = {key: [p.relative_to(ROOT).as_posix() for p in paths]
                   for key, paths in discover(ROOT / "tests").items()}

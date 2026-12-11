@@ -71,11 +71,13 @@ def sample(request):
     if requested:
         active = [item for item in storage.get("rdma_hcas", []) if item.get("state") == "4: ACTIVE"]
         active_devices = {item["device"] for item in active}
+        selected_ports = [item for item in active if item["device"] in requested]
+        exact_port = any(interface_names.intersection(item.get("port_interfaces") or []) for item in selected_ports)
         paths = mapped_paths(storage.get("rdma_gpu_topology"), request["gpu_ids"], requested, active_devices)
         rdma = {"inventory_known": storage.get("rdma_inventory_known") is True,
                 "all_requested_active": set(requested).issubset(active_devices),
-                "address_interface_on_requested_hca": any(item["device"] in requested and
-                    interface_names.intersection(item.get("interfaces") or []) for item in active),
+                "address_interface_on_requested_hca": exact_port if exact_port or all(
+                    isinstance(item.get("port_interfaces"), list) for item in selected_ports) else None,
                 "gpu_paths": None if paths is None else [
                     {"gpu_id": path["gpu_id"], "logical_gpu": path["logical_gpu"], "distance": path["distance"]}
                     for path in paths]}
@@ -89,6 +91,10 @@ def probe_plan(service, task, *, check="resources"):
     plan = DistributedPlan.model_validate(task["plan"])
     if plan.mode != "sglang_pd":
         raise ValueError("在线角色检查只适用于 SGLang PD 草稿")
+    if check in {"rdma_site", "rdma_record"}:
+        from .rdma_site import review_site
+
+        return review_site(service, task, plan, check)
     if check == "site_services":
         from .pd_site_check import check_site
 

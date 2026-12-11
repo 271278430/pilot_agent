@@ -1,6 +1,10 @@
 """Read-only Linux node preflight, also embedded in the fixed SSH protocol."""
 
-import inspect
+from functools import cache
+
+from .fleet_worker import image_store_info
+from .node_source import node_source
+from .rdma_topology import port_gids
 
 
 def parse_musa_topology(text):
@@ -123,9 +127,11 @@ def inspect_node(request):
                         link = (port / "link_layer").read_text().strip()
                     except OSError:
                         state, link = None, None
+                    gids = port_gids(port)
+                    port_names = sorted({g["netdev"] for g in gids}) if gids is not None else None
                     value["rdma_hcas"].append({"device": device.name, "port": port.name,
                                                 "state": state, "link_layer": link,
-                                                "interfaces": interfaces})
+                                                "interfaces": interfaces, "port_interfaces": port_names})
         except OSError:
             value["rdma_inventory_known"] = False
     # Topology describes local PCIe proximity only. The checked driver output
@@ -284,14 +290,15 @@ def inspect_node(request):
             if os.environ.get("PILOT_NODE_DOCKER_USE_SUDO") == "1"
             else ["docker"]
         )
-        result = subprocess.run(
-            [*argv, "info", "--format", "{{json .}}"],
-            input=password + "\n" if password else None,
-            capture_output=True,
-            text=True,
-            timeout=12,
-        )
-        info = json.loads(result.stdout) if result.returncode == 0 else {}
+        if request.get("image_store"):
+            signature, info = image_store_info(request["image_store"], request["owner_namespace"], argv, password)
+            if Path(request["image_store"]["root"]).stat().st_dev != value["paths"]["root"]["device"]:
+                raise ValueError("Dedicated image store must share the reviewed data disk")
+            value["image_store_sha256"] = signature
+        else:
+            result = subprocess.run([*argv, "info", "--format", "{{json .}}"], input=password + "\n" if password else None,
+                                    capture_output=True, text=True, timeout=12)
+            info = json.loads(result.stdout) if result.returncode == 0 else {}
         storage = Path(info["DockerRootDir"])
         value["docker"] = {
             "ready": True,
@@ -338,8 +345,9 @@ def inspect_node(request):
     return value
 
 
+@cache
 def source():
-    return inspect.getsource(parse_musa_topology) + "\n" + inspect.getsource(inspect_node)
+    return "\n".join(node_source(fn) for fn in (parse_musa_topology, port_gids, image_store_info, inspect_node))
 
 
 def program():

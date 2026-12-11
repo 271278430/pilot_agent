@@ -48,6 +48,24 @@ class InfraStore:
                 WHERE action IN ('launch','rollback','test');
             CREATE UNIQUE INDEX IF NOT EXISTS calibration_task_operation ON operations(task_id) WHERE action='calibrate';
             CREATE TABLE IF NOT EXISTS locks(resource TEXT PRIMARY KEY, task_id TEXT);
+            CREATE TABLE IF NOT EXISTS gpu_reservations(task_id TEXT, resource TEXT, acquired REAL, released REAL);
+            CREATE UNIQUE INDEX IF NOT EXISTS active_gpu_reservation ON gpu_reservations(resource) WHERE released IS NULL;
+            CREATE INDEX IF NOT EXISTS task_gpu_reservations ON gpu_reservations(task_id);
+            CREATE TRIGGER IF NOT EXISTS observe_gpu_acquire AFTER INSERT ON locks WHEN NEW.resource GLOB '*:gpu:[0-9]*'
+            BEGIN
+                INSERT INTO gpu_reservations VALUES(NEW.task_id, NEW.resource, (julianday('now')-2440587.5)*86400, NULL);
+            END;
+            CREATE TRIGGER IF NOT EXISTS observe_gpu_release AFTER DELETE ON locks WHEN OLD.resource GLOB '*:gpu:[0-9]*'
+            BEGIN
+                UPDATE gpu_reservations SET released=(julianday('now')-2440587.5)*86400
+                WHERE task_id=OLD.task_id AND resource=OLD.resource AND released IS NULL;
+            END;
+            INSERT OR IGNORE INTO gpu_reservations
+            SELECT task_id,resource,NULL,NULL FROM locks WHERE resource GLOB '*:gpu:[0-9]*';
+            CREATE TABLE IF NOT EXISTS optimization_experiments(
+                id TEXT PRIMARY KEY, task_id TEXT NOT NULL, request_id TEXT NOT NULL, config TEXT NOT NULL, state TEXT NOT NULL,
+                UNIQUE(task_id,request_id)
+            );
             """)
 
     @contextmanager
@@ -280,32 +298,73 @@ class InfraStore:
             ]
 
     def acquire(self, task):
-        resources = [f"{task['plan']['machine_id']}:gpu:{gpu}" for gpu in task["plan"]["gpu_ids"]]
         with self.db() as c:
             c.execute("BEGIN IMMEDIATE")
-            for resource in resources:
-                row = c.execute(
-                    "SELECT task_id FROM locks WHERE resource=?", (resource,)
-                ).fetchone()
-                if row and row[0] != task["id"]:
-                    raise ValueError("GPU resource is owned by another Pilot task")
-            for resource in resources:
-                c.execute("INSERT OR IGNORE INTO locks VALUES(?,?)", (resource, task["id"]))
+            self.reserve_devices(c, task)
+
+    @staticmethod
+    def reserve_devices(db, task):
+        for gpu in task["plan"]["gpu_ids"]:
+            resource = f"{task['plan']['machine_id']}:gpu:{gpu}"
+            row = db.execute("SELECT task_id FROM locks WHERE resource=?", (resource,)).fetchone()
+            if row and row[0] != task["id"]:
+                raise ValueError("GPU resource is owned by another Pilot task")
+            db.execute("INSERT OR IGNORE INTO locks VALUES(?,?)", (resource, task["id"]))
+
+    @staticmethod
+    def online_member(db, task_id):
+        return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='serving_members'").fetchone() and db.execute(
+            "SELECT 1 FROM serving_members WHERE task_id=? AND phase!='released' LIMIT 1", (task_id,)).fetchone()
 
     def release(self, task_id):
         with self.db() as c:
             c.execute("DELETE FROM locks WHERE task_id=?", (task_id,))
 
-    def claim(self, task_id, action, data):
+    def claim(self, task_id, action, data, *, owner=None, optimization=None, cleanup=None):
         operation_id = uuid.uuid4().hex
         with self.db() as c:
             c.execute("BEGIN IMMEDIATE")
+            if cleanup:
+                previous, reason = cleanup
+                changed = c.execute("""UPDATE tasks SET state=json_set(state,'$.authority_cleanup_job',?)
+                    WHERE id=? AND json_extract(state,'$.active_job') IS NULL
+                    AND json_extract(state,'$.authority_stop_reason')=?
+                    AND json_extract(state,'$.service_candidate')=?
+                    AND json_extract(state,'$.authority_cleanup_job') IS ?""",
+                    (operation_id, task_id, reason, data["candidate_id"], previous))
+                if not changed.rowcount:
+                    return None
+                c.execute("INSERT INTO events(task_id,kind,data,created) VALUES(?,?,?,?)",
+                          (task_id, "authority_cleanup_submitted", json.dumps({"job_id": operation_id, "reason": reason}), now()))
+            if optimization:
+                from .inference_optimization import bind_stage
+
+                bind_stage(c, task_id, operation_id, action, data, optimization)
             pending = c.execute(
                 "SELECT id FROM operations WHERE task_id=? AND status IN ('submitted','running','unknown')",
                 (task_id,),
             ).fetchone()
             if pending:
                 raise ValueError("Inspect the existing operation before another mutation")
+            if owner:
+                consumer = data["consumer_task_id"]
+                rows = c.execute("SELECT id,state FROM tasks WHERE id IN (?,?)", (consumer, task_id)).fetchall()
+                for row in rows:
+                    state = json.loads(row["state"])
+                    profiling = action == "test" and consumer == task_id and owner["plan"]["workload"].get("operator_profile")
+                    if row["id"] == task_id and (action in {"launch", "rollback", "stop"} or optimization or profiling) and self.online_member(c, task_id):
+                        if action != "stop" or not state.get("authority_stop_reason"):
+                            raise ValueError("在线副本由服务控制器管理；请在独立候选部署上调优")
+                    if state.get("active_job"):
+                        raise ValueError("Existing job must settle before another operation")
+                    if row["id"] == consumer and action != "stop" and state["status"] != "running":
+                        raise ValueError("Start or resume this task before submitting a job")
+                self.reserve_devices(c, owner)
+                data = {**data, "submitted_epoch": time.time()}
+                c.execute("UPDATE tasks SET state=json_set(state,'$.active_job',?) WHERE id IN (?,?)",
+                          (operation_id, task_id, consumer))
+                c.execute("INSERT INTO events(task_id,kind,data,created) VALUES(?,?,?,?)",
+                          (consumer, "job_submitted", json.dumps({"id": operation_id, "action": action, **data}), now()))
             c.execute(
                 "INSERT INTO operations VALUES(?,?,?,?,?)",
                 (operation_id, task_id, action, "submitted", json.dumps(data)),
@@ -349,6 +408,8 @@ class InfraStore:
     def current_test_blocker(db, task_id, state, plan):
         if state["status"] != "paused" or time.time() >= state.get("deadline_epoch", 0):
             return "Current service requires a paused task with a valid deadline"
+        if plan["workload"].get("operator_profile") and InfraStore.online_member(db, task_id):
+            return "Use an independent deployment for service profiling"
         if state.get("active_job") or db.execute(
             "SELECT 1 FROM operations WHERE task_id=? AND status IN ('submitted','running','unknown')", (task_id,)
         ).fetchone():
@@ -546,6 +607,8 @@ class InfraStore:
                                             "evidence": f"jobs/{operation_id}/result.json",
                                             "evidence_sha256": result.get("evidence_sha256"),
                                             "missing_measurements": result.get("missing_measurements", [])}
+                        if "failure_log" in result:
+                            state["outcome"]["failure_log"] = result["failure_log"]
                 if identity == task_id and status == "completed" and action in {"test", "rollback"}:
                     expected_state = "paused" if data.get("owner_launch_job_id") else "running"
                     if (state["status"] == expected_state and state.get("active_job") == operation_id
@@ -658,14 +721,13 @@ class AssetRegistry:
             else {"machines": [], "models": [], "images": []}
         )
         value["machines"] = ResourceRegistry(self.root).asset_machines(value["machines"])
-        from .engine_source import catalog
-
-        value["engine_source_profiles"] = catalog(self.root)
         from .asset_service import AssetService
+        from .engine_source import catalog
 
         models, images = AssetService(self.root).projected()
         value["models"] += models
         value["images"] += images
+        value["engine_source_profiles"] = catalog(self.root, value["machines"], value["images"])
         value["ready"] = any(
             m.get("executor_available")
             and m.get("enabled", True)
@@ -699,14 +761,20 @@ class AssetRegistry:
             raise ValueError("模型与镜像必须位于同一目标节点")
         if not cleanup and image.get("backend", "docker") != "docker":
             raise ValueError("Model deployment requires Docker; host-process runtimes are retired")
+        if not cleanup and plan.workload.operator_profile and (image.get("engine", "sglang") != "sglang" or plan.kind != "deploy_verify"
+                or image.get("server_id") and (machine.get("service_profile_supported") is not True or not plan.authorization_id)):
+            raise ValueError("Service profiles require a managed SGLang deployment and a capable approved executor for remote collection")
         if not cleanup and image.get("engine", "sglang") not in {"sglang", "vllm"}:
             raise ValueError("Engine has no admitted container adapter")
         if not cleanup:
             from .container_runtime import admit_backend
-            from .fleet_worker import sglang_page_size
+            from .fleet_worker import scheduler_args, sglang_page_size
+            from .parallel_layout import single_layout
 
             admit_backend(image, plan.serving.attention_backend)
             sglang_page_size(plan.serving.page_size, image.get("engine", "sglang"))
+            single_layout(plan.model_dump(), model, image)
+            scheduler_args(plan.serving.model_dump(), image.get("engine", "sglang"), image)
         if cleanup:
             pass
         elif plan.authorization_id:
@@ -726,11 +794,15 @@ class AssetRegistry:
         if not re.fullmatch(r"sha256:[a-f0-9]{64}", image["digest"]):
             raise ValueError("Image must be bound to an immutable Docker image digest")
         if plan.engine_source_profile and not cleanup:
-            if image.get("server_id"):
-                raise ValueError("远端推理任务尚不支持引擎源码制品加载；使用节点固定镜像或独立源码工作台")
             from .engine_source import profile
 
+            if image.get("server_id") and not (machine.get("operator_module_supported") is True and plan.authorization_id and plan.workload.operator_profile):
+                raise ValueError("远端推理任务尚不支持所选引擎源码制品；请选择已授权且支持采样的单模块配方")
             recipe = profile(self.root, plan.engine_source_profile)
+            if image.get("server_id") or recipe["backend"] == "sglang-node-module":
+                from .remote_operator import check_image
+
+                check_image(recipe, image)
             if (
                 image.get("backend", "docker") != "docker"
                 or image.get("engine", "sglang") != "sglang"

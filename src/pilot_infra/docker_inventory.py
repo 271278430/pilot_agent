@@ -3,8 +3,10 @@
 import inspect
 import re
 
+from .fleet_worker import image_store_info
 
-def image_storage(inventory):
+
+def image_storage(inventory, *, expected_store=None):
     daemon = inventory.get("daemon") if isinstance(inventory.get("daemon"), dict) else {}
     containers = inventory.get("containers")
     ownership = ([row.get("owned") if isinstance(row, dict) else None for row in containers]
@@ -12,18 +14,19 @@ def image_storage(inventory):
     known = isinstance(containers, list) and all(type(value) is bool for value in ownership)
     external = sum(value is False for value in ownership)
     identity = daemon.get("identity_sha256")
+    private = bool(re.fullmatch(r"[0-9a-f]{64}", str(expected_store)) and inventory.get("image_store_sha256") == expected_store)
     return {
-        "scope": "node_docker_daemon",
+        "scope": "registered_dedicated_daemon" if private else "node_docker_daemon",
         "shared_images_preserved": True,
         "isolation": {
-            "status": "external_containers_observed" if external else "unverified",
+            "status": "external_containers_observed" if external else "dedicated_store_verified" if private else "unverified",
             "daemon_identity_sha256": identity if isinstance(identity, str) and re.fullmatch(r"[a-f0-9]{64}", identity) else None,
             "docker_root_on_data_disk": daemon.get("data_disk") if type(daemon.get("data_disk")) is bool else None,
             "observed_external_containers": external if known or external else None,
             "inventory_complete": inventory.get("truncated") is False and known and isinstance(inventory.get("images"), list),
-            "dedicated_endpoint_verified": False,
-            "content_store_verified": False,
-            "snapshot_store_verified": False,
+            "dedicated_endpoint_verified": private,
+            "content_store_verified": private,
+            "snapshot_store_verified": private,
         },
     }
 
@@ -44,12 +47,16 @@ def inventory(request):
         if os.environ.get("PILOT_NODE_DOCKER_USE_SUDO") == "1"
         else ["docker"]
     )
+    store = request.get("image_store")
+    if store:
+        image_store_info(store, request["owner_namespace"], prefix, password, expected=store["sha256"])
+        prefix += ["--host", "unix://" + store["root"] + "/engine.sock"]
 
     def docker(args):
         env = {
             k: v
             for k, v in os.environ.items()
-            if k not in {"PILOT_NODE_DOCKER_SUDO_PASSWORD", "PILOT_NODE_DOCKER_USE_SUDO"}
+            if k not in {"PILOT_NODE_DOCKER_SUDO_PASSWORD", "PILOT_NODE_DOCKER_USE_SUDO"} and (not store or not k.startswith("DOCKER_"))
         }
         result = subprocess.run(
             [*prefix, *args],
@@ -196,6 +203,7 @@ def inventory(request):
             "runtimes": sorted(info.get("Runtimes", {})),
         },
         "images": images,
+        **({"image_store_sha256": store["sha256"]} if store else {}),
         "containers": containers,
         "machine_identity": machine,
         "model_directories": models,
@@ -207,6 +215,6 @@ def inventory(request):
 
 def program():
     return (
-        inspect.getsource(inventory)
+        inspect.getsource(image_store_info) + "\n" + inspect.getsource(inventory)
         + "\nimport json,sys\ntry:\n value=inventory(json.load(sys.stdin));print(json.dumps({'ok':True,'value':value}))\nexcept Exception as e:\n print(json.dumps({'ok':False,'error':str(e)[:500]}))"
     )

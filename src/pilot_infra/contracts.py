@@ -10,6 +10,23 @@ class Contract(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+Degree = Annotated[int, Field(strict=True, ge=1, le=16)]
+
+
+class ParallelLayout(Contract):
+    tensor_parallel_size: Degree
+    pipeline_parallel_size: Degree = 1
+    prefill_context_parallel_size: Degree = 1
+    decode_context_parallel_size: Degree = 1
+    enable_expert_parallel: bool = Field(default=False, strict=True)
+    pipeline_layers: list[Annotated[int, Field(strict=True, ge=1, le=4096)]] = Field(default_factory=list, max_length=16)
+
+    def check_devices(self, count):
+        from .fleet_worker import parallel_args
+
+        parallel_args(self.model_dump(), count, "vllm")
+
+
 class ServingConfig(Contract):
     context_length: int = Field(default=4096, ge=512, le=32768)
     mem_fraction_static: float = Field(default=0.18, ge=0.05, le=0.6)
@@ -18,15 +35,21 @@ class ServingConfig(Contract):
     max_new_tokens: int = Field(default=96, ge=8, le=1024)
     stop: list[str] = Field(default_factory=list, max_length=4)
     jit_compile_jobs: int | None = Field(default=None, strict=True, ge=1, le=4)
+    max_running_requests: int | None = Field(default=None, strict=True, ge=1, le=256)
+    chunked_prefill_size: int | None = Field(default=None, strict=True, ge=16, le=16384)
+    disable_radix_cache: bool | None = Field(default=None, strict=True)
+    speculative_algorithm: Literal["NGRAM"] | None = None
+    weight_load_mode: Literal["sequential"] | None = None
     page_size: Annotated[int, Field(strict=True, ge=1, le=1, json_schema_extra={"enum": [1]})] | None = None
+    parallel: ParallelLayout | None = None
 
     @model_serializer(mode="wrap")
     def serialize(self, handler):
         fields = handler(self)
-        if self.jit_compile_jobs is None:
-            fields.pop("jit_compile_jobs", None)
-        if self.page_size is None:
-            fields.pop("page_size", None)
+        for key in ("max_running_requests", "chunked_prefill_size", "disable_radix_cache", "jit_compile_jobs",
+                    "page_size", "parallel", "weight_load_mode", "speculative_algorithm"):
+            if fields.get(key) is None:
+                fields.pop(key, None)
         return fields
 
 
@@ -40,9 +63,22 @@ class Workload(Contract):
     requests_per_case: int = Field(default=4, ge=1, le=32)
     max_new_tokens: int = Field(default=48, ge=8, le=512)
     timeout_seconds: int = Field(default=90, ge=5, le=300)
+    burst_interval_ms: int | None = Field(default=None, strict=True, ge=10, le=2000)
+    operator_profile: bool = Field(default=False, strict=True)
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler):
+        fields = handler(self)
+        if self.burst_interval_ms is None:
+            fields.pop("burst_interval_ms", None)
+        if not self.operator_profile:
+            fields.pop("operator_profile", None)
+        return fields
 
     @model_validator(mode="after")
     def limits(self):
+        if self.burst_interval_ms is not None and self.requests_per_case <= max(self.concurrency):
+            raise ValueError("Burst replay requires at least two waves at every concurrency")
         if any(n < 16 or n > 16384 for n in self.input_lengths):
             raise ValueError("Input lengths must be 16–16384 tokens")
         if any(n < 1 or n > 16 for n in self.concurrency):
@@ -83,6 +119,8 @@ class InfraPlan(Contract):
 
     @model_validator(mode="after")
     def identity(self):
+        if self.serving.parallel is not None:
+            self.serving.parallel.check_devices(len(self.gpu_ids))
         if self.kind == "capacity_calibration":
             concurrency = self.workload.concurrency[0]
             if (self.target_task_id or self.candidate_ids or self.engine_source_profile or self.strategy != "single"
@@ -90,7 +128,7 @@ class InfraPlan(Contract):
                     or concurrency > 8 or self.workload != Workload.calibration(self.serving.context_length, concurrency)
                     or self.serving != ServingConfig(context_length=self.serving.context_length,
                         mem_fraction_static=self.serving.mem_fraction_static, attention_backend=self.serving.attention_backend,
-                        max_new_tokens=self.workload.max_new_tokens)):
+                        max_new_tokens=self.workload.max_new_tokens, weight_load_mode=self.serving.weight_load_mode)):
                 raise ValueError("Capacity calibration requires its fixed single-batch recipe")
         elif self.workload.requests_per_case < 2:
             raise ValueError("Inference verification requires at least two requests per case")

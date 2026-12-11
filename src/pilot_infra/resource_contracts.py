@@ -174,6 +174,10 @@ class CalibrationReference(Contract):
     evidence_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
+class CalibrationFailureReference(CalibrationReference):
+    failure_log_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class RecommendationEvidence(Contract):
     model_manifest_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     image_digest: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
@@ -182,6 +186,7 @@ class RecommendationEvidence(Contract):
     image_revision: int | None = Field(default=None, strict=True, ge=1)
     executor_binding_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     calibration: CalibrationReference | None = None
+    calibration_failure: CalibrationFailureReference | None = None
 
 
 class ResourceProposal(Contract):
@@ -195,6 +200,11 @@ class ResourceProposal(Contract):
     def reviewed_scope(self):
         if self.plan.kind not in {"deploy_verify", "capacity_calibration"} or self.plan.authorization_id:
             raise ValueError("Resource review creates a new deployment, never imports a grant")
+        failure = self.recommendation_evidence and self.recommendation_evidence.calibration_failure
+        if failure and self.plan.kind != "capacity_calibration":
+            raise ValueError("A calibration failure can only authorize a separate calibration review")
+        if self.plan.kind == "capacity_calibration" and bool(failure) != (self.plan.serving.weight_load_mode == "sequential"):
+            raise ValueError("Sequential weight calibration requires the verified original failure")
         if self.recommendation_evidence and self.recommendation_evidence.calibration:
             if self.plan.kind != "deploy_verify" or not self.recommendation_evidence.executor_binding_sha256:
                 raise ValueError("A calibrated trial requires a separate deployment proposal bound to the measured executor")

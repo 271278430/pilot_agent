@@ -146,7 +146,7 @@ def current_observation(server, executor, resources):
     return observation
 
 
-def _resources(node, observation):
+def device_preparation(node, observation):
     if observation is None:
         return [_row("observation", "unknown", "refresh_observation"), _row("devices", "unknown", "refresh_observation")]
     rows = [_row("observation", "passed")]
@@ -181,7 +181,7 @@ def prepare_node(node, authority, server, executor, assets, projected, commands,
         rows.append(_row("executor", "unknown", "verify_node"))
     else:
         rows.append(_row("executor", "passed"))
-    rows.extend(_resources(node, observation))
+    rows.extend(device_preparation(node, observation))
     image = None
     for kind, asset_id in (("model", node.model_asset), ("image", node.image_asset)):
         asset = assets.get((node.server_id, kind, asset_id))

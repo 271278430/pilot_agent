@@ -17,9 +17,9 @@ def test_worker_reads_fresh_state_and_never_dispatches_mutations(tmp_path):
     try:
         ready = json.loads(worker.stdout.readline())
         assert ready["type"] == "ready" and ready["pid"] > 0
-        def call(identity, operation):
+        def call(identity, operation, role="infra-lead"):
             worker.stdin.write(json.dumps({"id": identity, "request": {"operation": operation,
-                "session_id": "fixture-session", "role": "infra-lead", "arguments": {}}}) + "\n")
+                "session_id": "fixture-session", "role": role, "arguments": {}}}) + "\n")
             worker.stdin.flush()
             return json.loads(worker.stdout.readline())
 
@@ -32,6 +32,11 @@ def test_worker_reads_fresh_state_and_never_dispatches_mutations(tmp_path):
         assert second["ok"] and second["value"]["cpu_build_executors"] == 1
         assert call("three", "plan")["ok"] is False
         assert call("four", "view")["value"]["application"] is None
+        for operation, field in (("infra-resource-catalog", "servers"), ("infra-asset-catalog", "assets")):
+            assert call("denied", operation)["ok"] is False
+            assert field in call("catalog", operation, "owner")["value"]
+        for operation in ("infra-catalog", "infra-view", "infra-resource-decision", "infra-asset-refresh"):
+            assert call("isolated", operation, "owner")["ok"] is False
     finally:
         worker.stdin.close()
         worker.wait(timeout=20)

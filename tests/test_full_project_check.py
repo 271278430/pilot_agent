@@ -252,6 +252,22 @@ def test_junit_summary_keeps_failures_and_skips_out_of_pass_count(tmp_path):
     assert pytest_counts(tmp_path) == {"tests": 4, "failures": 1, "errors": 1, "skipped": 1, "passed": 1}
 
 
+@pytest.mark.parametrize(("total", "skipped", "code", "complete"), [
+    (9, 0, 0, True), (9, 1, 0, False), (0, 0, 0, False), (9, 0, 1, False),
+])
+def test_product_scenarios_require_the_selected_workflows_to_finish(tmp_path, monkeypatch, total, skipped, code, complete):
+    def run(stage, command, report):
+        assert stage == "scenarios" and command[command.index("-m", 5) + 1] == "pilot_scenario"
+        (report / "pytest.xml").write_text(f'<testsuite tests="{total}" skipped="{skipped}"/>', encoding="utf-8")
+        return {"stage": stage, "exit_code": code}
+
+    monkeypatch.setattr(full_project_check, "run_command", run)
+    directory = tmp_path / "scenarios"
+    assert full_project_check.scenario_run(directory) == (0 if complete else 1)
+    summary = json.loads((directory / "summary.json").read_text())
+    assert summary["passed"] is complete and summary["counts"]["skipped"] == skipped
+
+
 @pytest.mark.parametrize("prefix", ["#", "ℹ"])
 def test_node_summary_parses_tap_and_spec_reporters(tmp_path, prefix):
     log = tmp_path / "node.log"

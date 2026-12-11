@@ -36,9 +36,11 @@ from .fleet_contracts import (
     StackMatch,
     StackSave,
 )
+from .inference_optimization import OptimizationAdvance, OptimizationInspect, OptimizationPrepare
 from .network_service import NetworkPlan, NetworkRecommend, NetworkTarget
 from .resource_contracts import AssessRequest, ObserveRequest, ProposalTarget, ResourceProposal
 from .service import ROLES
+from .serving_control import ServingQuery
 
 EXPERT_GUIDE = (
     "Work within the current registered inference task and answer in the user's language. "
@@ -70,6 +72,10 @@ ROLE_PROMPTS = {
 }
 
 DESCRIPTIONS = {
+    "serving_status": "Read this task's online replicas, recent alerts and release state. Supply service_id and request_id together to trace one request to its deployment.",
+    "optimization_inspect": "Read the current deployment task's baseline, diagnosis, frozen single-factor experiments and original Jobs.",
+    "optimization_prepare": "For an explicit optimization request, freeze one factor, a baseline test Job and a metric with its required gain. Reuse the request ID on retry.",
+    "optimization_advance": "Advance the same approved experiment by one step. Inspect original Jobs after interruption. A gain requires matched measurements and independent quality checks.",
     "distributed_readiness": (
         "Resolve the model with asset_catalog. Compare the fleet or selected server_ids for the requested "
         "context_length, concurrency and objective. Set ttft_slo_ms for timely requests per second or "
@@ -79,7 +85,7 @@ DESCRIPTIONS = {
         "receipts and label estimates. Omit model_asset for inventory."
     ),
     "distributed_inspect": "Read a saved cross-node draft or its run_id. Online PD acceptance requires the same real request's Prefill, KV receive and Decode evidence. Report missing receipts, workload counts, timing and cleanup. For measured single-node comparisons pass comparison with candidate run_id, baseline_run_id and optional objective.",
-    "distributed_probe": "Check a saved SGLang PD plan on its registered nodes when a live check is requested. Use check=resources for GPUs, memory, ports and RDMA topology, or check=site_services for SSH, control and observer socket identities. Use distributed_inspect for saved facts. Neither check authorizes deployment or proves KV transfer.",
+    "distributed_probe": "Check a saved SGLang PD plan on its registered nodes. Use resources for GPUs, ports and topology, site_services for control and observer socket identities, rdma_site for the registered isolated network namespace and VF devices, or rdma_record to recheck the saved RDMA observations offline. These checks do not authorize deployment or prove request-level RDMA transfer.",
     "distributed_plan": "For an explicit request, copy a specified Owner-saved cross-node draft to this Session without exposing node addresses. Does not authorize, launch, or validate a service.",
     "engine_source_status": "Task-bound registered engine source, bounded candidate artifact/build/review status. Build is not inference acceptance.",
     "engine_source_prepare": "Copy the approved SGLang Python engine recipe into this running deployment task. Does not mutate the installed engine or start GPU work.",
@@ -136,6 +142,10 @@ DESCRIPTIONS = {
     "finish": "Recheck current service identity and version-bound independent acceptance, then commit report and conclude turn. Both candidates need complete evidence for compare.",
 }
 SCHEMAS = {
+    "serving_status": ServingQuery,
+    "optimization_inspect": OptimizationInspect,
+    "optimization_prepare": OptimizationPrepare,
+    "optimization_advance": OptimizationAdvance,
     "distributed_readiness": DistributedReadiness,
     "distributed_inspect": DistributedInspection,
     "distributed_probe": DistributedProbe,
@@ -218,6 +228,10 @@ def tools(role):
     result = []
     for name in sorted(ROLES[role]):
         params = parameters(SCHEMAS[name]) if name in SCHEMAS else {}
+        if name == "optimization_inspect":
+            params.pop("operator_build_task_id")
+        elif name == "optimization_prepare":
+            params["factor"]["enum"].remove("operator_build")
         if name == "evidence":
             params = {"path": {"type": "string", "required": True}}
         result.append(

@@ -190,8 +190,14 @@ def model_requirements(model, context, concurrency):
         for part in configurations
     )
     dimensions = _attention_dimensions(config)
+    nested = _attention_dimensions(text_config) if isinstance(text_config, dict) else None
+    extra_encoder = config.get("is_encoder_decoder") is True or any(config.get(k) is not None for k in
+        ("vision_config", "audio_config", "encoder_config", "vision_tower"))
+    separate_kv_dims = any(key in part for part in configurations for key in ("k_head_dim", "v_head_dim", "qk_nope_head_dim", "qk_rope_head_dim"))
+    scope_unknown = extra_encoder or separate_kv_dims or isinstance(text_config, dict) and (dimensions != nested or
+        config.get("num_attention_heads") != text_config.get("num_attention_heads"))
     kv = None
-    if dimensions and weights > 0 and not hybrid and not latent:
+    if dimensions and weights > 0 and not hybrid and not latent and not scope_unknown:
         layers, heads, head_dim = dimensions
         kv = 2 * layers * heads * head_dim * 2 * context * concurrency
     geometry = (_hybrid_attention_geometry(configurations[-1]) if hybrid and not latent else None)
@@ -202,12 +208,23 @@ def model_requirements(model, context, concurrency):
         reason = "混合注意力模型的额外状态容量尚无核验规则，不能判定通过"
     elif latent:
         reason = "多头潜在注意力（MLA）的缓存布局待核验，容量未知"
+    elif extra_encoder:
+        reason = "文本 KV 估算未覆盖额外编码器的运行内存，需按目标负载实测"
+    elif separate_kv_dims:
+        reason = "模型声明了单独的 K/V 维度，需要核验实际缓存布局"
+    elif scope_unknown:
+        reason = "需核对引擎实际采用的文本配置，顶层与嵌套配置未能确认相同的注意力维度"
+    partial = {}
+    if nested and scope_unknown and not hybrid and not latent and not separate_kv_dims:
+        layers, heads, head_dim = nested
+        partial["text_kv_bytes_at_load_fp16"] = 2 * layers * heads * head_dim * 2 * context * concurrency
     return {
         "known": kv is not None,
         "weights_bytes": weights,
         "kv_bytes": kv,
         "kv_heads": dimensions[1] if dimensions else None,
         "query_heads": config["num_attention_heads"] if dimensions else None,
+        **partial,
         **({"attention_geometry": geometry} if geometry else {}),
         "dtype_assumption": "KV按BF16/FP16两字节估算",
         "context_length": context,
@@ -253,7 +270,7 @@ def assess(server, observation, assets, model_id=None, context=4096, concurrency
     for gpu in observation.get("gpus", []):
         free, total = gpu.get("free_mib"), gpu.get("total_mib")
         known = (
-            all(isinstance(v, (int, float)) and math.isfinite(v) and v >= 0 for v in (free, total))
+            all(type(v) in (int, float) and math.isfinite(v) and v >= 0 for v in (free, total))
             and total > 0
             and free <= total
         )
@@ -338,30 +355,25 @@ def assess(server, observation, assets, model_id=None, context=4096, concurrency
         )
     limits = suggested_host_limits(policy, cpu, memory, selected_disk)
     serving = None
-    if feasible and requirements["known"]:
-        gpu = feasible[0]
-        weights_mib = requirements["weights_bytes"] / 1024**2
-        kv_mib = requirements["kv_bytes"] / 1024**2
-        compatible_engines = {item["engine"] for item in engines if item["compatible"]}
-        if compatible_engines == {"sglang"}:
-            # SGLang's static fraction covers weights and KV together. Use
-            # free memory rather than nominal capacity, and retain dynamic
-            # workspace plus a margin over the estimated static minimum.
-            static_min = (weights_mib + kv_mib) / gpu["free_mib"] * 1.1
-            fraction = max(0.18, math.ceil(static_min * 1000) / 1000)
-            if fraction <= 0.6 and gpu["free_mib"] * (1 - fraction) >= 2048:
+    suggested_ids = [gpu["index"] for gpu in feasible[:1]]
+    suggested_image = None
+    compatible = [item for item in engines if item["compatible"]]
+    if compatible and feasible:
+        static = rank_static_mib(requirements, 1)
+        for gpu in feasible:
+            choices = []
+            for item in compatible:
+                bounds = suggested_fraction_bounds(item["engine"], static, gpu["free_mib"], gpu["total_mib"])
+                if bounds:
+                    choices.append((item["id"], *bounds))
+            if choices:
+                suggested_image, fraction, _ = choices[0]
+                common = max(lo for _, lo, _ in choices)
+                if common <= min(hi for _, _, hi in choices):
+                    fraction = common
                 serving = {"context_length": context, "mem_fraction_static": fraction}
-        else:
-            # Keep the pre-existing conservative estimate for other engines.
-            fraction = min(0.18, (gpu["free_mib"] - weights_mib - 2048) / gpu["total_mib"] * 0.8)
-            kv_fraction = kv_mib / gpu["total_mib"]
-            if "sglang" in compatible_engines:
-                static_min = (weights_mib + kv_mib) / gpu["free_mib"] * 1.1
-                fraction = max(fraction, math.ceil(static_min * 1000) / 1000)
-            if (max(0.05, kv_fraction) <= fraction <= 0.6
-                    and gpu["free_mib"] >= gpu["total_mib"] * fraction + weights_mib + 2048
-                    and ("sglang" not in compatible_engines or gpu["free_mib"] * (1 - fraction) >= 2048)):
-                serving = {"context_length": context, "mem_fraction_static": round(fraction, 3)}
+                suggested_ids = [gpu["index"]]
+                break
     limitations = [
         "容量估算不是实测吞吐或性能保证",
         "其他用户占用保持原状；不停止或抢占服务",
@@ -391,7 +403,8 @@ def assess(server, observation, assets, model_id=None, context=4096, concurrency
         "workspace_disk": selected_disk,
         "engines": engines,
         "policy": policy,
-        "suggested_gpu_ids": [d["index"] for d in feasible][:1],
+        "suggested_gpu_ids": suggested_ids,
+        "suggested_image_asset": suggested_image,
         "suggested_limits": limits,
         "suggested_serving": serving,
         "health_findings": findings,
@@ -409,7 +422,7 @@ def assess(server, observation, assets, model_id=None, context=4096, concurrency
     }
 
 
-def sglang_static_mib(requirements, ranks, attention_ranks=None):
+def rank_static_mib(requirements, ranks, attention_ranks=None):
     heads = requirements["kv_heads"]
     group = ranks if attention_ranks is None else attention_ranks
     if type(group) is not int or group <= 0 or ranks % group:
@@ -419,6 +432,21 @@ def sglang_static_mib(requirements, ranks, attention_ranks=None):
     # Grouped-query KV heads can be replicated when there are more ranks than heads.
     per_rank = requirements["weights_bytes"] / ranks + requirements["kv_bytes"] * math.ceil(heads / group) / heads
     return per_rank * 1.1 / 1024**2
+
+
+def memory_budget_mib(engine, static, free, total):
+    if engine == "sglang":
+        return free, static, free - 2048
+    if engine == "vllm":
+        return total, static + 2048, free
+    raise ValueError("需要已核验的推理引擎以估算显存")
+
+
+def suggested_fraction_bounds(engine, static, free, total):
+    basis, minimum, maximum = memory_budget_mib(engine, static, free, total)
+    lower = max(0.18 if engine == "sglang" else 0.05, math.ceil(minimum / basis * 1000) / 1000)
+    upper = min(0.6, maximum / basis)
+    return (lower, upper) if lower <= upper else None
 
 
 def check_capacity(observation, plan, limits, model, root, engine=None, *, attention_tp_size=None):
@@ -441,20 +469,19 @@ def check_capacity(observation, plan, limits, model, root, engine=None, *, atten
         fraction = plan["serving"]["mem_fraction_static"]
         if type(fraction) not in {int, float} or not math.isfinite(fraction) or not 0 < fraction < 1:
             raise ValueError("静态显存比例无效，不能批准")
-        if engine == "sglang":
-            static_required = sglang_static_mib(requirements, len(plan["gpu_ids"]), attention_tp_size)
-            static_budget = free * fraction
-            if static_required > static_budget:
-                raise ValueError(f"GPU {device} 的静态显存预算不足；估算需要约 {static_required:.0f} MiB，预算约 {static_budget:.0f} MiB")
-            if free * (1 - fraction) < 2048:
+        layout = plan["serving"].get("parallel") or {}
+        ranks = layout.get("tensor_parallel_size", len(plan["gpu_ids"]))
+        static = rank_static_mib(requirements, ranks, attention_tp_size if engine == "sglang" else None)
+        basis, minimum, maximum = memory_budget_mib(engine, static, free, total)
+        allocated = basis * fraction
+        if allocated < minimum:
+            if engine == "sglang":
+                raise ValueError(f"GPU {device} 的静态显存预算不足；估算需要约 {minimum:.0f} MiB，预算约 {allocated:.0f} MiB")
+            raise ValueError(f"GPU {device} 的 vLLM 实例预算不足；估算需要约 {minimum:.0f} MiB，预算约 {allocated:.0f} MiB")
+        if allocated > maximum:
+            if engine == "sglang":
                 raise ValueError(f"GPU {device} 的动态显存余量不足；需要至少 2048 MiB")
-        else:
-            required = max(
-                requirements["minimum_gpu_gib"] * 1024 / len(plan["gpu_ids"]),
-                total * fraction + requirements["weights_bytes"] / 1024**2 / len(plan["gpu_ids"]) + 2048,
-            )
-            if free < required:
-                raise ValueError(f"GPU {device} 可用显存不足；需要约 {required:.0f} MiB，当前 {free:.0f} MiB")
+            raise ValueError(f"GPU {device} 可用显存不足；需要约 {allocated:.0f} MiB，当前 {free:.0f} MiB")
     check_host_capacity(observation, limits, root)
     return requirements
 

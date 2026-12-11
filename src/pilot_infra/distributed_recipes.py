@@ -3,7 +3,23 @@
 import json
 
 from .distributed_contracts import DistributedPlan
+from .fleet_worker import parallel_args, parallel_environment
 from .pd_site_protocol import AUX_TCP_ENV
+
+PD_SITE_CHECKS = {
+    "review_musa_tcp_site": "核验两端 MUSA SSH/TCP 站点、独立观察服务和本次授权。",
+    "verify_rdma_site_backend": "RDMA 配方可预检，正式运行需要另行适配并验收 RDMA 站点后端。",
+    "verify_pd_platform_backend": "为这组设备核验支持所选传输的 PD 站点后端。",
+    "select_pd_transport": "选择与两端设备及接入方式匹配的 PD 传输。",
+}
+
+
+def pd_site_check(transport, platforms):
+    if transport == "rdma":
+        return "verify_rdma_site_backend"
+    if transport == "ssh_tcp":
+        return "review_musa_tcp_site" if list(platforms) == ["musa", "musa"] else "verify_pd_platform_backend"
+    return "select_pd_transport"
 
 
 def rdma_argument(node, runtime):
@@ -52,12 +68,13 @@ def render_commands(raw):
         return commands
 
     head, worker = nodes["head"], nodes["worker"]
+    ray_addresses = {node.role: plan.ray_site[node.role + "_address"] if plan.ray_site else node.address for node in plan.nodes}
 
     def ray(node):
         ports = node.ports
         return [
             "python3", "-m", "ray.scripts.scripts", "start", "--block",
-            "--node-ip-address", node.address, "--num-cpus", str(node.limits.cpu_cores),
+            "--node-ip-address", ray_addresses[node.role], "--num-cpus", str(node.limits.cpu_cores),
             "--num-gpus", str(len(node.gpu_ids)), "--temp-dir", "/runtime/ray",
             "--node-manager-port", str(ports["node_manager"]),
             "--object-manager-port", str(ports["object_manager"]),
@@ -65,25 +82,34 @@ def render_commands(raw):
             "--dashboard-agent-grpc-port", str(ports["agent_grpc"]),
             "--runtime-env-agent-port", str(ports["runtime_env"]),
             "--metrics-export-port", str(ports["metrics"]),
-            "--worker-port-list", ",".join(str(ports[f"worker_{i}"]) for i in range(1, 5)),
+            "--worker-port-list", ",".join(str(ports[f"worker_{i}"]) for i in range(1, 1 + sum(k.startswith("worker_") for k in ports))),
         ]
 
     head_command = ray(head) + ["--head", "--port", str(head.ports["gcs"]),
                                 "--include-dashboard", "false", "--dashboard-host", "127.0.0.1",
                                 "--dashboard-port", str(head.ports["dashboard"]),
                                 "--ray-client-server-port", str(head.ports["ray_client"])]
-    worker_command = ray(worker) + ["--address", f"{head.address}:{head.ports['gcs']}"]
+    worker_command = ray(worker) + ["--address", f"{ray_addresses['head']}:{head.ports['gcs']}"]
+    if plan.ray_site:
+        for command in (head_command, worker_command):
+            command += ["--object-store-memory", str(128 * 1024**2)]
     count = sum(len(node.gpu_ids) for node in plan.nodes)
     if plan.mode == "sglang_ray":
         serve = ["python3", "-m", "sglang.launch_server", "--model-path", "/model",
                  "--served-model-name", model, "--host", "127.0.0.1", "--port", str(head.ports["api"]),
                  "--use-ray", "--nnodes", "2", "--tp-size", str(count), "--nccl-port", str(head.ports["nccl"]),
-                 "--context-length", str(plan.context_length), "--max-running-requests", str(plan.max_concurrency)]
+                 "--context-length", str(plan.context_length), "--mem-fraction-static", str(plan.ray_memory_fraction),
+                 "--max-running-requests", str(plan.max_concurrency)]
     else:
         serve = ["python3", "-m", "vllm.entrypoints.openai.api_server", "--model", "/model",
                  "--served-model-name", model, "--host", "127.0.0.1", "--port", str(head.ports["api"]),
-                 "--distributed-executor-backend", "ray", "--tensor-parallel-size", str(count),
-                 "--max-model-len", str(plan.context_length)]
+                 "--distributed-executor-backend", "ray",
+                 *parallel_args(plan.ray_parallel.model_dump() if plan.ray_parallel else None, count, "vllm"),
+                 "--max-model-len", str(plan.context_length), "--gpu-memory-utilization", str(plan.ray_memory_fraction),
+                 "--max-num-seqs", str(plan.max_concurrency)]
+        if plan.ray_site:
+            serve += ["--worker-cls", "pilot_ray_worker.PilotWorker", "--enable-request-id-headers",
+                      "--load-format", "safetensors", "--enforce-eager"]
     return {"head": head_command, "worker": worker_command, "serve": serve}
 
 
@@ -177,6 +203,10 @@ def review_material(raw, *, commands=None, environment=None, site=False):
     if site and raw["mode"] == "sglang_pd":
         base = material["environment"]
         material["environment"] = {**base, **{role: {**base.get(role, {}), AUX_TCP_ENV: "1"} for role in ("prefill", "decode")}}
+    if raw.get("ray_site"):
+        from .ray_site import source_digests
+
+        material["runtime_sources"] = source_digests()
     generated = render_materials(raw)
     if generated:
         material["files"] = generated
@@ -186,6 +216,9 @@ def review_material(raw, *, commands=None, environment=None, site=False):
 def render_environment(raw):
     """Return fixed PD transport settings bound to the same review as argv."""
     plan = DistributedPlan.model_validate(raw)
+    if plan.ray_parallel:
+        shared = parallel_environment(plan.ray_parallel.model_dump())
+        return {role: dict(shared) for role in ("head", "worker", "serve")} if shared else {}
     environment = {}
     if plan.mode == "sglang_pd" and plan.pd_transport == "ssh_tcp":
         no_proxy = "127.0.0.1,127.0.0.2,127.0.0.3,localhost"

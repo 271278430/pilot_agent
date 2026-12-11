@@ -109,10 +109,12 @@ class NativeBuild:
         return self.layout.path(Path(".local/native-builds") / task_id)
 
     def _scope(self, server_id, image_asset_id, task_id, python, *, review=None, refresh=False):
+        from .fleet_contracts import require_shared_backend
+
         if python not in ("/usr/bin/python3", "/usr/bin/python3.10", "/opt/conda/bin/python"):
             raise ValueError("Expected the reviewed image CPython 3.10 entry point")
         server = self.assets.registry.get(server_id)
-        executor = self.assets.executor(server_id)
+        executor = require_shared_backend(self.assets.executor(server_id))
         asset = self.assets.asset(image_asset_id)
         digest = (asset.get("prepared") or {}).get("digest")
         source = asset.get("source") or {}

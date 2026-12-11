@@ -1,6 +1,8 @@
 """A fixed read-only probe, runnable locally or through an admitted SSH channel."""
 
-import inspect
+from functools import cache
+
+from .node_source import node_source
 
 
 def probe_machine(*, accelerators_only=False):
@@ -300,8 +302,9 @@ def probe_machine(*, accelerators_only=False):
     }
 
 
+@cache
 def probe_program():
     return (
-        inspect.getsource(probe_machine)
+        node_source(probe_machine)
         + "\nimport json\nprint(json.dumps(probe_machine(),ensure_ascii=False))\n"
     )

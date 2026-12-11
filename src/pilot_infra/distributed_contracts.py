@@ -3,9 +3,9 @@
 import ipaddress
 from typing import Annotated, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, model_serializer, model_validator
 
-from .contracts import Contract
+from .contracts import Contract, ParallelLayout
 from .resource_contracts import ResourceLimits
 
 Port = Annotated[int, Field(strict=True, ge=1024, le=65535)]
@@ -117,7 +117,7 @@ class DistributedNode(Contract):
     image_asset: str = Field(pattern=r"^[A-Za-z0-9_-]{1,80}$")
     rdma_device: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.-]{1,64}$")
     rdma_devices: list[Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]{1,64}$")]] = Field(default_factory=list, max_length=8)
-    ports: dict[str, Port] = Field(min_length=1, max_length=16)
+    ports: dict[str, Port] = Field(min_length=1, max_length=24)
     limits: ResourceLimits = Field(default_factory=ResourceLimits)
 
     @model_validator(mode="after")
@@ -153,11 +153,48 @@ class DistributedPlan(Contract):
     # Structured arguments can be saved and rendered for review. The remote
     # environment, independent state inventory and execution are still gated.
     pd_runtime: PDRuntimeSettings | None = None
+    ray_gpu_memory_utilization: float | None = Field(default=None, strict=True, gt=0, lt=1, allow_inf_nan=False)
+    ray_parallel: ParallelLayout | None = None
+    ray_site: dict[Literal["network_id", "head_address", "worker_address"], str] | None = None
     # These adapters intentionally support one worker per role and rank.
     # Multi-rank routing needs its own explicit protocol and validation.
 
+    @model_serializer(mode="wrap")
+    def serialize(self, handler):
+        fields = handler(self)
+        for key in ("ray_parallel", "ray_site", "ray_gpu_memory_utilization"):
+            if fields.get(key) is None:
+                fields.pop(key, None)
+        return fields
+
+    @property
+    def ray_memory_fraction(self):
+        return self.ray_gpu_memory_utilization if self.ray_gpu_memory_utilization is not None else 0.18
+
+    @property
+    def ray_tensor_parallel_size(self):
+        return self.ray_parallel.tensor_parallel_size if self.ray_parallel else sum(len(node.gpu_ids) for node in self.nodes)
+
     @model_validator(mode="after")
     def topology(self):
+        if self.ray_gpu_memory_utilization is not None and self.mode != "vllm_ray":
+            raise ValueError("Ray GPU memory utilization requires the vLLM Ray executor")
+        if self.ray_parallel is not None:
+            if self.mode != "vllm_ray":
+                raise ValueError("Explicit Ray layouts require the vLLM executor")
+            self.ray_parallel.check_devices(sum(len(node.gpu_ids) for node in self.nodes))
+        if self.ray_site is not None:
+            import re
+
+            site = self.ray_site
+            if (self.mode != "vllm_ray" or self.ray_parallel is not None or any(len(n.gpu_ids) != 1 for n in self.nodes)
+                    or set(site) != {"network_id", "head_address", "worker_address"}
+                    or not re.fullmatch("[a-z0-9]{25}", site["network_id"])):
+                raise ValueError("The managed CUDA vLLM Ray site requires one GPU per node and an enrolled overlay ID")
+            ips = [ipaddress.ip_address(site[k]) for k in ("head_address", "worker_address")]
+            ranges = [ipaddress.ip_network(s) for s in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+            if len(set(ips)) != 2 or any(not any(ip in network for network in ranges) for ip in ips):
+                raise ValueError("Ray site addresses must be distinct private overlay addresses")
         if self.pd_memory_fraction is not None and (self.mode != "sglang_pd" or self.pd_parallel is not None):
             raise ValueError("A shared static memory fraction applies only to a TP-only PD plan")
         if self.pd_runtime is not None and self.pd_parallel is None:
@@ -198,6 +235,8 @@ class DistributedPlan(Contract):
         }
         for node in self.nodes:
             expected_ports = ports[node.role] | ({"dist_init"} if self.pd_runtime is not None else set())
+            if self.ray_parallel is not None:
+                expected_ports |= {f"worker_{n}" for n in range(5, len(node.gpu_ids) + 3)}
             if set(node.ports) != expected_ports:
                 raise ValueError("节点端口不符合对应配方")
             if node.limits.duration_seconds < self.duration_seconds:
@@ -230,7 +269,7 @@ class DistributedInspect(Contract):
 
 
 class DistributedProbe(DistributedInspect):
-    check: Literal["resources", "site_services"] = "resources"
+    check: Literal["resources", "site_services", "rdma_site", "rdma_record"] = "resources"
 
 
 class DistributedPairRetest(DistributedInspect):

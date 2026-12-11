@@ -4,14 +4,17 @@ import math
 import re
 import sqlite3
 import uuid
+from types import SimpleNamespace
 
 from . import benchmark
 from .asset_service import validated_runtime_fingerprint
 from .container_runtime import runtime_digest
-from .engine import QUALITY
-from .fleet_worker import pid_limit_matches
+from .engine import QUALITY, VLLMEngine
+from .fleet_worker import layout_observer_available, pid_limit_matches
 from .inference_http import cached_input_tokens, stream_frame
 from .metrics import allocated_gpu_count, gpu_seconds_per_success, summarize
+from .parallel_layout import single_layout
+from .parallel_measurement import verify_layout
 from .resource_contracts import check_cpu_affinity
 from .store import digest
 
@@ -118,8 +121,10 @@ def frozen_conditions(assets, limits, plan, candidate, result):
     identity, manifest, stack = result["identity"], model["manifest"], image["stack_recipe"]
     environment = image["environment"]
     platform = image["platform"]
-    require(stack["platform"] == platform and platform in ("musa", "cuda") and stack["engine"] == image["engine"] == "sglang"
-            and image["backend"] == "docker" and identity["runtime"] == "remote-docker" and identity["engine"] == "sglang",
+    engine = image["engine"]
+    require(stack["platform"] == platform and platform in ("musa", "cuda") and stack["engine"] == identity["engine"] == engine
+            and (engine == "sglang" or layout_observer_available(image, plan["serving"]))
+            and image["backend"] == "docker" and identity["runtime"] == "remote-docker",
             "unsupported_runtime")
     filenames = {f["path"] for f in manifest["files"]}
     require(model["id"] == plan["model_asset"] == candidate["model_asset"]
@@ -134,7 +139,7 @@ def frozen_conditions(assets, limits, plan, candidate, result):
             and candidate.get("runtime_packages_sha256") == environment.get("runtime_packages_sha256")
             and (not environment.get("runtime_packages_sha256") or sha(environment["runtime_packages_sha256"])),
             "asset_mismatch")
-    packages = ("torch", "torch_musa", "sglang") if platform == "musa" else ("torch", "sglang")
+    packages = ("torch", "torch_musa", engine) if platform == "musa" else ("torch", engine)
     target = environment.get("probe_model")
     require(all(environment["modules"].get(k) is True and environment["packages"].get(k) for k in packages)
             and (not target or target["manifest_digest"] == manifest["digest"])
@@ -158,7 +163,8 @@ def frozen_conditions(assets, limits, plan, candidate, result):
     except ValueError as exc:
         raise Incomparable("approval_mismatch") from exc
     require(verified_pids, "configuration_mismatch")
-    require(result["protocol"] == "pilot-quality-smoke-v2+sglang-native-matrix-v2"
+    protocol = "vllm-completions-matrix-v2" if engine == "vllm" else "sglang-native-matrix-v2"
+    require(result["protocol"] == "pilot-quality-smoke-v2+" + protocol
             and result["metrics_protocol"] == "pilot-client-inference-metrics-v3"
             and result["protocol_digest"] == benchmark.identity(plan["workload"])
             and result["cache_policy"].get("mode") == plan["workload"]["cache_mode"]
@@ -202,6 +208,7 @@ def measured_cases(result, plan, model, gpu_count, started):
     matrix = {(length, concurrency) for length in workload["input_lengths"] for concurrency in workload["concurrency"]}
     output = {}
     samples = list(quality)
+    vllm = result.get("protocol") == "pilot-quality-smoke-v2+vllm-completions-matrix-v2"
     for case in result["cases"]:
         length, concurrency = key = case["input_length"], case["concurrency"]
         require(key in matrix and key not in output, "workload_mismatch")
@@ -211,6 +218,8 @@ def measured_cases(result, plan, model, gpu_count, started):
                 "incomplete_measurements")
         require(len(rows) >= concurrency, "concurrency_unverified")
         base = {"sampling_params": {"max_new_tokens": expected, "temperature": 0, "ignore_eos": True}}
+        if vllm:
+            base = VLLMEngine.performance_payload(SimpleNamespace(model={"id": plan["model_asset"]}), length, workload)
         upper = benchmark.model_vocabulary(model)
         hashes = [digest(benchmark.payload(base, length, workload, f"{concurrency}:sample-{i}", upper)) for i in range(len(rows))]
         require(hashes == case["input_payload_digests"], "workload_mismatch")
@@ -219,19 +228,29 @@ def measured_cases(result, plan, model, gpu_count, started):
             text, usage = "", {}
             try:
                 for event in row["events"]:
-                    text, usage, _ = stream_frame(event, True, text, usage)
+                    if vllm:
+                        require(event.get("model") == plan["model_asset"], "incomplete_measurements")
+                    text, usage, _ = stream_frame(event, not vllm, text, usage)
             except ValueError as exc:
                 raise Incomparable("incomplete_measurements") from exc
             cached = row.get("cached_input_tokens")
             require(row["ok"] is True and text and text == row["output"]
                     and row["input_tokens"] == usage.get("prompt_tokens") == length
                     and type(usage.get("completion_tokens")) is int and row["output_tokens"] == usage["completion_tokens"] == expected
-                    and type(cached) is int and 0 <= cached <= length and cached == cached_input_tokens(usage)
+                    and (type(cached) is int and 0 <= cached <= length or vllm and cached is None and workload["cache_mode"] == "cold")
+                    and cached == cached_input_tokens(usage)
                     and all(type(row[k]) in {int, float} and math.isfinite(row[k]) for k in ("ttft_ms", "latency_ms", "started_at", "finished_at"))
                     and 0 <= row["ttft_ms"] <= row["latency_ms"] and 0 < row["started_at"] <= row["finished_at"],
                     "incomplete_measurements")
         peak = peak_client_concurrency(rows)
         require(peak == concurrency, "concurrency_unverified")
+        if (interval := workload.get("burst_interval_ms")) is not None:
+            previous_end = None
+            for i in range(0, len(rows), concurrency):
+                wave = rows[i:i + concurrency]
+                require(peak_client_concurrency(wave) == len(wave) and (previous_end is None or
+                        min(r["started_at"] for r in wave) - previous_end + .001 >= interval / 1000), "burst_unverified")
+                previous_end = max(r["finished_at"] for r in wave)
         elapsed = case["elapsed_seconds"]
         require(type(elapsed) in {int, float} and math.isfinite(elapsed) and 0 < elapsed <= result["observed_at"] - started
                 and elapsed >= max(r["latency_ms"] for r in rows) / 1000, "incomplete_measurements")
@@ -258,7 +277,7 @@ def measured_cases(result, plan, model, gpu_count, started):
     return output, client_ids | server_ids
 
 
-def load_run(service, db, summary, *, max_bytes=None):
+def load_run(service, db, summary, *, max_bytes=None, optimization=None, operator_module=False):
     job_id = summary["job_id"]
     job = db.execute("SELECT * FROM operations WHERE id=?", (job_id,)).fetchone()
     require(job, "job_not_found")
@@ -270,7 +289,8 @@ def load_run(service, db, summary, *, max_bytes=None):
     require(isinstance(cid, str) and re.fullmatch("c[1-9][0-9]*", cid), "candidate_mismatch")
     task = db.execute("SELECT plan,state FROM tasks WHERE id=?", (task_id,)).fetchone()
     plan, state = map(json.loads, task)
-    require(plan["kind"] == "deploy_verify" and not plan["target_task_id"] and not plan["engine_source_profile"], "job_not_eligible")
+    require(plan["kind"] == "deploy_verify" and not plan["target_task_id"] and bool(plan["engine_source_profile"]) == operator_module
+            and (not operator_module or optimization and plan["workload"].get("operator_profile")), "job_not_eligible")
     summary.update(task_id=task_id, candidate_id=cid)
     result = read_result(service.store, task_id, job, max_bytes)
     require(result["job_id"] == job_id and result["candidate_id"] == data["candidate_id"]
@@ -296,11 +316,16 @@ def load_run(service, db, summary, *, max_bytes=None):
             "launch_mismatch")
     candidate = json.loads(read_artifact(service.store.path(task_id, f"candidates/{cid}/candidate.json"), max_bytes))
     material = {k: v for k, v in candidate.items() if k not in {"digest", "created", "id", "parent_id", "request_id", "reason"}}
-    require(candidate in state["candidates"] and candidate["id"] == cid and not candidate.get("engine_source")
+    require(candidate in state["candidates"] and candidate["id"] == cid and bool(candidate.get("engine_source")) == operator_module
             and digest(material) == candidate["digest"] == result["candidate_digest"] == identity["config_digest"]
             and hashlib.sha256(read_artifact(service.store.path(task_id, f"candidates/{cid}/adapter.py"), max_bytes)).hexdigest() == candidate["source_sha256"],
             "candidate_mismatch")
     assets, limits, observation = approved_environment(db, task_id, plan, result["observed_at"])
+    if optimization is not None:
+        require(task_id == optimization["task_id"] and cid == optimization["candidate_id"]
+                and candidate["digest"] == optimization["candidate_digest"], "candidate_mismatch")
+        plan = {**plan, "serving": candidate["serving"]}
+        summary["effective_settings"] = result.get("runtime_settings", {})
     require(assets["image"]["platform"] == observation["accelerator_platform"], "device_mismatch")
     conditions = frozen_conditions(assets, limits, plan, candidate, result)
     devices, conditions["gpu_type"] = device_identity(observation, identity, plan["gpu_ids"])
@@ -309,10 +334,29 @@ def load_run(service, db, summary, *, max_bytes=None):
         require(probe.is_file(), "evidence_missing")
         require(device_identity(json.loads(read_artifact(probe, max_bytes)), identity, plan["gpu_ids"]) == (devices, conditions["gpu_type"]),
                 "device_mismatch")
+    layout = plan["serving"].get("parallel")
+    if layout:
+        capture = result.get("parallel_measurement") or {}
+        require(result["gates"].get("parallel_layout") is True and capture.get("status") == "captured"
+                and capture.get("protocol") == "vllm-v1-eager-prefill32-decode1" and capture.get("job_id") == job_id
+                and capture.get("candidate_digest") == candidate["digest"] and capture.get("container_id") == identity["container_id"]
+                and capture["raw_sha256"] == digest(capture["raw"]) and capture["raw"]["gpu_uuids"] == [devices[i] for i in plan["gpu_ids"]]
+                and data["started_epoch"] <= capture["sample"]["started_at"] <= capture["sample"]["finished_at"] <= result["observed_at"],
+                "parallel_execution_unverified")
+        geometry = single_layout(plan, assets["model"], assets["image"])
+        try:
+            checked = verify_layout(plan, geometry, candidate["digest"], capture["sample"], capture["raw"])
+        except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
+            raise Incomparable("parallel_execution_unverified") from exc
+        require(all(capture.get(k) == v for k, v in checked.items()), "parallel_execution_unverified")
+        summary.update(parallel=layout, rank_evidence_sha256=capture["raw_sha256"])
     cases, requests = measured_cases(result, plan, assets["model"], len(devices), data["started_epoch"])
+    if layout:
+        require(capture["sample"]["client_request_id"] not in requests, "reused_evidence")
+        requests.add(capture["sample"]["client_request_id"])
     slo = plan["ttft_slo_ms"]
     target = None if slo is None else all(case["ttft_p95_ms"] <= slo for case in cases.values())
-    summary.update(launch_job_id=change["id"], gpu_count=len(devices), tp_size=len(devices),
+    summary.update(launch_job_id=change["id"], gpu_count=len(devices), tp_size=layout["tensor_parallel_size"] if layout else len(devices),
                    ttft_slo_ms=slo, ttft_target_met=target,
                    evidence_sha256=data["result"]["evidence_sha256"], launch_evidence_sha256=launch["result"]["evidence_sha256"],
                    quality={"attempted": len(QUALITY), "passed": len(QUALITY)})
@@ -327,12 +371,16 @@ def layout_difference(first_run, second_run, *, compare_recipes=False):
         if a[key] != b[key]:
             return reason
     a_settings, b_settings = a["settings"], b["settings"]
+    a_layout, b_layout = a_settings[0].get("parallel"), b_settings[0].get("parallel")
+    if a_layout and b_layout:
+        a_settings = ({k: v for k, v in a_settings[0].items() if k != "parallel"}, *a_settings[1:])
+        b_settings = ({k: v for k, v in b_settings[0].items() if k != "parallel"}, *b_settings[1:])
     if compare_recipes:
         a_settings = ({**a_settings[0], "mem_fraction_static": None}, *a_settings[1:])
         b_settings = ({**b_settings[0], "mem_fraction_static": None}, *b_settings[1:])
     if a_settings != b_settings:
         return "configuration_mismatch"
-    if len(left) == len(right):
+    if len(left) == len(right) and a_layout == b_layout:
         return "same_layout"
     smaller, larger = sorted((left, right), key=len)
     if not smaller.items() <= larger.items():
@@ -368,6 +416,8 @@ def compare_runs(service, args):
     cases = [{"input_length": key[0], "concurrency": key[1], "expected_output_tokens": tokens,
               "baseline": first[key], "candidate": second[key]} for key in sorted(first)]
     return {**result, "status": "paired_observation", "cases": cases,
-            "timing_scope": "client_stream", "allocation_scope": "timed_batch", "rank_execution_verified": False,
+            "timing_scope": "client_stream", "allocation_scope": "timed_batch",
+            "rank_execution_verified": all(result[key].get("rank_evidence_sha256") for key in ("baseline", "candidate")),
+            **({"rank_execution_scope": "dedicated_forward_probe"} if result["baseline"].get("rank_evidence_sha256") else {}),
             "quality_scope": "four_smoke_prompts", "numeric_error_measured": False,
             "statistical_significance_established": False}

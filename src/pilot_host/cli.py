@@ -186,6 +186,7 @@ def composition(root, config, *, settings_root=None):
             "ui-agent-preset",
             "entry-customization",
             "ui-plugin-manager",
+            "client-hmr",
             "ui-cordis",
             "ui-schedule",
             "ui-jobs",

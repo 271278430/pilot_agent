@@ -111,7 +111,9 @@ def record_browser_pd_runs(root, monkeypatch):
 @pytest.mark.parametrize(
     "repo_repair,chat_plan",
     [(False, False), (True, False), ("both", False), (False, True), (False, "workbench"),
-     (False, "distributed"), (False, "current-service"), (False, "calibration")],
+     pytest.param(False, "distributed", marks=pytest.mark.pilot_scenario),
+     pytest.param(False, "current-service", marks=pytest.mark.pilot_scenario),
+     pytest.param(False, "calibration", marks=pytest.mark.pilot_scenario)],
 )
 def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_repair, chat_plan, monkeypatch):
     if chat_plan in ("current-service", "calibration") and not os.environ.get("PILOT_TEST_PLAYWRIGHT"):
@@ -270,6 +272,7 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
                         pass
                 time.sleep(0.2)
             assert "@pilot/infra-domain" in html.text
+            assert "@deepseek-ai/dsh-client-hmr" not in html.text
             if chat_plan == "calibration":
                 from pilot_infra.worker import run
                 from tests.test_capacity_calibration import (

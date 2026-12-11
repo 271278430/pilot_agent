@@ -338,6 +338,12 @@ try{
   const rows=input.inspection.nodes.map(n=>({role:n.role,count:n.preparation.length}))
   measurements.push({width,height,rows,scroll})
  }
+ step('Read the saved RDMA site check')
+ await panel.getByRole('button',{name:await label('查看最近的 RDMA 站点核验'),exact:true}).click()
+ const noRecord=panel.getByText(await label('尚无站点核验记录'),{exact:true})
+ await noRecord.nth(1).waitFor()
+ assert.equal(await noRecord.count(),2)
+ assert.equal(await panel.getByRole('button',{name:await label('批准并启动此方案')}).count(),0)
  for(const {title,run} of input.formalExamples){
   step('Reopen the original PD run / '+run.transfer_verification.status)
   const entry=page.getByText(new RegExp('^'+title+' · ')).locator('..')

@@ -582,6 +582,12 @@ class HostDomain:
 
 
 READ_OPERATIONS = frozenset({"view", "context", "infra-routing-context"})
+OWNER_CATALOGS = frozenset({"infra-resource-catalog", "infra-asset-catalog"})
+
+
+def can_pool_read(request):
+    operation = request.get("operation")
+    return operation in READ_OPERATIONS or request.get("role") == "owner" and operation in OWNER_CATALOGS
 
 
 def read_worker(root):
@@ -598,7 +604,7 @@ def read_worker(root):
             frame = json.loads(raw)
             request_id = frame["id"]
             request = frame["request"]
-            if not isinstance(request_id, str) or request.get("operation") not in READ_OPERATIONS:
+            if not isinstance(request_id, str) or not can_pool_read(request):
                 raise ValueError("Read worker only accepts recognized read operations")
             with contextlib.redirect_stdout(sys.stderr):
                 result = HostDomain(root).call(**request)

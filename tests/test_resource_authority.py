@@ -508,12 +508,43 @@ def test_latent_cache_and_ambiguous_head_dimensions_do_not_use_dense_kv_formula(
     assert not model_requirements(model, 512, 1)["known"]
 
 
-def test_sglang_static_fraction_includes_weight_and_kv_without_double_counting():
+@pytest.mark.parametrize("variant", ["text_only", "nested_only", "vision", "conflict", "separate_kv"])
+def test_registered_text_geometry_is_separate_from_the_whole_model_budget(variant):
+    from pilot_infra.resource_assessment import model_requirements
+
+    _, _, _, model = _sglang_capacity_case()
+    config = model["manifest"]["config"]
+    nested = dict(config)
+    if variant == "nested_only":
+        config.clear()
+    config["text_config"] = nested
+    if variant == "vision":
+        config["vision_config"] = {"hidden_size": 512}
+    elif variant == "conflict":
+        config["num_hidden_layers"] *= 2
+    elif variant == "separate_kv":
+        nested["v_head_dim"] = 96
+    result = model_requirements(model, 512, 2)
+    expected_kv = 2 * 32 * 2 * 128 * 2 * 512 * 2
+    if variant == "text_only":
+        assert result["known"] and result["kv_bytes"] == expected_kv and result["minimum_gpu_gib"] > 0
+    else:
+        assert not result["known"] and result["kv_bytes"] is None and result["minimum_gpu_gib"] is None
+        assert result.get("text_kv_bytes_at_load_fp16") == (None if variant == "separate_kv" else expected_kv)
+
+
+def test_engine_memory_budgets_include_weights_once_and_use_their_own_denominator():
     from pilot_infra.resource_assessment import check_capacity
 
     observation, plan, limits, model = _sglang_capacity_case()
+    observation["gpus"][0]["free_mib"] = 18 * 1024
     assert check_capacity(observation, plan, limits, model, "/data/pilot", "sglang")["known"]
-    # Do not apply the newly verified semantics to other engines implicitly.
+    assert check_capacity(observation, plan, limits, model, "/data/pilot", "vllm")["known"]
+    plan["serving"]["mem_fraction_static"] = 0.25
+    with pytest.raises(ValueError, match="vLLM 实例预算不足"):
+        check_capacity(observation, plan, limits, model, "/data/pilot", "vllm")
+    plan["serving"]["mem_fraction_static"] = 0.6
+    observation["gpus"][0]["free_mib"] = 13 * 1024
     with pytest.raises(ValueError, match="可用显存不足"):
         check_capacity(observation, plan, limits, model, "/data/pilot", "vllm")
 
@@ -614,9 +645,16 @@ def test_sglang_recommendation_accounts_for_weight_inside_static_budget():
         assert not unknown["engines"][0]["compatible"] and not unknown["recommendation_ready"]
 
 
+@pytest.mark.parametrize("engine", ["sglang", "vllm"])
 @pytest.mark.parametrize("approved_first", [False, True])
-def test_old_sglang_capacity_review_cannot_authorize_new_execution(tmp_path, approved_first):
+def test_old_capacity_review_cannot_authorize_new_execution(tmp_path, monkeypatch, approved_first, engine):
     _, resources, _ = fixture(tmp_path)
+    snapshot = resources.snapshot_assets
+    def frozen(plan):
+        assets = snapshot(plan)
+        assets["image"]["engine"] = engine
+        return assets
+    monkeypatch.setattr(resources, "snapshot_assets", frozen)
     value = proposal(resources)
     if approved_first:
         resources.decide({**target(value), "decision": "allowed-once"}, owner=True)
@@ -769,6 +807,37 @@ def test_unknown_or_insufficient_capacity_and_stale_snapshot_fail_closed(tmp_pat
         proposal(r)
 
 
+@pytest.mark.parametrize("change", ["busy", "low_memory", "replaced_gpu", "replaced_node", "another_gpu"])
+@pytest.mark.parametrize("approved_first", [False, True])
+def test_review_and_activation_use_the_latest_observation_without_rebinding(tmp_path, change, approved_first):
+    infra, resources, observation = fixture(tmp_path)
+    scope = target(proposal(resources))
+    decision = {**scope, "decision": "allowed-once"}
+    if approved_first:
+        resources.decide(decision, owner=True)
+    if change == "busy":
+        observation["gpu_processes"].append({"gpu_uuid": "gpu-7", "pid": 72})
+    elif change == "low_memory":
+        observation["gpus"][7]["free_mib"] = 100
+    elif change == "replaced_gpu":
+        observation["gpus"][7]["uuid"] = "new-physical-card"
+    elif change == "replaced_node":
+        observation["identity"]["machine_fingerprint"] = "b" * 64
+    else:
+        observation["gpus"][1]["free_mib"] = 100
+    resources.observe({"server_id": "a100-server"})
+    if change == "another_gpu":
+        resources.decide(decision, owner=True)
+        assert resources.activate(scope, owner=True)["task"]["id"]
+    else:
+        with pytest.raises(ValueError, match="占用|不足|物理设备已变化"):
+            if approved_first:
+                resources.activate(scope, owner=True)
+            else:
+                resources.decide(decision, owner=True)
+        assert not infra.store.list()
+
+
 def test_policy_expansion_is_not_execution_permission(tmp_path):
     infra, r, observation = fixture(tmp_path)
     server = r.registry.get("a100-server")
@@ -864,6 +933,34 @@ def test_valid_lease_keeps_service_and_unknown_job_never_replays(tmp_path):
     resources.revoke({"grant_id": task["plan"]["authorization_id"]})
     assert infra.reconcile_authority()["tasks"][0]["status"] == "awaiting_worker_or_recovery"
     assert infra.store.operation(job["job_id"])["status"] == "unknown"
+
+
+def test_revoked_cleanup_race_and_pre_dispatch_retry_are_bound_to_the_original_service(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    infra, resources, _ = fixture(tmp_path)
+    task = start(infra, approved(resources, proposal(resources)))
+    candidate = infra.candidate(task, {"request_id": "cleanup-recovery", "serving": task["plan"]["serving"], "reason": "验证授权到期和启动失败的恢复"})
+    infra.store.update(task["id"], status="completed", service_candidate=candidate["id"])
+    resources.revoke({"grant_id": task["plan"]["authorization_id"]})
+    def unavailable(_task, job):
+        infra.store.fail_worker_start(job, "spawn")
+        raise OSError("fixture spawn failure")
+    with monkeypatch.context() as patch:
+        patch.setattr(infra, "start_worker", unavailable)
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(lambda _: infra.reconcile_authority(), range(2)))
+    first, = infra.store.operations(task["id"])
+    assert first["data"]["dispatch_state"] == "not_started"
+    assert infra.reconcile_authority()["tasks"][0]["status"] == "cleanup_retry_pending"
+    with infra.store.db() as db:
+        db.execute("UPDATE operations SET data=json_set(data,'$.ended_epoch',0) WHERE id=?", (first["id"],))
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(lambda _: infra.reconcile_authority(), range(2)))
+    _, retry = infra.store.operations(task["id"])
+    assert retry["action"] == "stop" and retry["data"]["candidate_id"] == candidate["id"]
+    saved = infra.store.get(task["id"])["state"]
+    assert saved["active_job"] == saved["authority_cleanup_job"] == retry["id"]
 
 
 def test_ssh_unknown_fingerprint_never_submits_credentials(tmp_path, monkeypatch):

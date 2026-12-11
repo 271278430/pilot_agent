@@ -39,6 +39,8 @@ def runtime_digest(image):
             stack_recipe=image["stack_recipe"],
             asset_revision=image.get("fleet_asset_revision"),
         )
+    if image.get("image_store_sha256"):
+        contract["image_store_sha256"] = image["image_store_sha256"]
     return digest(contract)
 
 

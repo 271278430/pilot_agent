@@ -42,6 +42,7 @@
 | [fleet_worker.py](fleet_worker.py) | Portable, standard-library-only node worker. No LLM and no arbitrary shell. |
 | [gpu_profile_check.py](gpu_profile_check.py) | 在任务容器中采集候选的内核事件或当前流的算子计时。 |
 | [inference_http.py](inference_http.py) | Cancellable inference streams with a wall-clock bound, independent of the Agent loop. |
+| [inference_optimization.py](inference_optimization.py) | 冻结单因素推理实验，核对独立复测、成本和回滚作业。 |
 | [intent_catalog.json](intent_catalog.json) | 业务意图及动作分类目录。 |
 | [localization.py](localization.py) | 本地化项目自有目录，不改写用户配置与业务数据。 |
 | [metrics.py](metrics.py) | Client-observed inference measurements; target attainment stays separate. |
@@ -54,8 +55,12 @@
 | [node_argv.py](node_argv.py) | 在启动节点进程前校验 Linux 单参数字节数和 Windows 完整命令行长度。 |
 | [node_authority.py](node_authority.py) | One operation policy for assets, containers, software and node tests. |
 | [node_docker.py](node_docker.py) | Per-node Docker credentials stay outside persistent job payloads. |
+| [node_source.py](node_source.py) | 按顶层名称提取节点程序，核对源码与 Host 已加载的函数。 |
 | [node_storage.py](node_storage.py) | Read-only Linux node preflight, also embedded in the fixed SSH protocol. |
+| [operator_experiment.py](operator_experiment.py) | 把服务热点、工作台算子和冻结制品关联到同负载验收。 |
 | [operator_trace.py](operator_trace.py) | Summarize GPU events from an existing PyTorch/Chrome trace without running a workload. |
+| [parallel_layout.py](parallel_layout.py) | 按模型和镜像能力编译并核对 rank、设备和层分段。 |
+| [parallel_measurement.py](parallel_measurement.py) | 复核同请求的 rank 和层测量，用层耗时与参数显存预算计算连续分段。 |
 | [pd_accept.py](pd_accept.py) | Bounded socket admission for an experimental isolated PD relay. |
 | [pd_baseline_history.py](pd_baseline_history.py) | 按物理节点、模型内容与镜像匹配已成功的单机生成，给新方案返回带来源的历史实测。 |
 | [pd_baseline_report.py](pd_baseline_report.py) | 重建两次单机冻结配方，核对权重、运行材料和测量条件，给出单项调优的实测差异。 |
@@ -122,10 +127,16 @@
 | [pd_workspace.py](pd_workspace.py) | 绑定运行目录与模型文件系统身份，审阅宿主实验残留、引用和归档证据。 |
 | [presets.py](presets.py) | Infra roles composed with the installed official Preset/tool APIs. |
 | [process_engine.py](process_engine.py) | Task-owned GPU process backend for a host without NVIDIA Docker runtime. |
+| [ray_bootstrap.py](ray_bootstrap.py) | 在已分配的容器中启动指定 Ray 角色。 |
+| [ray_node.py](ray_node.py) | 执行已批准的节点侧 Ray 容器及网络操作。 |
+| [ray_site.py](ray_site.py) | 协调两个 Ray 节点的受管启动、请求核验和恢复。 |
+| [ray_worker_probe.py](ray_worker_probe.py) | 从固定 vLLM worker 记录请求和实际前向执行。 |
+| [rdma_site.py](rdma_site.py) | 按站点登记核验 RDMA 命名空间、VF、端口、设备和路由，封存两端观察原件。 |
 | [rdma_topology.py](rdma_topology.py) | Compare an explicit mapping to local driver topology, never to peer reachability. |
 | [registered_workbench.py](registered_workbench.py) | Source work uses the registered node connection, roots and frozen scope. |
 | [registration_retirement.py](registration_retirement.py) | 退役临时登记前，核对引用它的任务、原始审批、运行记录和租约。 |
 | [remote_engine.py](remote_engine.py) | Remote lifecycle with local independent protocol tests through a scoped tunnel. |
+| [remote_operator.py](remote_operator.py) | 按登记节点、镜像和依赖锁定 SGLang 算子模块，核对任务制品与原模块。 |
 | [resource_assessment.py](resource_assessment.py) | Evidence-based capacity analysis, never a grant or an installation claim. |
 | [resource_contracts.py](resource_contracts.py) | Server identity, owner authority and reviewable machine decisions. |
 | [resource_probe.py](resource_probe.py) | A fixed read-only probe, runnable locally or through an admitted SSH channel. |
@@ -134,13 +145,20 @@
 | [resource_transport.py](resource_transport.py) | 按登记的主机指纹连接 SSH 跳板和节点，在原时限内重试瞬时握手故障。 |
 | [routing.py](routing.py) | Evidence admission only; native Sessions own expert execution and history. |
 | [service.py](service.py) | One machine domain service shared by official tools and Web RPC. |
+| [service_profile.py](service_profile.py) | 在受管服务上采集独立请求的算子 trace，核对来源和实际执行模块。 |
+| [serving_control.py](serving_control.py) | 管理在线服务的路由版本、扩缩、灰度、回切和退役。 |
+| [serving_replicas.py](serving_replicas.py) | 核对服务副本的租约、实例身份、启动和排空回执。 |
+| [serving_requests.py](serving_requests.py) | 按原尝试冻结路由去向，记录流式检点、取消和断线，并按窗口汇总请求告警。 |
+| [serving_transport.py](serving_transport.py) | 向已核验的服务实例转发推理流并记录响应。 |
 | [software_templates.py](software_templates.py) | Reviewed seed and independent checks, separate from candidate source. |
 | [source_archive.py](source_archive.py) | Persist verified immutable source in the Host data workspace before restoration. |
+| [speculative_decoding.py](speculative_decoding.py) | 核对固定 SGLang 版本的 NGRAM 参数与逐请求草稿计数。 |
 | [stack_catalog.py](stack_catalog.py) | Evidence-labelled hard filtering; a vendor label never proves execution. |
 | [store.py](store.py) | Transactional business state; full conversations remain in official Sessions. |
 | [usage_guide.json](usage_guide.json) | 业务入口、步骤和权限说明的同源目录。 |
 | [usage_guide.py](usage_guide.py) | One business guide shared by the settings page and generated Markdown. |
 | [vllm_compat.py](vllm_compat.py) | Owner image-build compatibility for vLLM 0.8.5's numeric-only NVML helper. |
+| [vllm_layout_worker.py](vllm_layout_worker.py) | 在固定版本的 vLLM worker 上记录前向、层、上下文及专家事件。 |
 | [wheel_abi.py](wheel_abi.py) | 静态读取缓存 wheel 中指定 ELF 的依赖，按目标镜像已观测到的动态库名称逐项比对。 |
 | [wheel_cache.py](wheel_cache.py) | 按明确版本、Python ABI 和平台从 PyPI 获取 wheel，核对字节数和摘要，保留来源回执。 |
 | [worker.py](worker.py) | Bounded domain Job runner; never invokes an LLM or writes Session history. |

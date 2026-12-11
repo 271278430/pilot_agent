@@ -1,7 +1,9 @@
 """Exercise approved fixed calibration Jobs from planning through cleanup and scoped reuse."""
 
+import base64
 import hashlib
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -109,6 +111,341 @@ def measured_calibration_node(monkeypatch):
 
 def start(service, task):
     return service.control(task["id"], "start", {"expected_revision": task["revision"], "request_id": "start-calibration"})
+
+
+WEIGHT_LOADER_STDERR = """[TP0] Scheduler hit an exception: Traceback (most recent call last):
+  File "/opt/sglang/srt/models/qwen3_5.py", line 99, in load_weights
+    for name, weight in weights:
+  File "/opt/sglang/srt/model_loader/weight_utils.py", line 700, in buffered_multi_thread_safetensors_weights_iterator
+    future = executor.submit(_load_file, st_file)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.11/concurrent/futures/thread.py", line 176, in submit
+    self._adjust_thread_count()
+  File "/usr/lib/python3.11/concurrent/futures/thread.py", line 199, in _adjust_thread_count
+    t.start()
+  File "/usr/lib/python3.11/threading.py", line 950, in start
+    _start_new_thread(self._bootstrap, ())
+RuntimeError: can't start new thread
+"""
+
+
+LINKER_OUTPUT = """FAILED: [code=254] /build/scratch.musa.o
+/tools/bin/mcc -O3 -c /src/scratch.mu -o /build/scratch.musa.o
+terminate called after throwing an instance of 'std::system_error'
+  what():  Resource temporarily unavailable
+Stack dump without symbol names (use the matching toolchain):
+/tools/bin/lld(+0x1234)[0xaabb]
+/lib/libstdc++.so.6(+0xda40)[0xccdd]
+clang-14: error: unable to execute command: Aborted (core dumped)
+clang-14: error: mtgpu-link command failed due to signal (use -v to see invocation)
+ninja: build stopped: subcommand failed.
+"""
+
+
+def log_tail(text):
+    data = text.encode()
+    return {"tail_bytes": len(data), "tail_b64": base64.b64encode(data).decode(), "limited": False}
+
+
+def calibration_failure_archive(binding):
+    message = "ModuleNotFoundError: private_module_name\n令牌 secret diagnostic marker".encode()
+    return {"task_id": binding["task_id"], "node_operation_id": binding["operation_id"], "node_request_sha256": binding["request_sha256"],
+            "candidate_digest": binding["candidate_digest"], "machine_identity": binding["scope"]["machine_identity"],
+            "boot_id": binding["scope"]["boot_id"], "container_id": "c" * 64, "started_at": "2026-01-01T00:00:00Z",
+            "container_state": "exited", "exit_code": 1, "oom_killed": False,
+            "stdout": {"tail_bytes": 0, "tail_b64": "", "limited": False},
+            "stderr": {"tail_bytes": len(message), "tail_b64": base64.b64encode(message).decode(), "limited": False}}
+
+
+@pytest.mark.parametrize("mode", ["captured", "missing", "offline", "changed_digest", "wrong_machine", "unknown_recovery", "weight_loader", "musa_linker"])
+def test_calibration_failure_archive_is_private_bound_and_independent_of_cleanup(calibration, calibration_node, monkeypatch, mode):
+    domain, session, task, _ = calibration
+    service, tid = domain.infra, task["id"]
+    job = start(service, task)["task"]["state"]["active_job"]
+    original, pulls = FleetTransport.call, []
+    reconnecting = mode == "unknown_recovery"
+
+    def fail(transport, server, executor, action, payload):
+        row = original(transport, server, executor, action, payload)
+        if action not in {"status", "recover_calibration"}:
+            return row
+        if action == "recover_calibration" and reconnecting:
+            raise OSError("fixture node unavailable")
+        binding = service.store.operation(job)["data"]["calibration_binding"]
+        archive = calibration_failure_archive(binding)
+        if mode == "wrong_machine":
+            archive["machine_identity"] = "different-machine"
+        if mode == "weight_loader":
+            archive.update(exit_code=247, stderr=log_tail(WEIGHT_LOADER_STDERR))
+        if mode == "musa_linker":
+            archive.update(exit_code=247, stdout=log_tail(LINKER_OUTPUT))
+        if mode == "unknown_recovery":
+            archive.update(container_state="dead", exit_code=137, oom_killed=True)
+            tail = ("测" * 5462).encode()[-16384:]
+            archive["stdout"] = {"tail_bytes": 16384, "tail_b64": base64.b64encode(tail).decode(), "limited": True}
+        reply = {**row, "status": "failed", "cleanup_confirmed": True, "error": "secret diagnostic marker"}
+        if mode != "missing":
+            reply["failure_log"] = {"status": "captured", "sha256": digest(archive)}
+        if payload.get("include_failure_log"):
+            pulls.append(payload)
+            if mode == "offline":
+                raise OSError("secret diagnostic marker")
+            if mode == "changed_digest":
+                archive["exit_code"] = 99
+                reply["failure_log"]["sha256"] = digest(archive)
+            reply["failure_archive"] = archive
+        return reply
+
+    monkeypatch.setattr(FleetTransport, "call", fail)
+    result = worker.run(domain.root, job)
+    if reconnecting:
+        assert result["cleanup_confirmed"] is False and service.store.operation(job)["status"] == "unknown"
+        assert "secret diagnostic marker" not in json.dumps(result)
+        reconnecting = False
+        review = service.dispatch("view", session, "owner", {})
+        service.control(tid, "recover", {"expected_revision": review["task"]["revision"], "request_id": "retry-original-log"})
+    assert service.store.operation(job)["status"] == "failed" and calibration_node.count("submit") == 1
+    assert len(pulls) == (0 if mode == "missing" else 1)
+    outcome = service.calibration_status(tid)["outcome"]
+    assert outcome["cleanup_confirmed"] is True and not outcome["capacity_verified"]
+    summary = outcome["failure_log"]
+    path = service.store.path(tid, f"jobs/{job}/calibration-failure.json")
+    with service.store.db() as db:
+        assert not db.execute("SELECT 1 FROM locks WHERE task_id=?", (tid,)).fetchone()
+    for endpoint in ("evidence", "evidence-download"):
+        with pytest.raises(ValueError, match="registered evidence"):
+            service.dispatch(endpoint, session, "owner", {"path": f"jobs/{job}/calibration-failure.json"})
+    if mode in {"captured", "unknown_recovery", "weight_loader", "musa_linker"}:
+        archive = json.loads(path.read_bytes())
+        assert summary["sha256"] == digest(archive) and summary["status"] == "captured"
+        if mode == "captured":
+            assert summary["failure_layer"] == "dependency_import" and summary["container_state"] == "exited"
+            assert summary["exit_code"] == 1 and summary["oom_killed"] is False
+        elif mode == "unknown_recovery":
+            assert summary["failure_layer"] == "container_oom" and summary["container_state"] == "dead"
+            assert summary["exit_code"] == 137 and summary["oom_killed"] is True and summary["stdout"]["limited"] is True
+        else:
+            from pilot_infra.calibration_evidence import verified_weight_loader_failure
+
+            def proof():
+                with service.store.db() as db:
+                    return verified_weight_loader_failure(service.store, db, tid, service.store.get(tid)["state"])
+
+            old_layer = "unclassified" if mode == "weight_loader" else "compilation"
+            finding = "weight_loader_thread_creation" if mode == "weight_loader" else "musa_linker_resource_unavailable"
+            assert summary["failure_layer"] == finding and summary["exit_code"] == 247
+            expected = {"task_id": tid, "job_id": job, "evidence_sha256": outcome["evidence_sha256"], "failure_log_sha256": summary["sha256"]}
+            assert proof() == (expected if mode == "weight_loader" else None)
+            original = service.store.path(tid, f"jobs/{job}/result.json")
+            material = json.loads(original.read_bytes())
+            material["failure_log"]["failure_layer"] = old_layer
+            material["failure_log"].pop("next_check", None)
+            original.write_text(json.dumps(material), encoding="utf-8")
+            expected["evidence_sha256"] = hashlib.sha256(original.read_bytes()).hexdigest()
+            archived = json.dumps(material["failure_log"])
+            with service.store.db() as db:
+                db.execute("UPDATE operations SET data=json_set(data,'$.result.failure_log',json(?),'$.result.evidence_sha256',?) WHERE id=?",
+                           (archived, expected["evidence_sha256"], job))
+                db.execute("UPDATE tasks SET state=json_set(state,'$.outcome.failure_log',json(?),'$.outcome.evidence_sha256',?) WHERE id=?",
+                           (archived, expected["evidence_sha256"], tid))
+            assert service.calibration_status(tid)["outcome"]["failure_log"] == summary
+            view = service.dispatch("view", session, "owner", {})
+            assert view["task"]["state"]["outcome"]["failure_log"] == summary
+            if mode == "musa_linker":
+                assert summary["next_check"] == "inspect_linker_threads_and_cgroup_events"
+                assert not {"start", "resume", "recover"}.intersection(view["actions"])
+            assert service.store.get(tid)["state"]["outcome"]["failure_log"] == material["failure_log"]
+            assert hashlib.sha256(original.read_bytes()).hexdigest() == expected["evidence_sha256"]
+            assert proof() == (expected if mode == "weight_loader" else None)
+        if os.name == "posix":
+            assert not path.stat().st_mode & 0o077
+        view = service.dispatch("view", session, "owner", {})
+        agent = service.call_tool("status", session, "infra-lead", {})
+        public = json.dumps([result, outcome, view, agent, json.loads(service.store.path(tid, f"jobs/{job}/result.json").read_bytes())])
+        assert "secret diagnostic marker" not in public and archive["stderr"]["tail_b64"] not in public and "tail_b64" not in public
+        archive["exit_code"] = 99
+        path.write_text(json.dumps(archive), encoding="utf-8")
+        if mode == "weight_loader":
+            assert proof() is None
+        assert service.calibration_status(tid)["outcome"]["failure_log"] == {"status": "unavailable"}
+        assert service.dispatch("view", session, "owner", {})["task"]["state"]["outcome"]["failure_log"] == {"status": "unavailable"}
+        path.unlink()
+        assert service.calibration_status(tid)["outcome"]["cleanup_confirmed"] is True
+    else:
+        assert summary == {"status": "unavailable"} and not path.exists()
+
+
+@pytest.mark.parametrize("case", ["exact", "optional_import", "ranked", "stdout_only", "split_streams", "other_trace", "other_rank",
+                                  "other_loader", "other_function", "other_pool", "other_threading", "no_submit", "quoted_submit", "no_header",
+                                  "different_error", "running", "exit_zero", "oom", "device_oom"])
+def test_weight_loader_failure_classifies_only_bound_stderr_traceback(case):
+    from pilot_infra.calibration_evidence import failure_log_summary
+
+    binding = {"task_id": "a" * 32, "operation_id": "b" * 32, "request_sha256": "c" * 64, "candidate_digest": "d" * 64,
+               "scope": {"machine_identity": "host", "boot_id": "boot"}}
+    archive = calibration_failure_archive(binding)
+    source = WEIGHT_LOADER_STDERR
+    thread = '  File "/usr/lib/python3.11/concurrent/futures/thread.py"'
+    if case == "optional_import":
+        source = "Warning: optional import skipped. ImportError: optional model plugin\n" + source
+    elif case == "ranked":
+        source = "\n".join("[rank0]: " + line for line in source.splitlines())
+    elif case == "stdout_only":
+        archive["stdout"], source = log_tail(source), "RuntimeError: can't start new thread"
+    elif case == "split_streams":
+        first, _, last = source.partition(thread)
+        archive["stdout"], source = log_tail(first), thread + last
+    elif case == "other_trace":
+        source = source.replace(thread, "Traceback (most recent call last):\n" + thread, 1)
+    elif case == "other_rank":
+        source = source.replace(thread, "[rank1]: " + thread, 1)
+    elif case == "running":
+        archive.update(container_state="running", exit_code=None)
+    elif case == "exit_zero":
+        archive["exit_code"] = 0
+    elif case == "oom":
+        archive["oom_killed"] = True
+    elif case == "device_oom":
+        source += "torch.cuda.OutOfMemoryError: CUDA out of memory\n"
+    else:
+        substitutions = {"other_loader": ("/sglang/srt/", "/other/srt/"), "other_function": ("buffered_multi_thread_", "other_"),
+                         "other_pool": ("/concurrent/futures/thread.py", "/thirdparty/concurrent/futures/thread.py"),
+                         "other_threading": ("/usr/lib/python3.11/threading.py", "/src/threading.py"),
+                         "no_submit": ("executor.submit(", "loader.submit("), "quoted_submit": ("executor.submit(_load_file, st_file)", '"executor.submit(...)"'),
+                         "no_header": ("Traceback (most recent call last):", ""), "different_error": ("can't start new thread", "cannot schedule futures after shutdown")}
+        if case in substitutions:
+            source = source.replace(*substitutions[case])
+    archive["stderr"] = log_tail(source)
+    result = failure_log_summary(archive, binding, digest(archive))
+    assert (result["failure_layer"] == "weight_loader_thread_creation") is (case in {"exact", "optional_import", "ranked"})
+
+
+@pytest.mark.parametrize("case", ["stdout", "stderr", "other_compiler", "other_object", "other_language", "other_exception", "other_resource",
+                                  "unrelated_process", "different_build", "interleaved_rank", "different_linker", "partial", "split_streams",
+                                  "running", "clean_exit", "container_oom", "device_oom"])
+def test_musa_linker_failure_requires_same_build_and_terminated_generation(case):
+    from pilot_infra.calibration_evidence import failure_log_summary
+
+    binding = {"task_id": "a" * 32, "operation_id": "b" * 32, "request_sha256": "c" * 64, "candidate_digest": "d" * 64,
+               "scope": {"machine_identity": "host", "boot_id": "boot"}}
+    archive = calibration_failure_archive(binding)
+    changes = {"other_compiler": ("bin/mcc", "bin/c++"), "other_object": ("-o /build/scratch", "-o /build/other"),
+               "other_language": (".mu -o", ".cpp -o"), "other_exception": ("std::system_error", "std::runtime_error"),
+               "other_resource": ("Resource temporarily unavailable", "Permission denied"), "unrelated_process": ("/bin/lld(", "/bin/python("),
+               "different_build": ("clang-14: error: unable", "ninja: Entering directory other\nclang-14: error: unable"),
+               "interleaved_rank": ("clang-14: error: mtgpu", "[rank1]: clang-14: error: mtgpu"),
+               "different_linker": ("mtgpu-link command", "ld command"), "partial": ("ninja: build stopped:", "warning: truncated:")}
+    source = LINKER_OUTPUT.replace(*changes[case]) if case in changes else LINKER_OUTPUT
+    if case == "split_streams":
+        source, delimiter, other = source.partition("clang-14:")
+        archive["stderr"] = log_tail(delimiter + other)
+    if case == "running":
+        archive.update(container_state="running", exit_code=None)
+    if case == "clean_exit":
+        archive["exit_code"] = 0
+    if case == "container_oom":
+        archive["oom_killed"] = True
+    if case == "device_oom":
+        archive["stderr"] = log_tail("torch.OutOfMemoryError: device out of memory")
+    archive["stderr" if case == "stderr" else "stdout"] = log_tail(source)
+    summary = failure_log_summary(archive, binding, digest(archive))
+    if case in {"stdout", "stderr"}:
+        assert summary["failure_layer"] == "musa_linker_resource_unavailable"
+        assert summary["next_check"] == "inspect_linker_threads_and_cgroup_events"
+    else:
+        assert summary["failure_layer"] != "musa_linker_resource_unavailable" and "next_check" not in summary
+    if case in {"device_oom", "container_oom"}:
+        assert summary["failure_layer"] == ("capacity" if case == "device_oom" else "container_oom")
+
+
+@pytest.mark.parametrize("defect", ["extra", "boot", "task", "candidate", "operation", "digest", "short_id", "blank_start", "large_code",
+                                    "running_code", "bool_code", "oom_type", "invalid_base64", "bytes_mismatch", "excess_bytes", "false_limit", "invalid_utf8"])
+def test_calibration_failure_log_rejects_malformed_scope_and_streams(defect):
+    from pilot_infra.calibration_evidence import failure_log_summary
+
+    binding = {"task_id": "a" * 32, "operation_id": "b" * 32, "request_sha256": "c" * 64, "candidate_digest": "d" * 64,
+               "scope": {"machine_identity": "host", "boot_id": "boot"}}
+    archive = calibration_failure_archive(binding)
+    changes = {"extra": {"other": 1}, "boot": {"boot_id": "old"}, "task": {"task_id": "other"}, "candidate": {"candidate_digest": "other"},
+               "operation": {"node_operation_id": "other"}, "digest": {"node_request_sha256": "other"}, "short_id": {"container_id": "id"},
+               "blank_start": {"started_at": ""}, "large_code": {"exit_code": 256}, "running_code": {"container_state": "running"},
+               "bool_code": {"exit_code": True}, "oom_type": {"oom_killed": 1}}
+    if defect in changes:
+        archive.update(changes[defect])
+    else:
+        archive["stderr"].update({"invalid_base64": {"tail_b64": "?" * len(archive["stderr"]["tail_b64"])}, "bytes_mismatch": {"tail_bytes": 0},
+                                  "excess_bytes": {"tail_bytes": 16385}, "false_limit": {"limited": True},
+                                  "invalid_utf8": {"tail_bytes": 1, "tail_b64": "/w=="}}[defect])
+    with pytest.raises(ValueError):
+        failure_log_summary(archive, binding, digest(archive))
+
+
+@pytest.mark.parametrize("ending", ["completed", "failed", "not_started", "cancelled_before_start"])
+def test_calibration_registration_retirement_rechecks_original_cleanup(calibration, calibration_node, ending):
+    from pilot_infra.asset_service import AssetService
+    from tests.test_fleet_assets import model_request, register_test_experiment
+
+    domain, _, task, observation = calibration
+    service, tid = domain.infra, task["id"]
+    if ending == "cancelled_before_start":
+        service.control(tid, "cancel", {"expected_revision": task["revision"], "request_id": "cancel-before-calibration"})
+    else:
+        job = start(service, task)["task"]["state"]["active_job"]
+        if ending == "not_started":
+            service.store.fail_worker_start(job, "spawn")
+        else:
+            if ending == "failed":
+                observation["gpu_processes"] = [{"gpu_uuid": observation["gpus"][0]["uuid"], "pid": 4000}]
+            assert worker.run(domain.root, job)["cleanup_confirmed"] is True
+    fleet = AssetService(domain.root)
+    model = task["plan"]["model_asset"]
+    with fleet.registry.db() as db:
+        db.execute("DELETE FROM fleet_assets WHERE id=?", (model,))
+    original = register_test_experiment(fleet, "asset", {**model_request(task["plan"]["machine_id"]), "asset_id": model, "label": model})
+    with pytest.raises(ValueError, match="授权仍然有效"):
+        fleet.review_retirement(original)
+    service.resources.revoke({"grant_id": task["plan"]["authorization_id"]})
+    review = fleet.review_retirement(original)
+    summary, = review["tasks"]
+    assert summary["task_id"] == tid and summary["lease_status"] == "revoked"
+    assert summary["job_count"] == (0 if ending == "cancelled_before_start" else 1)
+    assert summary["kind"] == "capacity_calibration"
+    assert summary["calibration_settlement"] == ("cleanup_confirmed" if ending in {"completed", "failed"} else "not_dispatched")
+    confirmation = {**original, "consumer_review": review["consumer_review"]}
+    if ending in {"completed", "failed"}:
+        path = service.store.path(tid, f"jobs/{job}/result.json")
+        contents = path.read_bytes()
+        path.write_bytes(contents + b" ")
+        with pytest.raises(ValueError, match="evidence_changed"):
+            fleet.retire_registration(confirmation)
+        path.write_bytes(contents)
+        with service.store.db() as db:
+            db.execute("UPDATE operations SET data=json_set(data,'$.result.cleanup_confirmed',json('false')) WHERE id=?", (job,))
+        with pytest.raises(ValueError, match="evidence differs"):
+            fleet.retire_registration(confirmation)
+        with service.store.db() as db:
+            db.execute("UPDATE operations SET data=json_set(data,'$.result.cleanup_confirmed',json('true')) WHERE id=?", (job,))
+        with service.store.db() as db:
+            db.execute("INSERT INTO operations VALUES('extra',?,'test','completed','{}')", (tid,))
+        with pytest.raises(ValueError, match="一个原始校准"):
+            fleet.retire_registration(confirmation)
+        with service.store.db() as db:
+            db.execute("DELETE FROM operations WHERE id='extra'")
+    elif ending == "not_started":
+        with service.store.db() as db:
+            db.execute("UPDATE operations SET data=json_set(data,'$.pid',100) WHERE id=?", (job,))
+        with pytest.raises(ValueError, match="dispatch differs"):
+            fleet.retire_registration(confirmation)
+        with service.store.db() as db:
+            db.execute("UPDATE operations SET data=json_remove(data,'$.pid') WHERE id=?", (job,))
+    else:
+        with service.store.db() as db:
+            db.execute("UPDATE tasks SET state=json_set(state,'$.cancel_requested',json('false')) WHERE id=?", (tid,))
+        with pytest.raises(ValueError, match="提交前取消"):
+            fleet.retire_registration(confirmation)
+        with service.store.db() as db:
+            db.execute("UPDATE tasks SET state=json_set(state,'$.cancel_requested',json('true')) WHERE id=?", (tid,))
+    assert fleet.retire_registration(confirmation)["retired"]
 
 
 @pytest.mark.parametrize("reviewable_calibration", [[3, 1]], indirect=True)
@@ -389,6 +726,53 @@ def test_reused_calibration_worker_and_recovery_pids_do_not_hold_the_job(calibra
             pytest.fail("Two live recoveries claimed the original Job")
     after = store.operation(job)
     assert after["status"] == "unknown" and "recovery_pid" not in after["data"] and "recovery_start_id" not in after["data"]
+
+
+def test_worker_launch_preserves_interpreter_and_native_process_identity(calibration):
+    import sys
+    import time
+
+    import pydantic
+
+    from pilot_infra.service import InfraService
+    from repopilot.environment import process_running, process_start_id
+
+    domain, _, task, _ = calibration
+    service = domain.infra
+    module = service.root / "src/pilot_infra"
+    module.mkdir(parents=True)
+    (module / "__init__.py").touch()
+    (module / "worker.py").write_text(
+        "import json, os, sys, time\n"
+        "from pathlib import Path\n"
+        "import pydantic\n"
+        "root = Path(sys.argv[1])\n"
+        "data = [os.getpid(), sys.executable, sys.prefix, pydantic.__version__, sys.argv[2]]\n"
+        "pending = root / 'worker-pending.json'\n"
+        "pending.write_text(json.dumps(data))\n"
+        "pending.replace(root / 'worker-ready.json')\n"
+        "deadline = time.monotonic() + 20\n"
+        "while time.monotonic() < deadline and not (root / 'release-worker').exists(): time.sleep(0.05)\n",
+        encoding="utf-8",
+    )
+    service.spawn_jobs = True
+    job = start(service, task)["task"]["state"]["active_job"]
+    fresh = InfraService(service.root)
+    ready = service.root / "worker-ready.json"
+    try:
+        deadline = time.monotonic() + 12
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        pid, executable, prefix, version, job_id = json.loads(ready.read_bytes())
+        saved = fresh.store.operation(job)["data"]
+        assert (job_id, executable, prefix, version) == (job, sys.executable, sys.prefix, pydantic.__version__)
+        assert saved["pid"] == pid and process_running(pid, saved["worker_start_id"])
+        assert saved["worker_start_id"] == process_start_id(pid)
+        fresh.store.start_operation(job, worker_pid=pid)
+        fresh.store.record_worker(job, pid)
+        assert fresh.store.operation(job)["data"]["worker_start_id"] == saved["worker_start_id"]
+    finally:
+        (service.root / "release-worker").touch()
 
 
 def test_linux_process_identity_checks_boot_ticks_and_zombies(tmp_path, monkeypatch):

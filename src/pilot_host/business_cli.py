@@ -8,7 +8,7 @@ from pathlib import Path
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("category", choices=["software", "network", "distributed", "deployment"])
+    parser.add_argument("category", choices=["software", "network", "distributed", "deployment", "optimization", "serving"])
     parser.add_argument("action")
     parser.add_argument("--file", type=Path)
     parser.add_argument("--task-id")
@@ -28,11 +28,31 @@ def main(argv=None):
     parser.add_argument("--output", type=Path)
     parser.add_argument("--source-root", type=Path, help="Installed SGLang package directory for candidate export")
     args = parser.parse_args(argv)
+    if args.category in {"optimization", "serving"}:
+        from pilot_host.owner_rpc import owner_request
+
+        actions = ({"inspect", "prepare", "advance"} if args.category == "optimization" else
+                   {"list", "view", "create", "scale", "release", "rollback", "retire", "reconcile", "generate", "cancel"})
+        options = {key for key, value in vars(args).items() if value is not None} - {"root", "category", "action"}
+        if args.action not in actions or options - {"file", "task_id"}:
+            parser.error(f"Choose a supported {args.category} action with --file or --task-id")
+        payload = json.loads(args.file.read_text(encoding="utf-8-sig")) if args.file else {}
+        if not isinstance(payload, dict) or args.task_id and payload.get("task_id", args.task_id) != args.task_id:
+            parser.error("Supply one JSON object for the selected task")
+        if args.task_id:
+            payload["task_id"] = args.task_id
+        result = owner_request(args.root, "pilot-infra-api", f"{args.category}-{args.action}", payload, timeout=360)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
     if args.category == "deployment":
         from pilot_infra.service import InfraService
 
         options = {key for key, value in vars(args).items() if value is not None} - {"root", "category", "action"}
-        if args.action == "calibration-status" and options == {"task_id"}:
+        if args.action == "register-operator" and options == {"file"}:
+            from pilot_infra.remote_operator import register
+
+            result = register(InfraService(args.root, spawn_jobs=False), json.loads(args.file.read_text(encoding="utf-8-sig")))
+        elif args.action == "calibration-status" and options == {"task_id"}:
             result = InfraService(args.root).calibration_status(args.task_id)
         elif args.action == "compare" and options == {"baseline_job", "candidate_job"}:
             result = InfraService(args.root).dispatch("compare-deployments", "", "owner", {
@@ -276,12 +296,15 @@ def main(argv=None):
                       "rehearsal-cleanup": pd_owned_run.cleanup_prepared,
                       "rehearsal-cleanup-plan": pd_owned_run.cleanup_plan_prepared}[args.action]
             value = action(DistributedService(InfraService(args.root)), args.task_id, payload["run_id"])
+        elif args.action in {"probe-rdma-site", "rdma-record"} and args.task_id and not args.file:
+            check = "rdma_site" if args.action == "probe-rdma-site" else "rdma_record"
+            value = InfraService(args.root).dispatch("infra-distributed-probe", "", "owner", {"task_id": args.task_id, "check": check})
         elif args.action in {"inspect", "probe"} and args.task_id and not args.file:
             value = InfraService(args.root).dispatch("infra-distributed-" + args.action, "", "owner",
                                                      {"task_id": args.task_id, **({"run_id": args.run_id} if args.run_id else {})})
         else:
             parser.error("Use site-check --server-id ID, recommend|readiness [--model-asset ID] [--server-id ID] [--objective GOAL] or --file FILTERS, create|preflight --file PLAN, review|view|stop|recover --task-id ID, "
-                         "probe-site-lane --task-id ID, "
+                         "probe-site-lane|probe-rdma-site|rdma-record --task-id ID, "
                          "start --task-id ID --review-digest DIGEST, inspect --task-id ID [--run-id ID], probe|rehearsal-status --task-id ID, record-trial|record-workload --file RECEIPT, "
                          "workload-result|rehearsal-material|rehearsal-layout|rehearsal-settle|rehearsal-cleanup|rehearsal-cleanup-plan --task-id ID --file JSON, "
                          "verify-transfer-fixture --file RECEIPT, export-state-batch --output FILE.zip, export-site-runtime --output NEW.pyz, "

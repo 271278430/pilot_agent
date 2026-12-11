@@ -235,6 +235,7 @@ scope={};exec(v['storage_source'],scope)
 check=scope['inspect_node'](v)
 assert check['ready'],'Node storage/capabilities changed: '+ '; '.join(check['reasons'])
 assert check['node_identity']==v['node_identity'],'Node hardware identity changed'
+assert check.get('image_store_sha256')==(v.get('image_store') or {}).get('sha256'),'Image store identity changed'
 assert {k:check['paths'][k]['device'] for k in ['root','asset_root']}==v['storage_devices'],'Node data mount changed'
 assert p.is_absolute() and p.name.startswith('pilot-') and len(p.parts)>=3 and '..' not in p.parts
 for x in [p,*p.parents]:assert not x.is_symlink()
@@ -245,6 +246,7 @@ if p.exists():
 else:p.mkdir(parents=True,mode=0o700)
 submission=(p/'submission.lock').open('a');fcntl.flock(submission,fcntl.LOCK_EX)
 previous=json.loads(marker.read_text()) if marker.exists() else {}
+assert not previous or previous.get('image_store')==v.get('image_store'),'Original executor bound to another image store'
 epoch=previous.get('executor_epoch')
 assert epoch is None or (isinstance(epoch,str) and re.fullmatch('[a-f0-9]{32}',epoch))
 if epoch is None:epoch=uuid.uuid4().hex
@@ -271,7 +273,7 @@ temp=p/'worker.py.new';temp.write_bytes(data);os.chmod(temp,0o600);temp.replace(
 pending=marker.with_name(marker.name+'.'+uuid.uuid4().hex+'.tmp')
 with pending.open('x') as f:
  os.chmod(pending,0o600)
- json.dump({**{k:v[k] for k in ['owner_namespace','machine_identity','source_sha256','storage_devices','node_identity']},'asset_root':str(a),'executor_epoch':epoch},f)
+ json.dump({**{k:v[k] for k in ['owner_namespace','machine_identity','source_sha256','storage_devices','node_identity']},**({'image_store':v['image_store']} if v.get('image_store') else {}),'asset_root':str(a),'executor_epoch':epoch},f)
  f.flush();os.fsync(f.fileno())
 pending.replace(marker)
 fd=os.open(p,os.O_RDONLY|os.O_DIRECTORY)
@@ -307,6 +309,9 @@ print(json.dumps({'ok':True,'value':{'installed':True,'worker_sha256':v['source_
             "status",
             "cancel",
             "identity",
+            "layout_trace",
+            "service_profile",
+            "read_operator_module",
             "manifest",
             "logs",
             "probe",
@@ -320,10 +325,12 @@ print(json.dumps({'ok':True,'value':{'installed':True,'worker_sha256':v['source_
         }:
             raise ValueError("Invalid node protocol action")
         pinned = executor.get("probe", {}).get("worker_sha256")
-        code = """import hashlib,runpy,sys
+        code = """import hashlib,json,runpy,sys
 from pathlib import Path
 p=Path(sys.argv[1]);expected=sys.argv[4]
 assert not p.is_symlink() and (not expected or hashlib.sha256(p.read_bytes()).hexdigest()==expected),'Executor code changed; reconfigure while idle'
+marker=Path(sys.argv[3])/'pilot-executor.json'
+assert not marker.is_symlink() and (json.loads(marker.read_text()).get('image_store') or {}).get('sha256','')==sys.argv[5],'Registered image store differs from executor'
 """
         if action == "cleanup_executor":
             code += inspect.getsource(cleanup_blocker) + """
@@ -346,6 +353,7 @@ runpy.run_path(str(p),run_name='__main__')
                 action,
                 executor["root"],
                 pinned or "",
+                (executor.get("image_store") or {}).get("sha256", ""),
             ],
             payload,
             timeout=20 + max(1, min(600, int(payload["deadline"] - time.time()))) if action == "preview_packages" else 60,

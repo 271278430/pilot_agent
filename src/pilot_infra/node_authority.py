@@ -16,7 +16,8 @@ def current_node_check(server, executor, now):
     if executor is None:
         return True
     if (not isinstance(executor, dict) or not executor.get("node_identity")
-            or executor.get("node_identity") != check.get("node_identity")):
+            or executor.get("node_identity") != check.get("node_identity")
+            or (executor.get("image_store") or {}).get("sha256") != check.get("image_store_sha256")):
         return False
     root = executor.get("root")
     asset_root = executor.get("asset_root") or (root + "/assets" if isinstance(root, str) else None)

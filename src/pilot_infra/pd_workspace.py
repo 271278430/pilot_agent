@@ -1,6 +1,5 @@
 """Pre-launch workspace identity and read-only residual inventory for Owner-operated PD trials."""
 
-import inspect
 import json
 import os
 import re
@@ -11,6 +10,7 @@ from functools import cache
 from pathlib import Path
 
 from . import fleet_worker
+from .node_source import node_source
 from .pd_sandbox import executor_marker, workspace_inventory
 from .store import digest
 
@@ -236,7 +236,7 @@ def workspace_program():
         [
             "import json,os,re,stat,subprocess,sys,time",
             "from pathlib import Path",
-            *(inspect.getsource(fn) for fn in functions),
+            *(node_source(fn) for fn in functions),
             "print(json.dumps(inspect_workspace(json.load(sys.stdin),check_node,container_inventory)))",
         ]
     )

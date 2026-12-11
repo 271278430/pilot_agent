@@ -102,11 +102,35 @@ def test_live_owner_source_update_cannot_change_its_node_inspection_or_recovery(
     def changed_source(_):
         raise AssertionError("A live operation reread updated source from disk")
 
-    monkeypatch.setattr(pd_owned_run.inspect, "getsource", changed_source)
+    monkeypatch.setattr(pd_owned_run, "node_source", changed_source)
+    monkeypatch.setattr(pd_workspace, "node_source", changed_source)
     for build in (created_admission_source, _remote_program, _removal_program, pd_workspace.workspace_program):
         program = build()
         assert build() is program
         compile(program, "<frozen-node-worker>", "exec")
+
+
+def test_node_program_finds_loaded_definition_after_line_shifts_and_refuses_changed_behavior(tmp_path):
+    import importlib.util
+
+    from pilot_infra.node_source import node_source
+
+    path = tmp_path / "site_probe.py"
+    baseline = "def probe(value=3):\n    return [n * 2 for n in range(value)]\n"
+    path.write_text(baseline)
+    spec = importlib.util.spec_from_file_location("fixture_site_probe", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    prefix = "def unrelated():\n    return None\n\n"
+    path.write_text(prefix + baseline)
+    source = node_source(module.probe)
+    namespace = {}
+    exec(source, namespace)
+    assert namespace["probe"]() == module.probe() and "unrelated" not in source
+    for updated in (baseline.replace("n * 2", "n + 123"), baseline.replace("value=3", "value=1234")):
+        path.write_text(prefix + updated)
+        with pytest.raises(ValueError, match="differs from the loaded Owner"):
+            node_source(module.probe)
 
 
 @pytest.mark.parametrize("fault", [None, "shadow_name", "duplicate_name", "duplicate_label", "wrong_node",

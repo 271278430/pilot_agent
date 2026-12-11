@@ -222,13 +222,13 @@ def test_plan_validation_and_approval_use_assets_on_the_selected_node(tmp_path, 
         infra.resources.snapshot_assets(remote)
 
 
-def test_unimplemented_remote_source_load_is_rejected_before_build_or_launch(tmp_path, monkeypatch):
+def test_unregistered_remote_source_profile_is_rejected_before_build_or_launch(tmp_path, monkeypatch):
     registry = AssetRegistry(tmp_path)
     values = {"machines": [{"id": "node", "allowed_gpu_ids": [7], "executor_available": True}],
               "models": [{"id": "fixture", "server_id": "node", "manifest_digest": "d" * 64}],
               "images": [{"id": "sglang-fixture", "server_id": "node", "digest": "sha256:" + "a" * 64}]}
     monkeypatch.setattr(registry, "read", lambda: values)
-    with pytest.raises(ValueError, match="尚不支持引擎源码制品加载"):
+    with pytest.raises(ValueError, match="已授权且支持采样的单模块配方"):
         registry.validate(plan(machine_id="node", engine_source_profile="source-profile"))
 
 

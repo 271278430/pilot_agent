@@ -56,6 +56,7 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_container_acceptance_default.py](test_container_acceptance_default.py) | 验证容器 验收 默认值相关行为与边界。 |
 | [test_container_build_recovery.py](test_container_build_recovery.py) | 验证容器 构建 恢复相关行为与边界。 |
 | [test_container_runtime.py](test_container_runtime.py) | 验证容器 运行时相关行为与边界。 |
+| [test_dedicated_image_store.py](test_dedicated_image_store.py) | 验证dedicated 镜像 持久化相关行为与边界。 |
 | [test_delivery_analysis.py](test_delivery_analysis.py) | 验证交付 分析相关行为与边界。 |
 | [test_delivery_engine_assets.py](test_delivery_engine_assets.py) | 验证交付 引擎 资产相关行为与边界。 |
 | [test_delivery_terminal.py](test_delivery_terminal.py) | 验证交付 终端相关行为与边界。 |
@@ -88,6 +89,8 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_host_settings_contract.py](test_host_settings_contract.py) | 验证主控 设置 协议相关行为与边界。 |
 | [test_inference_controls.py](test_inference_controls.py) | 验证推理 控制相关行为与边界。 |
 | [test_inference_metrics.py](test_inference_metrics.py) | 验证推理 指标相关行为与边界。 |
+| [test_inference_optimization.py](test_inference_optimization.py) | 验证推理 optimization相关行为与边界。 |
+| [test_inference_rollout_scenario.py](test_inference_rollout_scenario.py) | 验证推理 rollout scenario相关行为与边界。 |
 | [test_infra.py](test_infra.py) | 验证基础设施相关行为与边界。 |
 | [test_infra_benchmark.py](test_infra_benchmark.py) | 验证基础设施 基准测试相关行为与边界。 |
 | [test_infra_download.py](test_infra_download.py) | 验证基础设施 下载相关行为与边界。 |
@@ -106,6 +109,8 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_native_history_isolation.py](test_native_history_isolation.py) | 验证原生 历史记录 隔离相关行为与边界。 |
 | [test_node_business_management.py](test_node_business_management.py) | 验证节点 业务 管理相关行为与边界。 |
 | [test_node_registration.py](test_node_registration.py) | 验证节点 登记相关行为与边界。 |
+| [test_operator_experiment.py](test_operator_experiment.py) | 验证算子 experiment相关行为与边界。 |
+| [test_parallel_layout.py](test_parallel_layout.py) | 验证parallel layout相关行为与边界。 |
 | [test_pd_baseline_report.py](test_pd_baseline_report.py) | 验证pd baseline report相关行为与边界。 |
 | [test_pd_batch_comparison.py](test_pd_batch_comparison.py) | 验证批宽归因需要完整引擎树和真实冻结条件，覆盖文件漂移、缺失回执与抽样不符。 |
 | [test_pd_container.py](test_pd_container.py) | 验证pd 容器相关行为与边界。 |
@@ -154,6 +159,7 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_project_snapshot.py](test_project_snapshot.py) | 验证项目 快照相关行为与边界。 |
 | [test_projects.py](test_projects.py) | 验证项目相关行为与边界。 |
 | [test_publication_check.py](test_publication_check.py) | 验证publication 检查相关行为与边界。 |
+| [test_ray_site.py](test_ray_site.py) | 验证Ray site相关行为与边界。 |
 | [test_rdma_topology.py](test_rdma_topology.py) | 验证rdma topology相关行为与边界。 |
 | [test_recovery.py](test_recovery.py) | 验证恢复相关行为与边界。 |
 | [test_registration_retirement.py](test_registration_retirement.py) | 复核跨会话实验登记的全部消费任务、租约、并发变动和退役回执。 |
@@ -165,6 +171,7 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_resource_probe_stream.py](test_resource_probe_stream.py) | 验证资源 探测 流式输出相关行为与边界。 |
 | [test_retrieval.py](test_retrieval.py) | 验证检索相关行为与边界。 |
 | [test_runtime_python.py](test_runtime_python.py) | 验证运行时 Python相关行为与边界。 |
+| [test_serving_control.py](test_serving_control.py) | 验证serving 控制相关行为与边界。 |
 | [test_ssh_setup_recovery.py](test_ssh_setup_recovery.py) | 验证 SSH 跳板恢复、主机指纹、认证和总时限，确保已提交命令不会重放。 |
 | [test_storage.py](test_storage.py) | 验证存储相关行为与边界。 |
 | [test_tools.py](test_tools.py) | 验证工具相关行为与边界。 |

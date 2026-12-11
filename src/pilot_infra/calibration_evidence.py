@@ -1,4 +1,9 @@
+import base64
+import json
+import os
 import re
+import stat
+from itertools import pairwise
 
 from .fleet_worker import (
     CALIBRATION_PHASES,
@@ -9,6 +14,215 @@ from .fleet_worker import (
 )
 from .pd_container import checked_state_pool_log, parse_state_pool_log
 from .store import digest
+
+
+def read_failure_archive(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= 65536:
+        raise ValueError("Invalid local calibration diagnostic file")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise ValueError("Local calibration diagnostic file changed")
+        data = stream.read(65537)
+    if len(data) > 65536:
+        raise ValueError("Local calibration diagnostic file exceeds its limit")
+    return json.loads(data)
+
+
+def weight_loader_thread_trace(stderr):
+    frames, rank = None, None
+    for entry in stderr.splitlines():
+        tagged = re.match(r"^\[(rank\d+)\]: ?", entry)
+        stream = tagged[1] if tagged else None
+        line = (entry[tagged.end():] if tagged else entry).rstrip()
+        if line.endswith("Traceback (most recent call last):"):
+            frames, rank = [], stream
+            continue
+        if frames is None:
+            continue
+        if rank != stream:
+            frames = None
+            continue
+        frame = re.fullmatch(r'\s+File "([^"]+)", line \d+, in (\S+)', line)
+        if frame:
+            frames.append((frame[1].replace("\\", "/"), frame[2], []))
+        elif frames and line.startswith("    "):
+            frames[-1][2].append(line.strip())
+        else:
+            if line == "RuntimeError: can't start new thread" and len(frames) >= 4:
+                loader, submit, adjust, start = frames[-4:]
+                stdlib = re.fullmatch(r"(.*(?:/lib(?:64)?/python3\.\d+|/Lib))/concurrent/futures/thread\.py", submit[0])
+                if (("/" + loader[0]).endswith("/sglang/srt/model_loader/weight_utils.py")
+                        and loader[1] == "buffered_multi_thread_safetensors_weights_iterator"
+                        and any(re.match(r'''(?:[^#"']*[^\w#"'])?executor\.submit\s*\(''', source) for source in loader[2])
+                        and stdlib and submit[1] == "submit" and (adjust[0], adjust[1]) == (submit[0], "_adjust_thread_count")
+                        and (start[0], start[1]) == (stdlib[1] + "/threading.py", "start")):
+                    return True
+            frames = None
+    return False
+
+
+def musa_linker_resource_trace(output):
+    lines = output.splitlines()
+    for index, line in enumerate(lines):
+        failed = re.fullmatch(r"FAILED:[ \t]+(?:\[code=\d+\][ \t]+)?(\S+\.o)[ \t]*", line)
+        if not failed or index + 5 >= len(lines):
+            continue
+        args = lines[index + 1].split()
+        if (not args or args[0].rsplit("/", 1)[-1] != "mcc"
+                or ("-o", failed[1]) not in pairwise(args)
+                or not any(option == "-c" and path.endswith(".mu") for option, path in pairwise(args))):
+            continue
+        if (lines[index + 2] != "terminate called after throwing an instance of 'std::system_error'"
+                or not re.fullmatch(r"[ \t]*what\(\):[ \t]+Resource temporarily unavailable", lines[index + 3])):
+            continue
+        linker_frame = False
+        for position in range(index + 4, len(lines) - 1):
+            entry = lines[position]
+            frame = re.fullmatch(r"(/[^\s(]+)\([^\n)]*\)\[0x[0-9a-fA-F]+\]", entry)
+            if frame:
+                if frame[1].rsplit("/", 1)[-1] in {"lld", "mtgpu-link"}:
+                    linker_frame = True
+            elif entry.startswith(("PLEASE submit a bug report ", "Stack dump without symbol names ")):
+                continue
+            elif re.fullmatch(r"clang(?:-\d+)?: error: unable to execute command: Aborted(?: \(core dumped\))?", entry):
+                continue
+            else:
+                if (linker_frame and re.fullmatch(r"clang(?:-\d+)?: error: mtgpu-link command failed due to signal(?: \(use -v to see invocation\))?", entry)
+                        and lines[position + 1] == "ninja: build stopped: subcommand failed."):
+                    return True
+                break
+    return False
+
+
+def failure_log_summary(archive, binding, sha256, *, legacy=False):
+    from .inference_optimization import diagnose_failure
+
+    identities = {"task_id": binding["task_id"], "node_operation_id": binding["operation_id"],
+                  "node_request_sha256": binding["request_sha256"], "candidate_digest": binding["candidate_digest"],
+                  **{k: binding["scope"][k] for k in ("machine_identity", "boot_id")}}
+    if (not isinstance(archive, dict) or set(archive) != set(identities) | {
+            "container_id", "started_at", "container_state", "exit_code", "oom_killed", "stdout", "stderr"}
+            or any(archive[k] != v for k, v in identities.items()) or not isinstance(archive["container_id"], str)
+            or not re.fullmatch(r"[a-f0-9]{64}", archive["container_id"]) or not isinstance(archive["started_at"], str)
+            or not 0 < len(archive["started_at"]) <= 128):
+        raise ValueError("Calibration diagnostic binding differs")
+    state, code, oom = (archive[k] for k in ("container_state", "exit_code", "oom_killed"))
+    if (state not in ("running", "dead", "exited") or type(oom) is not bool or state == "running" and code is not None
+            or state != "running" and (type(code) is not int or not 0 <= code <= 255)):
+        raise ValueError("Calibration diagnostic exit state differs")
+    summary = {"status": "captured", "sha256": sha256, "container_state": state, "exit_code": code, "oom_killed": oom}
+    lines = []
+    for key in ("stdout", "stderr"):
+        stream = archive[key]
+        if not isinstance(stream, dict) or set(stream) != {"tail_bytes", "limited", "tail_b64"}:
+            raise ValueError("Unexpected calibration diagnostic stream")
+        size, limited, encoded = (stream[k] for k in ("tail_bytes", "limited", "tail_b64"))
+        if (type(size) is not int or not 0 <= size <= 16384 or type(limited) is not bool or limited and size != 16384
+                or not isinstance(encoded, str) or len(encoded) != (size + 2) // 3 * 4):
+            raise ValueError("Calibration diagnostic stream exceeds its declared size")
+        raw = base64.b64decode(encoded, validate=True)
+        if len(raw) != size or base64.b64encode(raw).decode("ascii") != encoded:
+            raise ValueError("Calibration diagnostic stream length differs")
+        if limited:
+            for _ in range(3):
+                if raw and raw[0] & 0xc0 == 0x80:
+                    raw = raw[1:]
+                else:
+                    break
+        lines.append(raw.decode("utf-8"))
+        summary[key] = {"tail_bytes": size, "limited": limited}
+    if digest(archive) != sha256:
+        raise ValueError("Calibration diagnostic digest differs")
+    log = "\n".join(lines)
+    layer, _ = diagnose_failure({}, log)
+    if oom:
+        layer = "container_oom"
+    elif layer == "unclassified" and re.search(r"\b(?:ModuleNotFoundError|ImportError):", log):
+        layer = "dependency_import"
+    if not legacy and state in {"exited", "dead"} and code:
+        if layer == "compilation" and any(musa_linker_resource_trace(stream) for stream in lines):
+            layer = "musa_linker_resource_unavailable"
+            summary["next_check"] = "inspect_linker_threads_and_cgroup_events"
+        elif layer in {"unclassified", "dependency_import"} and weight_loader_thread_trace(lines[1]):
+            layer = "weight_loader_thread_creation"
+    return {**summary, "failure_layer": layer}
+
+
+def verify_calibration_outcome(store, db, task_id, state):
+    from .deployment_comparison import read_result
+    from .remote_engine import node_operation_id
+
+    outcome = state.get("outcome") or {}
+    job = db.execute("SELECT * FROM operations WHERE id=? AND task_id=? AND action='calibrate'",
+                     (outcome.get("job_id"), task_id)).fetchone()
+    if (not job or job["status"] != state["status"] or job["status"] not in {"completed", "failed", "cancelled"}
+            or outcome.get("task_id") != task_id or outcome.get("kind") != "capacity_calibration"
+            or outcome.get("passed") is not (job["status"] == "completed")):
+        raise ValueError("Original calibration Job differs from its report")
+    data = json.loads(job["data"])
+    if data.get("consumer_task_id") != task_id or data.get("candidate_id") != "c1":
+        raise ValueError("Original calibration Job belongs to another task or candidate")
+    if data.get("dispatch_state") == "not_started":
+        event = db.execute("SELECT data FROM events WHERE task_id=? AND kind='job_start_failed' AND json_extract(data,'$.id')=?",
+                           (task_id, job["id"])).fetchone()
+        receipt = json.loads(event[0]) if event else {}
+        if (job["status"] != "failed" or data.get("dispatch_stage") not in {"log", "environment", "spawn"}
+                or any(data.get(k) is not None for k in ("pid", "started_epoch", "worker_start_id", "calibration_binding", "result"))
+                or receipt.get("action") != "calibrate" or receipt.get("candidate_id") != data["candidate_id"]
+                or not data.get("error") or any(data.get(k) != outcome.get(k) or data.get(k) != receipt.get(k)
+                                                for k in ("dispatch_state", "dispatch_stage", "error"))):
+            raise ValueError("Calibration dispatch differs from its report")
+        return
+    result = read_result(store, task_id, job, 2 << 20)
+    recorded = data["result"]
+    if (outcome.get("evidence") != f"jobs/{job['id']}/result.json" or recorded["evidence_sha256"] != outcome.get("evidence_sha256")
+            or any(item.get("cleanup_confirmed") is not True for item in (result, recorded, outcome))
+            or job["status"] == "completed" and result.get("passed") is not True):
+        raise ValueError("Calibration evidence differs from its report")
+    binding = data.get("calibration_binding") or {}
+    if binding or result.get("node_operation_id") or job["status"] == "completed":
+        candidate = next((c for c in state["candidates"] if c["id"] == data["candidate_id"]), {})
+        if (binding.get("task_id") != task_id or not candidate or binding.get("candidate_digest") != candidate["digest"]
+                or not binding.get("operation_id") == node_operation_id(job["id"], "calibrate") == result.get("node_operation_id")
+                or result.get("task_id", task_id) != task_id or result.get("candidate_digest", candidate["digest"]) != candidate["digest"]
+                or result.get("node_request_sha256", binding.get("request_sha256")) != binding.get("request_sha256")):
+            raise ValueError("Original calibration node operation differs from its report")
+    if "failure_log" in result or "failure_log" in recorded or "failure_log" in outcome:
+        summary = result.get("failure_log")
+        try:
+            if (not isinstance(summary, dict) or summary.get("status") != "captured" or summary != recorded.get("failure_log")
+                    or summary != outcome.get("failure_log") or job["status"] not in {"failed", "cancelled"}):
+                return {"status": "unavailable"}
+            if any(item.get("passed") is not False or item.get("capacity_verified") is not False
+                   for item in (result, recorded, outcome)):
+                return {"status": "unavailable"}
+            path = store.path(task_id, f"jobs/{job['id']}/calibration-failure.json")
+            archive = read_failure_archive(path)
+            checked = failure_log_summary(archive, binding, summary["sha256"])
+            if checked == summary:
+                return checked
+            if (checked["failure_layer"] in {"weight_loader_thread_creation", "musa_linker_resource_unavailable"}
+                    and failure_log_summary(archive, binding, summary["sha256"], legacy=True) == summary):
+                return checked
+        except (KeyError, TypeError, ValueError, OSError, RecursionError):
+            pass
+        return {"status": "unavailable"}
+
+
+def verified_weight_loader_failure(store, db, task_id, state):
+    try:
+        if state.get("status") != "failed":
+            return None
+        summary = verify_calibration_outcome(store, db, task_id, state)
+        if summary and summary.get("failure_layer") == "weight_loader_thread_creation":
+            outcome = state["outcome"]
+            return {"task_id": task_id, "job_id": outcome["job_id"], "evidence_sha256": outcome["evidence_sha256"],
+                    "failure_log_sha256": summary["sha256"]}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError):
+        pass
+    return None
 
 
 def calibration_scope(executor, probe, *, recovering=False):
@@ -53,7 +267,7 @@ def trace_observations(raw, receipt, gpu_uuids, platform, total_mib):
     return observations
 
 
-def checked_calibration(row, binding):
+def checked_calibration_request(row, binding):
     request, operation = row.get("request"), binding["operation_id"]
     if (row.get("operation_id") != operation or row.get("request_digest") != binding["request_sha256"]
             or not isinstance(request, dict) or digest(request) != binding["request_sha256"]
@@ -61,6 +275,12 @@ def checked_calibration(row, binding):
             or request["boot_id"] != binding["scope"]["boot_id"] or request["machine_identity"] != binding["scope"]["machine_identity"]
             or request["task_id"] != binding["task_id"] or request["candidate"]["digest"] != binding["candidate_digest"]):
         raise ValueError("Original calibration job binding differs")
+    return request
+
+
+def checked_calibration(row, binding):
+    request = checked_calibration_request(row, binding)
+    operation = binding["operation_id"]
     value = row.get("result")
     expected = {"task_id": request["task_id"], "node_operation_id": operation, "node_request_sha256": row["request_digest"],
                 "candidate_digest": request["candidate"]["digest"], "model_manifest_sha256": request["candidate"]["model_manifest_digest"],

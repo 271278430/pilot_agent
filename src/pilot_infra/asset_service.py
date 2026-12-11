@@ -256,6 +256,7 @@ class AssetService:
             .sha256(str(self.root).encode())
             .hexdigest(),
             "root": request.root,
+            **({"image_store": request.image_store.model_dump()} if request.image_store else {}),
             "asset_root": request.asset_root
             or (request.root + "/assets" if request.root else None),
         }
@@ -276,6 +277,7 @@ class AssetService:
             ["python3", "-B", "-c", program()],
             {
                 "root": executor["root"] if executor else None,
+                **({"image_store": executor["image_store"]} if executor and executor.get("image_store") else {}),
                 "owner_namespace": digest(str(self.root)),
                 "discover_models": args.get("discover_models") is True,
                 "model_paths": [a["source"]["location"] for a in self.rows("fleet_assets")
@@ -286,7 +288,8 @@ class AssetService:
         if not reply["ok"]:
             raise ValueError(reply.get("error", "节点Docker访问不可用，请检查登记的Docker访问方式"))
         result = reply["value"]
-        return {**result, "server_id": server["id"], "image_storage": image_storage(result)}
+        return {**result, "server_id": server["id"], "image_storage": image_storage(result, expected_store=(
+            (executor or {}).get("image_store") or {}).get("sha256"))}
 
     def node_readiness(self, *, include_model_ids=False):
         from .fleet_transport import worker_current
@@ -330,6 +333,7 @@ class AssetService:
                 {
                     "server_id": server["id"],
                     "executor_registered": active,
+                    "operator_module_supported": self.registry.operator_registration_supported(server, executor),
                     "node_check_current": bool(current_check),
                     "ready_assets": len(ready),
                     **({"registered_model_ids": sorted(a["asset_id"] for a in node_assets if a["kind"] == "model")}
@@ -419,12 +423,16 @@ class AssetService:
         storage = self.inspect_executor(request.model_dump(exclude={"enabled"}))
         if not storage["ready"]:
             raise ValueError("节点准备条件未满足：" + "; ".join(storage["reasons"]))
+        if request.image_store and not re.fullmatch(r"[0-9a-f]{64}", str(storage.get("image_store_sha256"))):
+            raise ValueError("未获得独立镜像存储身份")
         observation = self.transport.transport.observe(server)
         value = {
             "server_id": server["id"],
             "cuda_runtime": storage.get("cuda_runtime"),
             "server_revision": server["revision"],
             "root": request.root,
+            **({"image_store": {**request.image_store.model_dump(), "sha256": storage["image_store_sha256"],
+                                "owner_namespace": digest(str(self.root))}} if request.image_store else {}),
             "asset_root": request.asset_root or request.root + "/assets",
             "machine_identity": observation["identity"]["machine_fingerprint"],
             "owner_namespace": digest(str(self.root)),
@@ -456,6 +464,10 @@ class AssetService:
                 ).fetchone()
                 if previous and json.loads(previous[0]).get("cleanup", {}).get("status") in {"archiving", "running", "unknown"}:
                     raise ValueError("节点清理尚未结算，不能配置执行器")
+                if previous and json.loads(previous[0]).get("image_store") != value.get("image_store") and (
+                    json.loads(previous[0]).get("cleanup") or {}
+                ).get("status") != "completed":
+                    raise ValueError("切换镜像仓前需结算原执行器，保留原存储回执")
                 if any(
                     json.loads(r[0])["server_id"] == server["id"]
                     and json.loads(r[0])["status"] in {"submitted", "running", "unknown"}
@@ -469,6 +481,8 @@ class AssetService:
                 )
         if request.enabled:
             value["probe"] = self.transport.bootstrap(server, value)
+            if value.get("image_store") and value["probe"].get("image_store_sha256") != value["image_store"]["sha256"]:
+                raise ValueError("执行器未核实同一独立镜像仓")
         with self.registry.db() as db:
             db.execute("BEGIN IMMEDIATE")
             current = json.loads(
@@ -643,12 +657,12 @@ class AssetService:
                 "shared_devices": recipe.get("shared_devices", [])}
 
     @contextmanager
-    def asset_transaction(self):
+    def asset_transaction(self, store=None):
         # Asset state and device claims must commit together, including after a
         # Host restart. Take the task database first, as in executor cleanup.
         from .store import InfraStore
 
-        with InfraStore(self.root).db() as db:
+        with (store or InfraStore(self.root)).db() as db:
             db.execute("ATTACH DATABASE ? AS registry", (str(self.registry.path),))
             db.execute("BEGIN IMMEDIATE")
             yield db
@@ -716,6 +730,8 @@ class AssetService:
         # Connection/identity preflight has no external effect. Do it before
         # claiming a persistent mutation so an unreachable node is retryable.
         probe = self.transport.call(server, executor, "probe", {})
+        if executor.get("image_store") and probe.get("image_store_sha256") != executor["image_store"]["sha256"]:
+            raise ValueError("Registered dedicated store changed before preparation")
         gpu_scope = None
         if request.probe_gpu_id is not None:
             from .resource_assessment import check_gpu_occupancy
@@ -781,8 +797,14 @@ class AssetService:
                 if asset.get("runtime_packages") and server["policy"]["max_disk_gib"] * 1024**3 < (
                         3 * asset["runtime_packages"]["max_bytes"] + 128 * 1024**2):
                     raise ValueError("运行依赖的暂存空间超过节点磁盘授权")
-                if probe_profile == "sglang_pd":
-                    if (stack_recipe.get("engine") != "sglang"
+                if probe_profile in {"sglang_pd", "sglang_ngram", "vllm_parallel"}:
+                    if probe_profile == "sglang_ngram" and (stack_recipe.get("platform") != "cuda" or stack_recipe.get("engine") != "sglang"):
+                        raise ValueError("NGRAM 镜像核验需要 CUDA SGLang 兼容栈")
+                    if probe_profile == "sglang_ngram" and (type(probe.get("sglang_ngram")) is not int or probe["sglang_ngram"] != 1):
+                        raise ValueError("节点执行器需更新后才能核验 NGRAM 镜像")
+                    if probe_profile == "vllm_parallel" and stack_recipe.get("engine") != "vllm":
+                        raise ValueError("vLLM 并行参数核验需要 vLLM 镜像")
+                    if probe_profile == "sglang_pd" and (stack_recipe.get("engine") != "sglang"
                             or not isinstance(stack_recipe.get("capabilities"), list)
                             or "pd" not in stack_recipe["capabilities"]):
                         raise ValueError("SGLang PD镜像核验需要声明对应引擎和PD能力")
@@ -792,7 +814,7 @@ class AssetService:
                               (policy.get("max_duration_seconds"), 450 if asset.get("runtime_packages") else 180)]
                     if any(type(value) not in (int, float) or not math.isfinite(value) or value < minimum
                            for value, minimum in limits):
-                        raise ValueError("SGLang PD镜像核验需要至少2核、4 GiB内存和" +
+                        raise ValueError("完整镜像核验需要至少2核、4 GiB内存和" +
                                          str(limits[-1][1]) + "秒的节点授权")
                 elif probe_profile != "standard":
                     raise ValueError("未知镜像核验方案，请重新登记兼容栈")
@@ -843,6 +865,8 @@ class AssetService:
             "deadline": time.time() + server["policy"]["max_duration_seconds"],
         }
         if asset["kind"] == "image":
+            if executor.get("image_store"):
+                payload["image_store_sha256"] = executor["image_store"]["sha256"]
             payload["probe_python_path"] = probe_python_path
             payload["probe_profile"] = probe_profile
             if probe_model:
@@ -893,7 +917,7 @@ class AssetService:
             if request.probe_gpu_id is not None:
                 self.gpu_probe_scope(server, asset, stack["recipe"], request.probe_gpu_id)
             scope["image_probe_profile"] = stack["recipe"].get("image_probe_profile", "standard")
-            if scope["image_probe_profile"] == "sglang_pd":
+            if scope["image_probe_profile"] in {"sglang_pd", "sglang_ngram", "vllm_parallel"}:
                 scope["image_probe_limits"] = {"cpu_cores": 2, "memory_gib": 4,
                                                "duration_seconds": 420 if asset.get("runtime_packages") else 150,
                                                "gpu_count": int(request.probe_gpu_id is not None), "network": "none"}
@@ -1026,6 +1050,10 @@ class AssetService:
             "reconcile" if reconcile else "cancel" if cancel else "status",
             {"operation_id": operation_id},
         )
+        if row["status"] == "completed" and asset["kind"] == "image" and (
+            (row.get("result") or {}).get("image_store_sha256") != (executor.get("image_store") or {}).get("sha256")
+        ):
+            row = {**row, "status": "failed", "error": "Image preparation receipt belongs to a different store", "result": None}
         value.update(
             status=row["status"],
             node={
@@ -1133,6 +1161,20 @@ class AssetService:
             checked = [v["verified_digest"] for v in group["locations"] if v["verified_digest"]]
             group["identity_consistent"] = (False if len(set(checked)) > 1 else
                                             True if len(checked) == len(group["locations"]) else None)
+        readiness = self.node_readiness()
+        capable = {row["server_id"] for row in readiness if row.get("operator_module_supported")}
+        if capable:
+            from .remote_operator import image_binding, image_matches
+
+            rows = {(a["server_id"], a["asset_id"]): a for a in registered if not a.get("operation_id")}
+            for image in self.projected()[1]:
+                asset = rows.get((image["server_id"], image["id"]))
+                if asset is None or image["server_id"] not in capable:
+                    continue
+                recipe = image_binding(image)
+                if image_matches(recipe, image):
+                    asset["operator_registration"] = {"expected_image_digest": image["digest"],
+                                                       "expected_runtime_packages_sha256": recipe["runtime_packages_sha256"]}
         return {
             "assets": registered,
             "logical_assets": list(groups.values()),
@@ -1142,7 +1184,7 @@ class AssetService:
             "proposals": proposals,
             "resource_paths": layout(self.root),
             "host_executor_supported": __import__("sys").platform == "linux",
-            "node_readiness": self.node_readiness(),
+            "node_readiness": readiness,
         }
 
     @staticmethod
@@ -1181,16 +1223,16 @@ class AssetService:
         if isinstance(environment, dict):
             allowed = {"modules": {"torch", "torch_musa", "torch_npu", "sglang", "vllm", "ray",
                                    "sglang_ray", "sglang_router", "mooncake"},
-                       "cli_checks": {"sglang_router_help", "sglang_router_engine", "ray_start_help",
+                       "cli_checks": {"sglang_router_help", "sglang_router_engine", "ray_start_help", "vllm_server_help",
                                       "sglang_rdma_map_source", "sglang_rdma_map_import", "sglang_server_help",
                                       "transformers_config_import", "sglang_sampling_import", "xgrammar_import",
-                                      "sglang_runtime_import", "sglang_model_class_import"}}
+                                      "sglang_runtime_import", "sglang_model_class_import", "sglang_ngram"}}
             result["environment"] = {
                 name: {k: v for k, v in environment.get(name, {}).items()
                        if k in allowed[name] and type(v) is bool}
                 for name in ("modules", "cli_checks") if isinstance(environment.get(name), dict)
             }
-            if environment.get("probe_profile") in {"standard", "sglang_pd"}:
+            if environment.get("probe_profile") in {"standard", "sglang_pd", "sglang_ngram", "vllm_parallel"}:
                 result["environment"]["probe_profile"] = environment["probe_profile"]
             if (environment.get("probe_accelerator") == "musa" and type(value.get("probe_gpu_id")) is int
                     and 0 <= value["probe_gpu_id"] <= 127):
@@ -1409,11 +1451,12 @@ class AssetService:
 
     @staticmethod
     def _closed_experiment_task(db, task_id, root_session):
-        row = db.execute("SELECT state FROM tasks WHERE id=?", (task_id,)).fetchone()
+        row = db.execute("SELECT state,json_extract(plan,'$.kind') FROM tasks WHERE id=?", (task_id,)).fetchone()
         if not row:
             return False
         state = json.loads(row[0])
-        return (state.get("session_id") == root_session and state.get("status") in {"completed", "cancelled"}
+        terminal = state.get("status") in {"completed", "cancelled"} or row[1] == "capacity_calibration" and state.get("status") == "failed"
+        return (state.get("session_id") == root_session and terminal
                 and not state.get("active_job") and not state.get("service_candidate")
                 and not db.execute("SELECT 1 FROM locks WHERE task_id=?", (task_id,)).fetchone()
                 and not db.execute("""SELECT 1 FROM operations WHERE task_id=?
@@ -1468,9 +1511,11 @@ class AssetService:
 
     def _retirement(self, request, *, preview):
         from .registration_retirement import reviewed_consumers
+        from .store import InfraStore
 
         confirmation = None if preview or not request.consumer_review else request.consumer_review.model_dump()
-        with self.asset_transaction() as db:
+        store = InfraStore(self.root)
+        with self.asset_transaction(store) as db:
             row = db.execute("SELECT root_session,data FROM fleet_proposals WHERE id=?", (request.proposal_id,)).fetchone()
             proposal = json.loads(row["data"]) if row else {}
             if (proposal.get("experiment") is not True or proposal.get("id") != request.proposal_id
@@ -1500,7 +1545,7 @@ class AssetService:
                 raise ValueError("资产尚未恢复初始登记状态或已变更")
             self._check_retirement_references(db, proposal, identity)
             try:
-                review = reviewed_consumers(db, proposal, record, self._closed_experiment_task, self.root,
+                review = reviewed_consumers(db, proposal, record, self._closed_experiment_task, store,
                                             explicit=preview or confirmation is not None)
             except (KeyError, TypeError, IndexError, OSError) as exc:
                 raise ValueError("任务缺少完整的登记身份、审批或运行证据") from exc
@@ -1774,6 +1819,7 @@ print(json.dumps({'ok':True,'value':result}))
     def projected(self):
         models = []
         images = []
+        stores = {e["server_id"]: (e.get("image_store") or {}).get("sha256") for e in self.executors()}
         stacks = {s["recipe"]["id"]: s["recipe"] for s in self.rows("fleet_stacks")}
         for a in self.rows("fleet_assets"):
             p = a.get("prepared")
@@ -1792,6 +1838,8 @@ print(json.dumps({'ok':True,'value':result}))
                     }
                 )
             elif a["stack_id"] in stacks:
+                if p.get("image_store_sha256") != stores.get(a["server_id"]):
+                    continue
                 recipe = stacks[a["stack_id"]]
                 environment = p.get("environment", {})
                 if environment.get("runtime_packages_sha256") != (a.get("runtime_packages") or {}).get("manifest_sha256"):
@@ -1811,6 +1859,7 @@ print(json.dumps({'ok':True,'value':result}))
                         "label": a["label"],
                         "server_id": a["server_id"],
                         "digest": p["digest"],
+                        **({"image_store_sha256": p["image_store_sha256"]} if p.get("image_store_sha256") else {}),
                         "backend": "docker",
                         "platform": recipe["platform"],
                         "engine": recipe["engine"],

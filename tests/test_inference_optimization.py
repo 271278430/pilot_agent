@@ -1,0 +1,465 @@
+import hashlib
+import json
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from types import SimpleNamespace
+
+import pytest
+
+from pilot_infra.inference_optimization import OptimizationService
+from pilot_infra.service import InfraService
+from tests.test_inference_metrics import record_tp_test
+
+
+def test_agent_tool_schemas_expose_only_session_scoped_optimization_operations():
+    from pilot_infra.inference_optimization import OptimizationInspect, OptimizationPrepare
+    from pilot_infra.presets import ROLES, tools
+
+    for role in ROLES:
+        options = {entry["name"]: entry["parameters"] for entry in tools(role)}
+        if "infra_optimization_inspect" in options:
+            assert "profile_job_id" in options["infra_optimization_inspect"] and "operator_build_task_id" not in options["infra_optimization_inspect"]
+        if "infra_optimization_prepare" in options:
+            assert "operator_build" not in options["infra_optimization_prepare"]["factor"]["enum"]
+            assert "speculative_algorithm" in options["infra_optimization_prepare"]["factor"]["enum"]
+    assert "operator_build_task_id" in OptimizationInspect.model_fields
+    assert "operator_build" in OptimizationPrepare.model_json_schema()["properties"]["factor"]["enum"]
+
+
+def prepare_lab(root, monkeypatch, placement=None, *, ttft_slo_ms=100):
+    service = InfraService(root, spawn_jobs=False)
+    settings = {"disable_cuda_graph": True, "max_running_requests": 8}
+    if placement:
+        settings["speculative_algorithm"] = "disabled"
+        settings["ngram_runtime"] = {"page_size": 1, "disable_overlap_schedule": False}
+    baseline = record_tp_test(service, [1, 4], runtime_settings=settings, placement=placement, ttft_slo_ms=ttft_slo_ms)
+    tid = service.store.operation(baseline)["task_id"]
+    with service.store.db() as db:
+        assets = json.loads(db.execute("SELECT data FROM resource_proposals WHERE json_extract(data,'$.task_id')=?", (tid,)).fetchone()[0])["assets"]
+        state = json.loads(db.execute("SELECT state FROM tasks WHERE id=?", (tid,)).fetchone()[0])
+        state.update(session_id="session-lab", active_job=None, status="running", service_candidate="c1",
+                     repairs=0, deadline_epoch=time.time() + 600, max_tokens=1000, budget_revision=1)
+        db.execute("UPDATE tasks SET state=? WHERE id=?", (json.dumps(state), tid))
+        db.execute("INSERT INTO bindings VALUES(?,?,?)", ("session-lab", tid, "execution"))
+    monkeypatch.setattr(service.resources, "check_task", lambda *args, **kwargs: {"limits": {}})
+    monkeypatch.setattr(service.assets, "validate", lambda plan: ({}, assets["model"], assets["image"]))
+    req = {"request_id": "opt-request", "task_id": tid, "baseline_job_id": baseline, "factor": "max_running_requests",
+           "value": 4, "objective": "ttft_p95_ms", "minimum_gain_pct": 10.0, "gpu_hour_price": 2.0}
+    return service, req
+
+
+def settle(service, report, stage, *, ttft=30, defect=None):
+    store = service.store
+    tid, job = report["task_id"], report["jobs"][stage]
+    baseline = store.path(tid, "jobs/" + report["baseline_job_id"])
+    offset = {"launch": 12, "test": 20, "confirm": 34, "rollback": 50, "rollback_test": 65}[stage]
+    task = store.get(tid)
+    cid = report["baseline_candidate"] if stage.startswith("rollback") else report["candidate_id"]
+    candidate = next(c for c in task["state"]["candidates"] if c["id"] == cid)
+    launch = report["jobs"]["rollback" if stage.startswith("rollback") else "launch"]
+    original = json.loads((baseline / "result.json").read_bytes())
+    identity = {**original["identity"], "container_id": launch, "config_digest": candidate["digest"],
+                "launch_operation": uuid.uuid5(uuid.NAMESPACE_URL, "pilot:" + launch + ":launch").hex}
+    measured = stage not in {"launch", "rollback"}
+    raw = {"identity": identity}
+    if measured:
+        raw = {**original, "identity": identity, "candidate_id": cid, "candidate_digest": candidate["digest"],
+               "job_id": job, "observed_at": offset + 10,
+               "runtime_settings": {"disable_cuda_graph": True, "max_running_requests": 8 if stage == "rollback_test" else 4}}
+        if defect == "default":
+            raw["runtime_settings"]["max_running_requests"] = 8
+        for case in raw["cases"]:
+            if defect == "slower_batch":
+                case["elapsed_seconds"] *= 1.25
+            for row in [*case["warmup"], *case["rows"]]:
+                row["ttft_ms"] = ttft
+        for row in [*raw["quality"], *(r for case in raw["cases"] for r in [*case["warmup"], *case["rows"]])]:
+            row["started_at"] += offset
+            row["finished_at"] += offset
+            row["client_request_id"] = uuid.uuid4().hex
+            for event in row["events"]:
+                (event["meta_info"] if "meta_info" in event else event)["id"] = uuid.uuid4().hex
+        if report["factor"] == "speculative_algorithm":
+            from pilot_infra.speculative_decoding import probe_payload
+
+            enabled = stage != "rollback_test"
+            raw["runtime_settings"].update(max_running_requests=8, speculative_algorithm="NGRAM" if enabled else "disabled")
+            raw["runtime_settings"]["ngram_runtime"] = {"page_size": 1, "disable_overlap_schedule": defect == "scheduler_changed"}
+            if enabled:
+                nonce = uuid.uuid4().hex
+                meta = {"id": nonce, "finish_reason": {"type": "length"}, "prompt_tokens": 32, "completion_tokens": 32,
+                        "spec_num_correct_drafts": 12, "spec_num_proposed_drafts": 285, "spec_verify_ct": 19,
+                        "spec_accept_rate": 12 / 285}
+                if defect == "different_request":
+                    meta["id"] = uuid.uuid4().hex
+                for case in raw["cases"]:
+                    for row in case["rows"]:
+                        row["events"][-1]["meta_info"].update(finish_reason={"type": "length"}, spec_num_correct_drafts=3,
+                            spec_num_proposed_drafts=60, spec_verify_ct=4, spec_accept_rate=0.05)
+                if defect == "untested_workload":
+                    del raw["cases"][0]["rows"][0]["events"][-1]["meta_info"]["spec_verify_ct"]
+                raw["gates"]["speculative_decoding"] = True
+                raw["speculative_probe"] = {"protocol": "sglang-0.5.17-ngram16", "job_id": job, "container_id": launch,
+                    "candidate_digest": candidate["digest"], "payload": probe_payload(nonce), "sample": {"ok": True, "output": "sample",
+                    "client_request_id": nonce, "started_at": offset + 8, "finished_at": offset + 9, "input_tokens": 32,
+                    "output_tokens": 32, "events": [{"text": "sample", "meta_info": meta}]}}
+    target = store.path(tid, "jobs/" + job)
+    target.mkdir(parents=True)
+    (target / "probe.json").write_bytes((baseline / "probe.json").read_bytes())
+    blob = json.dumps(raw).encode()
+    (target / "result.json").write_bytes(blob)
+    saved = {"evidence_sha256": hashlib.sha256(blob).hexdigest()}
+    store.operation(job, "completed", result=saved, started_epoch=offset, ended_epoch=offset + (11 if measured else 1))
+    store.update(tid, active_job=None, service_candidate=cid, experiments=task["state"]["experiments"] + ([saved] if measured else []))
+
+
+def delivery_evidence(service, tid, job, raw):
+    from pilot_infra.worker import compact
+
+    content = json.dumps(raw).encode()
+    service.store.path(tid, "jobs/" + job + "/result.json").write_bytes(content)
+    public = {**compact(raw), "evidence_sha256": hashlib.sha256(content).hexdigest()}
+    assert "speculative_probe" not in public
+    service.store.operation(job, "completed", result=public)
+    service.engine_factory = lambda *_: SimpleNamespace(verify_identity=lambda: raw["identity"])
+    return service.store.update(tid, experiments=[*service.store.get(tid)["state"]["experiments"][:-1], public])
+
+
+@pytest.mark.parametrize("outcome", ["gain", "no_gain", "setting_not_applied", "holdout_regression"])
+def test_optimization_deploy_retest_and_restore(tmp_path, monkeypatch, outcome):
+    service, args = prepare_lab(tmp_path, monkeypatch)
+    domain = OptimizationService(service)
+    session = {"session_id": "session-lab"}
+    prepared = domain.dispatch("prepare", args, **session)
+    assert prepared["status"] == "prepared" and domain.dispatch("prepare", args, **session) == prepared
+    with pytest.raises(ValueError, match="changed_request"):
+        domain.dispatch("prepare", {**args, "minimum_gain_pct": 20}, **session)
+    ref = {"experiment_id": prepared["experiment_id"], "task_id": args["task_id"]}
+    def advance():
+        return domain.dispatch("advance", ref, **session)
+    launch = advance()
+    assert advance()["jobs"] == launch["jobs"] and launch["status"] == "launch_pending"
+    settle(service, launch, "launch")
+    measured = advance()
+    assert measured["status"] == "test_pending"
+    settle(service, measured, "test", ttft=60 if outcome == "no_gain" else 30,
+           defect="default" if outcome == "setting_not_applied" else None)
+    if outcome in {"gain", "holdout_regression"}:
+        assert domain.dispatch("inspect", ref, **session)["status"] == "confirm_required"
+        holdout = advance()
+        settle(service, holdout, "confirm", ttft=30 if outcome == "gain" else 80)
+    if outcome == "gain":
+        accepted = advance()
+        assert accepted["status"] == "accepted" and accepted["assessment"]["cases"][0]["gain_pct"] == pytest.approx(40)
+        assert accepted["capacity_validation"]["cases"][0]["absolute_error_pct"] == 0
+    else:
+        restore = advance()
+        assert restore["status"] == "rollback_pending"
+        settle(service, restore, "rollback")
+        check = advance()
+        assert check["status"] == "rollback_test_pending"
+        settle(service, check, "rollback_test", ttft=50)
+        assert advance()["status"] == "restored"
+        assert service.store.get(args["task_id"])["state"]["service_candidate"] == "c1"
+    result = service.store.path(args["task_id"], "jobs/" + args["baseline_job_id"] + "/result.json")
+    result.write_bytes(result.read_bytes() + b" ")
+    assert advance()["status"] == "review_required"
+    assert domain.dispatch("inspect", {"task_id": args["task_id"]}, owner=True)["experiments"][0]["reason"] == "evidence_changed"
+
+
+@pytest.mark.parametrize("tolerance,slo,ttft,expected,reason", [
+    (None, None, 30, False, "rollback_objective_regression"),
+    (19, 100, 30, False, "rollback_objective_regression"),
+    (20, None, 30, True, None),
+    (20, 100, 120, False, "rollback_ttft_slo_unmet"),
+])
+def test_rollback_requires_independent_recovery_of_the_frozen_objective(tmp_path, monkeypatch, tolerance, slo, ttft, expected, reason):
+    service, args = prepare_lab(tmp_path, monkeypatch, ttft_slo_ms=slo)
+    args["objective"] = "output_tokens_per_second"
+    if tolerance is not None:
+        args["maximum_rollback_regression_pct"] = tolerance
+    domain = OptimizationService(service)
+    report = domain.dispatch("prepare", args, owner=True)
+    ref = {"experiment_id": report["experiment_id"], "task_id": args["task_id"]}
+    for stage in ("launch", "test", "rollback", "rollback_test"):
+        report = domain.dispatch("advance", ref, owner=True)
+        assert report["status"] == stage + "_pending"
+        settle(service, report, stage, ttft=ttft, defect="slower_batch" if stage == "rollback_test" else None)
+    report = domain.dispatch("inspect", ref, owner=True)
+    assert report["status"] == ("restored" if expected else "restoration_failed")
+    assert report.get("reason") == reason
+    result = report["restoration"]
+    assert result["configuration_verified"] and result["objective_recovered"] is (tolerance == 20)
+    assert result["maximum_rollback_regression_pct"] == (tolerance or 0)
+    assert result["cases"][0]["gain_pct"] == pytest.approx(-20)
+    assert result["ttft_target_met"] is (None if slo is None else ttft <= slo)
+    job = report["jobs"]["rollback_test"]
+    raw = json.loads(service.store.path(args["task_id"], "jobs/" + job + "/result.json").read_bytes())
+    current = delivery_evidence(service, args["task_id"], job, raw)
+    if expected:
+        assert service.verified_acceptance(current)[2]["job_id"] == job
+    else:
+        with pytest.raises(ValueError, match=reason):
+            service.verified_acceptance(current)
+
+
+def test_scope_grant_and_concurrent_retry(tmp_path, monkeypatch):
+    service, req = prepare_lab(tmp_path, monkeypatch)
+    domain = OptimizationService(service)
+    with pytest.raises(ValueError):
+        domain.dispatch("prepare", req, session_id="other")
+    service.store.update(req["task_id"], execution_mode="manual")
+    with pytest.raises(ValueError, match="manual_control"):
+        domain.dispatch("prepare", req, session_id="session-lab")
+    with pytest.raises(ValueError, match="setting_type_mismatch"):
+        domain.dispatch("prepare", {**req, "value": True}, owner=True)
+    report = domain.dispatch("prepare", req, owner=True)
+    ref = {key: report[key] for key in ("task_id", "experiment_id")}
+    with ThreadPoolExecutor(2) as pool:
+        futures = [pool.submit(domain.dispatch, "advance", ref, owner=True) for _ in range(2)]
+        results = [f.result() for f in futures]
+    assert len({r["jobs"]["launch"] for r in results}) == 1
+    assert len(service.store.get(req["task_id"])["state"]["candidates"]) == 2
+    assert results[0]["allocation"]["status"] == "open"
+    job = results[0]["jobs"]["launch"]
+    service.store.operation(job, "unknown")
+    assert domain.dispatch("advance", ref, owner=True)["status"] == "review_required"
+
+
+def test_allocation_records_release_and_preserves_existing_locks(tmp_path):
+    service = InfraService(tmp_path, spawn_jobs=False)
+    from pilot_infra.inference_optimization import allocation
+    from tests.test_pilot_infra import plan
+
+    task = {"id": "a" * 32, "plan": plan(gpu_ids=[1, 2])}
+    service.store.acquire(task)
+    service.store.acquire(task)
+    with service.store.db() as db:
+        assert allocation(service.store, db, task["id"])["intervals"] == 2
+        db.execute("UPDATE gpu_reservations SET acquired=acquired-60 WHERE task_id=?", (task["id"],))
+    service.store.release(task["id"])
+    with service.store.db() as db:
+        info = allocation(service.store, db, task["id"], 3)
+    assert info["status"] == "settled" and info["cost"] == pytest.approx(.1, abs=.005)
+
+
+def test_owner_reopens_delivered_deployment_and_online_fence(tmp_path, monkeypatch):
+    service, req = prepare_lab(tmp_path, monkeypatch)
+    task = service.store.get(req["task_id"])
+    saved = {"job": req["baseline_job_id"], "passed": True}
+    service.store.update(task["id"], status="completed", outcome=saved)
+    service.store.acquire(task)
+    concurrent_review = Barrier(2)
+    def accepted(*args):
+        concurrent_review.wait(10)
+        return None, None, {"job_id": req["baseline_job_id"]}, None, object()
+    monkeypatch.setattr(service, "verified_acceptance", accepted)
+    domain = OptimizationService(service)
+    with pytest.raises(ValueError, match="valid_owner_lease"):
+        domain.dispatch("prepare", req, session_id="session-lab")
+    with ThreadPoolExecutor(2) as pool:
+        calls = [pool.submit(domain.dispatch, "prepare", req, owner=True) for _ in range(2)]
+        proposal = calls[0].result()
+        assert calls[1].result() == proposal
+    task = service.store.get(task["id"])
+    assert task["state"]["status"] == "running" and task["state"]["outcome_history"] == [saved]
+    with service.store.db() as db:
+        db.execute("CREATE TABLE serving_members(task_id TEXT,phase TEXT)")
+        db.execute("INSERT INTO serving_members VALUES(?,'draining')", (task["id"],))
+    with pytest.raises(ValueError, match="独立候选"):
+        service.submit(task, "launch", "c1")
+    with pytest.raises(ValueError):
+        domain.dispatch("advance", {"task_id": task["id"], "experiment_id": proposal["experiment_id"]}, owner=True)
+    assert len(service.store.operations(task["id"])) == 2
+
+
+def test_scheduler_flags_and_burst_limits():
+    from pilot_infra.contracts import Workload
+    from pilot_infra.fleet_worker import scheduler_args
+
+    settings = {"max_running_requests": 8, "chunked_prefill_size": 256, "disable_radix_cache": True}
+    assert scheduler_args(settings, "sglang") == ["--max-running-requests", "8", "--chunked-prefill-size", "256", "--disable-radix-cache"]
+    with pytest.raises(ValueError):
+        scheduler_args(settings, "vllm")
+    assert "burst_interval_ms" not in Workload().model_dump()
+    with pytest.raises(ValueError):
+        Workload(concurrency=[2], requests_per_case=2, burst_interval_ms=20)
+
+
+def cuda_ngram_placement(root):
+    service = InfraService(root)
+    record_tp_test(service, [1, 4], runtime_settings={"max_running_requests": 8})
+    with service.store.db() as db:
+        proposal, observation = map(json.loads, db.execute("SELECT p.data,o.data FROM resource_proposals p JOIN resource_observations o "
+            "ON o.id=json_extract(p.data,'$.observation_id')").fetchone())
+    assets = proposal["assets"]
+    image = assets["image"]
+    image["platform"] = image["stack_recipe"]["platform"] = observation["accelerator_platform"] = "cuda"
+    proposal["plan"]["serving"]["max_running_requests"] = 8
+    image["environment"]["packages"]["sglang"] = "0.5.17"
+    image["environment"]["cli_checks"].update(sglang_ngram=True, sglang_server_help=True)
+    image["environment"]["cli_diagnostics"] = {"sglang_server_help": {"status": "ok",
+        "available_flags": ["--speculative-algorithm", "--speculative-num-draft-tokens"]}}
+    for gpu in observation["gpus"]:
+        gpu.update(platform="cuda", name="CUDA fixture", uuid="GPU-" + str(uuid.UUID(int=gpu["index"] + 1)))
+    return {**assets, "observation": observation, "template": proposal, "boot_id": "same-boot"}
+
+
+@pytest.mark.parametrize("defect", [None, "different_request", "untested_workload", "scheduler_changed", "missing_probe"])
+def test_ngram_experiment_requires_an_image_probe_and_independent_counters_through_confirmation_or_restore(tmp_path, monkeypatch, defect):
+    placement = cuda_ngram_placement(tmp_path / "source")
+    if defect == "missing_probe":
+        del placement["image"]["environment"]["cli_checks"]["sglang_ngram"]
+    service, args = prepare_lab(tmp_path / "experiment", monkeypatch, placement)
+    args.update(factor="speculative_algorithm", value="NGRAM")
+    domain = OptimizationService(service)
+    session = {"session_id": "session-lab"}
+    if defect == "missing_probe":
+        with pytest.raises(ValueError, match="ngram_site_unverified"):
+            domain.dispatch("prepare", args, **session)
+        return
+    saved = domain.dispatch("prepare", args, **session)
+    assert saved["status"] == "prepared"
+    scope = {"experiment_id": saved["experiment_id"], "task_id": saved["task_id"]}
+    def advance():
+        return domain.dispatch("advance", scope, **session)
+    launch = advance()
+    assert service.store.get(args["task_id"])["state"]["candidates"][-1]["serving"]["speculative_algorithm"] == "NGRAM"
+    settle(service, launch, "launch")
+    settle(service, advance(), "test", defect=defect)
+    reviewed = domain.dispatch("inspect", scope, **session)
+    if defect:
+        reason = "other_runtime_settings_changed" if defect == "scheduler_changed" else "speculative_request_unverified"
+        assert reviewed["status"] == "rollback_required" and reviewed["reason"] == reason
+        settle(service, advance(), "rollback")
+        settle(service, advance(), "rollback_test")
+        assert advance()["status"] == "restored"
+        return
+    assert reviewed["status"] == "confirm_required", reviewed
+    settle(service, advance(), "confirm")
+    accepted = advance()
+    assert accepted["status"] == "accepted", accepted
+    a, b = (accepted[k]["speculative_decoding"] for k in ("initial_assessment", "assessment"))
+    assert a["request_id"] != b["request_id"]
+    assert b == {**a, "request_id": b["request_id"]} == {"request_id": b["request_id"], "proposed_drafts": 285,
+        "accepted_drafts": 12, "verify_steps": 19, "acceptance_rate": 12 / 285, "draft_tokens_per_step": 16,
+        "measured_workload": {"requests": 2, "accepted_drafts": 6, "proposed_drafts": 120, "verify_steps": 8, "acceptance_rate": 0.05}}
+    tid, job = saved["task_id"], accepted["jobs"]["confirm"]
+    path = service.store.path(tid, "jobs/" + job + "/result.json")
+    raw = json.loads(path.read_bytes())
+    delivery_evidence(service, tid, job, raw)
+    assert service.verified_acceptance(service.store.get(tid))[2]["job_id"] == job
+    del raw["cases"][0]["rows"][0]["events"][-1]["meta_info"]["spec_verify_ct"]
+    delivery_evidence(service, tid, job, raw)
+    with pytest.raises(ValueError, match="speculative_request_unverified"):
+        service.verified_acceptance(service.store.get(tid))
+
+
+def test_ngram_runtime_admission_and_both_launch_paths_preserve_legacy_recipes(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from pilot_infra.contracts import ServingConfig
+    from pilot_infra.engine import SGLangEngine
+    from pilot_infra.fleet_worker import node_engine_command
+    from pilot_infra.inference_optimization import read_runtime_settings
+
+    placement = cuda_ngram_placement(tmp_path)
+    image, plan = placement["image"], placement["template"]["plan"]
+    assert "speculative_algorithm" not in ServingConfig().model_dump()
+    serving = {**plan["serving"], "speculative_algorithm": "NGRAM"}
+    engine = SimpleNamespace(candidate={"serving": serving}, task={"plan": plan}, model=placement["model"], image=image)
+    remote = {"candidate": engine.candidate, "gpu_ids": plan["gpu_ids"], "model": engine.model, "image": image, "recipe": image["stack_recipe"]}
+    expected = ["--speculative-algorithm", "NGRAM", "--speculative-num-draft-tokens", "16"]
+    assert SGLangEngine.command(engine)[-4:] == node_engine_command(remote, "test", None)[-4:] == expected
+    assert "--speculative-draft-model-path" not in SGLangEngine.command(engine)
+    info = {"version": "0.5.17", "device": "cuda", "max_running_requests": 8, "enable_mixed_chunk": False,
+            "attention_backend": serving["attention_backend"], "disable_overlap_schedule": False,
+            "page_size": 1, "enable_dp_attention": False, "speculative_draft_model_path": None,
+            "speculative_ngram_external_corpus_path": None, "speculative_algorithm": None}
+    response = SimpleNamespace(status=200, read=lambda n: json.dumps(info).encode())
+    connection = SimpleNamespace(request=lambda *a: None, getresponse=lambda: response, close=lambda: None)
+    monkeypatch.setattr("pilot_infra.inference_optimization.http.client.HTTPConnection", lambda *a, **kw: connection)
+    def setting():
+        return read_runtime_settings("http://localhost:30000", image, serving).get("speculative_algorithm")
+    assert setting() == "disabled"
+    assert "speculative_algorithm" not in read_runtime_settings("http://localhost:30000", image)
+    assert "speculative_algorithm" not in read_runtime_settings("http://localhost:30000", image, {"max_running_requests": 7})
+    with pytest.raises(ValueError, match="explicit running request limit"):
+        node_engine_command({**remote, "candidate": {"serving": {**serving, "max_running_requests": None}}}, "test", None)
+    info.update(speculative_algorithm="NGRAM", speculative_num_draft_tokens=16)
+    assert setting() == "NGRAM"
+    for key, bad in (("speculative_num_draft_tokens", 12), ("device", "musa"), ("version", "other"),
+                     ("speculative_draft_model_path", "/elsewhere"), ("speculative_ngram_external_corpus_path", "/corpus"),
+                     ("enable_mixed_chunk", True), ("max_running_requests", None), ("enable_dp_attention", True), ("page_size", 16)):
+        prior = info[key]
+        info[key] = bad
+        assert setting() is None
+        info[key] = prior
+    image["environment"]["cli_diagnostics"]["sglang_server_help"]["available_flags"].pop()
+    assert setting() is None
+    with pytest.raises(ValueError, match="probed CUDA"):
+        node_engine_command(remote, "test", None)
+    image["environment"]["cli_diagnostics"] = []
+    assert setting() is None
+
+
+def test_ngram_native_stream_binds_terminal_draft_counts_to_the_dedicated_request(monkeypatch):
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    import httpx
+
+    from pilot_infra.inference_http import RequestGuard
+    from pilot_infra.speculative_decoding import measure_ngram, verified_ngram
+
+    engine = SimpleNamespace(candidate={"digest": "a" * 64}, task={"_operation_id": "b" * 32}, endpoint=lambda: "http://ngram.invalid")
+    def respond(req):
+        payload = json.loads(req.content)
+        rid = req.headers["x-request-id"]
+        assert req.url.path == "/generate" and payload["rid"] == rid and len(payload["input_ids"]) == 32
+        assert payload["stream"] is True and payload["sampling_params"]["max_new_tokens"] == 32
+        first = {"text": "a", "meta_info": {"id": rid, "prompt_tokens": 32, "completion_tokens": 1}}
+        last = {"text": "answer", "meta_info": {"id": rid, "prompt_tokens": 32, "completion_tokens": 32,
+            "finish_reason": {"type": "length"}, "spec_num_proposed_drafts": 285, "spec_num_correct_drafts": 12,
+            "spec_verify_ct": 19, "spec_accept_rate": 12 / 285}}
+        return httpx.Response(200, text="data: " + json.dumps(first) + "\n\ndata: " + json.dumps(last) + "\n\ndata: [DONE]\n\n")
+    client = httpx.AsyncClient
+    monkeypatch.setattr("pilot_infra.inference_http.httpx.AsyncClient", lambda **kw: client(transport=httpx.MockTransport(respond), **kw))
+    start = time.time()
+    with RequestGuard() as guard:
+        raw = measure_ngram(engine, {"container_id": "container"}, guard)
+    def verify(record, used=None):
+        return verified_ngram(record, "a" * 64, "b" * 32, "container", used or set(), start, time.time())
+    summary = verify(raw)
+    assert summary["accepted_drafts"] == 12 and summary["proposed_drafts"] == 285
+    edited = deepcopy(raw)
+    edited["sample"]["events"][-1]["text"] = "another answer"
+    with pytest.raises(ValueError, match="speculative_request_unverified"):
+        verify(edited)
+    with pytest.raises(ValueError, match="speculative_request_unverified"):
+        verify(raw, {summary["request_id"]})
+    for field, change in (("spec_verify_ct", True), ("spec_num_proposed_drafts", 284), ("spec_num_correct_drafts", 286),
+                          ("spec_accept_rate", 0.8), ("finish_reason", None), ("completion_tokens", 31), ("id", uuid.uuid4().hex)):
+        edited = deepcopy(raw)
+        edited["sample"]["events"][-1]["meta_info"][field] = change
+        with pytest.raises(ValueError, match="speculative_request_unverified"):
+            verify(edited)
+    del raw["sample"]["events"][-1]["meta_info"]["spec_num_correct_drafts"]
+    with pytest.raises(ValueError, match="speculative_request_unverified"):
+        verify(raw)
+
+
+def test_diagnosis_uses_counter_changes_and_distinguishes_capacity_from_transport():
+    from pilot_infra.inference_optimization import diagnose_failure
+
+    counters = {"pids.events.local": {"max": 3}, "memory.events.local": {"oom_kill": 2}}
+    startup = {"sample_count": 2, "first": {"counters": counters}, "latest": {"counters": dict(counters)}}
+    result = {"error": "collective operation timed out", "startup_cgroup_v2": startup}
+    assert diagnose_failure(result, "")[0] == "communication_timeout"
+    startup["latest"]["counters"]["pids.events.local"] = {"max": 8}
+    assert diagnose_failure(result, "")[0] == "pid_limit"
+    startup["latest"]["counters"]["memory.events.local"] = {"oom_kill": 3}
+    assert diagnose_failure(result, "") == ("capacity", "review_container_memory_limit")
+    assert diagnose_failure({}, "CUDA out of memory")[1] == "measure_model_and_cache_capacity"

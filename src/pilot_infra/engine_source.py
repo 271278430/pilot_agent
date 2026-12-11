@@ -46,26 +46,35 @@ def file_manifest(base):
 
 
 def profiles(root):
+    from .remote_operator import registered_profiles
+
     path = Path(root) / ".local/engine-source-profiles.json"
-    return json.loads(path.read_text())["profiles"] if path.is_file() else []
+    return (json.loads(path.read_text())["profiles"] if path.is_file() else []) + registered_profiles(root)
 
 
 def profile(root, identity):
     row = next((p for p in profiles(root) if p["id"] == identity), None)
-    if not row or row.get("backend") != "sglang-python-wheel":
+    if not row or row.get("backend") not in {"sglang-python-wheel", "sglang-node-module"}:
         raise ValueError("No admitted SGLang Python source recipe")
     if not re.fullmatch(r"[0-9A-Za-z.]+", row["version"]) or not 60 <= row["build_timeout"] <= 3600:
         raise ValueError("Invalid engine version or build deadline")
     base = Path(row["source_root"])
     expected = Path(root).resolve() / ".local/engine-source-inputs" / row["id"]
+    if row["backend"] == "sglang-node-module":
+        expected = Path(root).resolve() / ".local/operator-modules" / row["id"] / "source"
     if base.resolve() != expected or base.is_symlink():
         raise ValueError("Engine input must be an Owner-registered private source directory")
     return row
 
 
-def catalog(root):
+def catalog(root, machines=(), images=()):
+    from .remote_operator import image_matches
+
+    capable = {machine["id"] for machine in machines if machine.get("operator_module_supported") is True}
+    matched = {(image.get("server_id"), image["id"]): image for image in images}
     return [
-        {k: p[k] for k in ("id", "label", "image_id", "version", "backend")} for p in profiles(root)
+        {k: p[k] for k in ("id", "label", "image_id", "version", "backend", "server_id", "module", "image_digest", "runtime_packages_sha256") if k in p}
+        for p in profiles(root) if p.get("backend") != "sglang-node-module" or p.get("server_id") in capable and image_matches(p, matched.get((p["server_id"], p["image_id"])))
     ]
 
 
@@ -203,6 +212,11 @@ class EngineSource:
         _, _, image = deployment_assets(
             self.infra.assets.read(), plan["machine_id"], plan["model_asset"], plan["image_asset"]
         )
+        if row.get("backend") == "sglang-node-module":
+            from .remote_operator import check_image
+
+            check_image(row, image)
+            return image
         if (
             not image or image.get("server_id") or row["image_id"] != image["id"]
             or image.get("backend", "docker") != "docker"
@@ -320,13 +334,17 @@ class EngineSource:
         path = self.source_path(task, request.path)
         if file_sha(path) != request.expected_sha256:
             raise ValueError("Engine source version conflict")
-        original = path.read_text()
-        if original.count(request.old_text) != 1:
+        with path.open(encoding="utf-8", newline="") as stream:
+            original = stream.read()
+        before, after = request.old_text, request.new_text
+        if "\r\n" in original and "\n" not in original.replace("\r\n", ""):
+            before, after = (text.replace("\r\n", "\n").replace("\n", "\r\n") for text in (before, after))
+        if original.count(before) != 1:
             raise ValueError("Engine patch must match exactly one fragment")
-        changed = original.replace(request.old_text, request.new_text, 1)
+        changed = original.replace(before, after, 1)
         if len(changed.encode()) > 400000:
             raise ValueError("Engine patch exceeds file budget")
-        path.write_text(changed)
+        path.write_bytes(changed.encode("utf-8"))
         result = {"path": request.path, "before": request.expected_sha256, "sha256": file_sha(path)}
         self.store.event(task["id"], "engine_source_patch", result)
         return result
@@ -530,6 +548,10 @@ def build_artifact(infra, task, candidate, operation_id, cancelled):
     destination.mkdir(parents=True)
     if cancelled():
         raise InterruptedError("Build cancelled before wheel creation")
+    if recipe["backend"] == "sglang-node-module":
+        from .remote_operator import build_module
+
+        return build_module(candidate, operation_id, recipe, destination, cancelled)
     wheel_name = f"sglang-{recipe['version']}-py3-none-any.whl"
     wheel = destination / wheel_name
     metadata = (base / "engine-source" / "METADATA").read_bytes()

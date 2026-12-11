@@ -16,7 +16,7 @@ function fixture(handler,component='AssetWorkbench',props={}){
   useEffect:(fn,deps)=>{const i=cursor++;if(!values[i]||deps.some((v,j)=>v!==values[i][j])){values[i]=deps;effects.push(fn)}},
   useSyncExternalStore:(_s,read)=>read()}
  const code=readFileSync(new URL('../harness/runtime/plugins/infra-domain/client.js',import.meta.url),'utf8')
-  .replace('function BuildWorkbench(', 'window.capture({AssetWorkbench,ExecutorControl});function BuildWorkbench(')
+  .replace('function BuildWorkbench(', 'window.capture({AssetWorkbench,ExecutorControl,OperatorRegistration});function BuildWorkbench(')
  vm.runInNewContext(code,{window:{__ModuleLoader__:{load:p=>{plugin=p}},capture:v=>{components=v}},
   document:{addEventListener(){},removeEventListener(){},createElement:()=>({remove(){}}),head:{append(){}}},
   crypto:globalThis.crypto,setInterval:()=>1,clearInterval(){},Date,Blob,URL})
@@ -27,6 +27,50 @@ function fixture(handler,component='AssetWorkbench',props={}){
 const catalog=()=>({assets:[],stacks:[],executors:[],operations:[],proposals:[]})
 const server={id:'fixture-node-alpha',label:'节点 A',revision:2,enabled:true,last_connection_test:{ready:true}}
 const basic=(op)=>({ok:true,value:op==='resource-catalog'?{servers:[server]}:catalog()})
+
+test('registering operator source pins the approved node image and package contents',async()=>{
+ const asset={asset_id:'runtime',server_id:server.id,operator_registration:{
+   expected_image_digest:'sha256:'+'1'.repeat(64),expected_runtime_packages_sha256:'2'.repeat(64)}}
+ let wrong=false
+ const f=fixture((op,p)=>{
+   assert.equal(op,'asset-register-operator')
+   assert.deepEqual([p.server_id,p.image_id,p.module,p.label,p.id],[server.id,'runtime','sglang/srt/layers/operator.py','Test layer','layer'])
+   assert.equal(p.expected_image_digest,asset.operator_registration.expected_image_digest)
+   return {ok:true,value:{...p,image_digest:p.expected_image_digest,runtime_packages_sha256:wrong?'0'.repeat(64):p.expected_runtime_packages_sha256,baseline_sha256:'3'.repeat(64)}}
+ },'OperatorRegistration',{asset,disabled:false})
+ const field=name=>nodes(f.render()).find(n=>n.type==='label'&&n.children[0]===name).children[1].props
+ const submit=()=>nodes(f.render()).find(n=>n.type==='form').props.onSubmit({preventDefault(){}})
+ field('配方ID').onChange({target:{value:'layer'}});field('配方名称').onChange({target:{value:'Test layer'}})
+ field('SGLang 算子模块路径').onChange({target:{value:'sglang/srt/__init__.py'}})
+ await submit();assert.equal(f.calls.length,0)
+ field('SGLang 算子模块路径').onChange({target:{value:'sglang/srt/layers/operator.py'}})
+ await submit();assert.match(text(f.render()),/已登记基线源码/)
+ wrong=true;await submit()
+ assert.ok(nodes(f.render()).some(n=>n.props.role==='alert'))
+ assert.doesNotMatch(text(f.render()),/已登记基线源码/)
+})
+
+test('the NGRAM image profile can be saved on CUDA independently of PD',async()=>{
+ const f=fixture(basic)
+ f.render();await settle()
+ button(f.render(),'添加兼容栈').props.onClick()
+ const field=name=>nodes(f.render()).find(n=>n.type==='label'&&n.children[0]===name)?.children.find(n=>n?.type==='select')
+ const choose=(name,value)=>field(name).props.onChange({target:{value}})
+ const choices=()=>nodes(field('镜像核验方案')).filter(n=>n.type==='option').map(n=>n.props.value)
+ assert.deepEqual(choices(),['standard','sglang_ngram'])
+ choose('镜像核验方案','sglang_ngram')
+ const pd=()=>nodes(f.render()).find(n=>n.type==='label'&&text(n).trim()==='pd').children[0]
+ pd().props.onChange({target:{checked:true}})
+ pd().props.onChange({target:{checked:false}})
+ assert.equal(field('镜像核验方案').props.value,'sglang_ngram')
+ choose('硬件平台','musa')
+ assert.equal(field('镜像核验方案'),undefined)
+ choose('硬件平台','cuda')
+ assert.equal(field('镜像核验方案').props.value,'standard')
+ choose('镜像核验方案','sglang_ngram')
+ await nodes(f.render()).find(n=>n.type==='form').props.onSubmit({preventDefault(){}})
+ assert.equal(f.calls.find(c=>c.op==='asset-stack-save').payload.recipe.image_probe_profile,'sglang_ngram')
+})
 
 test('PD image entry checks require an explicit eligible GPU and always reuse the local image',async()=>{
  const data=catalog(),device={...server,policy:{mode:'review',approvable_gpu_ids:[0,3],operations:['assets','containers','inference']}}
@@ -83,7 +127,7 @@ test('remote data paths come from node inspection; editing them invalidates the 
  const data=catalog(),paths={root:{path:'/mnt/nvme0/pilot-data/pilot-node',data_disk:true},asset_root:{path:'/mnt/nvme0/pilot-data/resources',data_disk:true}}
  const f=fixture(op=>({ok:true,value:op==='asset-executor-check'?{ready:true,server_revision:2,reasons:[],paths}:data}),'ExecutorControl',{server:{...server,connection:{transport:'ssh'}}})
  f.render();await settle()
- const checkbox=nodes(f.render()).find(n=>n.type==='input'&&n.props.type==='checkbox')
+ const checkbox=nodes(f.render()).find(n=>n.type==='label'&&text(n).trim()==='启用并核验节点执行器').children[0]
  checkbox.props.onChange({target:{checked:true}})
  assert.equal(button(f.render(),'保存执行器配置').props.disabled,true)
  await button(f.render(),'检查节点目录与能力').props.onClick()
@@ -92,6 +136,7 @@ test('remote data paths come from node inspection; editing them invalidates the 
  const field=nodes(f.render()).find(n=>n.type==='label'&&n.children[0]==='节点资源主目录').children.find(n=>n?.type==='input')
  field.props.onChange({target:{value:'/data/other'}})
  assert.equal(button(f.render(),'保存执行器配置').props.disabled,true)
+ await nodes(f.render()).find(n=>n.type==='form').props.onSubmit({preventDefault(){}})
  assert.ok(!f.calls.some(c=>c.op==='resource-executor'))
 })
 
@@ -105,10 +150,13 @@ test('Windows local controller does not offer an enabled Linux node worker',asyn
 })
 
 test('executor form submits an edited node resource directory with its server revision',async()=>{
- const f=fixture(()=>({ok:true,value:catalog()}),'ExecutorControl',{server:{...server,connection:{transport:'ssh'}}})
+ const f=fixture(op=>({ok:true,value:op==='asset-executor-check'?{ready:true,server_revision:server.revision,reasons:[],
+   paths:{root:{path:'/data/pilot-executor'},asset_root:{path:'/data/team-pilot-assets'}}}:catalog()}),'ExecutorControl',{server:{...server,connection:{transport:'ssh'}}})
  f.render();await settle()
  const label=nodes(f.render()).find(n=>n.type==='label'&&n.children[0]==='节点资源主目录')
  label.children.find(n=>n?.type==='input').props.onChange({target:{value:'/data/team-pilot-assets'}})
+ nodes(f.render()).find(n=>n.type==='label'&&text(n).trim()==='启用并核验节点执行器').children[0].props.onChange({target:{checked:true}})
+ await button(f.render(),'检查节点目录与能力').props.onClick()
  await nodes(f.render()).find(n=>n.type==='form').props.onSubmit({preventDefault(){}})
  const submitted=f.calls.filter(c=>c.op==='resource-executor')
  assert.equal(submitted.length,1)

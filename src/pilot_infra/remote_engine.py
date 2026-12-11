@@ -11,7 +11,7 @@ import uuid
 
 from .asset_service import AssetService
 from .engine import SGLangEngine, VLLMEngine
-from .fleet_worker import checked_page_size
+from .fleet_worker import checked_page_size, layout_observer_available
 from .resource_registry import ResourceRegistry
 from .store import digest
 
@@ -51,7 +51,9 @@ def launch_cgroup_receipt(row, operation, request, root):
         return None
     labels = {"pilot.node.root": digest(root), "pilot.infra.task": request["task_id"],
               "pilot.infra.candidate": request["candidate"]["digest"], "pilot.infra.launch": operation}
-    if (request.get("action") != "launch" or row.get("operation_id") != operation or row.get("request") != request or row.get("request_digest") != digest(request)
+    recorded = row.get("request")
+    if (not isinstance(recorded, dict) or row.get("request_digest") != digest(recorded)
+            or not same_node_request(row, request) or request.get("action") != "launch" or row.get("operation_id") != operation
             or row.get("status") not in {"completed", "failed", "cancelled", "unknown"} or archive.get("labels") != labels
             or not request.get("boot_id") or row.get("boot_id") != request["boot_id"] or archive.get("boot_id") != request["boot_id"]):
         return None
@@ -80,8 +82,18 @@ def launch_cgroup_receipt(row, operation, request, root):
     first, latest = (startup_observation(archive.get(k)) for k in ("first", "latest"))
     if type(count) is not int or not 1 <= count < 10**20 or not first or not latest or count == 1 and first != latest:
         return None
-    return {"node_operation_id": operation, "node_request_sha256": row["request_digest"],
+    return {"node_operation_id": operation, "node_request_sha256": row.get("original_request_sha256", row["request_digest"]),
             "sample_count": count, "first": first, "latest": latest}
+
+
+def same_node_request(row, request):
+    archived = row.get("request")
+    if "original_request_sha256" not in row:
+        return archived == request
+    artifact = request.get("operator_artifact")
+    return (isinstance(artifact, dict) and "source" in artifact and row["original_request_sha256"] == digest(request)
+            and archived == {**request, "operator_artifact": {k: v for k, v in artifact.items() if k != "source"}}
+            and digest(archived) == row.get("request_digest"))
 
 
 class RemoteEngine(SGLangEngine):
@@ -91,6 +103,8 @@ class RemoteEngine(SGLangEngine):
         self.startup_cgroup_v2 = None
         self.server = ResourceRegistry(registry.root).get(task["plan"]["machine_id"])
         self.executor = self.assets.executor(self.server["id"], cleanup=task.get("_cleanup", False))
+        if self.image.get("image_store_sha256") != (self.executor.get("image_store") or {}).get("sha256"):
+            raise ValueError("Registered deployment image belongs to another image store")
         if task.get("_cleanup"):
             self.server = self.executor["server_snapshot"]
         self.tunnel = None
@@ -116,6 +130,12 @@ class RemoteEngine(SGLangEngine):
             self.startup_cgroup_v2 = None
             self._launch_request = None
         probe = self.call("probe", {})
+        if (action == "launch" and self.candidate.get("serving", {}).get("speculative_algorithm")
+                and (type(probe.get("sglang_ngram")) is not int or probe["sglang_ngram"] != 1)):
+            raise ValueError("Node executor lacks the SGLang NGRAM launch recipe")
+        if action == "launch" and any(self.candidate.get("serving", {}).get(key) is not None for key in
+                ("max_running_requests", "chunked_prefill_size", "disable_radix_cache")) and probe.get("sglang_scheduler") != 1:
+            raise ValueError("Node executor lacks the requested SGLang scheduler recipe")
         if (action in {"launch", "calibrate"} and self.candidate.get("runtime_packages_sha256")
                 and probe.get("fixed_runtime_packages") != 1):
             raise ValueError("节点执行器不能挂载此候选绑定的运行依赖")
@@ -148,12 +168,43 @@ class RemoteEngine(SGLangEngine):
             else self.task["state"].get("deadline_epoch", time.time() + 120),
         }
         request.update(extra or {})
+        if self.candidate.get("engine_source"):
+            frozen = self.candidate["engine_source"]
+            request["candidate"] = {**self.candidate, "engine_source": {k: frozen[k] for k in ("profile_digest", "source_digest")}}
+            if action == "launch":
+                from .remote_operator import launch_artifact
+
+                if (type(probe.get("sglang_operator_module")) is not int or probe["sglang_operator_module"] != 1
+                        or not self.task["plan"].get("authorization_id") or not self.task["plan"]["workload"].get("operator_profile")):
+                    raise ValueError("Remote operator module needs a source-capable approved SGLang deployment")
+                request["operator_artifact"] = launch_artifact(self)
+        if action == "launch" and self.task["plan"].get("workload", {}).get("operator_profile"):
+            marker = probe.get("sglang_service_profile")
+            if self.image.get("engine") != "sglang" or type(marker) is not int or marker != 1 or not self.task["plan"].get("authorization_id"):
+                raise ValueError("Remote service profile was not approved or supported")
+            request["profile_grant_id"] = self.task["plan"]["authorization_id"]
         if action == "launch" and self.task.get("_trial_devices"):
             reviewed = self.task["_trial_devices"]
             if probe["boot_id"] != reviewed["boot_id"]:
                 raise ValueError("Calibrated trial node restarted before launch")
             request["trial_devices"] = reviewed
         if action in {"launch", "calibrate"}:
+            mode = self.candidate.get("serving", {}).get("weight_load_mode")
+            if mode != self.task["plan"].get("serving", {}).get("weight_load_mode"):
+                raise ValueError("Weight loading mode differs from the reviewed task")
+            if mode is not None:
+                if mode != "sequential" or self.image.get("engine") != "sglang" or probe.get("sglang_sequential_weight_load") != 1:
+                    raise ValueError("Node executor lacks the reviewed SGLang weight loader")
+                request["reviewed_weight_load_mode"] = mode
+            layout = self.task["plan"].get("serving", {}).get("parallel")
+            if self.candidate.get("serving", {}).get("parallel") != layout:
+                raise ValueError("Candidate parallel layout differs from reviewed deployment")
+            if layout is not None:
+                request["reviewed_parallel"] = layout
+            if layout_observer_available(self.image, self.candidate.get("serving", {})):
+                from .parallel_measurement import observer_source
+
+                request["layout_observer"] = observer_source()
             planned = self.task["plan"].get("serving", {}).get("page_size")
             size = checked_page_size(self.candidate.get("serving", {}), planned, self.image.get("engine", "sglang"))
             if size is not None:
@@ -164,13 +215,9 @@ class RemoteEngine(SGLangEngine):
             request["cuda_runtime"] = self.executor["cuda_runtime"]
         previous = self.call("lookup", {"operation_id": operation})
         if previous:
-            comparable = {k: v for k, v in request.items() if k not in {"deadline", "boot_id"}}
-            prior = {
-                k: v for k, v in previous["request"].items() if k not in {"deadline", "boot_id"}
-            }
-            if comparable != prior:
+            request.update({k: previous["request"][k] for k in ("deadline", "boot_id") if k in previous["request"]})
+            if not same_node_request(previous, request):
                 raise ValueError("Original remote operation has different effects")
-            request = previous["request"]
         if action == "launch":
             self._launch_request = request
         if not previous and action in {"launch", "calibrate"}:
@@ -218,11 +265,21 @@ class RemoteEngine(SGLangEngine):
         if not self.registered_identity():
             raise ValueError("Frozen remote assets changed")
         result = self.operation("launch", cancelled)
+        if not self.operator_mount_matches(result.get("identity", {})):
+            raise ValueError("Remote launch returned a different operator module")
         if not self.page_size_matches(result.get("identity", {})):
             raise ValueError("Remote launch returned a different effective page_size")
         if not self.pid_limit_matches(result.get("identity", {})):
             raise ValueError("Remote launch returned a different effective pid_limit")
         return result
+
+    def operator_mount_matches(self, value):
+        if not self.candidate.get("engine_source"):
+            return "operator_mount" not in value and "operator_mount" not in (value.get("checks") or {})
+        from .remote_operator import mount_matches
+
+        return (value.get("passed") is True and bool(value.get("launch_operation"))
+                and mount_matches(self.task, self.candidate, value, self.artifact()))
 
     def calibrate(self, cancelled, *, gpu_uuids, min_free_mib, gpu_total_mib=None):
         if (self.task["plan"]["kind"] != "capacity_calibration" or not self.registered_identity()
@@ -248,10 +305,12 @@ class RemoteEngine(SGLangEngine):
                 value["passed"] = bool(
                     value["config_digest"] == self.candidate["digest"]
                     and value["image"] == self.image["digest"]
+                    and value.get("image_store_sha256") == self.image.get("image_store_sha256")
                     and value["model_manifest"] == self.model["manifest_digest"]
                     and (observed_jobs is None or type(observed_jobs) is int)
                     and observed_jobs == self.candidate.get("serving", {}).get("jit_compile_jobs")
                     and self.page_size_matches(value)
+                    and self.operator_mount_matches(value)
                     and self.pid_limit_matches(value)
                     and observed_cpus == reviewed_cpus
                     and (reviewed_cpus is None or isinstance(observed_cpus, list) and all(type(i) is int for i in observed_cpus)
@@ -335,6 +394,10 @@ class RemoteEngine(SGLangEngine):
 
     def logs(self):
         return self.call("logs", {"task_id": self.task["id"]})["text"]
+
+    def layout_trace(self, nonce, identity):
+        return self.call("layout_trace", {"task_id": self.task["id"], "candidate_digest": self.candidate["digest"],
+                                         "container_id": identity["container_id"], "request_id": nonce})
 
     def failure_logs(self, action):
         host_job, task_id = self.task.get("_operation_id"), self.task["id"]

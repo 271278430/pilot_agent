@@ -29,6 +29,10 @@ def summarize_trace(path, top=20):
         document = json.loads(raw)
     except (ValueError, RecursionError) as exc:
         raise ValueError("Trace is not valid JSON") from exc
+    return summarize_document(document, top)
+
+
+def summarize_document(document, top):
     events = document.get("traceEvents") if isinstance(document, dict) else None
     if not isinstance(events, list) or len(events) > MAX_EVENTS:
         raise ValueError("Trace events are missing or exceed the event limit")
@@ -63,10 +67,45 @@ def summarize_trace(path, top=20):
     for row in rows:
         row["mean_us"] = row["total_us"] / row["count"]
         row["share_percent"] = 100 * (row["total_us"] / total)
+    shapes = observed_operator_shapes(events, {r["name"] for r in rows[:top] if r["category"] == "kernel"})
     return {"protocol": "pilot-gpu-trace-summary-v1", "event_duration_us": total,
+            **({"operator_shapes": shapes} if shapes else {}),
             "kernel_events": sum(row["count"] for row in rows if row["category"] == "kernel"),
             "distinct_groups": len(rows), "invalid_gpu_events": skipped, "top": rows[:top],
             "limitation": "Durations can overlap across streams; their sum is not wall time or utilization."}
+
+
+def observed_operator_shapes(events, kernels):
+    operators, ambiguous, rows = {}, set(), {}
+    for event in events:
+        if not isinstance(event, dict) or event.get("cat") != "cpu_op" or event.get("ph") != "X":
+            continue
+        args = event.get("args")
+        if not isinstance(args, dict):
+            continue
+        link, dims, types = (args.get(k) for k in ("External id", "Input Dims", "Input type"))
+        if (type(link) is not int or not 0 < link < 2**63 or not isinstance(dims, list) or not 0 < len(dims) <= 16
+                or not isinstance(types, list) or len(types) != len(dims) or not isinstance(event.get("name"), str)
+                or not 0 < len(event["name"]) <= 180 or not event["name"].isprintable()
+                or not all(isinstance(d, list) and len(d) <= 8 and all(type(i) is int and 0 <= i < 2**31 for i in d) for d in dims)
+                or not all(isinstance(t, str) and 0 < len(t) <= 60 and t.isprintable() for t in types)):
+            continue
+        if link in operators:
+            ambiguous.add(link)
+        operators[link] = (event["name"], dims, types)
+    for event in events:
+        if (not isinstance(event, dict) or event.get("cat") != "kernel" or event.get("ph") != "X"
+                or not isinstance(event.get("name"), str) or event["name"] not in kernels):
+            continue
+        args = event.get("args")
+        link = args.get("External id") if isinstance(args, dict) else None
+        if type(link) is int and link in operators and link not in ambiguous:
+            name, dims, types = operators[link]
+            entry = {"kernel": event["name"], "operator": name, "input_shapes": dims, "input_dtypes": types}
+            rows[json.dumps(entry, sort_keys=True)] = entry
+            if len(rows) >= 16:
+                break
+    return list(rows.values())
 
 
 def main():
