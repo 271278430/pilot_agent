@@ -337,6 +337,116 @@ def plan_catalog(tmp_path, monkeypatch):
     return make_plan_catalog(tmp_path, monkeypatch)
 
 
+def asymmetric_catalog(catalog, prefill, decode, heads=8):
+    from tests.test_distributed_planning import plan as distributed_plan
+
+    _, servers, observations, models, images = catalog
+    plan = distributed_plan()
+    for node, model, image, devices in zip(plan["nodes"], models, images, (prefill, decode), strict=True):
+        node["gpu_ids"] = devices
+        host = node["server_id"]
+        servers[host]["policy"]["approvable_gpu_ids"] = devices
+        gpu = observations[host]["gpus"][0]
+        observations[host]["gpus"] = [{**gpu, "index": i, "uuid": f"gpu-{i}"} for i in devices]
+        manifest = model["manifest"]
+        config = manifest["config"]
+        config.update(model_type="qwen3", architectures=["Qwen3ForCausalLM"], num_attention_heads=24, num_key_value_heads=heads, head_dim=16)
+        files = [{"path": path, "bytes": size, "sha256": value} for path, size, value in (
+            ("config.json", 128, digest(config)), ("tokenizer.json", 256, "1" * 64), ("model.safetensors", 1024**3, "2" * 64))]
+        manifest.update(files=files, bytes=sum(row["bytes"] for row in files), digest=digest(files))
+        model["manifest_digest"] = manifest["digest"]
+        image["environment"].update(packages={"sglang": "0.5.17"}, probe_model={
+            "architectures": config["architectures"], "manifest_digest": manifest["digest"]})
+        image["stack_recipe"]["model_types"] = ["qwen3"]
+    return plan
+
+
+@pytest.mark.parametrize("prefill,decode,heads,routes", [
+    ([7, 1], [6, 2, 4, 0], 8, [(0, 2, [0], 0), (2, 4, [0], 1), (4, 6, [1], 2), (6, 8, [1], 3)]),
+    ([6, 2, 4, 0], [7, 1], 8, [(0, 2, [0], 0), (2, 4, [1], 0), (4, 6, [2], 1), (6, 8, [3], 1)]),
+    ([6, 2, 4, 0], [7, 1], 2, [(0, 1, [0, 1], 0), (1, 2, [2, 3], 1)]),
+    ([7, 1], [6, 2, 4, 0], 2, [(0, 1, [0], 0), (0, 1, [0], 1), (1, 2, [1], 2), (1, 2, [1], 3)]),
+    ([7, 1], [6, 2, 4], 12, [(0, 4, [0], 0), (4, 6, [0], 1), (6, 8, [1], 1), (8, 12, [1], 2)]),
+])
+def test_unequal_tp_shard_routes_round_trip_without_admitting_execution(plan_catalog, prefill, decode, heads, routes):
+    service, _, _, models, images = plan_catalog
+    plan = asymmetric_catalog(plan_catalog, prefill, decode, heads)
+    plan["nodes"].reverse()
+    checked = service.preflight(plan)
+    layout = checked["kv_shard_layout"]
+    assert layout["status"] == "planned" and layout["basis"] == "static"
+    assert (layout["layer_start"], layout["layer_end"], layout["kv_heads"]) == (0, 4, heads)
+    assert layout["roles"] == {"prefill": {"server_id": "node-0", "gpu_ids": prefill}, "decode": {"server_id": "node-1", "gpu_ids": decode}}
+    assert [(r["head_start"], r["head_end"], r["prefill_ranks"], r["decode_rank"]) for r in layout["routes"]] == routes
+    assert layout["model_manifest_sha256"] == models[0]["manifest_digest"] and layout["image_digest"] == images[1]["digest"]
+    for role, args in render_commands(plan).items():
+        if role != "router":
+            assert args[args.index("--tp-size") + 1] == str(len(layout["roles"][role]["gpu_ids"]))
+    assert not checked["ready_for_review"] and not checked["ready_for_execution"]
+    assert len(checked["issues"]) == 1 and "非等宽 TP" in checked["issues"][0]
+    draft = service.create(plan)
+    assert service.get(draft["id"])["kv_shard_layout"] == layout
+    assert service.create(plan) == draft and draft["kv_shard_sha256"] == digest([draft["plan_digest"], layout])
+    assert service.review(draft["id"])["review_digest"] is None
+    inspection = service.inspect_for_agent({"task_id": draft["id"]})
+    assert inspection["kv_shard_layout"] == {**layout, "matches_saved_layout": True}
+    assert not inspection["ready_for_execution"] and "formal_run" not in inspection
+    option = service.readiness({"model_asset": "model-0"})["candidates"][0]
+    assert not option["static_review_passed"] and option["kv_shard_layout"] == layout
+    assert all("verify_unequal_tp_transfer" in role["next_checks"] for role in option["roles"])
+    images[1]["digest"] = "sha256:" + "b" * 64
+    current = service.inspect_for_agent({"task_id": draft["id"]})["kv_shard_layout"]
+    assert not current["matches_saved_layout"] and current["reason"] == "different_runtime" and current["saved_layout"] == layout
+    assert "routes" not in current and service.get(draft["id"])["kv_shard_layout"] == layout
+
+
+@pytest.mark.parametrize("change,reason", [
+    ("hybrid", "verify_full_kv_geometry"), ("mla", "verify_full_kv_geometry"), ("wrong_layers", "verify_full_kv_geometry"),
+    ("window", "verify_full_kv_geometry"), ("missing_geometry", "verify_full_kv_geometry"),
+    ("wrong_heads", "incompatible_head_shards"), ("stale_import", "verify_model_class"),
+    ("image_version", "verify_model_class"), ("incomplete_manifest", "verify_assets"),
+    ("other_model", "different_model"), ("different_runtime", "different_runtime"), ("dp_groups", "unsupported_parallel_recipe"),
+    ("hybrid_class", "unsupported_cache_layout"),
+])
+def test_unequal_tp_layout_explains_missing_or_unsupported_evidence(plan_catalog, change, reason):
+    from pilot_infra.pd_capacity import pd_kv_shard_layout
+
+    _, _, _, models, images = plan_catalog
+    topology = asymmetric_catalog(plan_catalog, [0, 1], [0, 1, 2, 3], heads=3 if change == "wrong_heads" else 8)
+    manifest = models[1]["manifest"]
+    config = manifest["config"]
+    if change == "hybrid":
+        config["layer_types"] = ["full_attention", "linear_attention"] * 2
+    elif change == "mla":
+        config["kv_lora_rank"] = 128
+    elif change == "wrong_layers":
+        config["layer_types"] = ["full_attention"]
+    elif change == "window":
+        config["sliding_window"] = 128
+    elif change == "missing_geometry":
+        del config["num_hidden_layers"]
+    elif change == "stale_import":
+        images[1]["environment"]["probe_model"]["manifest_digest"] = "e" * 64
+    elif change == "image_version":
+        images[1]["environment"]["packages"]["sglang"] = "0.5.17+custom"
+    elif change == "incomplete_manifest":
+        manifest["files"].pop()
+    elif change == "other_model":
+        manifest["files"][1]["sha256"] = "e" * 64
+        manifest["digest"] = models[1]["manifest_digest"] = images[1]["environment"]["probe_model"]["manifest_digest"] = digest(manifest["files"])
+    elif change == "different_runtime":
+        images[1]["environment"]["runtime_packages_sha256"] = "e" * 64
+    elif change == "dp_groups":
+        topology["pd_parallel"] = {**runtime_plan()["pd_parallel"], "dp_size": 2, "ep_size": 2}
+    elif change == "hybrid_class":
+        config.update(model_type="qwen3_next", architectures=["Qwen3NextForCausalLM"], layer_types=["full_attention", "linear_attention"] * 2)
+        images[1]["environment"]["probe_model"]["architectures"] = config["architectures"]
+    layout = pd_kv_shard_layout(DistributedPlan.model_validate(topology), models, images)
+    assert layout == {"status": "unavailable", "schema_version": 1, "basis": "static", "reason": reason}
+    topology["nodes"][0]["gpu_ids"] = topology["nodes"][1]["gpu_ids"]
+    assert pd_kv_shard_layout(DistributedPlan.model_validate(topology), models, images) is None
+
+
 def test_model_recommendation_explains_incompatible_native_attention_group(plan_catalog):
     service, _, _, models, images = plan_catalog
     plan = runtime_plan()

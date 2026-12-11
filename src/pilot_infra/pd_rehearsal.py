@@ -6,6 +6,8 @@ import re
 import time
 from pathlib import Path
 
+from .pd_capacity import UNEQUAL_TP_BLOCKER
+
 
 def selected_roles(baseline_role=None):
     if baseline_role is None:
@@ -41,6 +43,8 @@ def freeze_container_recipe(task, role, run_id, probe_id, deadline, *, memory_fr
     from .store import digest
 
     plan = DistributedPlan.model_validate(task["plan"])
+    if plan.unequal_pd_widths and baseline_role is None:
+        raise ValueError(UNEQUAL_TP_BLOCKER)
     if (task.get("plan_digest") != digest(task["plan"]) or plan.mode != "sglang_pd" or plan.pd_transport != "ssh_tcp"
             or plan.pd_parallel or plan.pd_runtime or role not in selected_roles(baseline_role)):
         raise ValueError("This recipe requires an intact, TP-only SGLang SSH/TCP plan")
@@ -172,6 +176,8 @@ def exercise(relay, roles, gpu_ids, *, probe_id, served_model_name, deadline, in
                 or any(type(d) is not int or not 0 <= d <= 127 for d in devices)
                 or len(set(devices)) != len(devices)):
             raise ValueError("Invalid reviewed GPU list")
+    if not baseline_role and len({len(devices) for devices in gpu_ids.values()}) != 1:
+        raise ValueError(UNEQUAL_TP_BLOCKER)
     started = time.monotonic()
     # A wall-clock adjustment cannot silently extend an active experiment.
     until = started + min(deadline - time.time(), 14400)

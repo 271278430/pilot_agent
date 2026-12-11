@@ -493,6 +493,22 @@ test('a distributed plan receipt opens that exact plan and reads per-role diagno
  assert.doesNotMatch(text(history),/sentencepiece/);assert.doesNotMatch(text(nodes(tree).find(n=>n.type==='dl')),/Options in this plan/)
  assert.deepEqual(ui.calls.map(v=>v.op),['distributed-inspect'])
 })
+test('unequal TP details show per-layer head ranges, eligible replicas and planned GPUs in each language',async()=>{
+ const id='c'.repeat(32)
+ const layout={schema_version:1,basis:'static',status:'planned',architecture:'Qwen3ForCausalLM',layer_start:0,layer_end:24,
+   roles:{prefill:{gpu_ids:[5,1,3,7]},decode:{gpu_ids:[6,0]}},routes:[{head_start:0,head_end:1,prefill_ranks:[0,1],decode_rank:0}]}
+ for(const [lang,heading,layers,stale,reason] of [
+   ['en','KV shard plan for unequal TP widths','Layers','Shard record saved with this draft','runtime environment digests differ'],
+   ['zh','非等宽 TP 的 KV 分片规划','适用层','保存草稿时的分片记录','运行环境摘要不一致']]){
+   const ui=fixture(()=>({ok:true,value:{task_id:id,integrity:true,mode:'sglang_pd',nodes:[],kv_shard_layout:{
+     basis:'static',status:'unavailable',reason:'different_runtime',matches_saved_layout:false,saved_layout:layout}}}),
+     'DistributedPreparation',{taskId:id},lang)
+   ui.render();await settle()
+   const value=text(ui.render())
+   for(const part of [heading,layers+' 0–23',stale,reason,'KV 0 · prefill 0 (GPU 5) / prefill 1 (GPU 1) → decode 0 (GPU 6)'])
+     assert.ok(value.includes(part),part)
+ }
+})
 test('reloading plan readiness immediately retires the previous result and allows retry after failure',async()=>{
  const id='c'.repeat(32)
  let respond

@@ -333,6 +333,8 @@ def diagnose_trace(task, trial, summary, *, requires_state, keep_partial=False):
         elif thread_failures:
             summary.update(stage="runtime_threads_exhausted", affected_roles=sorted(thread_failures))
         return summary
+    if len(trial.nodes["prefill"].gpu_ids) != len(trial.nodes["decode"].gpu_ids):
+        return {**summary, "stage": "parallel_transfer_incomplete"}
     if (plan.get("pd_parallel") or {}).get("dp_size", 1) != 1:
         return diagnose_parallel(task, trial, summary)
     ranks = len(trial.nodes["prefill"].gpu_ids)

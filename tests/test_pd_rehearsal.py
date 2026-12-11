@@ -324,6 +324,33 @@ def test_ordinary_verified_model_keeps_kv_only_observation(trial, tmp_path):
     assert result["extra_state_returns"] == result["aux_returns"] == "unobserved" and not result["formal_acceptance"]
 
 
+def test_equal_rank_trace_cannot_prove_an_unequal_tp_pair_or_start_its_rehearsal(trial):
+    from pilot_infra.pd_rehearsal import freeze_container_recipe
+    from tests.test_distributed_planning import tcp_plan
+
+    _, service, _, receipt = trial
+    topology = tcp_plan()
+    topology["request_id"] = "asymmetric-123"
+    topology["nodes"][1]["gpu_ids"] = [1, 3]
+    task = service.create(topology)
+    receipt.update(task_id=task["id"], transport="ssh_tcp")
+    receipt["nodes"]["decode"]["gpu_ids"] = [1, 3]
+    summary = record(service, receipt)
+    assert summary["generation_observed"] and not summary["formal_acceptance"]
+    assert summary["stage"] == "parallel_transfer_incomplete"
+    settings = dict(run_id="c" * 32, probe_id="d" * 32, deadline=int(time.time()) + 300,
+                    memory_fraction=0.18, attention_backend="triton", chunked_prefill_size=1024, disable_cuda_graph=True,
+                    trust_remote_code=False, mini_lb=False, request_timeout=120, startup_timeout=120)
+    with pytest.raises(ValueError, match="非等宽 TP"):
+        freeze_container_recipe(task, "decode", **settings)
+    assert freeze_container_recipe(task, "decode", baseline_role="decode", **settings)["frozen"]["tp_size"] == 2
+    relay = Relay()
+    with pytest.raises(ValueError, match="非等宽 TP"):
+        exercise(relay, {"prefill": "left", "decode": "right"}, {"left": [0], "right": [1, 3]},
+                 probe_id=MARKER, served_model_name="fixture", deadline=time.time()+300, inspect_devices=lambda _: {}, checkpoint=lambda _: None)
+    assert not relay.commands
+
+
 @pytest.mark.parametrize("registered", [True, False])
 def test_reported_weight_mismatch_is_retained_without_accepting_the_generation(trial, tmp_path, registered):
     _, service, _, receipt = trial

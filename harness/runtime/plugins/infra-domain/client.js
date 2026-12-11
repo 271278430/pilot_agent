@@ -635,6 +635,24 @@ window.__ModuleLoader__.load({
       const coldStartStates=localizedMap({boot:'进程启动中',loading:'加载中',ready:'就绪',failed:'失败'})
       const missingDependencies=row=>['missing_modules','missing_libraries','missing_distributions','incompatible_imports'].flatMap(key=>row[key]??[])
       const capacityChecks=localizedMap({measure_state_pool:'核对线性状态池的实际槽数和数据类型',measure_draft_buffers:'测量推测解码缓冲区',inspect_cache_layout:'核验模型缓存布局',inspect_attention_sharding:'核验注意力头的分片方式',test_shorter_context:'用较短上下文复验单请求',test_lower_concurrency:'降低请求槽位上限后复测',review_weight_placement:'核对权重分片与静态预算',measure_rank_peaks:'记录每个 rank 的启动和推理峰值'})
+      const shardIssues=localizedMap({unsupported_parallel_recipe:'此布局需要单组 TP 的原生 K/V 配方。',verify_assets:'请核验两端模型清单与固定镜像。',
+        verify_model_class:'请核验 SGLang 0.5.17 支持的原生模型类。',verify_full_kv_geometry:'请核对完整注意力层、头数及额外缓存状态。',
+        unsupported_cache_layout:'此模型类的跨宽分片需要单独核验 KV 和其他状态。',
+        different_model:'两端的模型清单或配置不一致。',different_runtime:'两端的镜像或运行环境摘要不一致。',
+        incompatible_head_shards:'查询头或 KV 头无法按所选 TP 宽度分片或复制。'})
+      function shardDetails(layout){
+        if(!layout||layout.basis!=='static')return null
+        const range=(start,end)=>start===end-1?String(start):start+'–'+(end-1)
+        const rank=(role,id)=>role+' '+id+' (GPU '+layout.roles[role].gpu_ids[id]+')'
+        return h('details',null,h('summary',null,T('非等宽 TP 的 KV 分片规划')),
+          layout.matches_saved_layout===false&&h('p',null,T('当前核验结果与保存草稿时的分片记录不同。')),
+          layout.saved_layout&&h('details',null,h('summary',null,T('保存草稿时的分片记录')),shardDetails(layout.saved_layout)),
+          layout.status!=='planned'?h('p',null,shardIssues[layout.reason]??T('核验模型缓存布局')):
+          h('div',null,h('p',null,layout.architecture+' · '+T('适用层')+' '+range(layout.layer_start,layout.layer_end)),
+            h('p',null,T('每行覆盖 K 和 V。多个 Prefill rank 表示同一头的候选副本，实际发送者需按请求核验。')),
+            h('ul',null,...layout.routes.map(row=>h('li',{key:row.decode_rank+'-'+row.head_start},'KV '+range(row.head_start,row.head_end)+' · '+
+              row.prefill_ranks.map(id=>rank('prefill',id)).join(' / ')+' → '+rank('decode',row.decode_rank))))))
+      }
       function capacityDetails(advice){
         if(!advice)return null
         const gib=value=>(value/1024**3).toFixed(2)+' GiB'
@@ -1208,6 +1226,7 @@ window.__ModuleLoader__.load({
           data.integrity!==true?h('p',{role:'alert'},T('方案内容与保存的摘要不一致')):h('div',null,
             h('strong',null,data.title),
             rayCapacity(data.mode,data.ray_capacity),
+            shardDetails(data.kv_shard_layout),
             !rayRun&&(data.formal_execution_blocker||!data.formal_run)&&h('p',{className:'infra-meta'},T(data.formal_execution_blocker??'正式跨机推理待验收')),
             rayRun,
             data.mode==='sglang_pd'&&formalPDRun(data.formal_run,data.pd_decode_radix_cache),
@@ -2125,7 +2144,8 @@ window.__ModuleLoader__.load({
           return savedDecision===report.evidence_sha256?h('p',{role:'status'},T('比较结论已保存。')):btn(T('保存比较结论'),save,saving)
         }
         const seedSteps=localizedMap({static_budget_below_weights:'当前静态比例与标称显存对应的预算低于权重参考值',review_peer_network:'核验两端通道、端口和传输隔离',review_runtime_limits:'核验引擎配额并发起静态预检',verify_matching_images:'核验两端镜像内容一致',verify_rank_capacity:'核对所选 TP 组的显存与模型容量'})
-        const label=key=>pdPlanningSteps[key]??seedSteps[key]??capacityChecks[key]??prepActions[key]??additionalDeploymentChecks[key]??calibrationBlockers[key]??key
+        const label=key=>key==='verify_unequal_tp_transfer'?T('非等宽 TP 需要站点逐请求核验各层 KV 头的发送 rank、接收内容与 Decode 提交。'):
+          pdPlanningSteps[key]??seedSteps[key]??capacityChecks[key]??prepActions[key]??additionalDeploymentChecks[key]??calibrationBlockers[key]??key
         const hasPDChecks=result&&!gpuCount&&(result.nodes?.length>0||result.candidates?.length>0||result.asset_proposal||
           result.prior_pd_transfers?.length>0||result.prior_transport_benchmarks?.length>0||result.prior_native_failures?.length>0||
           (!result.deployment_advice&&result.next_checks?.length>0))
@@ -2178,6 +2198,7 @@ window.__ModuleLoader__.load({
             ...(result.candidates??[]).map(candidate=>h('div',{key:candidate.source_task_id},h('strong',null,candidate.title),
               h('p',null,T(candidate.static_review_passed?'静态条件已满足':'静态条件待处理')+' · '+candidate.pd_transport),
               candidate.backend_check&&h('p',null,label(candidate.backend_check)),
+              shardDetails(candidate.kv_shard_layout),
               draftTransportAdvice(candidate.transport_advice,openDraft),
               ...candidate.roles.map(n=>h('p',{key:n.role},n.role+' · '+n.server_id+' · GPU '+n.gpu_ids.join(', '),
                 Number.isFinite(n.draft_mem_fraction_static)&&' · '+T(n.fraction_source==='static_recipe_default'?'草稿默认静态显存比例':'草稿登记的静态显存比例')+' '+n.draft_mem_fraction_static,
@@ -2504,6 +2525,7 @@ window.__ModuleLoader__.load({
             btn(T('静态预检'),()=>{try{act('preflight',payload())}catch(e){setError(e.message)}},busy),h('button',{type:'submit',disabled:busy,className:'infra-primary'},T('保存拓扑草稿')))),
           result&&h('section',null,h('h3',null,result.ready_for_review?T('静态条件已满足'):T('静态条件待处理')),h('p',null,T('方案：')+(result.plan?.title??'')),...(result.issues??[]).map((x,i)=>h('p',{key:i},domainDiagnostic(x))),...(result.execution_blockers??[]).map((x,i)=>h('p',{key:'block-'+i,className:'infra-meta'},T('执行待完成：')+T(x))),...(result.limitations??[]).map((x,i)=>h('p',{key:'limit-'+i,className:'infra-meta'},T(x))),
             !result.approval&&rayCapacity(result.plan?.mode,result.nodes?.find(n=>n.capacity_inputs)?.capacity_inputs),
+            shardDetails(result.kv_shard_layout),
             !result.approval&&result.plan?.pd_decode_radix_cache===true&&h('p',null,T('本方案启用 Decode 设备前缀缓存')),
             !result.approval&&onlineRunScope(result.plan),
             result.enrollment&&h('section',{className:'infra-evidence'},h('h4',null,T(result.enrollment.purpose?'RDMA 资格实验配方':'待登记的站点配方')),

@@ -16,7 +16,12 @@ from .distributed_preparation import current_observation, device_preparation, fr
 from .distributed_recipes import pd_site_check
 from .node_authority import allowed_operations
 from .pd_baseline_history import baseline_target, matching_baselines, performance_experience
-from .pd_capacity import frozen_fractions, pd_capacity_advice, sglang_attention_layout
+from .pd_capacity import (
+    frozen_fractions,
+    pd_capacity_advice,
+    pd_kv_shard_layout,
+    sglang_attention_layout,
+)
 from .resource_assessment import (
     GIB,
     check_capacity,
@@ -519,17 +524,22 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
     from .pd_transport_benchmark import advice_for_draft
 
     for task_id, plan in drafts:
+        shards = pd_kv_shard_layout(plan, models, images)
         roles = [_role_checks(plan, n, inventory[n.server_id], observations[n.server_id], registered[n.server_id],
                               executors[n.server_id], matches[n.model_asset], locks, sizes[n.server_id],
                               images_by_node.get((n.server_id, n.image_asset))) for n in plan.nodes]
+        if shards:
+            for role in roles:
+                role["next_checks"].append("verify_unequal_tp_transfer")
         gaps = sum(len(n["next_checks"]) for n in roles)
         checked = not gaps and service.preflight(plan.model_dump())["ready_for_review"]
         backend = pd_site_check(plan.pd_transport, ((observations[n.server_id] or {}).get("accelerator_platform") for n in plan.nodes))
-        path_advice = advice_for_draft(plan, result.get("prior_transport_benchmarks", []))
+        path_advice = None if shards else advice_for_draft(plan, result.get("prior_transport_benchmarks", []))
         candidates.append({"source_task_id": task_id, "title": plan.title, "pd_transport": plan.pd_transport,
                            "context_length": plan.context_length, "max_concurrency": plan.max_concurrency,
                            "roles": roles, "condition_gaps": gaps, "static_review_passed": bool(checked),
                            "backend_check": backend, "next_checks": [backend] if checked else ["inspect_saved_plan", backend],
+                           **({"kv_shard_layout": shards} if shards else {}),
                            **({"transport_advice": path_advice} if path_advice else {})})
     candidates.sort(key=lambda c: (not c["static_review_passed"], c["backend_check"] != "review_musa_tcp_site",
                                    any("static_budget_below_weights" in role["next_checks"] for role in c["roles"]),

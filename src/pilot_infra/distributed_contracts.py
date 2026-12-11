@@ -186,6 +186,10 @@ class DistributedPlan(Contract):
     def ray_tensor_parallel_size(self):
         return self.ray_parallel.tensor_parallel_size if self.ray_parallel else sum(len(node.gpu_ids) for node in self.nodes)
 
+    @property
+    def unequal_pd_widths(self):
+        return self.mode == "sglang_pd" and len(self.nodes[0].gpu_ids) != len(self.nodes[1].gpu_ids)
+
     @model_validator(mode="after")
     def topology(self):
         if self.pd_online_protocol and not self.pd_online_serving:
@@ -277,8 +281,8 @@ class DistributedPlan(Contract):
                     raise ValueError("RDMA设备数量须为一个或与GPU数量一致")
             if self.mode == "sglang_pd" and self.pd_transport == "ssh_tcp" and devices:
                 raise ValueError("SSH/TCP方案不使用RDMA设备")
-        if len({len(n.gpu_ids) for n in self.nodes}) != 1:
-            raise ValueError("初版跨机配方要求两节点使用相同数量的GPU")
+        if self.mode != "sglang_pd" and len(self.nodes[0].gpu_ids) != len(self.nodes[1].gpu_ids):
+            raise ValueError("Ray 配方要求两节点使用相同数量的 GPU")
         return self
 
 

@@ -107,7 +107,7 @@ def model_context_limit(config):
     return limit if type(limit) is int and limit > 0 else None
 
 
-def _manifest_weight_bytes(manifest):
+def manifest_weight_bytes(manifest):
     files = manifest.get("files")
     if not isinstance(files, list) or not files:
         return None
@@ -151,7 +151,7 @@ def hybrid_capacity(model, context, concurrency):
     geometry = _hybrid_attention_geometry(text)
     if not geometry or any(key in text for key in ("k_head_dim", "v_head_dim", "qk_nope_head_dim", "qk_rope_head_dim")):
         return None
-    weights = _manifest_weight_bytes(manifest)
+    weights = manifest_weight_bytes(manifest)
     if weights is None:
         return None
     return {

@@ -39,8 +39,10 @@ from .node_authority import allowed_operations, current_node_check, require_oper
 from .parallel_layout import ray_layout, verified_ray_layout
 from .pd_baseline_history import baseline_target, matching_baselines
 from .pd_capacity import (
+    UNEQUAL_TP_BLOCKER,
     frozen_fractions,
     pd_capacity_advice,
+    pd_kv_shard_layout,
     role_capacity_inputs,
     sglang_attention_layout,
 )
@@ -268,6 +270,9 @@ class DistributedService:
         plan = DistributedPlan.model_validate(args)
         projected = self.infra.assets.read()
         nodes, issues = [], []
+        shards = pd_kv_shard_layout(plan, projected["models"], projected["images"])
+        if shards:
+            issues.append(UNEQUAL_TP_BLOCKER)
         pd_commands = (render_commands(plan.model_dump()) if plan.mode == "sglang_pd"
                        and (plan.pd_parallel is None or plan.pd_runtime is not None) else None)
         if plan.pd_parallel is not None and plan.pd_runtime is None:
@@ -552,6 +557,7 @@ class DistributedService:
         if plan.pd_parallel is not None:
             blockers.append("执行并行配方需要核验本次环境、角色分组及每个请求实际参与的设备。")
         return {"plan": plan.model_dump(), "nodes": nodes, "issues": issues,
+                **({"kv_shard_layout": shards} if shards else {}),
                 "ready_for_review": not issues, "ready_for_execution": False,
                 "execution_blockers": blockers,
                 "limitations": limitations}
@@ -596,7 +602,12 @@ class DistributedService:
             raise ValueError("设备或端口已由其他Pilot任务预留")
 
     def create(self, args, session_id=None, *, adoption=None, proposal=None):
-        plan = DistributedPlan.model_validate(args).model_dump()
+        topology = DistributedPlan.model_validate(args)
+        plan = topology.model_dump()
+        shards = None
+        if topology.unequal_pd_widths:
+            projected = self.infra.assets.read()
+            shards = pd_kv_shard_layout(topology, projected["models"], projected["images"])
         with self.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT data FROM pd_tasks WHERE request_id=?", (plan["request_id"],)).fetchone()
@@ -622,6 +633,8 @@ class DistributedService:
             task = {"id": uuid.uuid4().hex, "plan": plan, "plan_digest": digest(plan),
                     "server_ids": [n["server_id"] for n in plan["nodes"]], "status": "draft",
                     "restored": True, "created_at": self.clock()}
+            if shards:
+                task.update(kv_shard_layout=shards, kv_shard_sha256=digest([task["plan_digest"], shards]))
             if adoption:
                 task["adoption"] = adoption
             if session_id:
@@ -756,6 +769,12 @@ class DistributedService:
                     "ready_for_execution": False, **options, **self._archived_observations(request, task, plan)}
         assets = {(a["server_id"], a["kind"], a["asset_id"]): a for a in self.assets.rows("fleet_assets")}
         models, images = self.assets.projected()
+        shards = pd_kv_shard_layout(plan, models, images)
+        if shards:
+            saved = task.get("kv_shard_layout")
+            valid_saved = task.get("kv_shard_sha256") == digest([task["plan_digest"], saved])
+            shards = {**shards, "matches_saved_layout": valid_saved and saved == shards,
+                      **({"saved_layout": saved} if valid_saved and saved != shards else {})}
         projected = {(a["server_id"], kind, a["id"]): a for kind, group in (("model", models), ("image", images)) for a in group}
         commands = (render_commands(task["plan"]) if plan.mode == "sglang_pd"
                     and (plan.pd_parallel is None or plan.pd_runtime is not None) else {})
@@ -836,6 +855,7 @@ class DistributedService:
             "served_model_name": plan.served_model_name,
             "pd_transport": plan.pd_transport if plan.mode == "sglang_pd" else None,
             "nodes": nodes,
+            **({"kv_shard_layout": shards} if shards else {}),
             **ray_result,
             **archived,
             **({"formal_run": formal} if formal else {}),
@@ -848,7 +868,7 @@ class DistributedService:
             "ready_for_execution": False,
             "formal_execution_blocker": ("需要审阅独占 Ray 网络和 CUDA 卡。" if plan.ray_site else
                                          "Ray 模型推理需要选用已登记的 CUDA Ray 站点。" if plan.mode != "sglang_pd"
-                                          else self.execution_blocker),
+                                          else UNEQUAL_TP_BLOCKER if shards else self.execution_blocker),
             "limitations": ["准备检查使用已登记资产和整机观测；模型标签是当前登记名称。",
                             "试跑回执用于诊断；正式部署还需受管启动和独立请求验收。"],
         }
@@ -1209,7 +1229,7 @@ class DistributedService:
             return False
         reviewed_nodes = scope.get("nodes")
         nodes = task["plan"]["nodes"]
-        if not isinstance(reviewed_nodes, list) or len(reviewed_nodes) != len(nodes):
+        if not isinstance(reviewed_nodes, list) or len(reviewed_nodes) != 2 or len(nodes) != 2:
             return False
         identities = {}
         for node in reviewed_nodes:
@@ -1223,7 +1243,8 @@ class DistributedService:
         if set(identities) != {node["server_id"] for node in nodes} or len(set(identities.values())) != len(nodes):
             return False
         if task["plan"]["mode"] == "sglang_pd":
-            if task["plan"].get("pd_transport", "rdma") != "ssh_tcp":
+            if (task["plan"].get("pd_transport", "rdma") != "ssh_tcp"
+                    or len(nodes[0]["gpu_ids"]) != len(nodes[1]["gpu_ids"])):
                 return False
             requirements = DistributedService.reviewed_pd_state_requirements(task)
             if requirements is None:

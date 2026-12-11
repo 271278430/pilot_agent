@@ -80,12 +80,23 @@ def test_topology_rejects_duplicate_nodes_missing_ports_and_unsupported_addresse
         lambda v: v["nodes"][0].update(address="127.0.0.1"),
         lambda v: v["nodes"][0]["ports"].pop("bootstrap"),
         lambda v: v["nodes"][0]["ports"].update(router=31001),
-        lambda v: v["nodes"][1].update(gpu_ids=[1, 2]),
+        lambda v: v["nodes"][1].update(gpu_ids=[1, 1]),
     ):
         changed = copy.deepcopy(value)
         mutate(changed)
         with pytest.raises(ValidationError):
             DistributedPlan.model_validate(changed)
+
+
+@pytest.mark.parametrize("mode,flag", [("sglang_ray", None), ("vllm_ray", None),
+                                      ("sglang_pd", "pd_online_serving"), ("sglang_pd", "pd_decode_radix_cache")])
+def test_unequal_widths_require_a_planning_only_pd_draft(mode, flag):
+    topology = tcp_plan() if flag else plan(mode)
+    topology["nodes"][1]["gpu_ids"] = [3, 1]
+    if flag:
+        topology[flag] = True
+    with pytest.raises(ValidationError):
+        DistributedPlan.model_validate(topology)
 
 
 def test_decode_prefix_cache_is_frozen_only_in_the_reviewed_ssh_tcp_role():
@@ -1427,6 +1438,18 @@ def test_parallel_pd_never_uses_legacy_all_rank_evidence():
     evidence = simulated_evidence(task)
     assert not DistributedService.verified_evidence(task, evidence)
     with pytest.raises(ValueError, match="participating-rank"):
+        PDEvidenceAccumulator(task)
+
+
+def test_all_rank_receipts_do_not_establish_unequal_width_shard_transfers():
+    from pilot_infra.pd_evidence import PDEvidenceAccumulator
+
+    task = evidence_task("sglang_pd")
+    task["plan"]["nodes"][1]["gpu_ids"].append(4)
+    task["plan_digest"] = task["review"]["scope"]["plan_digest"] = digest(task["plan"])
+    task["review"]["digest"] = digest(task["review"]["scope"])
+    assert not DistributedService.verified_evidence(task, simulated_evidence(task))
+    with pytest.raises(ValueError, match="KV head"):
         PDEvidenceAccumulator(task)
 
 

@@ -4,7 +4,10 @@ import math
 import re
 
 from .distributed_preparation import runtime_preparation
-from .resource_assessment import gpu_occupancy_known, model_requirements
+from .resource_assessment import gpu_occupancy_known, manifest_weight_bytes, model_requirements
+from .store import digest
+
+UNEQUAL_TP_BLOCKER = "非等宽 TP 需要站点逐请求核验各层 KV 头的发送 rank、接收内容与 Decode 提交。"
 
 
 def frozen_fractions(receipt, task_id, plan_digest):
@@ -92,6 +95,72 @@ def sglang_attention_layout(plan, node, model, image):
                 else:
                     result[key + "_per_rank"] = heads // group
     return result
+
+
+def _head_ranges(width, heads):
+    size, replicas = max(1, heads // width), max(1, width // heads)
+    return [(rank // replicas * size, (rank // replicas + 1) * size) for rank in range(width)]
+
+
+def pd_kv_shard_layout(plan, models, images):
+    if not plan.unequal_pd_widths:
+        return None
+    result = {"schema_version": 1, "basis": "static", "status": "unavailable"}
+    if plan.pd_parallel and (not plan.pd_runtime or plan.pd_parallel.dp_size != 1 or plan.pd_parallel.ep_size != 1
+            or plan.pd_runtime.nextn or plan.pd_runtime.trust_remote_code):
+        return {**result, "reason": "unsupported_parallel_recipe"}
+    roles, configs, manifests, image_pins = {}, [], set(), set()
+    for node in plan.nodes:
+        model = next((m for m in models if m.get("server_id") == node.server_id and m["id"] == node.model_asset), None)
+        image = next((i for i in images if i.get("server_id") == node.server_id and i["id"] == node.image_asset), None)
+        manifest = (model or {}).get("manifest")
+        if (not isinstance(manifest, dict) or not isinstance(manifest.get("config"), dict)
+                or manifest_weight_bytes(manifest) is None or model.get("manifest_digest") != manifest["digest"]
+                or not image
+                or image.get("backend") != "docker" or not re.fullmatch("sha256:[0-9a-f]{64}", str(image.get("digest")))):
+            return {**result, "reason": "verify_assets"}
+        layout = sglang_attention_layout(plan, node, model, image)
+        if not layout:
+            return {**result, "reason": "verify_model_class"}
+        if layout["architecture"] not in {"LlamaForCausalLM", "Qwen2ForCausalLM", "Qwen3ForCausalLM", "Qwen3MoeForCausalLM"}:
+            return {**result, "reason": "unsupported_cache_layout"}
+        config = model["manifest"]["config"]
+        layers, heads = config.get("num_hidden_layers"), config.get("num_key_value_heads")
+        quantization = config.get("quantization_config") or {}
+        if (not model_requirements(model, plan.context_length, 1)["known"]
+                or not all(type(n) is int and 1 <= n <= 65536 for n in (layers, heads, config.get("num_attention_heads")))
+                or "layer_types" in config and config["layer_types"] != ["full_attention"] * layers
+                or config.get("sliding_window") is not None and config.get("use_sliding_window") is not False
+                or any(config.get(k) for k in ("auto_map", "text_config", "kv_cache_scheme", "kv_cache_dtype",
+                                               "attention_chunk_size", "num_nextn_predict_layers"))
+                or not isinstance(quantization, dict) or quantization.get("kv_cache_scheme")):
+            return {**result, "reason": "verify_full_kv_geometry"}
+        if layout["issues"] or layout["attention_tp_size"] != len(node.gpu_ids):
+            return {**result, "reason": "incompatible_head_shards"}
+        roles[node.role] = {"server_id": node.server_id, "gpu_ids": node.gpu_ids}
+        configs.append(config)
+        manifests.add(model["manifest_digest"])
+        image_pins.add((image["digest"], digest(image["environment"])))
+    if len(manifests) != 1 or configs[0] != configs[1]:
+        return {**result, "reason": "different_model"}
+    if len(image_pins) != 1:
+        return {**result, "reason": "different_runtime"}
+    config = configs[0]
+    heads = config["num_key_value_heads"]
+    sources = {}
+    for rank, span in enumerate(_head_ranges(len(roles["prefill"]["gpu_ids"]), heads)):
+        sources.setdefault(span, []).append(rank)
+    routes = []
+    for target, (left, right) in enumerate(_head_ranges(len(roles["decode"]["gpu_ids"]), heads)):
+        for (start, end), ranks in sources.items():
+            if max(left, start) < min(right, end):
+                routes.append({"head_start": max(left, start), "head_end": min(right, end),
+                               "prefill_ranks": ranks, "decode_rank": target})
+    image_digest, environment_digest = image_pins.pop()
+    return {**result, "status": "planned", "roles": roles, "model_manifest_sha256": manifests.pop(),
+            "image_digest": image_digest, "environment_sha256": environment_digest,
+            "architecture": config["architectures"][0], "sglang_version": "0.5.17",
+            "layer_start": 0, "layer_end": config["num_hidden_layers"], "kv_heads": heads, "routes": routes}
 
 
 def _device_budget(observation, gpu_ids, fraction):

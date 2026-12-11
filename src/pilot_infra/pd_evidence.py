@@ -39,6 +39,8 @@ class PDEvidenceAccumulator:
         nodes = task["plan"].get("nodes", [])
         if len(nodes) != 2 or {node.get("role") for node in nodes} != {"prefill", "decode"}:
             raise ValueError("Invalid PD topology")
+        if len(nodes[0]["gpu_ids"]) != len(nodes[1]["gpu_ids"]):
+            raise ValueError("Unequal TP requires per-request KV head observations across both roles")
         self.nodes = {node["role"]: node for node in nodes}
         self.http = None
         self.routes = {}
