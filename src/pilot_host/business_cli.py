@@ -17,6 +17,7 @@ def main(argv=None):
     parser.add_argument("--context-length", type=int, help="Target context length in tokens")
     parser.add_argument("--concurrency", type=int, help="Target concurrent request count")
     parser.add_argument("--objective", choices=["resource_efficiency", "latency", "throughput"])
+    parser.add_argument("--comparison-engine", choices=["sglang", "vllm"], help="Compare measured placements using this engine")
     parser.add_argument("--ttft-slo-ms", type=float, help="First-token latency target for measuring SLO-qualified requests per second")
     parser.add_argument("--pd-transport", choices=["rdma", "ssh_tcp"], help="Filter the PD candidates by transport")
     parser.add_argument("--review-digest", help="Reviewed digest for a distributed start or a saved layout comparison")
@@ -28,6 +29,19 @@ def main(argv=None):
     parser.add_argument("--output", type=Path)
     parser.add_argument("--source-root", type=Path, help="Installed SGLang package directory for candidate export")
     args = parser.parse_args(argv)
+    if args.category == "distributed" and args.action in {"site-registration", "site-save"}:
+        from pilot_infra.service import InfraService
+
+        options = {key for key, value in vars(args).items() if value is not None} - {"root", "category", "action"}
+        if args.action == "site-registration" and options == {"server_id"} and len(args.server_id) == 1:
+            payload = {"server_id": args.server_id[0]}
+        elif args.action == "site-save" and options == {"file"}:
+            payload = json.loads(args.file.read_text(encoding="utf-8-sig"))
+        else:
+            parser.error("Use site-registration --server-id ID or site-save --file CHANGE")
+        result = InfraService(args.root, spawn_jobs=False).dispatch("distributed-" + args.action, "", "owner", payload)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
     if args.category in {"optimization", "serving"}:
         from pilot_host.owner_rpc import owner_request
 
@@ -75,7 +89,8 @@ def main(argv=None):
     advice = args.category == "distributed" and args.action in ("recommend", "readiness")
     filters = {key: value for key, value in (
         ("model_asset", args.model_asset), ("context_length", args.context_length), ("concurrency", args.concurrency),
-        ("objective", args.objective), ("pd_transport", args.pd_transport), ("ttft_slo_ms", args.ttft_slo_ms)) if value is not None}
+        ("objective", args.objective), ("comparison_engine", args.comparison_engine),
+        ("pd_transport", args.pd_transport), ("ttft_slo_ms", args.ttft_slo_ms)) if value is not None}
     if filters and not advice:
         parser.error("Deployment advice filters apply to distributed recommend or readiness")
     if advice:
@@ -117,10 +132,10 @@ def main(argv=None):
         if len(args.server_id or []) != 1 or any((args.file, args.task_id, args.review_digest, args.run_id,
                                      args.phase, args.baseline_id, args.output)):
             parser.error("distributed site-check requires only --server-id ID")
-    if (args.category, args.action) == ("distributed", "probe-site-lane"):
+    if args.category == "distributed" and args.action in {"probe-site-lane", "online-target"}:
         if not args.task_id or any((args.file, args.server_id, args.review_digest, args.run_id,
                                     args.phase, args.baseline_id, args.output)):
-            parser.error("distributed probe-site-lane requires only --task-id ID")
+            parser.error(f"distributed {args.action} requires only --task-id ID")
     if args.review_digest is not None and (args.category, args.action) != ("distributed", "start"):
         parser.error("--review-digest applies to distributed start")
     if args.output is not None and (args.category, args.action) != ("distributed", "export-state-batch"):
@@ -137,7 +152,7 @@ def main(argv=None):
         limit_mib = 24 if args.action == "attach-batch-material" else 4
         if args.file.stat().st_size > limit_mib * 1024**2:
             parser.error(f"Distributed receipt exceeds the {limit_mib} MiB limit")
-    payload = json.loads(args.file.read_text(encoding="utf-8")) if args.file else {}
+    payload = json.loads(args.file.read_text(encoding="utf-8-sig")) if args.file else {}
     if args.category == "software":
         from pilot_infra.build_service import BuildService
 
@@ -179,20 +194,20 @@ def main(argv=None):
             value = export_state_batch(args.output)
         elif args.action == "site-check":
             value = InfraService(args.root).dispatch("infra-distributed-site-check", "", "owner", {"server_id": args.server_id[0]})
-        elif args.action == "probe-site-lane":
+        elif args.action in {"probe-site-lane", "online-target"}:
             from pilot_infra.distributed_contracts import DistributedInspect
 
             from .owner_rpc import owner_request
 
             target = DistributedInspect(task_id=args.task_id)
-            value = owner_request(args.root, "pilot-infra-api", "distributed-probe-site-lane",
+            value = owner_request(args.root, "pilot-infra-api", "distributed-" + args.action,
                                   target.model_dump(), timeout=180)
         elif advice:
             try:
                 value = InfraService(args.root).dispatch("infra-distributed-readiness", "", "owner", payload if args.file else filters)
             except ValueError as exc:
                 parser.error(str(exc))
-        elif args.action in {"create", "preflight"} and args.file and not args.task_id:
+        elif args.action in {"create", "preflight", "adopt"} and args.file and not args.task_id:
             value = InfraService(args.root).dispatch("infra-distributed-" + args.action, "", "owner", payload)
         elif args.action in {"review", "view", "stop", "recover"} and args.task_id and not args.file:
             value = InfraService(args.root).dispatch("infra-distributed-" + args.action, "", "owner",
@@ -304,7 +319,7 @@ def main(argv=None):
                                                      {"task_id": args.task_id, **({"run_id": args.run_id} if args.run_id else {})})
         else:
             parser.error("Use site-check --server-id ID, recommend|readiness [--model-asset ID] [--server-id ID] [--objective GOAL] or --file FILTERS, create|preflight --file PLAN, review|view|stop|recover --task-id ID, "
-                         "probe-site-lane|probe-rdma-site|rdma-record --task-id ID, "
+                         "probe-site-lane|probe-rdma-site|rdma-record|online-target --task-id ID, "
                          "start --task-id ID --review-digest DIGEST, inspect --task-id ID [--run-id ID], probe|rehearsal-status --task-id ID, record-trial|record-workload --file RECEIPT, "
                          "workload-result|rehearsal-material|rehearsal-layout|rehearsal-settle|rehearsal-cleanup|rehearsal-cleanup-plan --task-id ID --file JSON, "
                          "verify-transfer-fixture --file RECEIPT, export-state-batch --output FILE.zip, export-site-runtime --output NEW.pyz, "

@@ -12,7 +12,7 @@ import struct
 import time
 
 from . import pd_site_aux
-from .pd_site_content import _pilot_pd_content, valid_content
+from .pd_site_content import _pilot_pd_content, _pilot_pd_ranges, valid_content, valid_reuse
 from .pd_site_runtime import observe_runtime, validate_watch
 
 CHAT = "srt/entrypoints/openai/serving_chat.py"
@@ -25,12 +25,17 @@ LEGACY_CANDIDATE = {
     CHAT: "3bf788dcd4b269ac0ee466954c94f0a7440c0cdc2496bd1bcad31150697ec425",
     DECODE: "5823c7da9b23f1ec645ad035ba20abb4067df4ed5ad8d772a10c864320fe035d",
 }
-CANDIDATE = {**LEGACY_CANDIDATE, DECODE: "e847302bca699182c515fa0d6d32d20d883d4dd251f0f478d3ab371694f322e5"}
+FULL_TRANSFER_CANDIDATE = {**LEGACY_CANDIDATE, DECODE: "e847302bca699182c515fa0d6d32d20d883d4dd251f0f478d3ab371694f322e5"}
+CANDIDATE = {**LEGACY_CANDIDATE, DECODE: "a16025cda7495e49d3345ad268f85b088299c088a07bda7ba3baf0da52a01cc1"}
 LEGACY_AUX_SOURCES = {**LEGACY_CANDIDATE, pd_site_aux.CONNECTOR: pd_site_aux.RECEIVER_PIN,
                       pd_site_aux.CODEC: pd_site_aux.ORIGINAL_CODEC}
 AUX_SOURCES = {**CANDIDATE, pd_site_aux.CONNECTOR: pd_site_aux.RECEIVER_PIN,
                pd_site_aux.CODEC: pd_site_aux.ORIGINAL_CODEC}
-DECODE_PINS = (CANDIDATE, AUX_SOURCES, LEGACY_CANDIDATE, LEGACY_AUX_SOURCES)
+FULL_TRANSFER_AUX = {**FULL_TRANSFER_CANDIDATE, pd_site_aux.CONNECTOR: pd_site_aux.RECEIVER_PIN,
+                     pd_site_aux.CODEC: pd_site_aux.ORIGINAL_CODEC}
+CONTENT_PINS = (CANDIDATE, AUX_SOURCES, FULL_TRANSFER_CANDIDATE, FULL_TRANSFER_AUX)
+AUX_PINS = (AUX_SOURCES, FULL_TRANSFER_AUX, LEGACY_AUX_SOURCES)
+DECODE_PINS = (*CONTENT_PINS, LEGACY_CANDIDATE, LEGACY_AUX_SOURCES)
 
 
 def _pilot_emit_site_decode(slot, event):
@@ -138,7 +143,7 @@ def _pilot_decode_active(rank):
     return armed
 
 
-def _pilot_decode_mapping(queue, dr):
+def _pilot_decode_mapping(queue, dr, prefix_len=0):
     req = dr.req
     manager, receiver = queue.kv_manager, dr.kv_receiver
     args, pool, requests = manager.kv_args, queue.token_to_kv_pool, queue.req_to_token_pool
@@ -147,7 +152,8 @@ def _pilot_decode_mapping(queue, dr):
             or receiver.bootstrap_room != req.bootstrap_room or args.gpu_id != queue.scheduler.ps.gpu_id
             or args.engine_rank != queue.tp_rank or queue.draft_token_to_kv_pool is not None
             or queue.is_mla_backend or queue.enable_staging or queue.scheduler.enable_hisparse
-            or queue.scheduler.enable_decode_hicache or dr.is_rebootstrap or req.cache_protected_len != 0
+            or queue.scheduler.enable_decode_hicache or dr.is_rebootstrap or type(prefix_len) is not int
+            or not 0 <= prefix_len < length or req.cache_protected_len != prefix_len
             or req.output_ids or type(row) is not int or row < 0 or not 1 <= length <= 65536
             or type(size) is not int or not 1 <= size <= 65536 or (length + size - 1) // size > 2048
             or type(req.bootstrap_room) is not int or req.bootstrap_room <= 0
@@ -159,6 +165,13 @@ def _pilot_decode_mapping(queue, dr):
     if len(tokens) != length or any(type(t) is not int or t < 0 or t != pages[i // size] * size + i % size
                                     for i, t in enumerate(tokens)):
         raise ValueError("Incomplete logical-to-physical token map")
+    if prefix_len:
+        match = dr.prefix_match
+        if (prefix_len % size or args.state_types or queue.scheduler.server_args.disaggregation_decode_enable_radix_cache is not True
+                or match.l1_prefix_len != prefix_len or match.decode_prefix_len != prefix_len or match.restore_token_count != 0
+                or req.prefix_indices is not match.prefix_indices or match.prefix_indices.tolist() != tokens[:prefix_len]
+                or len(set(pages)) != len(pages)):
+            raise ValueError("Decode prefix does not match its locked resident radix pages")
     slot = None
     if args.state_types:
         if [getattr(kind, "name", kind).lower() for kind in args.state_types] != ["mamba"] or requests.mamba_pool is not pool.mamba_pool:
@@ -172,14 +185,17 @@ def _pilot_decode_mapping(queue, dr):
 
 def _pilot_decode_before(queue, dr, indices, state, prefix_len):
     try:
-        if prefix_len != 0 or not _pilot_decode_active(queue.tp_rank):
+        if not _pilot_decode_active(queue.tp_rank):
             return
-        pages, slot, event = _pilot_decode_mapping(queue, dr)
-        if (indices.tolist() != pages or (slot is None and state != [])
+        pages, slot, event = _pilot_decode_mapping(queue, dr, prefix_len)
+        if (indices.tolist() != pages[prefix_len // event["page_size"]:] or (slot is None and state != [])
                 or slot is not None and (len(state) != 1 or len(state[0]) != 1 or state[0][0].item() != slot)):
             return
         pool, args = queue.token_to_kv_pool, queue.kv_manager.kv_args
-        content, location, leaves = _pilot_pd_content(pool, args, pages, slot, queue.scheduler.model_config.num_hidden_layers)
+        (content, location, leaves), reuse, prefix_location = _pilot_pd_ranges(
+            pool, args, pages, slot, queue.scheduler.model_config.num_hidden_layers, prefix_len, dr.req.origin_input_ids)
+        if reuse:
+            event.update(reused_prefix=reuse, prefix_location_sha256=prefix_location)
         dr._pilot_receive = (queue, dr.req, dr.req.req_pool_idx, dr.kv_receiver, dr.metadata_buffer_index, pool,
                              args, event, location, leaves)
         _pilot_emit_site_decode("rank-" + str(queue.tp_rank),
@@ -200,11 +216,13 @@ def _pilot_decode_after(transfer_queue, dr, metadata_room):
                 or dr.metadata_buffer_index != metadata_index or queue.kv_manager.kv_args is not args
                 or queue.token_to_kv_pool is not pool or metadata_room != before["room"]):
             return
-        pages, slot, event = _pilot_decode_mapping(queue, dr)
-        if event != before:
-            return
-        content, location, leaves = _pilot_pd_content(pool, args, pages, slot, queue.scheduler.model_config.num_hidden_layers)
-        if location != original_location or len(leaves) != len(original_leaves):
+        prefix_len = before.get("reused_prefix", {}).get("tokens", 0)
+        pages, slot, event = _pilot_decode_mapping(queue, dr, prefix_len)
+        (content, location, leaves), reuse, prefix_location = _pilot_pd_ranges(
+            pool, args, pages, slot, queue.scheduler.model_config.num_hidden_layers, prefix_len, req.origin_input_ids)
+        if reuse:
+            event.update(reused_prefix=reuse, prefix_location_sha256=prefix_location)
+        if event != before or location != original_location or len(leaves) != len(original_leaves):
             return
         changed = sum(a != b for a, b in zip(leaves, original_leaves, strict=True))
         _pilot_emit_site_decode("rank-" + str(queue.tp_rank),
@@ -238,7 +256,7 @@ def build_site_decode_sources(originals):
                                     "state_indices, total_prefix_len)\n" + before)
             source = source.replace(after, "        _pilot_decode_after(self, decode_req, actual_room)\n" + after)
             source += "\n\n_pilot_site_measured = set()\n\n" + "\n\n".join(inspect.getsource(fn) for fn in
-                        (_pilot_pd_content, _pilot_decode_active, _pilot_decode_mapping, _pilot_decode_before, _pilot_decode_after))
+                        (_pilot_pd_content, _pilot_pd_ranges, _pilot_decode_active, _pilot_decode_mapping, _pilot_decode_before, _pilot_decode_after))
         if hashlib.sha256(source.encode()).hexdigest() != CANDIDATE[path]:
             raise ValueError("PD site Decode candidate differs from the published source pin")
         compile(source, path, "exec")
@@ -289,7 +307,7 @@ def verify_sender_watermarks(frozen, packets, marks):
         pid = packet.get("pid")
         if (type(pid) is not int or pid not in slots or type(packet.get("uid")) is not int
                 or packet["uid"] != frozen["engine_uid"] or type(packet.get("sequence")) is not int
-                or packet["sequence"] != counts[slots[pid]] + 1):
+                or not 1 <= packet["sequence"] <= 512 or packet["sequence"] != counts[slots[pid]] + 1):
             raise ValueError("Unverified PD engine event credentials or sender sequence")
         counts[slots[pid]] += 1
     if type(marks) is not dict or set(marks) != set(counts):
@@ -305,7 +323,13 @@ def verify_sender_watermarks(frozen, packets, marks):
 def _receive_event(event, rank):
     fields = {"kind", "rank", "rid", "room", "input_tokens", "page_size", "aux_index", "content", "location_sha256"}
     after = event["kind"] == "receive_after"
-    if (set(event) != (fields | {"changed_segments", "metadata_room"} if after else fields)
+    if after:
+        fields |= {"changed_segments", "metadata_room"}
+    reuse = event.get("reused_prefix", {})
+    if (set(event) not in (fields, fields | {"reused_prefix", "prefix_location_sha256"})
+            or "reused_prefix" in event and (not valid_reuse(reuse, event["content"])
+                or reuse["page_size"] != event["page_size"] or reuse["input_tokens"] != event["input_tokens"]
+                or type(event["prefix_location_sha256"]) is not str or not re.fullmatch("[a-f0-9]{64}", event["prefix_location_sha256"]))
             or type(event["rank"]) is not int or event["rank"] != rank
             or type(event["room"]) is not int or event["room"] <= 0
             or type(event["aux_index"]) is not int or event["aux_index"] < 0
@@ -313,7 +337,7 @@ def _receive_event(event, rank):
             or any(type(event[k]) is not int or not 1 <= event[k] <= 65536 for k in ("input_tokens", "page_size"))
             or not isinstance(event["location_sha256"], str) or not re.fullmatch("[a-f0-9]{64}", event["location_sha256"])
             or not valid_content(event["content"]) or event["content"]["pages"] !=
-            (event["input_tokens"] + event["page_size"] - 1) // event["page_size"]
+            (event["input_tokens"] - reuse.get("tokens", 0) + event["page_size"] - 1) // event["page_size"]
             or after and (type(event["metadata_room"]) is not int or event["metadata_room"] != event["room"]
                           or type(event["changed_segments"]) is not int
                           or not 0 <= event["changed_segments"] <= event["content"]["segments"])):
@@ -328,13 +352,15 @@ def _received_content(events, sequence, commit, writes):
     if (not first < last < sequence or before["kind"] != "receive_before" or after["kind"] != "receive_after"
             or before["rid"] != commit["rid"] or any(before[k] != after[k] for k in
             ("room", "rank", "rid", "location_sha256", "input_tokens", "page_size", "aux_index"))
+            or any(before.get(k) != after.get(k) for k in ("reused_prefix", "prefix_location_sha256"))
             or any(not first < seq < sequence or e["aux_index"] != before["aux_index"] for seq, e in writes
                    if e["rank"] == commit["rank"] and e["room"] == commit["room"])
             or any(before["content"][k] != after["content"][k] for k in before["content"] if k != "payload_sha256")
             or before["content"]["payload_sha256"] == after["content"]["payload_sha256"]
             or after["changed_segments"] != after["content"]["segments"]):
         return {}
-    return {"received_content": after["content"], "received_location_sha256": after["location_sha256"]}
+    return {"received_content": after["content"], "received_location_sha256": after["location_sha256"],
+            **({"reused_prefix": after["reused_prefix"]} if "reused_prefix" in after else {})}
 
 
 def collect_site_decode(request, lookup_run, read_window):
@@ -377,7 +403,7 @@ def collect_site_decode(request, lookup_run, read_window):
     if (window.get("engine_identity") != identity
             or window.get("scope") != scope or window.get("request_id") != body["request_id"]
             or window.get("complete") is not True or type(window.get("packets")) is not list
-            or not 1 <= len(window["packets"]) <= 512 or observe_runtime(watch, frozen["engine_netns"]) != identity):
+            or not 1 <= len(window["packets"]) <= (len(pids) + 1) * 512 or observe_runtime(watch, frozen["engine_netns"]) != identity):
         raise ValueError("PD engine capture interval or process generation changed")
     routes, commits, writes = [], [], []
     received = {pid: [] for pid in pids}
@@ -390,11 +416,12 @@ def collect_site_decode(request, lookup_run, read_window):
                 "kind", "room", "metadata_room", "rank", "logical_gpu", "rid", "output_committed", "replayed", "fake", "aborted"}):
             commits.append((pids.index(pid), packet["sequence"], event))
         elif (event.get("kind") in ("receive_before", "receive_after") and pid in pids
-              and frozen["loaded_sources"] in (CANDIDATE, AUX_SOURCES)):
+              and frozen["loaded_sources"] in CONTENT_PINS
+              and ("reused_prefix" not in event or frozen["loaded_sources"] in (CANDIDATE, AUX_SOURCES))):
             _receive_event(event, pids.index(pid))
             received[pid].append((packet["sequence"], event))
         elif (event.get("kind") == "aux_tcp_written" and pid in pids
-              and frozen["loaded_sources"] in (AUX_SOURCES, LEGACY_AUX_SOURCES)):
+              and frozen["loaded_sources"] in AUX_PINS):
             writes.append((packet["sequence"], pd_site_aux.received_buffer(event, pids.index(pid))))
         else:
             raise ValueError("PD event did not come from its original role process")
@@ -426,6 +453,6 @@ def collect_site_decode(request, lookup_run, read_window):
     if time.time() >= min(limits):
         raise TimeoutError("PD Decode collection expired")
     result = {"engine_identity": identity, "route": route, "ranks": [ranks[i] for i in range(len(gpus))]}
-    if frozen["loaded_sources"] in (AUX_SOURCES, LEGACY_AUX_SOURCES):
+    if frozen["loaded_sources"] in AUX_PINS:
         result["aux_tcp_writes"] = [event for _, event in writes if event["room"] == room]
     return result

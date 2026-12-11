@@ -43,6 +43,7 @@
 | [gpu_profile_check.py](gpu_profile_check.py) | 在任务容器中采集候选的内核事件或当前流的算子计时。 |
 | [inference_http.py](inference_http.py) | Cancellable inference streams with a wall-clock bound, independent of the Agent loop. |
 | [inference_optimization.py](inference_optimization.py) | 冻结单因素推理实验，核对独立复测、成本和回滚作业。 |
+| [inference_stream.py](inference_stream.py) | 核对一次流式推理的响应身份、输出分支、终止原因和 token 用量。 |
 | [intent_catalog.json](intent_catalog.json) | 业务意图及动作分类目录。 |
 | [localization.py](localization.py) | 本地化项目自有目录，不改写用户配置与业务数据。 |
 | [metrics.py](metrics.py) | Client-observed inference measurements; target attainment stays separate. |
@@ -78,6 +79,7 @@
 | [pd_model_transport_ports.py](pd_model_transport_ports.py) | 通过容器身份、物理设备、进程和套接字记录，核对模型每个 rank 实际监听的传输端口。 |
 | [pd_model_verification.py](pd_model_verification.py) | 按登记的文件清单核验模型权重，把内容摘要和读取条件关联到同一模型的两次运行。 |
 | [pd_node_submission.py](pd_node_submission.py) | 将节点程序已冻结的附件随标准输入提交，按原摘要校验后写入任务工作区。 |
+| [pd_online_client.py](pd_online_client.py) | 核对两端服务代次，通过原站点提交一次请求并读取同一次流式输出。 |
 | [pd_owned_run.py](pd_owned_run.py) | 核验预置容器、通道与物理 GPU 归属，驱动双机 PD 或单机推理基线，并结算对应资源。 |
 | [pd_pair_retest.py](pd_pair_retest.py) | 核对双机历史请求及两端冻结配方，用新的运行编号、请求编号和租约生成复测设置。 |
 | [pd_parallel_trace.py](pd_parallel_trace.py) | Correlate exploratory multi-DP observations without treating them as acceptance. |
@@ -110,8 +112,10 @@
 | [pd_site_prefill_capture.py](pd_site_prefill_capture.py) | 由独立观察进程采集 Prefill 各 rank 对同一请求的逐块传输，封存现场诊断和未确认项。 |
 | [pd_site_probe.py](pd_site_probe.py) | 在原运行的路由网络命名空间内发出一次固定请求并核验模型短答。 |
 | [pd_site_protocol.py](pd_site_protocol.py) | 定义双端站点操作、期限以及 Linux 套接字和对端 UID 的核验规则。 |
+| [pd_site_registration.py](pd_site_registration.py) | 按 SSH 连接登记本机控制与观察端 UID，核对版本及在途运行后轮换或移除。 |
 | [pd_site_runtime.py](pd_site_runtime.py) | 使用 Linux 进程代次、网络命名空间和已接受的 TCP 连接核对实际容器与进程归属。 |
 | [pd_site_server.py](pd_site_server.py) | 在 Linux 上以独立账户提供控制或观察套接字，限制请求大小、时间和并发连接数。 |
+| [pd_site_serving.py](pd_site_serving.py) | 在原路由命名空间执行在线推理，按请求限制并发、访问时间和结果保留。 |
 | [pd_staging_recovery.py](pd_staging_recovery.py) | 按运行标识、文件摘要和目录身份核查容器创建前留下的暂存文件。 |
 | [pd_state_batch_material.py](pd_state_batch_material.py) | 导出批量写入程序、两份固定依赖和校验清单，供已登记的容器使用。 |
 | [pd_state_batch_worker.py](pd_state_batch_worker.py) | 在单个获准的 MUSA rank 上执行十二块定长缓冲的传输并生成回执。 |
@@ -143,10 +147,12 @@
 | [resource_registry.py](resource_registry.py) | Owner-controlled access configuration; never includes plaintext secrets in views. |
 | [resource_service.py](resource_service.py) | Resource decisions and bounded task authority shared by native tools and Web. |
 | [resource_transport.py](resource_transport.py) | 按登记的主机指纹连接 SSH 跳板和节点，在原时限内重试瞬时握手故障。 |
+| [rmsnorm_bf16_check.py](rmsnorm_bf16_check.py) | 在已分配的 CUDA 设备上核验 BF16 RMSNorm 的误差与独立计时。 |
 | [routing.py](routing.py) | Evidence admission only; native Sessions own expert execution and history. |
 | [service.py](service.py) | One machine domain service shared by official tools and Web RPC. |
 | [service_profile.py](service_profile.py) | 在受管服务上采集独立请求的算子 trace，核对来源和实际执行模块。 |
 | [serving_control.py](serving_control.py) | 管理在线服务的路由版本、扩缩、灰度、回切和退役。 |
+| [serving_pd.py](serving_pd.py) | 将获批的活跃双机 PD 运行绑定为服务副本，并核对资源、请求与双端恢复。 |
 | [serving_replicas.py](serving_replicas.py) | 核对服务副本的租约、实例身份、启动和排空回执。 |
 | [serving_requests.py](serving_requests.py) | 按原尝试冻结路由去向，记录流式检点、取消和断线，并按窗口汇总请求告警。 |
 | [serving_transport.py](serving_transport.py) | 向已核验的服务实例转发推理流并记录响应。 |

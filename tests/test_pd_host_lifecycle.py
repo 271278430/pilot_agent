@@ -1,9 +1,12 @@
 """Owner Host review, admission and restart with two simulated PD site endpoints."""
 
 import copy
+import hashlib
 import json
 import os
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -32,8 +35,10 @@ def prepare_host_site(tmp_path, monkeypatch):
     # Each Host action creates its own service and loads the actual site configuration.
     local_preflight = data.preflight
     monkeypatch.setattr(DistributedService, "preflight", lambda self, query: local_preflight(query))
-    monkeypatch.setattr(ResourceRegistry, "get", lambda self, key: servers[key])
-    monkeypatch.setattr(AssetService, "executor", lambda self, key, cleanup=False: data.assets.executor(key))
+    registered, executor = ResourceRegistry.get, AssetService.executor
+    monkeypatch.setattr(ResourceRegistry, "get", lambda self, key: servers[key] if key in servers else registered(self, key))
+    monkeypatch.setattr(AssetService, "executor", lambda self, key, cleanup=False:
+                        data.assets.executor(key) if key in servers else executor(self, key, cleanup=cleanup))
 
     def exchange(self, server, command, arguments, timeout):
         request = arguments["request"]
@@ -50,6 +55,22 @@ def prepare_host_site(tmp_path, monkeypatch):
 @pytest.fixture
 def host_site(tmp_path, monkeypatch):
     return prepare_host_site(tmp_path, monkeypatch)
+
+
+def test_owner_rotate_after_admission_requires_new_review_before_claiming_either_node(host_site):
+    call, domain, runtime, _ = host_site
+    task = call("create", **plan())
+    review = call("review", task_id=task["id"])
+    def rotate_after_last_admission(action, reply):
+        if action == "admit" and reply["scope"]["role"] == "decode":
+            entry = call("site-registration", server_id="node-1")
+            call("site-save", server_id="node-1", server_revision=entry["server_revision"], expected_version=entry["version"],
+                 control_uid=301, observer_uid=302)
+    runtime.mutate = rotate_after_last_admission
+    with pytest.raises(ValueError, match="站点登记已变化"):
+        call("start", task_id=task["id"], expected_digest=review["review_digest"])
+    assert lock_count(domain) == 0 and not any(action == "launch" for _, action, _ in runtime.calls)
+    assert not domain.get(task["id"]).get("run_id")
 
 
 def test_owner_reviews_both_nodes_and_reopens_the_original_run(host_site):
@@ -162,7 +183,7 @@ def test_owner_preserves_received_decode_before_prefill_and_its_separate_tcp_ver
 @pytest.mark.parametrize(("defect", "reason"), [
     ("legacy", "expected_range_missing"), ("tail", "send_incomplete"), ("expected", "expected_range_missing"),
     ("page", "kv_mismatch"), ("layer", "kv_mismatch"), ("payload", "kv_mismatch"),
-    ("state", "state_mismatch"), ("hybrid_payload", "content_mismatch"), ("unsupported", "unsupported_layout"),
+    ("state", "state_mismatch"), ("hybrid_payload", "content_mismatch"),
     ("location", "destination_mismatch"), ("receive", "receive_incomplete"), ("aux", "auxiliary_unconfirmed"),
     ("sync_aux", "auxiliary_unconfirmed"),
     ("commit", "decode_unconfirmed"), ("room", "request_mismatch"),
@@ -173,8 +194,8 @@ def test_incomplete_site_request_restores_both_roles_and_reopens_the_same_verdic
         runtime.content = False
     def observe(action, reply):
         role, result = reply["scope"]["role"], reply["result"]
-        if action == "inventory" and role == "prefill" and defect in {"state", "hybrid_payload", "unsupported"}:
-            result["pd_state_manifest"]["ranks"][0]["required_types"] = ["swa" if defect == "unsupported" else "mamba"]
+        if action == "inventory" and role == "prefill" and defect in {"state", "hybrid_payload"}:
+            result["pd_state_manifest"]["ranks"][0]["required_types"] = ["mamba"]
         if action != "collect" or defect == "legacy":
             return
         if role == "prefill":
@@ -242,14 +263,16 @@ def test_site_result_is_recomputed_from_the_original_generation_and_both_receipt
     assert call("stop", task_id=task_id)["restored"] and lock_count(data) == 0
 
 
-@pytest.mark.parametrize("hybrid", [False, True])
-@pytest.mark.pilot_scenario
-def test_formal_host_accepts_the_two_sealed_collectors_after_a_device_buffer_copy(host_site, monkeypatch, tmp_path, hybrid):
+@pytest.mark.parametrize(("hybrid", "chunked", "cache"), [(False, False, None), (True, False, None),
+                         (False, True, None), (True, True, None), (False, False, "hit"), (False, False, "miss"),
+                         (False, False, "mismatch"), (True, False, "unsupported")])
+@pytest.mark.pilot_scenario("cross_node")
+def test_formal_host_accepts_the_two_sealed_collectors_after_a_device_buffer_copy(host_site, monkeypatch, tmp_path, hybrid, chunked, cache):
     from pilot_infra import pd_site_capture, pd_site_decode, pd_site_prefill
     from pilot_infra.pd_site_docker import freeze_recipe
     from pilot_infra.pd_site_prefill_capture import SitePrefillCapture, diagnostic_receipt
     from tests.pd_prefill_cpu_scenario import prefill_content_packets
-    from tests.test_pd_site_content import decode_content_packets
+    from tests.test_pd_site_content import chunked_prefill_packets, decode_content_packets
 
     call, data, runtime, _ = host_site
     identity = {"container_id": "e" * 64, "runtime_sha256": "7" * 64}
@@ -284,14 +307,19 @@ def test_formal_host_accepts_the_two_sealed_collectors_after_a_device_buffer_cop
                "payload_bytes": 8, "payload_sha256": "b" * 64}
         if role == "decode":
             frozen["loaded_sources"] = pd_site_decode.AUX_SOURCES
-            packets, shared["summaries"], shared["locations"] = decode_content_packets(monkeypatch, frozen, room, "decode-rid", hybrid=hybrid)
+            packets, shared["summaries"], shared["locations"] = decode_content_packets(
+                monkeypatch, frozen, room, "decode-rid", hybrid=hybrid, cached=cache in {"hit", "mismatch"}, wrong_prefix=cache == "mismatch")
             packets.insert(2, {"pid": pid + 2, "uid": frozen["engine_uid"], "event": {"kind": "aux_tcp_written", **aux}})
             for i, packet in enumerate(packets[1:], 1):
                 packet["sequence"] = i
         else:
             frozen.update(pd_state_manifest=reviewed["pd_state_manifest"], loaded_sources=pd_site_prefill.PREFILL_CANDIDATE,
                           loaded_connector_sha256=pd_site_prefill.CANDIDATE_SHA256)
-            packets = prefill_content_packets(frozen, room, "prefill-rid", shared["summaries"], shared["locations"], aux_sends=[[aux]])
+            if chunked or cache in {"hit", "mismatch"}:
+                packets = chunked_prefill_packets(monkeypatch, frozen, room, "prefill-rid", shared["summaries"], shared["locations"],
+                                                  hybrid=hybrid, aux_sends=[[aux]], cached=cache in {"hit", "mismatch"})
+            else:
+                packets = prefill_content_packets(frozen, room, "prefill-rid", shared["summaries"], shared["locations"], aux_sends=[[aux]])
         marks = {slot: {"attempts": sum(p["pid"] == producer for p in packets), "busy": False, "lost": False}
                  for slot, producer in (("route", pid + 1), ("rank-0", pid + 2))}
         directory = tmp_path / role
@@ -308,20 +336,42 @@ def test_formal_host_accepts_the_two_sealed_collectors_after_a_device_buffer_cop
 
     runtime.mutate = observe
     topology = {**plan(), "pd_transport": "ssh_tcp"}
+    if cache:
+        topology["pd_decode_radix_cache"] = True
+        for image in data.infra.assets.read()["images"]:
+            image["environment"]["cli_diagnostics"]["sglang_server_help"]["available_flags"].append("--disaggregation-decode-enable-radix-cache")
     for node in topology["nodes"]:
         node["rdma_device"] = None
     task_id = call("create", **topology)["id"]
     approved = call("review", task_id=task_id)
+    if cache == "unsupported":
+        assert approved["review_digest"] is None and not approved["preflight"]["ready_for_execution"]
+        assert "Decode 设备前缀缓存需要逐卡核验为纯 K/V 的模型" in approved["preflight"]["execution_blockers"]
+        assert not lock_count(data)
+        return
+    assert approved["review_digest"], approved["preflight"]["issues"]
     task = call("start", task_id=task_id, expected_digest=approved["review_digest"])
+    if cache == "mismatch":
+        assert task["status"] == "failed" and task["restored"] and not lock_count(data)
+        assert task["site_collection"]["transfer_verification"]["reason"] == "prefix_mismatch"
+        return
     assert task["status"] == "running", task.get("site_collection", {}).get("transfer_verification")
     stored = json.loads((tmp_path / "decode" / "result.json").read_text(encoding="utf-8"))
     assert stored == task["site_collection"]["decode"]["receipt"]
     seal = json.loads((tmp_path / "prefill" / "diagnostic-seal.json").read_text(encoding="utf-8"))
     assert seal["diagnostic_sha256"] == task["site_collection"]["prefill"]["receipt"]["diagnostic"]["diagnostic_sha256"]
     assert stored["ranks"][0]["received_content"]["state_bytes"] == (6 if hybrid else 0)
+    assert task["site_collection"]["transfer_verification"].get("chunks_per_rank") == ([2] if chunked else None)
     assert call("stop", task_id=task_id)["restored"] and lock_count(data) == 0
     result = call("inspect", task_id=task_id, run_id=task["run_id"])["formal_run"]
     assert result["request_verified"] and all(result["restored_roles"].values())
+    transfer = result["transfer_verification"]
+    if cache:
+        assert transfer["reused_tokens"] == (2 if cache == "hit" else 0)
+        assert transfer["reused_pages_per_rank"] == int(cache == "hit")
+        assert transfer["transferred_pages_per_rank"] == [1 if cache == "hit" else 2]
+    else:
+        assert "reused_tokens" not in transfer
 
 
 def test_changed_inventory_or_failed_baseline_never_starts_a_node(host_site):
@@ -340,6 +390,23 @@ def test_changed_inventory_or_failed_baseline_never_starts_a_node(host_site):
     result = call("start", **payload)
     assert result["status"] in {"failed", "unknown"} and not result["started_nodes"]
     assert not any(action == "launch" for _, action, _ in runtime.calls)
+
+
+def test_unsupported_pd_state_invalidates_a_prior_review_before_control_admission(host_site):
+    call, data, runtime, _ = host_site
+    tid = call("create", **plan())["id"]
+    previous = call("review", task_id=tid)["review_digest"]
+    def change_state(action, reply):
+        if action == "inventory" and reply["scope"]["role"] == "prefill":
+            reply["result"]["pd_state_manifest"]["ranks"][0]["required_types"] = ["swa"]
+    runtime.mutate = change_state
+    runtime.calls.clear()
+    result = call("review", task_id=tid)
+    assert result["review_digest"] is None and "review" not in result["task"] and "site_enrollment" not in result
+    assert not result["preflight"]["ready_for_execution"] and "Mamba" in result["preflight"]["execution_blockers"][0]
+    with pytest.raises(ValueError, match="审阅"):
+        call("start", task_id=tid, expected_digest=previous)
+    assert not any(action in ("admit", "launch") for _, action, _ in runtime.calls) and lock_count(data) == 0
 
 
 def test_owner_can_enroll_exact_profiles_before_admission_and_ready_reviews_expire(host_site):
@@ -461,6 +528,8 @@ def test_cli_formal_start_uses_same_owner_host_and_exact_review(tmp_path, monkey
     assert json.loads(capsys.readouterr().out) == {"status": "starting"}
     assert calls == [(tmp_path, "pilot-infra-api", "distributed-start",
                       {"task_id": "a" * 32, "expected_digest": "b" * 64})]
+    business(["--root", str(tmp_path), "distributed", "online-target", "--task-id", "a" * 32])
+    assert calls[-1] == (tmp_path, "pilot-infra-api", "distributed-online-target", {"task_id": "a" * 32})
 
 
 def test_confirmed_launch_cannot_settle_as_never_submitted(host_site):
@@ -515,3 +584,333 @@ def test_offline_observers_cannot_hold_node_containers_or_confirm_restoration(ho
     assert restored["status"] == "stopped" and restored["restored"] and not lock_count(data)
     assert all(row["before_sha256"] == row["after_sha256"] for row in restored["cleanup_receipts"].values())
     assert sum(action == "probe" for _, action, _ in runtime.calls) == 1
+
+
+@pytest.fixture
+def online_pd(host_site, tmp_path, monkeypatch):
+    call, data, site, _ = host_site
+    local_manifest = json.loads((tmp_path / ".local/infra-assets.json").read_text())["models"][0]["manifest_digest"]
+    assets = data.infra.assets.read()
+    for model, image in zip(assets["models"], assets["images"], strict=True):
+        model["manifest_digest"] = image["environment"]["probe_model"]["manifest_digest"] = local_manifest
+    topology = {**plan(), "pd_transport": "ssh_tcp", "pd_online_serving": True}
+    for node in topology["nodes"]:
+        node["rdma_device"] = None
+        gpu = node["gpu_ids"][0] + 4
+        server = data.registry.get(node["server_id"])
+        server["policy"]["approvable_gpu_ids"].append(gpu)
+        server["policy"]["network_ports"].extend(p + 200 for p in node["ports"].values())
+        devices = data.infra.resources.latest(node["server_id"])["gpus"]
+        devices.append({**devices[0], "index": gpu, "uuid": f"gpu-{gpu}"})
+    task_id = data.create(topology, session_id="private-pd")["id"]
+    scope = call("review", task_id=task_id)["review_digest"]
+    task = call("start", task_id=task_id, expected_digest=scope)
+    assert task["status"] == "running" and data.verified_evidence(task, task["evidence"])
+    events = []
+    state = {"result": "succeeded"}
+    original = FleetTransport.observe_files
+
+    def exchange(self, server, command, arguments, timeout):
+        req = arguments["request"]
+        action, role = req["action"], req["scope"]["role"]
+        if not action.startswith("serving_") or action == "serving_capability":
+            return original(self, server, command, arguments, timeout)
+        events.append((action, role, req["body"].get("attempt")))
+        selected = data.get(req["scope"]["task_id"])
+        assert req["scope"]["run_id"] == selected["run_id"] and arguments["uid"] == 102
+        if action == "serving_identity":
+            ids = selected["evidence"]["site_generations"]
+            result = {"components": {"engine": ids[role], **({"router": ids["router"]} if role == "prefill" else {})}}
+            if state.get("drift") == role:
+                result["components"]["engine"] = {**ids[role], "runtime_sha256": "a" * 64}
+        elif action == "serving_begin":
+            assert role == "prefill" and req["body"]["deadline"] <= selected["deadline"]
+            if hook := state.get("begin"):
+                hook()
+            result = {"status": "running"}
+        elif action == "serving_cancel":
+            result = {"status": "cancelled"}
+        else:
+            assert action == "serving_read" and role == "prefill"
+            result = {"status": state["result"]}
+            if state["result"] == "succeeded":
+                result.update(text="4", sample={"output_chars": 1, "content_chunks": 1, "ttft_ms": 2.,
+                              "tpot_estimate_ms": None, "output_sha256": hashlib.sha256(b"4").hexdigest(),
+                              "prompt_tokens": 8, "completion_tokens": 1})
+        return {**{k: req[k] for k in ("protocol", "action", "scope", "nonce")}, "result": result}
+
+    monkeypatch.setattr(FleetTransport, "observe_files", exchange)
+    def owner(operation, **args):
+        return HostDomain(tmp_path).call("infra-serving-" + operation, role="owner", arguments=args)
+    return call, owner, data, site, task, state, events
+
+
+@pytest.mark.pilot_scenario("online_optimization")
+def test_private_pd_online_traffic_drain_and_reopen(online_pd, tmp_path):
+    call, owner, domain, _, task, state, events = online_pd
+    tid, sid = task["id"], "reasoning"
+    target = call("online-target", task_id=tid)
+    allocation = [{"server_id": n["server_id"], "gpu_ids": n["gpu_ids"], "role": n["role"]} for n in task["plan"]["nodes"]]
+    assert target["run_id"] == task["run_id"] and target["allocated_nodes"] == allocation
+    with pytest.raises(ValueError, match="session"):
+        HostDomain(tmp_path).call("infra-distributed-online-target", session_id="unrelated", role="owner", arguments={"task_id": tid})
+    assert owner("scope", action="create", input={"service_id": sid, "task_id": tid}) == [
+        {"kind": "distributed_pd", "task_id": tid, "session_id": "private-pd"}]
+    created = owner("create", service_id=sid, task_id=tid, policy={"max_gpus": 2})
+    assert created["members"][0]["allocated_nodes"] == allocation and created["model_digest"] == target["model_digest"]
+    with pytest.raises(ValueError, match="Retire"):
+        call("stop", task_id=tid)
+    from pilot_infra.service import InfraService
+
+    host = InfraService(tmp_path)
+    assert host.call_tool("serving_status", "private-pd", "infra-lead", {})["services"][0]["members"][0]["task_id"] == tid
+    assert host.dispatch("infra-serving-list", "private-pd", "owner", {})["services"][0]["model_digest"] == target["model_digest"]
+    assert host.dispatch("infra-serving-list", "unrelated", "owner", {})["services"] == []
+    with pytest.raises(ValueError, match="session"):
+        host.dispatch("infra-serving-view", "unrelated", "owner", {"service_id": sid})
+    with pytest.raises(ValueError):
+        host.call_tool("serving_status", "unrelated", "infra-lead", {})
+    def drain():
+        owner("retire", service_id=sid, expected_revision=created["revision"], request_id="drain")
+        waiting = owner("reconcile", service_id=sid)
+        assert waiting["lifecycle"] == "retiring" and waiting["members"][0]["phase"] == "ready"
+        assert domain.get(tid)["status"] == "running" and lock_count(domain) == 6
+    state["begin"] = drain
+    args = {"service_id": sid, "request_id": "math", "prompt": "2 + 2?", "max_tokens": 4, "expected_output": "4"}
+    receipt = owner("generate", **args)
+    assert receipt["status"] == "succeeded" and receipt["text"] == "4" and receipt["deployment"]["allocated_nodes"] == allocation
+    assert receipt["deployment"]["run_id"] == task["run_id"] and receipt["identity_after_stream"]
+    replay = owner("generate", **args)
+    assert replay["attempt_id"] == receipt["attempt_id"] and "text" not in replay and "2 + 2?" not in json.dumps(replay)
+    assert sum(action == "serving_begin" for action, _, _ in events) == 1
+    assert owner("reconcile", service_id=sid)["lifecycle"] == "retired" and not lock_count(domain)
+    stopped = domain.get(tid)
+    assert stopped["run_id"] == task["run_id"] and all(v["restored"] for v in stopped["cleanup_receipts"].values())
+
+
+@pytest.mark.parametrize("original", ["succeeded", "failed", "cancelled", "unknown"])
+def test_online_pd_reads_only_original_attempt_or_fences_both_nodes(online_pd, original):
+    _, owner, domain, site, task, state, events = online_pd
+    tid, sid = task["id"], "recovery"
+    group = owner("create", service_id=sid, task_id=tid)
+    state["result"] = "unknown"
+    args = {"service_id": sid, "request_id": "disconnect", "prompt": "sum", "max_tokens": 4}
+    uncertain = owner("generate", **args)
+    assert uncertain["status"] == "unknown" and uncertain["pd_dispatch_intent"]
+    assert owner("view", service_id=sid)["members"][0]["phase"] == "uncertain"
+    assert owner("generate", **args)["attempt_id"] == uncertain["attempt_id"]
+    state["result"] = original
+    result = owner("reconcile", service_id=sid)
+    assert result["members"][0]["phase"] == ("ready" if original == "succeeded" else "uncertain")
+    assert {a for _, _, a in events if a} == {uncertain["attempt_id"]}
+    assert sum(action == "serving_begin" for action, _, _ in events) == 1
+    owner("retire", service_id=sid, expected_revision=group["revision"], request_id="retire")
+    site.fail = "restoration"
+    assert owner("reconcile", service_id=sid)["members"][0]["phase"] == "uncertain" and lock_count(domain) == 6
+    site.fail = None
+    assert owner("reconcile", service_id=sid)["lifecycle"] == "retired" and not lock_count(domain)
+
+
+@pytest.mark.parametrize("defect", ["approval", "receipt", "lock", "generation", "lease", "permission"])
+def test_online_pd_refuses_invalid_acceptance_or_each_node_binding(online_pd, defect):
+    call, owner, domain, _, task, state, events = online_pd
+    tid = task["id"]
+    if defect == "generation":
+        state["drift"] = "decode"
+    elif defect == "permission":
+        domain.registry.get("node-1")["policy"]["approvable_gpu_ids"] = []
+    else:
+        with domain.store.db() as db:
+            if defect == "lock":
+                db.execute("DELETE FROM locks WHERE resource='node-1:gpu:1'")
+            else:
+                if defect == "approval":
+                    task["plan"].pop("pd_online_serving")
+                elif defect == "receipt":
+                    del task["site_collection"]["decode"]["receipt"]["ranks"][0]["received_content"]
+                else:
+                    task["deadline"] = 1
+                db.execute("UPDATE pd_tasks SET data=? WHERE id=?", (json.dumps(task), tid))
+    with pytest.raises(ValueError):
+        call("online-target", task_id=tid)
+    with pytest.raises(ValueError):
+        owner("create", service_id="invalid", task_id=tid)
+    assert not owner("list")["services"] and all(action != "serving_begin" for action, _, _ in events)
+
+
+@pytest.mark.pilot_scenario("online_optimization")
+@pytest.mark.parametrize("expire", [False, True], ids=["quality-gate", "original-leases"])
+def test_partitioned_pd_canary_routes_rolls_back_and_releases_only_its_devices(online_pd, tmp_path, monkeypatch, expire):
+    from pilot_infra import serving_control
+    from pilot_infra.service import InfraService
+    from tests.test_serving_control import route_ids
+
+    call, owner, domain, _, first, _, events = online_pd
+    topology = {**copy.deepcopy(first["plan"]), "request_id": "second-acceptance"}
+    for node in topology["nodes"]:
+        node["gpu_ids"] = [node["gpu_ids"][0] + 4]
+        node["ports"] = {k: p + 200 for k, p in node["ports"].items()}
+    second = domain.create(topology, session_id="private-pd")["id"]
+    scope = call("review", task_id=second)["review_digest"]
+    second_run = call("start", task_id=second, expected_digest=scope)
+    assert second_run["status"] == "running" and lock_count(domain) == 12
+    owner("create", service_id="chat", task_id=first["id"], policy={"max_gpus": 4})
+    with pytest.raises(ValueError, match="standby"):
+        owner("scale", service_id="chat", task_ids=[first["id"]], standby_task_ids=[second], request_id="standby", expected_revision=1)
+    owner("release", service_id="chat", candidate_task_id=second, steps=[50, 100], min_samples=1, min_quality_rate=1.0,
+          expected_revision=1, request_id="rollout")
+    if expire:
+        with monkeypatch.context() as expired:
+            expired.setattr(serving_control, "time", SimpleNamespace(time=lambda: max(first["deadline"], second_run["deadline"]) + 1))
+            owner("reconcile", service_id="chat")
+            group = owner("reconcile", service_id="chat")
+            assert group["release"]["state"] == "expired" and not lock_count(domain)
+        replacement = domain.create({**topology, "request_id": "new-lease"}, session_id="private-pd")["id"]
+        scope = call("review", task_id=replacement)["review_digest"]
+        fresh = call("start", task_id=replacement, expected_digest=scope)
+        group = owner("scale", service_id="chat", task_ids=[replacement], request_id="replace", expected_revision=group["revision"])
+        receipt = owner("generate", service_id="chat", request_id="fresh", prompt="sum", max_tokens=4)
+        assert receipt["status"] == "succeeded" and receipt["deployment"]["run_id"] == fresh["run_id"]
+        owner("retire", service_id="chat", request_id="finish", expected_revision=group["revision"])
+        assert owner("reconcile", service_id="chat")["lifecycle"] == "retired" and not lock_count(domain)
+        return
+    for lane, rid in route_ids().items():
+        result = owner("generate", service_id="chat", request_id=rid, prompt="sum", max_tokens=4, expected_output="5" if lane == "canary" else "4")
+        expected = second_run if lane == "canary" else first
+        assert result["lane"] == lane and result["status"] == "succeeded" and result["deployment"]["run_id"] == expected["run_id"]
+    view = owner("reconcile", service_id="chat")
+    assert view["release"]["state"] == "rolled_back" and view["release"]["reason"] == "quality_rate"
+    own = InfraService(tmp_path).call_tool("serving_status", "private-pd", "infra-lead", {})["services"]
+    assert len(own) == 1 and own[0]["metrics"]["sample_count"] == len(own[0]["members"]) == 2
+    rolls = owner("reconcile", service_id="chat")
+    assert rolls["members"][1]["phase"] == "released" and domain.get(first["id"])["status"] == "running"
+    assert domain.get(second)["restored"] and lock_count(domain) == 6
+    owner("retire", service_id="chat", expected_revision=rolls["revision"], request_id="retire")
+    assert owner("reconcile", service_id="chat")["lifecycle"] == "retired" and not lock_count(domain)
+    assert sum(action == "serving_begin" for action, _, _ in events) == 2
+
+
+def test_online_pd_cancellation_holds_capacity_until_original_attempt_is_settled(online_pd):
+    _, owner, domain, _, task, state, events = online_pd
+    sid = "cancel"
+    group = owner("create", service_id=sid, task_id=task["id"], policy={"per_replica": 5, "max_queue": 0})
+    arrivals = threading.Barrier(task["plan"]["max_concurrency"] + 1)
+    resume = threading.Event()
+    def hold():
+        arrivals.wait(10)
+        assert resume.wait(10)
+    state["begin"] = hold
+    def generate(index):
+        return owner("generate", service_id=sid, request_id=f"r-{index}", prompt="sum", max_tokens=4)
+    with ThreadPoolExecutor(max_workers=task["plan"]["max_concurrency"]) as pool:
+        active = [pool.submit(generate, index) for index in range(task["plan"]["max_concurrency"])]
+        try:
+            arrivals.wait(10)
+            assert generate(99)["reason"] == "queue_full"
+            assert owner("cancel", service_id=sid, request_id="r-0")["cancel_requested"]
+        finally:
+            resume.set()
+        assert active[0].result()["status"] == "cancelled"
+        assert all(future.result()["status"] == "succeeded" for future in active[1:])
+    state["result"] = "cancelled"
+    assert owner("reconcile", service_id=sid)["members"][0]["phase"] == "uncertain"
+    assert lock_count(domain) == 6 and sum(action == "serving_begin" for action, _, _ in events) == len(active)
+    owner("retire", service_id=sid, expected_revision=group["revision"], request_id="finish")
+    assert owner("reconcile", service_id=sid)["lifecycle"] == "retired" and not lock_count(domain)
+
+
+def test_online_pd_maintenance_reclaims_expired_lease_without_extending_it(online_pd, monkeypatch, tmp_path):
+    from pilot_infra import serving_control, serving_requests
+    from pilot_infra.service import InfraService
+
+    _, owner, data, _, task, _, events = online_pd
+    owner("create", service_id="lease", task_id=task["id"])
+    control = serving_control.ServingControl(InfraService(tmp_path))
+    assert "lease" not in control.maintenance_candidates()
+    clock = SimpleNamespace(time=lambda: task["deadline"] + 1, monotonic=time.monotonic, sleep=time.sleep)
+    for mod in (serving_control, serving_requests):
+        monkeypatch.setattr(mod, "time", clock)
+    assert control.maintenance_candidates() == ["lease"]
+    assert owner("generate", service_id="lease", request_id="late", prompt="sum", max_tokens=4)["reason"] == "no_healthy_replica"
+    assert owner("reconcile", service_id="lease")["members"][0]["reason"] == "pd_lease_expired"
+    assert owner("reconcile", service_id="lease")["members"][0]["phase"] == "released"
+    assert not lock_count(data) and data.get(task["id"])["deadline"] == task["deadline"]
+    assert not any(action == "serving_begin" for action, _, _ in events)
+
+
+@pytest.mark.parametrize("pd_origin", [False, True], ids=["ordinary-to-pd", "pd-to-ordinary"])
+@pytest.mark.pilot_scenario("online_optimization")
+def test_shared_model_rollout_between_ordinary_and_pd_serving(online_pd, tmp_path, monkeypatch, pd_origin):
+    from pilot_infra.service import InfraService
+    from tests.test_serving_control import route_ids, serving_lifecycle
+
+    _, _, domain, _, task, _, events = online_pd
+    host = InfraService(tmp_path, spawn_jobs=False)
+    with serving_lifecycle(tmp_path, monkeypatch, {}, host) as runtime:
+        _, deploy, job, _, arrivals, stopped, *_ = runtime
+        ordinary = deploy(7)
+        pd = task["id"]
+        baseline, candidate = (pd, ordinary) if pd_origin else (ordinary, pd)
+        def owner(action, **args):
+            return host.dispatch("infra-serving-" + action, "", "owner", {"service_id": "chat", **args})
+        group = owner("create", task_id=baseline, policy={"max_gpus": 3})
+        pins = {}
+        if pd_origin:
+            query = {"expected_revision": group["revision"]}
+            for action, args in (("candidates", query), ("target", {**query, "task_id": ordinary})):
+                with pytest.raises(ValueError, match="global Owner"):
+                    host.dispatch("infra-serving-" + action, "private-pd", "owner", {"service_id": "chat", **args})
+                with pytest.raises(ValueError, match="Owner"):
+                    host.dispatch("infra-serving-" + action, "", "infra-lead", {"service_id": "chat", **args})
+            stored = host.store.get(ordinary)["state"]["candidates"]
+            host.store.update(ordinary, candidates=[{**c, "model_manifest_digest": "0" * 64} for c in stored])
+            assert owner("candidates", **query)["candidates"] == []
+            with pytest.raises(ValueError, match="no longer matches"):
+                owner("target", **query, task_id=ordinary)
+            host.store.update(ordinary, candidates=stored)
+            listed = owner("candidates", **query)
+            assert [r["task_id"] for r in listed["candidates"]] == [ordinary]
+            verified = owner("target", **query, task_id=ordinary)
+            assert verified["test_id"] == listed["candidates"][0]["test_id"] and verified["model_digest"] == group["model_digest"]
+            with pytest.raises(ValueError, match="changed after acceptance"):
+                owner("release", candidate_task_id=candidate, **query, request_id="outdated-selection",
+                      expected_candidate={"task_id": candidate, "sha256": "0" * 64})
+            pins = {"expected_candidate": {"task_id": candidate, "sha256": verified["sha256"]}}
+            host.store.update(ordinary, deadline_epoch=verified["deadline"] + 60)
+            with pytest.raises(ValueError, match="changed after acceptance"):
+                owner("release", candidate_task_id=candidate, **query, request_id="changed-lease", **pins)
+            host.store.update(ordinary, deadline_epoch=verified["deadline"])
+        group = owner("release", candidate_task_id=candidate, expected_revision=group["revision"], request_id="rollout",
+                      steps=[50, 100], min_samples=1, min_quality_rate=1.0, **pins)
+        assert group["model_digest"] == task["review"]["scope"]["nodes"][0]["model_digest"]
+        assert sum(m.get("backend") == "pd_site_v1" for m in group["members"]) == 1
+        with pytest.raises(ValueError, match="session"):
+            host.dispatch("infra-serving-view", "private-pd", "owner", {"service_id": "chat"})
+        for lane, rid in route_ids().items():
+            target = baseline if lane == "baseline" else candidate
+            result = owner("generate", request_id=rid, prompt="sum", expected_output="4" if pd_origin else "ok", max_tokens=4)
+            assert result["status"] == "succeeded" and result["lane"] == lane and result["task_id"] == target
+            assert result["text"] == ("4" if target == pd else "ok")
+            if target == pd:
+                assert result["deployment"]["run_id"] == task["run_id"] and len(result["deployment"]["allocated_nodes"]) == 2
+            else:
+                assert result["deployment"]["allocated_gpu_ids"] == [7]
+        assert len(arrivals) == 1 and sum(a == "serving_begin" for a, _, _ in events) == 1
+        assert owner("reconcile")["release"]["reason"] == "quality_rate"
+        own = host.call_tool("serving_status", "private-pd", "infra-lead", {})["services"][0]
+        assert own["metrics"]["sample_count"] == 1 and ordinary not in json.dumps(own)
+        group = owner("reconcile")
+        member = next(m for m in group["members"] if m["task_id"] == candidate)
+        if candidate == ordinary:
+            assert member["phase"] == "stopping"
+            job(member["job_id"])
+            group = owner("reconcile")
+        assert next(m for m in group["members"] if m["task_id"] == candidate)["phase"] == "released"
+        receipt = owner("generate", request_id="rollback-traffic", prompt="sum", max_tokens=4)
+        assert receipt["status"] == "succeeded" and receipt["task_id"] == baseline
+        owner("retire", expected_revision=group["revision"], request_id="retirement")
+        group = owner("reconcile")
+        if baseline == ordinary:
+            job(next(m["job_id"] for m in group["members"] if m["task_id"] == ordinary))
+            group = owner("reconcile")
+        assert group["lifecycle"] == "retired" and stopped == [ordinary] and domain.get(pd)["restored"] and not lock_count(domain)

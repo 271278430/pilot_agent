@@ -19,3 +19,11 @@ def run_dir(tmp_path: Path):
     return prepare(
         task, tmp_path / "runs", "test-model", "http://127.0.0.1:1/v1", "local", policy="scripted"
     )
+
+
+def pytest_collection_modifyitems(items):
+    for item in items:
+        scenario = item.get_closest_marker("pilot_scenario")
+        if scenario:
+            group, = scenario.args
+            item.user_properties.append(("pilot_scenario", group))

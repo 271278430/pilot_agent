@@ -78,21 +78,72 @@ def verify_process(worker, container, record):
     raise ValueError("Ray worker process did not match the allocated CUDA GPU and container")
 
 
-PROBE = """import http.client,json,sys
-p=json.loads(sys.argv[1]);c=http.client.HTTPConnection("127.0.0.1",p["port"],timeout=20)
+HEALTH = """import http.client,json,sys
+p=json.loads(sys.argv[1]);c=http.client.HTTPConnection("127.0.0.1",p["port"],timeout=10)
 try:
- c.request("GET","/health");r=c.getresponse();r.read(4096)
- if r.status!=200:print(json.dumps({"pending":True}));sys.exit(0)
+    c.request("GET","/health")
+    response=c.getresponse()
+    ready=response.status==200 and len(response.read(4097))<=4096
 except (OSError,http.client.HTTPException):
- print(json.dumps({"pending":True}));sys.exit(0)
-c.close()
+    ready=False
+finally:
+    c.close()
+print(json.dumps({"ready":ready}))"""
+
+PROBE = """import http.client,json,sys
+def unique(pairs):
+    result=dict(pairs)
+    if len(result)!=len(pairs):
+        raise ValueError("Duplicate JSON field")
+    return result
+def invalid(value):
+    raise ValueError("Non-finite JSON number")
+p=json.loads(sys.argv[1])
 c=http.client.HTTPConnection("127.0.0.1",p["port"],timeout=30)
-body={"model":p["model"],"prompt":"Answer with one digit. What is 2+2?","request_id":p["request"],"temperature":0,"max_tokens":8}
-c.request("POST","/v1/completions",json.dumps(body),{"Content-Type":"application/json","X-Request-Id":p["request"]})
-r=c.getresponse();raw=r.read(65537);assert len(raw)<=65536 and r.status==200
-v=json.loads(raw);print(json.dumps({"status":r.status,"request_id":p["request"],"engine_response_id":v["id"],
- "model":v["model"],"output":v["choices"][0]["text"],"path":"/v1/completions","prompt_tokens":v["usage"]["prompt_tokens"],
- "completion_tokens":v["usage"]["completion_tokens"]}))"""
+try:
+    body={"model":p["model"],"prompt":"Answer with one digit. What is 2+2?","request_id":p["request"],"temperature":0,"max_tokens":8,"n":1,"stream":False}
+    c.request("POST","/v1/completions",json.dumps(body),{"Content-Type":"application/json","X-Request-Id":p["request"],"Accept-Encoding":"identity"})
+    r=c.getresponse()
+    length,transfer=r.getheader("Content-Length"),r.getheader("Transfer-Encoding")
+    if (r.status!=200 or r.getheader("Content-Type","").split(";")[0].strip().lower()!="application/json"
+            or r.getheader("Content-Encoding","identity").lower()!="identity" or transfer is not None and (transfer.lower()!="chunked" or length is not None)
+            or length is not None and (not length.isascii() or not length.isdigit() or len(length)>10 or int(length)>65536)):
+        raise ValueError("Unexpected vLLM completion response")
+    raw=r.read(65537)
+    if not 0<len(raw)<=65536 or length is not None and len(raw)!=int(length):
+        raise ValueError("Incomplete or oversized vLLM completion response")
+    document=json.loads(raw.decode("utf-8"),object_pairs_hook=unique,parse_constant=invalid)
+    print(json.dumps({"status":r.status,"request_id_header":r.getheader("X-Request-Id"),"body":document},allow_nan=False))
+finally:
+    c.close()"""
+
+
+def completion_receipt(probe, response):
+    if (not isinstance(response, dict) or type(response.get("status")) is not int or response["status"] != 200
+            or response.get("request_id_header") != probe["request"] or not isinstance(response.get("body"), dict)):
+        raise ValueError("Ray completion HTTP identity differs from the reviewed request")
+    body = response["body"]
+    if len(json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")) > 65536:
+        raise ValueError("Ray completion response is too large")
+    choices, usage = body.get("choices"), body.get("usage")
+    if (body.get("object") != "text_completion" or body.get("model") != probe["model"] or body.get("id") != "cmpl-" + probe["request"]
+            or any(body.get(k) is not None for k in ("error", "refusal", "status")) or not isinstance(choices, list) or len(choices) != 1
+            or not isinstance(choices[0], dict) or not isinstance(usage, dict)):
+        raise ValueError("Ray completion returned a different model, request or choice")
+    choice = choices[0]
+    stop = choice.get("stop_reason")
+    if (type(choice.get("index")) is not int or choice["index"] != 0 or choice.get("finish_reason") != "stop"
+            or any(choice.get(k) is not None for k in ("error", "refusal", "message", "delta", "tool_calls"))
+            or stop is not None and (type(stop) is not int or stop < 0)
+            or not isinstance(choice.get("text"), str) or choice["text"].strip() != "4"):
+        raise ValueError("Ray completion did not finish with the expected answer")
+    prompt, completed, total = (usage.get(k) for k in ("prompt_tokens", "completion_tokens", "total_tokens"))
+    if (any(type(n) is not int for n in (prompt, completed, total)) or prompt < 1 or not 1 <= completed <= 8
+            or total != prompt + completed):
+        raise ValueError("Ray completion token accounting is invalid")
+    return {"status": response["status"], "request_id": probe["request"], "engine_response_id": body["id"], "model": body["model"],
+            "output": choice["text"], "path": "/v1/completions", "prompt_tokens": prompt, "completion_tokens": completed,
+            "completion_response": response}
 
 
 def dispatch(worker, root, data):
@@ -175,15 +226,32 @@ def dispatch(worker, root, data):
             if not re.fullmatch("[a-f0-9]{64}", result.stdout.strip()):
                 raise ValueError("Original Ray launch returned an unknown container")
             cid = result.stdout.strip()
-            worker.atomic(journal, {"scope": scope, "container_id": cid})
+            state = {"scope": scope, "container_id": cid}
+            if role == "head":
+                serve = config["serve"]
+                state["expected_probe"] = {"request": config["binding"]["request_id"], "model": serve[serve.index("--served-model-name") + 1],
+                                           "port": int(serve[serve.index("--port") + 1])}
+            worker.atomic(journal, state)
             if worker.distributed_fenced(root, scope) or time.time() >= data["deadline"]:
                 raise ValueError("Ray launch was fenced after creating its container")
             worker.docker(["start", cid], timeout=45)
             return {"container_id": cid}
         if not obj or not obj["State"]["Running"] or claimed != scope:
             raise ValueError("Original Ray container is unavailable")
-        if action == "probe":
-            command = ["python3", "-B", "-c", PROBE, json.dumps(data["probe"])]
+        if action in {"health", "probe"}:
+            probe = data["probe"]
+            if role != "head" or not state or state.get("expected_probe") != probe:
+                raise ValueError("Ray probe differs from the original head, model or request")
+            if action == "probe":
+                if "completion_receipt" in state:
+                    cached = state["completion_receipt"]
+                    if completion_receipt(probe, cached.get("completion_response")) != cached:
+                        raise ValueError("Stored Ray completion changed")
+                    return cached
+                if state.get("probe_dispatched"):
+                    raise ValueError("Ray completion was already dispatched; its outcome is unknown")
+                worker.atomic(journal, {**state, "probe_dispatched": True})
+            command = ["python3", "-B", "-c", HEALTH if action == "health" else PROBE, json.dumps(probe)]
         elif action == "collect":
             code = ("from pathlib import Path;import json;f=list(Path('/runtime').glob('forward-*.json'));"
                     "assert len(f)<=1 and all(p.stat().st_size<8192 for p in f);"
@@ -193,6 +261,15 @@ def dispatch(worker, root, data):
             raise ValueError("Unknown Ray site action")
     result = worker.docker(["exec", obj["Id"], *command], timeout=40)
     output = json.loads(result.stdout)
+    if action == "probe":
+        receipt = completion_receipt(probe, output)
+        with worker.path_in(root, "node-mutation.lock").open("a") as mutex:
+            fcntl.flock(mutex, fcntl.LOCK_EX)
+            saved = json.loads(journal.read_bytes()) if journal.is_file() else {}
+            if saved != {**state, "probe_dispatched": True} or worker.distributed_fenced(root, scope):
+                raise ValueError("Ray completion scope changed before recording")
+            worker.atomic(journal, {**saved, "completion_receipt": receipt})
+        return receipt
     if action == "collect":
         return [verify_process(worker, obj, row) for row in output]
     return output

@@ -63,6 +63,8 @@ class Site:
         if action == "inventory":
             result = ({"pd_state_manifest": _fixture_pd_manifest(body["node"], scope)}
                       if scope["role"] == "prefill" else {})
+        elif action == "serving_capability":
+            result = {"online_protocol": "pd-sse-v1"}
         elif action == "admit":
             result = dict.fromkeys(ADMISSION, True)
         elif action == "baseline":

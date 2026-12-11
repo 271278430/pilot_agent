@@ -308,7 +308,34 @@ finally:
         except Exception:
             pass
 """
-IMAGE_PROBE = """import importlib.metadata as m,importlib.util as u,json,os,platform,pathlib,re,stat,subprocess,sys,tempfile,time
+TOOLKIT_PROBE = r"""def image_toolkits(cuda_manifest, package_query):
+    import json, re, subprocess
+    from pathlib import Path
+
+    versions = {}
+    version = r"(?:0|[1-9][0-9]{0,2})\.(?:0|[1-9][0-9]{0,2})\.(?:0|[1-9][0-9]{0,2})"
+    try:
+        path = Path(cuda_manifest)
+        if path.is_file() and path.stat().st_size <= 65536:
+            with path.open("rb") as stream:
+                toolkit = json.loads(stream.read(65537))["cuda"]
+            if toolkit.get("name") == "CUDA SDK" and re.fullmatch(version, str(toolkit.get("version"))):
+                versions["cuda_version_json"] = toolkit["version"]
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, RecursionError):
+        pass
+    try:
+        if Path(package_query).is_file():
+            result = subprocess.run([package_query, "-W", "-f=${db:Status-Status} ${Version}", "musa-toolkit"],
+                                    capture_output=True, timeout=2, check=False)
+            matched = re.fullmatch(r"installed (" + version + r")(?:-[0-9][0-9A-Za-z.+]{0,39})?", result.stdout[:160].decode("ascii").strip())
+            if result.returncode == 0 and len(result.stdout) <= 160 and matched:
+                versions["musa_toolkit_package"] = matched[1]
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return versions
+"""
+
+IMAGE_PROBE = TOOLKIT_PROBE + """import importlib.metadata as m,importlib.util as u,json,os,platform,pathlib,re,stat,subprocess,sys,tempfile,time
 names=['torch','torch_musa','torch_npu','sglang','vllm','ray','sglang_router','mooncake']
 versions={d.metadata['Name'].lower().replace('-','_'):d.version for d in m.distributions()}
 modules={n:u.find_spec(n) is not None for n in names}
@@ -438,6 +465,7 @@ if versions.get('sglang')=='0.5.17' and server_detail['status']=='ok':
      'assert SpeculativeAlgorithm.NGRAM.is_ngram() and callable(NgramCorpus)'],timeout=60)
 if os.environ.get('PILOT_IMAGE_PROBE_PROFILE')=='vllm_parallel':details['vllm_server_help']=vllm_detail
 print(json.dumps({'architecture':platform.machine(),'packages':{n:versions.get(n) for n in names},'modules':modules,
+                  'toolkits':image_toolkits('/usr/local/cuda/version.json','/usr/bin/dpkg-query'),
                   'cli_checks':{k:v['status']=='ok' for k,v in details.items()},'cli_diagnostics':details}))""".replace(
                       "__PILOT_MODEL_CLASS_PROBE__", repr(MODEL_CLASS_PROBE))
 
@@ -500,22 +528,51 @@ def state_pool(scheduler, marker, device_type, torch):
     return {'slots': pool.size, 'layers': pool.num_mamba_layers, 'conv': [tensor(v) for v in cache.conv],
             'ssm': tensor(cache.temporal), 'storages': storages}
 
-def state_pool_fd(marker, pool):
+def sealed_reading(name, payload):
     import fcntl
-    data = json.dumps({**marker, 'pool': pool}, sort_keys=True, separators=(',', ':')).encode()
+    data = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()
     if len(data) > 4096:
         return None
-    fd = os.memfd_create('pilot-state-pool-' + marker['operation_id'], os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC)
+    fd = os.memfd_create(name, os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC)
     try:
         if os.write(fd, data) != len(data):
-            raise OSError('Incomplete state pool sample')
+            raise OSError('Incomplete calibration sample')
         fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE)
     except BaseException:
         os.close(fd)
         raise
     return fd
 
-def emit_rank(operation, server, assigned_rank, assigned_gpu, scheduler):
+def state_pool_fd(marker, pool):
+    return sealed_reading('pilot-state-pool-' + marker['operation_id'], {**marker, 'pool': pool})
+
+def allocator_checkpoints(marker, memory, stop, files):
+    try:
+        phase_file = Path('/tmp/pilot-phase')
+        for phase in ('loaded', 'warmed', 'generated'):
+            while not stop.wait(0.1):
+                try:
+                    with phase_file.open('rb') as source:
+                        active = source.read(16)
+                except FileNotFoundError:
+                    continue
+                if active == phase.encode():
+                    break
+            else:
+                return
+            stats = memory.memory_stats(marker['local_gpu'])
+            reading = {name: stats[name] for name in ('allocated_bytes.all.current', 'allocated_bytes.all.peak',
+                                                       'reserved_bytes.all.current', 'reserved_bytes.all.peak')}
+            payload = {**marker, 'phase': phase, 'stats': reading, 'clock_ns': time.monotonic_ns(),
+                       'time_namespace': os.readlink('/proc/self/ns/time')}
+            fd = sealed_reading('pilot-allocator-' + marker['operation_id'] + '-' + phase, payload)
+            if fd is None:
+                return
+            files.append(fd)
+    except (OSError, RuntimeError, AttributeError, TypeError, KeyError, ValueError):
+        return
+
+def emit_rank(operation, server, assigned_rank, assigned_gpu, scheduler, observe):
     try:
         import torch
         from sglang.srt.distributed.parallel_state import get_tensor_model_parallel_rank
@@ -527,19 +584,35 @@ def emit_rank(operation, server, assigned_rank, assigned_gpu, scheduler):
         marker = {'operation_id': operation, 'rank': rank, 'local_gpu': device, 'pid': os.getpid(),
                   'pid_ns': (proc/'ns/pid').stat().st_ino, 'start_ticks': int((proc/'stat').read_text().rsplit(')', 1)[1].split()[19])}
         os.write(1, ('PILOT_TP_RANK ' + json.dumps(marker) + chr(10)).encode())
+        if observe and server.device == 'cuda':
+            observe(marker, torch)
         pool = state_pool(scheduler, marker, server.device, torch)
         if pool is not None:
             return state_pool_fd(marker, pool)
     except (ImportError, AttributeError, KeyError, RuntimeError, OSError, ValueError, TypeError, IndexError):
         return
 
-def observed_scheduler(operation, *args, **kwargs):
+def observed_scheduler(operation, *args, measure_allocator=False, **kwargs):
     from sglang.srt.managers.scheduler import run_scheduler_process
     try:
         bound = inspect.signature(run_scheduler_process).bind(*args, **kwargs)
     except (TypeError, ValueError):
         return run_scheduler_process(*args, **kwargs)
     files = []
+    stop, thread = None, None
+    def start_allocator(marker, torch):
+        nonlocal stop, thread
+        try:
+            from importlib.metadata import version
+            if (thread is not None or version('sglang') != '0.5.17' or not torch.version.cuda or torch.version.hip
+                    or torch.cuda.memory.get_allocator_backend() != 'native'):
+                return
+            import threading
+            stop = threading.Event()
+            thread = threading.Thread(target=allocator_checkpoints, args=(marker, torch.cuda.memory, stop, files), daemon=True)
+            thread.start()
+        except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError):
+            thread = None
     if {'pipe_writer', 'gpu_id', 'tp_rank', 'server_args'} <= bound.arguments.keys():
         writer = bound.arguments['pipe_writer']
         class ReadyPipe:
@@ -547,7 +620,8 @@ def observed_scheduler(operation, *args, **kwargs):
                 if isinstance(message, dict) and message.get('status') == 'ready':
                     caller = sys._getframe(1)
                     scheduler = caller.f_locals.get('scheduler') if caller.f_code is getattr(run_scheduler_process, '__code__', None) else None
-                    fd = emit_rank(operation, bound.arguments['server_args'], bound.arguments['tp_rank'], bound.arguments['gpu_id'], scheduler)
+                    fd = emit_rank(operation, bound.arguments['server_args'], bound.arguments['tp_rank'], bound.arguments['gpu_id'],
+                                   scheduler, start_allocator if measure_allocator else None)
                     if fd is not None:
                         files.append(fd)
                 return writer.send(message)
@@ -557,10 +631,13 @@ def observed_scheduler(operation, *args, **kwargs):
     try:
         return run_scheduler_process(*bound.args, **bound.kwargs)
     finally:
+        if thread is not None:
+            stop.set()
+            thread.join(timeout=1)
         for fd in files:
             os.close(fd)
 
-def observed_engine(engine, operation):
+def observed_engine(engine, operation, measure_allocator=False):
     if not isinstance(engine, type):
         try:
             from sglang.utils import LazyImport
@@ -582,7 +659,7 @@ def observed_engine(engine, operation):
     if engine.run_scheduler_process_func is not run_scheduler_process:
         return engine
     class Engine(engine):
-        run_scheduler_process_func = staticmethod(partial(observed_scheduler, operation))
+        run_scheduler_process_func = staticmethod(partial(observed_scheduler, operation, measure_allocator=measure_allocator))
     return Engine
 
 def checkpoint(phase):
@@ -596,8 +673,8 @@ def checkpoint(phase):
 def run():
     load_start = time.monotonic_ns()
     import sglang
-    settings, workload, operation = json.loads(sys.argv[1])
-    engine = observed_engine(sglang.Engine, operation)(model_path='/model', dtype='bfloat16', skip_tokenizer_init=True, log_level='info', **settings)
+    settings, workload, operation, *options = json.loads(sys.argv[1])
+    engine = observed_engine(sglang.Engine, operation, options == ['cuda_native_allocator'])(model_path='/model', dtype='bfloat16', skip_tokenizer_init=True, log_level='info', **settings)
     windows = {'loaded': [load_start, time.monotonic_ns()]}
     try:
         checkpoint('loaded')
@@ -897,6 +974,18 @@ def state_tensor_slice(tensor, device, layers, slots, storages):
     raise ValueError("Unsupported state tensor stride")
 
 
+def verify_rank_file(file, payload, host_pid, seen):
+    data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    if (type(file) is not dict or set(file) != {"host_pid", "dev", "ino", "size", "seals", "sha256"}
+            or any(type(file[k]) is not int for k in ("host_pid", "dev", "ino", "size", "seals"))
+            or file["host_pid"] != host_pid or not 0 <= file["dev"] < 2**64 or not 0 < file["ino"] < 2**64
+            or not 0 <= file["seals"] < 2**32 or file["seals"] & CALIBRATION_MEMFD_SEALS != CALIBRATION_MEMFD_SEALS
+            or not 0 < len(data) == file["size"] <= 4096 or file["sha256"] != hashlib.sha256(data).hexdigest()
+            or (file["dev"], file["ino"]) in seen):
+        raise ValueError("Calibration file is not bound to the original live scheduler")
+    seen.add((file["dev"], file["ino"]))
+
+
 def rank_state_pool(evidence, ranks, rank_evidence, gpu_uuids, total_mib):
     if evidence is None:
         return None
@@ -917,17 +1006,8 @@ def rank_state_pool(evidence, ranks, rank_evidence, gpu_uuids, total_mib):
         samples = row.get("fd_samples")
         if type(samples) is not dict or set(samples) != {"loaded", "warmed"} or digest(samples["loaded"]) != digest(samples["warmed"]):
             raise ValueError("State pool file changed across calibration phases")
-        file = samples["loaded"]
-        data = json.dumps({**marker, "pool": pool}, sort_keys=True, separators=(",", ":")).encode()
-        if (type(file) is not dict or set(file) != {"host_pid", "dev", "ino", "size", "seals", "sha256"}
-                or any(type(file[k]) is not int for k in ("host_pid", "dev", "ino", "size", "seals"))
-                or not 0 <= file["dev"] < 2**64 or not 0 < file["ino"] < 2**64 or not 0 <= file["seals"] < 2**32
-                or file["seals"] & CALIBRATION_MEMFD_SEALS != CALIBRATION_MEMFD_SEALS or not 0 < len(data) == file["size"] <= 4096
-                or file["sha256"] != hashlib.sha256(data).hexdigest() or (file["dev"], file["ino"]) in files
-                or any(not any(p["pid"] == marker["pid"] and p["host_pid"] == file["host_pid"] for p in phase["processes"])
-                       for phase in rank_evidence["samples"].values())):
-            raise ValueError("State pool file is not bound to the original live scheduler")
-        files.add((file["dev"], file["ino"]))
+        host_pid = next((p["host_pid"] for p in rank_evidence["samples"]["loaded"]["processes"] if p["pid"] == marker["pid"]), None)
+        verify_rank_file(samples["loaded"], {**marker, "pool": pool}, host_pid, files)
         layers, slots, conv, storages = (pool[k] for k in ("layers", "slots", "conv", "storages"))
         if (type(layers) is not int or not 1 <= layers <= 65536 or type(slots) is not int or not 1 <= slots < 2**31
                 or not isinstance(conv, list) or not 1 <= len(conv) <= 16 or not isinstance(storages, list)
@@ -977,9 +1057,13 @@ def calibration_rank_receipt(log, samples, record, gpu_uuids, operation_id):
 
 
 def calibration_pool_sample(rank_sample, operation, *, proc=Path("/proc")):
+    return calibration_memfd_sample(rank_sample, "pilot-state-pool-" + operation, proc)
+
+
+def calibration_memfd_sample(rank_sample, name, proc=Path("/proc")):
     if not rank_sample or not fcntl:
         return None
-    expected = "/memfd:pilot-state-pool-" + operation + " (deleted)"
+    expected = "/memfd:" + name + " (deleted)"
     try:
         rows = {}
         for process in rank_sample["processes"]:
@@ -1030,6 +1114,58 @@ def calibration_pool_receipt(samples, ranks, gpu_ids, gpu_uuids, totals):
         return markers
     except (ValueError, TypeError, KeyError):
         return None
+
+
+def rank_allocator_high_water(raw, ranks, ids, uuids, totals, trace):
+    if raw is None:
+        return None
+    if (not isinstance(raw, dict) or set(raw) != {"clock_origin_ns", "generated_residency", "checkpoints"}
+            or type(raw["clock_origin_ns"]) is not int or not 0 < raw["clock_origin_ns"] < 2**63
+            or not isinstance(ranks, dict) or ranks.get("platform") != "cuda" or not trace or trace["source"] != "nvidia-smi"
+            or not totals or len(totals) != len(ids) or not isinstance(raw["checkpoints"], dict)
+            or set(raw["checkpoints"]) != set(CALIBRATION_PHASES)):
+        raise ValueError("Incomplete CUDA allocator evidence")
+    residency = {**ranks, "samples": {"loaded": ranks["samples"]["loaded"], "warmed": raw["generated_residency"]}}
+    if not calibration_rank_mapping(residency, ids, uuids, trace["container_id"], trace["operation_id"]):
+        raise ValueError("CUDA allocator readings belong to different scheduler processes")
+    markers = {m["rank"]: m for m in ranks["markers"]}
+    pids = {p["pid"]: p["host_pid"] for p in ranks["samples"]["loaded"]["processes"]}
+    keys = ("allocated_bytes.all.current", "allocated_bytes.all.peak", "reserved_bytes.all.current", "reserved_bytes.all.peak")
+    rows = [{"rank": rank, "gpu_id": gpu, "checkpoints": {}} for rank, gpu in enumerate(ids)]
+    files = set()
+    for index, phase in enumerate(CALIBRATION_PHASES):
+        readings = raw["checkpoints"][phase]
+        low = trace["windows_ns"][phase][1]
+        high = trace["elapsed_ns"] if phase == "generated" else trace["windows_ns"][CALIBRATION_PHASES[index + 1]][0]
+        sample = raw["generated_residency"] if phase == "generated" else ranks["samples"][phase]
+        residency_mib = {p["host_pid"]: p["memory_mib"] for p in sample["processes"]}
+        if not isinstance(readings, list) or len(readings) != len(ids):
+            raise ValueError("Missing CUDA allocator rank at checkpoint")
+        seen = set()
+        for item in readings:
+            if not isinstance(item, dict) or set(item) != {"reading", "file"} or not isinstance(item["reading"], dict):
+                raise ValueError("Invalid CUDA allocator reading")
+            reading = item["reading"]
+            rank = reading.get("rank")
+            if (type(rank) is not int or rank not in markers or rank in seen or reading.get("phase") != phase
+                    or reading.get("time_namespace") != trace["time_namespace"] or type(reading.get("clock_ns")) is not int
+                    or not low <= reading["clock_ns"] - raw["clock_origin_ns"] <= high
+                    or digest({k: v for k, v in reading.items() if k not in {"phase", "time_namespace", "clock_ns", "stats"}}) != digest(markers[rank])):
+                raise ValueError("CUDA allocator reading differs from its rank or checkpoint")
+            seen.add(rank)
+            verify_rank_file(item["file"], reading, pids[markers[rank]["pid"]], files)
+            stats = reading.get("stats")
+            if (not isinstance(stats, dict) or set(stats) != set(keys)
+                    or any(type(v) is not int or not 0 <= v <= totals[rank] * 2**20 for v in stats.values())):
+                raise ValueError("Invalid CUDA allocator counters")
+            allocated, peak, reserved, reserved_peak = (stats[k] for k in keys)
+            resident_limit = (residency_mib[item["file"]["host_pid"]][uuids[rank]] + 1) * 2**20
+            if not (0 < allocated <= peak <= reserved_peak and allocated <= reserved <= min(reserved_peak, resident_limit)):
+                raise ValueError("Inconsistent CUDA allocator counters")
+            rows[rank]["checkpoints"][phase] = {"allocated_bytes": allocated, "allocated_peak_bytes": peak,
+                                                "reserved_bytes": reserved, "reserved_peak_bytes": reserved_peak,
+                                                "elapsed_ns": reading["clock_ns"] - raw["clock_origin_ns"]}
+    return {"source": "torch_cuda_native_allocator", "scope": "process_since_init_or_last_reset", "ranks": rows}
 
 
 class CalibrationMemorySampler:
@@ -3601,7 +3737,10 @@ def node_engine_command(request, operation_id, page_size):
             settings["model_loader_extra_config"] = loader
         if page_size is not None:
             settings["page_size"] = page_size
-        return ["python3", "-c", CALIBRATION_BOOT, CALIBRATION_RUNNER, json.dumps([settings, request["workload"], operation_id])]
+        args = [settings, request["workload"], operation_id]
+        if request.get("calibration_schema") == 4 and recipe["platform"] == "cuda":
+            args.append("cuda_native_allocator")
+        return ["python3", "-c", CALIBRATION_BOOT, CALIBRATION_RUNNER, json.dumps(args)]
     module = (
         "sglang.launch_server"
         if recipe["engine"] == "sglang"
@@ -4176,6 +4315,8 @@ def observe_calibration(root, request, operation_id, record, samples, memory):
     phases = []
     rank_samples = {}
     pool_samples = {}
+    allocator = request.get("calibration_schema") == 4 and record["platform"] == "cuda"
+    allocator_samples, generated_residency = {}, None
     request_deadline = None
     while not cancelled(root, operation_id, request["deadline"]):
         obj = inspect(record["name"])
@@ -4204,9 +4345,20 @@ def observe_calibration(root, request, operation_id, record, samples, memory):
                     raise ValueError("Calibration runtime quota changed")
             reading = calibration_memory(record["platform"], gpu_ids, request["gpu_uuids"])
             samples[phase] = reading[0] if reading else None
-            if phase in {"loaded", "warmed"}:
-                rank_samples[phase] = calibration_rank_sample(obj, record, request["gpu_uuids"])
-                pool_samples[phase] = calibration_pool_sample(rank_samples[phase], operation_id)
+            if phase in {"loaded", "warmed"} or allocator:
+                residency = calibration_rank_sample(obj, record, request["gpu_uuids"])
+                if phase in {"loaded", "warmed"}:
+                    rank_samples[phase] = residency
+                    pool_samples[phase] = calibration_pool_sample(residency, operation_id)
+                else:
+                    generated_residency = residency
+                if allocator:
+                    observed = calibration_memfd_sample(residency, "pilot-allocator-" + operation_id + "-" + phase)
+                    if residency and not observed and not cancelled(root, operation_id, request["deadline"]):
+                        time.sleep(0.15)
+                        observed = calibration_memfd_sample(residency, "pilot-allocator-" + operation_id + "-" + phase)
+                    if observed:
+                        allocator_samples[phase] = [{"reading": sample, "file": file} for sample, file in observed.values()]
             if cancelled(root, operation_id, request["deadline"]):
                 raise InterruptedError("Calibration lease expired or was cancelled before the next phase")
             if request_deadline and time.monotonic() >= request_deadline:
@@ -4233,13 +4385,22 @@ def observe_calibration(root, request, operation_id, record, samples, memory):
     selected = "\n".join(lines) + "\n" if 0 < len(lines) <= len(gpu_ids) and all(len(line) <= 512 for line in lines) else None
     ranks = calibration_rank_receipt(log, rank_samples, record, request["gpu_uuids"], operation_id)
     stop_service(root, request["task_id"], expected_launch=operation_id)
+    trace = memory.trace(log)
+    allocator_evidence = {}
+    if allocator:
+        raw = {"clock_origin_ns": memory.origin, "generated_residency": generated_residency, "checkpoints": allocator_samples}
+        try:
+            rank_allocator_high_water(raw, ranks, gpu_ids, request["gpu_uuids"], request.get("gpu_total_mib"), trace)
+        except (ValueError, TypeError, KeyError):
+            raw = None
+        allocator_evidence["allocator_evidence"] = raw
     return {"passed": True, "cleanup_confirmed": True, "capacity_verified": False,
             "node_operation_id": operation_id, "node_request_sha256": digest(request),
             "task_id": request["task_id"], "candidate_digest": record["candidate_digest"],
             "image_digest": record["image"], "model_manifest_sha256": record["model_manifest"],
             "gpu_ids": gpu_ids, "container_id": container, "machine_identity": record["machine_identity"], "boot_id": record["boot_id"],
             "workload": workload, "observations": {"output_token_sha256": outputs, "device_free_mib": samples},
-            "pool_log_lines": selected, "memory_trace": memory.trace(log),
+            "pool_log_lines": selected, "memory_trace": trace, **allocator_evidence,
             "rank_evidence": ranks, "pool_evidence": calibration_pool_receipt(pool_samples, ranks, gpu_ids, request["gpu_uuids"], request.get("gpu_total_mib"))}
 
 

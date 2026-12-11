@@ -327,9 +327,21 @@ def allocation(store, db, task_id, price=None):
                 count_known = False
                 break
     success = totals["successful"] if count_known and known else 0
+    online = None
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='serving_requests'").fetchone():
+        online = dict(db.execute("""
+            SELECT count(*) AS assigned,
+                   count(CASE WHEN status='succeeded' AND ended IS NOT NULL THEN 1 END) AS succeeded,
+                   count(CASE WHEN status IN ('cancelled','expired','failed') AND ended IS NOT NULL THEN 1 END) AS unsuccessful,
+                   count(CASE WHEN status='unknown' OR ended IS NULL THEN 1 END) AS unresolved,
+                   count(quality) AS quality_checked, count(CASE WHEN quality=1 THEN 1 END) AS quality_passed
+            FROM serving_requests WHERE task_id=? AND attempt_id IS NOT NULL
+            """, (task_id,)).fetchone())
+        settled_online = online["assigned"] == online["succeeded"] + online["unsuccessful"]
+        online["gpu_seconds_per_success"] = seconds / online["succeeded"] if known and settled_online and online["succeeded"] else None
     return {"scope": "task_device_reservations", "status": "settled" if known else "open" if any(r["released"] is None for r in rows) else "unmeasured",
             "gpu_seconds": seconds, "intervals": len(rows), "gpu_hour_price": price,
-            "measured_requests": totals if known and count_known else None,
+            "measured_requests": totals if known and count_known else None, "online_requests": online,
             "gpu_seconds_per_success": seconds / success if success else None,
             "cost": seconds / 3600 * price if known and price is not None else None}
 

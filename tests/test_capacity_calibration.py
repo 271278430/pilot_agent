@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 
@@ -107,6 +108,110 @@ def eligible_calibration_traces(req, result):
 @pytest.fixture
 def measured_calibration_node(monkeypatch):
     return install_calibration_node(monkeypatch, measured_traces)
+
+
+def allocator_checkpoints(req, result, tmp_path):
+    from pilot_infra import fleet_worker
+
+    assert req["calibration_schema"] == 4
+    assert json.loads(fleet_worker.node_engine_command({**req, "action": "calibrate"}, result["node_operation_id"], None)[-1])[-1] == "cuda_native_allocator"
+    traces = eligible_calibration_traces(req, result)
+    ranks, trace = traces["rank_evidence"], traces["memory_trace"]
+    origin = 7_000_000_000
+    checkpoints = {phase: [] for phase in fleet_worker.CALIBRATION_PHASES}
+
+    def capture_rank(marker):
+        seq = iter(checkpoints)
+        phase_file = tmp_path / ("phase-" + str(marker["rank"]))
+        def select_phase(timeout):
+            phase_file.write_text(next(seq))
+            return False
+        def snapshot(device):
+            assert device == marker["local_gpu"]
+            return {"allocated_bytes.all.current": 90, "allocated_bytes.all.peak": 100,
+                    "reserved_bytes.all.current": 180, "reserved_bytes.all.peak": 400 + device}
+        def capture(name, reading):
+            phase = reading["phase"]
+            assert name == "pilot-allocator-" + result["node_operation_id"] + "-" + phase
+            data = json.dumps(reading, sort_keys=True, separators=(",", ":")).encode()
+            files = checkpoints[phase]
+            files.append({"reading": reading, "file": {"host_pid": 3600 + marker["rank"], "dev": 1, "seals": 15,
+                          "ino": 1000 + marker["rank"] * 3 + list(checkpoints).index(phase),
+                          "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}})
+            return 7
+        program = {"__name__": "calibration"}
+        exec(fleet_worker.CALIBRATION_RUNNER, program)
+        program.update(Path=lambda _: phase_file, sealed_reading=capture,
+                       os=SimpleNamespace(readlink=lambda _: trace["time_namespace"]),
+                       time=SimpleNamespace(monotonic_ns=lambda: origin + trace["windows_ns"][phase_file.read_text()][1] + 10000))
+        program["allocator_checkpoints"](marker, SimpleNamespace(memory_stats=snapshot), SimpleNamespace(wait=select_phase), [])
+    for marker in reversed(ranks["markers"]):
+        capture_rank(marker)
+    return {**traces, "allocator_evidence": {"clock_origin_ns": origin, "generated_residency": ranks["samples"]["warmed"],
+                                              "checkpoints": checkpoints}}
+
+
+def test_cuda_allocator_readings_from_scoped_scheduler_reach_host_and_history(tmp_path, monkeypatch):
+    from copy import deepcopy
+
+    from pilot_infra.calibration_evidence import trace_observations
+
+    domain, *_ = test_deployment_advice.calibration_fleet(tmp_path, monkeypatch, [1, 3], platform="cuda")
+    query = {"model_asset": "model-0", "server_ids": ["node-0"], "context_length": 512, "concurrency": 1}
+    template = test_deployment_advice.calibration_template(domain, **query)
+    task = test_deployment_advice.activate_review_template(domain, "cuda-calibration", template)
+    install_calibration_node(monkeypatch, lambda req, result: allocator_checkpoints(req, result, tmp_path))
+    job = start(domain.infra, task)["task"]["state"]["active_job"]
+    result = worker.run(domain.root, job)
+    assert result.get("passed") and result["cleanup_confirmed"], result
+    public = result["observations"]["rank_allocator_high_water"]
+    assert public["source"] == "torch_cuda_native_allocator" and public["scope"] == "process_since_init_or_last_reset"
+    assert [r["gpu_id"] for r in public["ranks"]] == [1, 3]
+    assert [r["checkpoints"]["generated"]["reserved_peak_bytes"] for r in public["ranks"]] == [400, 401]
+    assert "phase_memory_peaks" in result["missing_measurements"] and not result["capacity_verified"]
+    measured = domain.readiness(query, owner=True)["deployment_advice"]["calibration"]["targets"][0]["calibration_observation"]
+    assert measured["observations"]["rank_allocator_high_water"] == public
+    assert "host_pid" not in json.dumps(measured) and "time_namespace" not in json.dumps(measured)
+    assert "calibration_observation" not in domain.readiness(query, session_id="another-session")["deployment_advice"]["calibration"]["targets"][0]
+    path = domain.store.path(task["id"], f"jobs/{job}/result.json")
+    archived = json.loads(path.read_text())
+    raw = archived["measurement_evidence"]
+    def verify(material):
+        return trace_observations(material, result, raw["memory_trace"]["gpu_uuids"], "cuda", [32768, 32768])
+    assert verify({**raw, "allocator_evidence": None})["rank_allocator_high_water"] is None
+    assert "rank_allocator_high_water" not in verify({k: v for k, v in raw.items() if k != "allocator_evidence"})
+    for defect in ("wrong_pid", "missing_rank", "wrong_host_pid", "clock", "modified_stats", "seals", "duplicate_inode", "out_of_memory"):
+        material = deepcopy(raw)
+        source = material["allocator_evidence"]
+        ranks = source["checkpoints"]["generated"]
+        one, two = ranks
+        reading, file = one["reading"], one["file"]
+        if defect == "wrong_pid":
+            source["generated_residency"]["processes"][0]["start_ticks"] += 1
+        elif defect == "missing_rank":
+            ranks.pop()
+        elif defect == "wrong_host_pid":
+            file["host_pid"] = two["file"]["host_pid"]
+        elif defect == "clock":
+            source["clock_origin_ns"] += 5_000_000_000
+        elif defect == "modified_stats":
+            reading["stats"]["allocated_bytes.all.peak"] += 1
+        elif defect == "seals":
+            file["seals"] = 0
+        elif defect == "duplicate_inode":
+            file["ino"] = two["file"]["ino"]
+        else:
+            reading["stats"]["reserved_bytes.all.peak"] = 32769 * 2**20
+            data = json.dumps(reading, sort_keys=True, separators=(",", ":")).encode()
+            file.update(size=len(data), sha256=hashlib.sha256(data).hexdigest())
+        with pytest.raises(ValueError):
+            verify(material)
+    archived["observations"]["rank_allocator_high_water"]["ranks"][0]["checkpoints"]["loaded"]["allocated_peak_bytes"] += 1
+    path.write_text(json.dumps(archived), encoding="utf-8")
+    with domain.store.db() as db:
+        db.execute("UPDATE operations SET data=json_set(data,'$.result.evidence_sha256',?) WHERE id=?",
+                   (hashlib.sha256(path.read_bytes()).hexdigest(), job))
+    assert "calibration_observation" not in domain.readiness(query, owner=True)["deployment_advice"]["calibration"]["targets"][0]
 
 
 def start(service, task):

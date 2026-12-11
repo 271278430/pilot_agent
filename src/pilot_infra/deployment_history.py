@@ -49,7 +49,7 @@ def _recent(db, plan, owner, session_id):
         """, (plan["machine_id"], plan["model_asset"], plan["image_asset"], json.dumps(plan["gpu_ids"]), owner, session_id))
 
 
-def _observation(service, db, option, model, image, observation, executor, owner, session_id, runs):
+def _observation(service, db, option, model, image, observation, executor, owner, session_id, runs, *, placement=False):
     template = option["proposal_template"]
     plan = InfraPlan.model_validate(template["plan"]).model_dump()
     gpu_ids = plan["gpu_ids"]
@@ -131,7 +131,7 @@ def _observation(service, db, option, model, image, observation, executor, owner
                 return {**provenance, "status": "incomplete", "reason": "job_failed" if job["status"] == "failed" else "test_required",
                         "evidence_sha256": data["result"]["evidence_sha256"]}
             summary = {"job_id": job_id}
-            run = load_run(service, db, summary, max_bytes=MAX_ARTIFACT_BYTES)
+            run = load_run(service, db, summary, max_bytes=MAX_ARTIFACT_BYTES, placement=placement)
             conditions, devices, cases, _, _ = run
             if (conditions["node"] != (plan["machine_id"], machine, boot) or devices != current_devices[0]
                     or conditions["settings"][-1] != digest({})):
@@ -151,10 +151,12 @@ def attach_observations(service, advice, models, images, observations, executors
     if owner is not True and not session_id:
         return
     runs = {}
+    placement = len(servers) > 1
     with service.store.db() as db:
         db.execute("BEGIN")
         for option in [advice["preferred"], *advice["alternatives"]]:
-            if not option or option["topology"] not in {"single_gpu", "single_node_tp"} or option["engine"] != "sglang":
+            if (not option or option["topology"] not in {"single_gpu", "single_node_tp"} or
+                    option["engine"] != "sglang" and not (placement and option["engine"] == "vllm")):
                 continue
             node, = option["nodes"]
             server_id = node["server_id"]
@@ -169,7 +171,7 @@ def attach_observations(service, advice, models, images, observations, executors
                         or pid_budget(option["proposal_template"]["limits"].get("pid_limit")) > pid_budget(policy.get("max_pid_limit"))):
                     continue
                 observed = _observation(service, db, option, model, image,
-                                        observations[server_id], executors[server_id], owner is True, session_id, runs)
+                                        observations[server_id], executors[server_id], owner is True, session_id, runs, placement=placement)
                 if observed:
                     option["observed_baseline"] = observed
                     if observed["status"] == "measured":
@@ -304,7 +306,7 @@ def _calibration_result(service, db, target, observation, executor, owner, sessi
         totals = [d[-1] for d in devices]
         verified = trace_observations(result.get("measurement_evidence", {}), result, [d[1] for d in devices],
                                       assets["image"]["stack_recipe"]["platform"], totals)
-        recorded = {k: observations[k] for k in ("rank_device_mapping", "phase_memory_samples", "rank_state_pool") if k in observations}
+        recorded = {k: observations[k] for k in ("rank_device_mapping", "phase_memory_samples", "rank_state_pool", "rank_allocator_high_water") if k in observations}
         if digest(verified) != digest(recorded):
             return
         missing = calibration_measurements(observations, ids, workload, totals)

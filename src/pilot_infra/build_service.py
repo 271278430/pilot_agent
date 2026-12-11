@@ -63,10 +63,12 @@ class BuildService:
         request = RecipeSave.model_validate(args)
         ResourceRegistry(self.root).get(request.recipe.server_id)
         value = request.recipe.model_dump()
+        if value["benchmark_shape"] is None:
+            value.pop("benchmark_shape")
         if value.get("template"):
             from .software_templates import material
 
-            builtin = material(value["template"], value["python"])
+            builtin = material(value["template"], value["python"], value.get("benchmark_shape"))
             value.update(kind=builtin["kind"], platform=builtin["platform"], steps=builtin["steps"])
         self.materials(value)
         with self.store.db() as db:
@@ -206,6 +208,7 @@ class BuildService:
                 **{k: p[k] for k in ("id", "label", "server_id", "image_digest")},
                 "kind": p.get("kind", "build"),
                 "platform": p.get("platform", "cpu"),
+                **({"benchmark_shape": p["benchmark_shape"]} if p.get("template") == "rmsnorm_bf16_cuda" and p.get("benchmark_shape") else {}),
                 "revision": p.get("revision", 0),
             }
             for p in recipes
@@ -334,6 +337,7 @@ class BuildService:
                 "gpu_execution": gpu,
                 "kind": profile.get("kind", "build"),
                 "validation_template": profile.get("template"),
+                **({"benchmark_shape": profile["benchmark_shape"]} if "benchmark_shape" in profile else {}),
                 "validation_python": materials["profile"]["python"],
                 "validation_timeout": materials["profile"]["timeout"],
                 "node_scope_digest": digest(scope),
@@ -382,7 +386,7 @@ class BuildService:
         if profile.get("template"):
             from .software_templates import material
 
-            value = material(profile["template"], profile["python"])
+            value = material(profile["template"], profile["python"], profile.get("benchmark_shape"))
             return {
                 "files": value["files"],
                 "checks": value["checks"],

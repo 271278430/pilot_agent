@@ -5,6 +5,7 @@ from typing import Annotated
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from . import serving_pd
 from .serving_replicas import ServingReplicas
 from .serving_requests import ServingRequests, metrics
 from .store import digest
@@ -62,9 +63,20 @@ class Change(Target):
     request_id: RequestID
 
 
+class CandidateLookup(Target):
+    expected_revision: int = Field(ge=1)
+    task_id: TaskID | None = None
+
+
+class CandidatePin(Contract):
+    task_id: TaskID
+    sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+
+
 class Scale(Change):
     task_ids: list[TaskID] = Field(min_length=1, max_length=32)
     standby_task_ids: list[TaskID] = Field(default_factory=list, max_length=32)
+    expected_candidate: CandidatePin | None = None
 
     @model_validator(mode="after")
     def unique_tasks(self):
@@ -76,6 +88,7 @@ class Scale(Change):
 
 class Release(Change):
     candidate_task_id: TaskID
+    expected_candidate: CandidatePin | None = None
     steps: list[Annotated[int, Field(ge=1, le=100)]] = Field(default_factory=lambda: [10, 50, 100], min_length=2, max_length=8)
     min_samples: int = Field(8, ge=1, le=10000)
     max_error_rate: float = Field(.02, ge=0, le=1)
@@ -132,6 +145,7 @@ class ServingControl:
                 CREATE INDEX IF NOT EXISTS serving_request_capacity ON serving_requests(service_id,status,task_id);
                 CREATE INDEX IF NOT EXISTS serving_request_window ON serving_requests(service_id,created);
                 CREATE INDEX IF NOT EXISTS serving_request_stage ON serving_requests(service_id,revision,lane);
+                CREATE INDEX IF NOT EXISTS serving_request_task ON serving_requests(task_id) WHERE attempt_id IS NOT NULL;
             """)
             db.execute("BEGIN IMMEDIATE")
             for table, name, definition in (("serving_services", "desired", "TEXT NOT NULL DEFAULT '[]'"),
@@ -167,16 +181,106 @@ class ServingControl:
                 return sorted(m["task_id"] for m in self.members(db, request.service_id))
             return sorted(self.targets(db, request))
 
+    def task_scope(self, task_id):
+        with self.infra.store.db() as db:
+            if serving_pd.registered(db, task_id):
+                row = db.execute("SELECT json_extract(data,'$.session_id') FROM pd_tasks WHERE id=?", (task_id,)).fetchone()
+                return {"kind": "distributed_pd", "task_id": task_id, "session_id": row[0]}
+        return {"task_id": task_id, "session_id": self.infra.store.get(task_id)["state"].get("session_id")}
+
+    def ordinary_targets(self, args, *, verify):
+        query = CandidateLookup.model_validate(args)
+        if verify != bool(query.task_id):
+            raise ValueError("Select the matching deployment to verify")
+
+        def read():
+            with self.infra.store.db() as db:
+                db.execute("BEGIN")
+                group = self.group(db, query.service_id)
+                members = [m for m in self.members(db, query.service_id) if m["phase"] != "released"]
+                baselines = [json.loads(m["snapshot"]) for m in members if m["role"] == "baseline" and m["phase"] == "ready"]
+                if (group["revision"] != query.expected_revision or group["lifecycle"] != "active"
+                        or json.loads(group["release"]).get("state") in {"active", "retained"}
+                        or not any(b.get("backend") == "pd_site_v1" and b["deadline"] > time.time() for b in baselines)):
+                    raise ValueError("The PD baseline or service revision changed")
+                model = baselines[0]["model"]
+                counted = [json.loads(m["snapshot"]) for m in members if m["role"] != "standby" or m["phase"] != "cold"]
+                policy = json.loads(group["policy"])
+                room = policy["max_gpus"] - sum(m["gpus"] for m in counted) if len(counted) < policy["max_replicas"] else 0
+                rows = db.execute("""
+                    SELECT t.id AS task_id, json_extract(t.plan,'$.title') AS title,
+                           json_extract(c.value,'$.id') AS candidate_id,
+                           json_extract(t.state,'$.experiments[#-1].job_id') AS test_id,
+                           json_extract(t.state,'$.deadline_epoch') AS deadline
+                    FROM tasks t JOIN json_each(t.state,'$.candidates') c
+                    WHERE json_extract(t.plan,'$.kind')='deploy_verify'
+                    AND json_extract(t.state,'$.status') NOT IN ('cancelled','failed')
+                    AND json_extract(t.state,'$.session_id') IS NOT NULL AND json_extract(t.state,'$.active_job') IS NULL
+                    AND json_extract(t.state,'$.authority_stop_reason') IS NULL AND json_extract(t.state,'$.deadline_epoch')>?
+                    AND json_extract(t.state,'$.experiments[#-1].passed')=1
+                    AND json_extract(c.value,'$.id')=json_extract(t.state,'$.experiments[#-1].candidate_id')
+                    AND json_extract(c.value,'$.id')=json_extract(t.state,'$.service_candidate')
+                    AND json_extract(c.value,'$.model_manifest_digest')=?
+                    AND json_array_length(t.plan,'$.gpu_ids') BETWEEN 1 AND ?
+                    AND NOT EXISTS(SELECT 1 FROM serving_members m WHERE m.task_id=t.id AND m.phase!='released')
+                    AND (? IS NULL OR t.id=?) ORDER BY t.created DESC,t.id
+                    """, (time.time(), model, room, query.task_id, query.task_id))
+                return {"service_id": query.service_id, "revision": group["revision"], "model_digest": model,
+                        "candidates": [dict(row) for row in rows]}
+
+        listed = read()
+        if not verify:
+            return listed
+        if len(listed["candidates"]) != 1:
+            raise ValueError("The selected deployment no longer matches the PD baseline")
+        frozen = self.replicas.freeze(query.task_id)
+        self.replicas.authority(frozen)
+        row = listed["candidates"][0]
+        if (listed != read() or row["test_id"] != frozen["test_id"] or row["candidate_id"] != frozen["candidate_id"]
+                or listed["model_digest"] != frozen["model"]):
+            raise ValueError("The selected deployment changed after acceptance")
+        with self.infra.store.db() as db:
+            deadline, pin = self.candidate_pin(db, frozen)
+        if deadline != row["deadline"]:
+            raise ValueError("The selected deployment changed after acceptance")
+        return {**{k: listed[k] for k in ("service_id", "revision", "model_digest")}, **row,
+                "launch_id": frozen["launch_id"], "sha256": pin}
+
+    @staticmethod
+    def candidate_pin(db, frozen):
+        row = db.execute("SELECT state FROM tasks WHERE id=?", (frozen["task_id"],)).fetchone()
+        state = json.loads(row["state"]) if row else {}
+        deadline = state.get("deadline_epoch", 0)
+        if (not state.get("session_id") or not frozen.get("test_id") or state.get("active_job") or state.get("authority_stop_reason")
+                or state.get("status") in {"cancelled", "failed"} or not deadline or deadline <= time.time()):
+            raise ValueError("The selected deployment changed after acceptance")
+        return deadline, digest([frozen, state["session_id"], deadline])
+
+    def session_view(self, session_id, args, *, owner=False):
+        query = ServingQuery.model_validate(args).model_dump(exclude_none=True)
+        if not session_id:
+            raise ValueError("Service status requires a bound session")
+        bound = self.infra.store.binding(session_id)
+        ids = [bound["id"]] if bound else []
+        with self.infra.store.db() as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pd_tasks'").fetchone():
+                ids.extend(r[0] for r in db.execute("SELECT id FROM pd_tasks WHERE json_extract(data,'$.session_id')=? ORDER BY rowid",
+                                                    (session_id,)))
+        if not ids and not owner:
+            raise ValueError("No Infra plan in this Session")
+        return self.view(View(**query), single=False, visible=set(ids), own_groups=owner)
+
     def maintenance_candidates(self):
         with self.infra.store.db() as db:
             return [r[0] for r in db.execute("""
                 SELECT s.service_id FROM serving_services s
                 WHERE s.lifecycle='retiring' OR json_extract(s.release,'$.state') IN ('active','retained')
                 OR EXISTS(SELECT 1 FROM serving_members m WHERE m.service_id=s.service_id
-                          AND m.phase!='released' AND (m.phase!='ready' OR m.role!='baseline' OR m.elastic=1))
+                          AND m.phase!='released' AND (m.phase!='ready' OR m.role!='baseline' OR m.elastic=1
+                          OR json_extract(m.snapshot,'$.deadline')<=?))
                 OR EXISTS(SELECT 1 FROM serving_requests r WHERE r.service_id=s.service_id AND r.status IN ('queued','running'))
                 ORDER BY s.created
-            """)]
+            """, (time.time(),))]
 
     def targets(self, db, request):
         ids = {t for t in (getattr(request, "task_id", None), getattr(request, "candidate_task_id", None))
@@ -185,6 +289,10 @@ class ServingControl:
         ids.update(getattr(request, "standby_task_ids", []))
         if request.service_id:
             ids.update(m["task_id"] for m in self.members(db, request.service_id) if m["phase"] != "released")
+            if isinstance(request, (Cancel, Generate)):
+                receipt = self.requests.lookup(db, request.service_id, request.request_id)
+                if receipt and receipt["task_id"]:
+                    ids.add(receipt["task_id"])
             if not ids:
                 row = db.execute("SELECT origin FROM serving_services WHERE service_id=?", (request.service_id,)).fetchone()
                 if row:
@@ -195,23 +303,32 @@ class ServingControl:
         if allowed is not None and not self.targets(db, request).issubset(allowed):
             raise ValueError("Serving task scope changed; review the current service")
 
-    def call(self, action, args, *, allowed_tasks=None):
+    def call(self, action, args, *, allowed_tasks=None, readable_tasks=None):
         request = self.validate(action, args)
         if action in {"list", "view"}:
-            return self.view(request, single=action == "view" and not request.task_id)
+            return self.view(request, single=action == "view" and not request.task_id, allowed=allowed_tasks)
         if action == "generate":
             return self.requests.generate(request, allowed_tasks)
         if action == "cancel":
             return self.requests.cancel(request, allowed_tasks)
         if action == "reconcile":
-            return self.reconcile(request, allowed_tasks)
+            return self.reconcile(request, allowed_tasks, readable_tasks)
         if action == "create":
             self.create(request, allowed_tasks)
         else:
             self.change(action, request, allowed_tasks)
-        return self.view(View(service_id=request.service_id), single=True)
+        return self.view(View(service_id=request.service_id), single=True, allowed=readable_tasks)
 
-    def view(self, request, *, single):
+    @staticmethod
+    def member_view(member):
+        frozen = json.loads(member["snapshot"])
+        elapsed = max(0, time.time() - member["activated"]) if member["activated"] else 0
+        return {**{k: member[k] for k in ("task_id", "role", "phase", "job_id", "reason")},
+                **{k: frozen[k] for k in ("candidate_id", "max_output_tokens", "backend", "run_id",
+                                           "allocated_nodes", "deadline", "max_concurrency") if k in frozen},
+                "gpu_seconds": round(member["gpu_seconds"] + elapsed * frozen["gpus"], 2)}
+
+    def view(self, request, *, single, allowed=None, visible=None, own_groups=False):
         with self.infra.store.db() as db:
             db.execute("BEGIN")
             if single and not request.service_id:
@@ -227,25 +344,33 @@ class ServingControl:
             views = []
             for group in groups:
                 sid = group["service_id"]
+                members = self.members(db, sid)
+                if visible is not None:
+                    owned = [m for m in members if m["task_id"] in visible]
+                    if not owned or own_groups and len(owned) != len(members):
+                        continue
+                    members = owned
+                if allowed is not None:
+                    ids = {request.task_id} if request.task_id else {m["task_id"] for m in members}
+                    if not ids.issubset(allowed):
+                        raise ValueError("Serving task scope changed; review the current service")
                 if request.request_id:
                     row = self.requests.lookup(db, sid, request.request_id)
-                    visible = row is not None and (not request.task_id or row["task_id"] == request.task_id)
-                    views.append({"service_id": sid, "receipt": self.requests.receipt(row) if visible else None})
+                    show = (row is not None and (not request.task_id or row["task_id"] == request.task_id)
+                            and (visible is None or own_groups or row["task_id"] in visible))
+                    views.append({"service_id": sid, "receipt": self.requests.receipt(row) if show else None})
                     continue
-                members = [m for m in self.members(db, sid) if not request.task_id or m["task_id"] == request.task_id]
+                members = [m for m in members if not request.task_id or m["task_id"] == request.task_id]
+                scoped = visible is not None and not own_groups
+                filter_tasks = [m["task_id"] for m in members] if scoped else request.task_id
                 release = json.loads(group["release"])
                 policy = json.loads(group["policy"])
                 since = time.time() - policy.get("metrics_window_seconds", 3600)
                 view = {"service_id": sid, "revision": group["revision"], "lifecycle": group["lifecycle"],
-                        "members": [{**{k: m[k] for k in ("task_id", "role", "phase", "job_id", "reason")},
-                                     "candidate_id": json.loads(m["snapshot"])["candidate_id"],
-                                     "max_output_tokens": json.loads(m["snapshot"])["max_output_tokens"],
-                                     "gpu_seconds": round(m["gpu_seconds"] + (max(0, time.time() - m["activated"])
-                                                          * json.loads(m["snapshot"])["gpus"] if m["activated"] else 0), 2)}
-                                    for m in members],
-                        "metrics": metrics(db, sid, task_id=request.task_id, since=since),
-                        "alerts_since": since, "alerts": self.requests.alerts(db, sid, request.task_id, since)}
-                if request.task_id:
+                        "members": [self.member_view(m) for m in members],
+                        "metrics": metrics(db, sid, task_id=filter_tasks, since=since),
+                        "alerts_since": since, "alerts": self.requests.alerts(db, sid, filter_tasks, since)}
+                if request.task_id or scoped:
                     view["release"] = {k: release[k] for k in ("state", "percent") if k in release}
                 else:
                     history = db.execute("SELECT revision,changed,action,detail FROM serving_changes WHERE service_id=? "
@@ -254,6 +379,7 @@ class ServingControl:
                                         (sid,)).fetchall()
                     configured = json.loads(group["desired"])
                     view.update(policy=policy, release=release, desired_task_ids=configured,
+                                model_digest=json.loads(members[0]["snapshot"])["model"] if members else None,
                                 desired_replicas=len(configured) + sum(1 for m in members if m["elastic"] and m["role"] == "baseline"),
                                 ready_replicas=sum(1 for m in members if m["role"] in {"baseline", "canary", "fallback"} and m["phase"] == "ready"),
                                 history=[{**dict(r), "detail": json.loads(r["detail"])} for r in history],
@@ -270,8 +396,7 @@ class ServingControl:
                    (time.time(), action, json.dumps(detail), sid))
 
     @staticmethod
-    def attach(db, sid, frozen, role, *, elastic=0):
-        ready = bool(frozen.get("test_id"))
+    def validate_single(db, frozen, ready):
         task = db.execute("SELECT state FROM tasks WHERE id=?", (frozen["task_id"],)).fetchone()
         state = json.loads(task["state"])
         if (state.get("active_job") or db.execute("SELECT 1 FROM operations WHERE task_id=? AND status IN ('running','submitted','unknown')",
@@ -285,6 +410,14 @@ class ServingControl:
             accepted = state.get("experiments") or []
             if not change or change[0] != frozen["launch_id"] or not accepted or accepted[-1].get("job_id") != frozen["test_id"]:
                 raise ValueError("Launch or acceptance changed before attachment")
+
+    @staticmethod
+    def attach(db, sid, frozen, role, *, elastic=0):
+        ready = bool(frozen.get("test_id"))
+        if frozen.get("backend") == "pd_site_v1":
+            serving_pd.validate_current(db, frozen)
+        else:
+            ServingControl.validate_single(db, frozen, ready)
         prior = db.execute("SELECT service_id,phase FROM serving_members WHERE task_id=? AND phase!='released'",
                            (frozen["task_id"],)).fetchone()
         if prior and prior["service_id"] != sid:
@@ -323,6 +456,9 @@ class ServingControl:
 
     def change(self, action, request, allowed):
         fields = request.model_dump()
+        if fields.get("expected_candidate") is None:
+            fields.pop("expected_candidate", None)
+        omitted = {"expected_candidate"} if "expected_candidate" not in fields else set()
         if fields.get("max_ttft_p95_ms") is None:
             fields.pop("max_ttft_p95_ms", None)
         sid, fingerprint = request.service_id, digest([action, fields])
@@ -355,14 +491,21 @@ class ServingControl:
             if request.candidate_task_id in existing:
                 raise ValueError("Release requires a distinct accepted deployment")
             newcomers[request.candidate_task_id] = self.replicas.freeze(request.candidate_task_id)
+        if pin := getattr(request, "expected_candidate", None):
+            if set(newcomers) != {pin.task_id}:
+                raise ValueError("The selected deployment changed after acceptance")
+            self.replicas.authority(newcomers[pin.task_id])
         with self.infra.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
             group = current(db)
             if not group:
                 return
+            if pin and self.candidate_pin(db, newcomers[pin.task_id])[1] != pin.sha256:
+                raise ValueError("The selected deployment changed after acceptance")
             members = [m for m in self.members(db, sid) if m["phase"] != "released"]
             policy, release = json.loads(group["policy"]), json.loads(group["release"])
-            origin = json.loads(members[0]["snapshot"]) if members else {}
+            origin = json.loads(db.execute("SELECT snapshot FROM serving_members WHERE service_id=? AND task_id=?",
+                                           (sid, group["origin"])).fetchone()[0])
             if any(snapshot["model"] != origin.get("model") for snapshot in newcomers.values()):
                 raise ValueError("Replicas must serve the same immutable model weights")
             if action == "retire":
@@ -392,7 +535,7 @@ class ServingControl:
                         raise ValueError("Release requires a healthy original baseline")
                     tid = request.candidate_task_id
                     self.attach(db, sid, newcomers[tid], "canary")
-                    release = {**request.model_dump(exclude={"service_id", "expected_revision", "request_id"}),
+                    release = {**request.model_dump(exclude={"service_id", "expected_revision", "request_id"} | omitted),
                                "baseline_task_ids": json.loads(group["desired"]),
                                "state": "active", "index": 0, "percent": request.steps[0], "since": time.time(), "windows": []}
                     db.execute("UPDATE serving_services SET release=? WHERE service_id=?", (json.dumps(release), sid))
@@ -413,7 +556,7 @@ class ServingControl:
                     db.execute("UPDATE serving_services SET last_scale=?,desired=? WHERE service_id=?",
                                (time.time(), json.dumps(request.task_ids), sid))
             db.execute("INSERT INTO serving_commands VALUES(?,?,?)", (sid, request.request_id, fingerprint))
-            self.record(db, sid, action, {**request.model_dump(exclude={"expected_revision", "service_id"}),
+            self.record(db, sid, action, {**request.model_dump(exclude={"expected_revision", "service_id"} | omitted),
                                          "previous_desired_task_ids": json.loads(group["desired"])})
 
     @staticmethod
@@ -438,6 +581,17 @@ class ServingControl:
             return
         candidate = db.execute("SELECT phase FROM serving_members WHERE service_id=? AND task_id=?",
                                (sid, release["candidate_task_id"])).fetchone()
+        release_ids = [release["candidate_task_id"], *release["baseline_task_ids"]]
+        if (candidate["phase"] == "released" and not db.execute(
+                "SELECT 1 FROM serving_members WHERE service_id=? AND phase!='released'", (sid,)).fetchone()
+                and db.execute("SELECT 1 FROM serving_members WHERE service_id=? AND task_id IN (SELECT value FROM json_each(?)) "
+                               "AND json_extract(snapshot,'$.backend')='pd_site_v1' AND json_extract(snapshot,'$.deadline')<=?",
+                               (sid, json.dumps(release_ids), time.time())).fetchone()):
+            release.pop("rollback_pending", None)
+            release.update(state="expired", percent=0, reason="pd_lease_expired")
+            db.execute("UPDATE serving_services SET release=? WHERE service_id=?", (json.dumps(release), sid))
+            self.record(db, sid, "release_expired", {"reason": release["reason"]})
+            return
         if candidate["phase"] != "ready" or release.get("rollback_pending"):
             self.gated_rollback(db, sid, release, release.get("rollback_pending") or "candidate_unhealthy")
             return
@@ -573,6 +727,14 @@ class ServingControl:
         else:
             role = member["role"]
         with self.infra.store.db() as db:
+            if phase == "ready" and member["phase"] in {"unhealthy", "uncertain"} and frozen.get("backend") == "pd_site_v1":
+                db.execute("BEGIN IMMEDIATE")
+                serving_pd.validate_current(db, frozen)
+                if db.execute("SELECT 1 FROM serving_requests WHERE service_id=? AND task_id=? AND status!='running' "
+                              "AND json_extract(evidence,'$.deployment.run_id')=? AND json_extract(evidence,'$.pd_dispatch_intent')=1 "
+                              "AND COALESCE(json_extract(evidence,'$.pd_attempt_settled'),0)=0",
+                              (member["service_id"], member["task_id"], frozen["run_id"])).fetchone():
+                    return
             timestamp = time.time()
             ended = phase in {"cold", "released"}
             accrued = member["gpu_seconds"]
@@ -634,6 +796,23 @@ class ServingControl:
         if phase == "released" or role == "standby":
             return
         try:
+            frozen = json.loads(member["snapshot"])
+            if frozen.get("backend") == "pd_site_v1":
+                if role == "drain" or phase == "cleanup":
+                    confirmed = serving_pd.retire(self.replicas.distributed, member, frozen)
+                    if confirmed is True:
+                        self.update_member(member, phase="released")
+                    elif confirmed is False:
+                        self.update_member(member, phase="uncertain", reason="stop_unconfirmed")
+                elif time.time() >= frozen["deadline"]:
+                    self.update_member(member, phase="cleanup", reason="pd_lease_expired")
+                else:
+                    with self.replicas.engine(frozen) as engine:
+                        if phase == "unhealthy":
+                            self.update_member(member, phase="ready")
+                        elif phase == "uncertain" and engine.confirm_attempts(member):
+                            self.update_member(member, phase="ready")
+                return
             if role == "drain" or phase == "cleanup":
                 if phase == "cold":
                     self.update_member(member, phase="released")
@@ -665,7 +844,7 @@ class ServingControl:
             elif phase == "ready":
                 self.update_member(member, phase="unhealthy", reason="health_check_failed")
 
-    def reconcile(self, request, allowed):
+    def reconcile(self, request, allowed, readable=None):
         sid = request.service_id
         with self.infra.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -686,7 +865,7 @@ class ServingControl:
                     db.execute("UPDATE serving_services SET lifecycle='retired' WHERE service_id=?", (sid,))
                     self.record(db, sid, "retired", {"cleanup_confirmed": True})
                 db.commit()
-                return self.view(View(service_id=sid), single=True)
+                return self.view(View(service_id=sid), single=True, allowed=readable)
             baseline = [m for m in self.members(db, sid) if m["role"] == "baseline" and m["phase"] != "released"]
             if set(json.loads(group["desired"])).issubset(m["task_id"] for m in baseline if m["phase"] == "ready"):
                 db.execute("UPDATE serving_members SET role='drain' WHERE service_id=? AND role='fallback'", (sid,))
@@ -698,4 +877,4 @@ class ServingControl:
                     self.record(db, sid, "scale_rollback", {"task_ids": previous})
             self.release_step(db, group)
             self.elastic_step(db, self.group(db, sid))
-        return self.view(View(service_id=sid), single=True)
+        return self.view(View(service_id=sid), single=True, allowed=readable)

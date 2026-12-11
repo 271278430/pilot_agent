@@ -40,7 +40,7 @@ pilot_eval = ["approval_authorizer.mjs"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "agent_checks", "model_tests"]
-markers = ["pilot_scenario: cross-module Pilot acceptance using the local Host or isolated execution fixtures"]
+markers = ["pilot_scenario(group): cross-module acceptance for resource_selection, cross_node or online_optimization"]
 cache_dir = ".cache/pytest"
 tmp_path_retention_policy = "failed"
 pythonpath = ["src", "."]

@@ -1107,12 +1107,11 @@ class InfraService:
         if name not in ROLES.get(role, set()):
             raise ValueError("Tool outside this Infra role")
         if name == "serving_status":
-            from .serving_control import ServingControl, ServingQuery
+            from .serving_control import ServingControl
 
             if "task_id" in args:
                 raise ValueError("Service status uses the current task")
-            query = ServingQuery.model_validate(args).model_dump(exclude_none=True)
-            return ServingControl(self).call("view", {**query, "task_id": self.task(session_id)["id"]})
+            return ServingControl(self).session_view(session_id, args)
         if name.startswith("optimization_"):
             from .inference_optimization import OptimizationService
 
@@ -1623,12 +1622,29 @@ class InfraService:
             from .serving_control import ServingControl
 
             serving = ServingControl(self)
+            if action in {"candidates", "target"}:
+                if session_id:
+                    raise ValueError("Use the global Owner service workbench")
+                return serving.ordinary_targets(args, verify=action == "target")
             if action == "scope":
                 ids = serving.scope(args["action"], args["input"])
-                return [{"task_id": task_id, "session_id": self.store.get(task_id)["state"].get("session_id")} for task_id in ids]
+                return [serving.task_scope(task_id) for task_id in ids]
+            allowed = readable = None
             if action == "authorized":
-                return serving.call(args["action"], args["input"], allowed_tasks=args["allowed_tasks"])
-            return serving.call(action, args)
+                action, args, allowed = args["action"], args["input"], args["allowed_tasks"]
+            if session_id:
+                if action in {"list", "view"} and not args.get("task_id") and not args.get("service_id"):
+                    return serving.session_view(session_id, args, owner=True)
+                ids = set(serving.scope(action, args))
+                if action not in {"list", "view", "cancel", "generate"} and args.get("service_id"):
+                    ids.update(serving.scope("view", {"service_id": args["service_id"]}))
+                scope = [serving.task_scope(tid) for tid in ids]
+                if any(row.get("kind") == "distributed_pd" for row in scope):
+                    if any(row["session_id"] != session_id for row in scope):
+                        raise ValueError("Online PD service belongs to another session")
+                    allowed = ids if allowed is None else ids.intersection(allowed)
+                    readable = ids
+            return serving.call(action, args, allowed_tasks=allowed, readable_tasks=readable)
         if endpoint == "operation-session":
             if role != "owner":
                 raise ValueError("Reading task ownership requires Owner")
@@ -1648,10 +1664,24 @@ class InfraService:
                 from .pd_site_check import check_site
 
                 return check_site(self.root, args)
+            if endpoint in {"distributed-site-registration", "distributed-site-save"}:
+                from .pd_site_registration import registration
+
+                return registration(self, args, save=endpoint == "distributed-site-save")
             from .distributed_service import DistributedService
 
             distributed = DistributedService(self)
             action = endpoint.removeprefix("distributed-")
+            if action == "online-target":
+                from .distributed_contracts import DistributedInspect
+                from .serving_replicas import ServingReplicas
+
+                task = distributed.get(DistributedInspect.model_validate(args).task_id)
+                if session_id and task.get("session_id") != session_id:
+                    raise ValueError("PD deployment belongs to another session")
+                frozen = ServingReplicas(self).freeze(task["id"])
+                return {**{k: frozen[k] for k in ("task_id", "run_id", "deadline", "max_concurrency", "max_output_tokens", "allocated_nodes")},
+                        "model_digest": frozen["model"]}
             if action == "catalog":
                 return distributed.list()
             if action == "readiness":
@@ -1660,6 +1690,8 @@ class InfraService:
                 return distributed.preflight(args)
             if action == "create":
                 return distributed.create(args)
+            if action == "adopt":
+                return distributed.adopt(args)
             if action == "view":
                 return distributed.get(args["task_id"])
             if action == "inspect":

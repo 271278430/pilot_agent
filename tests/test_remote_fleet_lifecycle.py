@@ -876,7 +876,8 @@ def test_calibration_scheduler_emits_native_rank_only_at_matching_ready_handshak
                           "start_ticks": 301}
 
 
-@pytest.mark.parametrize("mode", ["standard", "legacy", "extended", "wrong_device", "other_worker", "wrong_parallel_state"])
+@pytest.mark.parametrize("mode", ["standard", "legacy", "extended", "wrong_device", "other_worker", "wrong_parallel_state",
+                                  "cuda_native", "cuda_async", "unapproved_version"])
 def test_frozen_scheduler_observes_live_model_state_before_notifying_engine(monkeypatch, mode):
     from dataclasses import dataclass
 
@@ -917,8 +918,11 @@ def test_frozen_scheduler_observes_live_model_state_before_notifying_engine(monk
     monkeypatch.setitem(sys.modules, "sglang.srt.managers.scheduler", SimpleNamespace(run_scheduler_process=run_scheduler_process))
     monkeypatch.setitem(sys.modules, "sglang.srt.distributed.parallel_state", SimpleNamespace(get_tensor_model_parallel_rank=lambda: 0))
     monkeypatch.setitem(sys.modules, "sglang.srt.mem_cache.memory_pool", SimpleNamespace(MambaPool=MambaPool))
+    allocator = SimpleNamespace(get_allocator_backend=lambda: "cudaMallocAsync" if mode == "cuda_async" else "native")
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(is_tensor=lambda t: isinstance(t, Tensor), strided="strided",
+                        cuda=SimpleNamespace(memory=allocator), version=SimpleNamespace(cuda="12.8", hip=None),
                         get_device_module=lambda d: SimpleNamespace(current_device=lambda: 0)))
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "0.5.16" if mode == "unapproved_version" else "0.5.17")
     class Proc:
         def __truediv__(self, _):
             return self
@@ -930,23 +934,39 @@ def test_frozen_scheduler_observes_live_model_state_before_notifying_engine(monk
     written, allocations, ready = [], [], []
     program["os"] = SimpleNamespace(getpid=lambda: 20, write=lambda fd, data: written.append(data))
     program["state_pool_fd"] = lambda marker, data: allocations.append({**marker, "pool": data})
-    program["observed_scheduler"]("b" * 32, SimpleNamespace(device="cuda"), 0, 0, SimpleNamespace(send=ready.append))
+    observed = []
+    program["allocator_checkpoints"] = lambda marker, memory, *_: observed.append((marker["rank"], marker["local_gpu"], memory))
+    measure = mode in {"cuda_native", "cuda_async", "unapproved_version"}
+    program["observed_scheduler"]("b" * 32, SimpleNamespace(device="cuda"), 0, 0, SimpleNamespace(send=ready.append),
+                                  measure_allocator=measure)
+    assert observed == ([(0, 0, allocator)] if mode == "cuda_native" else [])
     assert ready == [{"status": "ready"}] and len(written) == 1
-    assert bool(allocations) == (mode in {"standard", "legacy"})
+    assert bool(allocations) == (mode in {"standard", "legacy"} or measure)
     if allocations:
         original = calibration_pool_evidence(calibration_rank_evidence([3], ["GPU-3"], "a" * 64, "b" * 32))[0]
         assert allocations[0] == {k: v for k, v in original.items() if k != "fd_samples"}
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux sealed memfd and procfs")
-def test_calibration_reads_only_the_sealed_file_owned_by_the_live_process(monkeypatch):
+@pytest.mark.parametrize("kind", ["state_pool", "allocator"])
+def test_calibration_reads_only_the_sealed_file_owned_by_the_live_process(monkeypatch, kind):
     operation = "a" * 32
     program = {"__name__": "calibration"}
     exec(worker.CALIBRATION_RUNNER, program)
     ranks = calibration_rank_evidence([3], ["GPU-3"], "b" * 64, operation)
     row = calibration_pool_evidence(ranks)[0]
     marker = {k: v for k, v in row.items() if k not in {"fd_samples", "pool"}}
-    kernel_fd = program["state_pool_fd"](marker, row["pool"])
+    if kind == "state_pool":
+        data = {**marker, "pool": row["pool"]}
+        kernel_fd = program["state_pool_fd"](marker, row["pool"])
+        read = worker.calibration_pool_sample
+    else:
+        data = {**marker, "phase": "generated", "clock_ns": 12, "time_namespace": "time:[12]", "stats": {"reserved_bytes.all.peak": 1024}}
+        def name(op):
+            return "pilot-allocator-" + op + "-generated"
+        kernel_fd = program["sealed_reading"](name(operation), data)
+        def read(snapshot, op):
+            return worker.calibration_memfd_sample(snapshot, name(op))
     try:
         with pytest.raises(PermissionError):
             os.write(kernel_fd, b"x")
@@ -955,13 +975,13 @@ def test_calibration_reads_only_the_sealed_file_owned_by_the_live_process(monkey
         snapshot["processes"][0]["host_pid"] = pid
         identity = {k: snapshot["processes"][0][k] for k in ("host_pid", "pid", "pid_ns", "start_ticks")}
         monkeypatch.setattr(worker, "calibration_process", lambda _: identity)
-        observed = worker.calibration_pool_sample(snapshot, operation)
-        assert observed[pid][0] == {**marker, "pool": row["pool"]}
+        observed = read(snapshot, operation)
+        assert observed[pid][0] == data
         assert observed[pid][1]["ino"] == os.fstat(kernel_fd).st_ino and observed[pid][1]["seals"] & 15 == 15
-        assert worker.calibration_pool_sample(snapshot, "c" * 32) is None
+        assert read(snapshot, "c" * 32) is None
         duplicate = os.dup(kernel_fd)
         try:
-            assert worker.calibration_pool_sample(snapshot, operation) is None
+            assert read(snapshot, operation) is None
         finally:
             os.close(duplicate)
     finally:
@@ -1008,7 +1028,7 @@ def test_calibration_program_checks_exact_token_batch_and_shuts_down(monkeypatch
     assert closed == [True]
 
 
-@pytest.mark.parametrize("mode", ["success", "ranked", "port", "volume", "compressed_log", "expired", "replacement", "cancel_during_sample", "timed_out"])
+@pytest.mark.parametrize("mode", ["success", "ranked", "allocator", "allocator_missing", "port", "volume", "compressed_log", "expired", "replacement", "cancel_during_sample", "timed_out"])
 def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp_path, monkeypatch, mode):
     task, obj, record, _ = contract(tmp_path, monkeypatch)
     op, container = record["labels"]["pilot.infra.launch"], "a" * 64
@@ -1018,6 +1038,10 @@ def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp
            "model_manifest_digest": record["model_manifest"], "image_digest": record["image"], "serving": serving},
            "deadline": time.time() + 60, "workload": shape, "gpu_ids": record["gpu_ids"], "gpu_uuids": ["GPU-7"], "min_free_mib": 4096,
            "boot_id": "boot", "machine_identity": "machine", "recipe": {"platform": "cuda"}, "gpu_total_mib": [20000], "calibration_schema": 3}
+    collect_allocator = mode in {"allocator", "allocator_missing"}
+    ranked = collect_allocator or mode == "ranked"
+    if collect_allocator:
+        req["calibration_schema"] = 4
     space = worker.calibration_space({"disk_gib": 0.2, "memory_gib": 1})
     assert space["shm"] * 2 + 2 * 1024**2 <= 0.2 * 1024**3
     record.update(container_id=container, network=None, kind="capacity_calibration", space=space)
@@ -1052,7 +1076,7 @@ def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp
                 clock[0] += 101
             return SimpleNamespace(stdout=worker.CALIBRATION_PHASES[len(phases)], returncode=0)
         elif args == ["logs", container]:
-            rank_line = "PILOT_TP_RANK " + json.dumps(rank_evidence["markers"][0]) + "\n" if mode == "ranked" else ""
+            rank_line = "PILOT_TP_RANK " + json.dumps(rank_evidence["markers"][0]) + "\n" if ranked else ""
             return SimpleNamespace(stdout=rank_line + pool_line + "\nPILOT_CALIBRATION_" + op + " " + json.dumps(["d" * 64]) + "\n")
         elif args == ["rm", container]:
             obj.clear()
@@ -1064,16 +1088,38 @@ def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp
     def sample(*args):
         phase = worker.CALIBRATION_PHASES[len(phases)]
         sampled.append(phase)
-        return rank_evidence["samples"][phase]
-    if mode in {"ranked", "cancel_during_sample"}:
+        return rank_evidence["samples"]["warmed" if phase == "generated" else phase]
+    if ranked or mode == "cancel_during_sample":
         monkeypatch.setattr(worker, "calibration_rank_sample", sample)
-    if mode == "ranked":
+    if ranked:
         monkeypatch.setattr(worker, "calibration_pool_sample", lambda *args: pool_phase_sample(calibration_pool_evidence(rank_evidence), sampled[-1]))
+    if collect_allocator:
+        trace = {"source": "nvidia-smi", "operation_id": op, "container_id": container, "gpu_ids": req["gpu_ids"],
+                 "gpu_uuids": req["gpu_uuids"], "time_namespace": "time:[12]", "interval_ms": 500, "samples": [],
+                 "elapsed_ns": 9_000_000, "windows_ns": {p: [1_000_000 * (3*i+1), 1_000_000 * (3*i+2)] for i, p in enumerate(worker.CALIBRATION_PHASES)}}
+        origin = 11_000_000_000
+        def trace_window(sampler, log):
+            sampler.origin = origin
+            return trace
+        def read_allocator(residency, name):
+            phase = sampled[-1]
+            assert name == "pilot-allocator-" + op + "-" + phase
+            if mode == "allocator_missing" and phase == "warmed":
+                return None
+            reading = {**rank_evidence["markers"][0], "phase": phase, "time_namespace": trace["time_namespace"],
+                       "clock_ns": origin + trace["windows_ns"][phase][1] + 1, "stats": {
+                       "allocated_bytes.all.current": 8, "reserved_bytes.all.current": 12, "allocated_bytes.all.peak": 15, "reserved_bytes.all.peak": 24}}
+            content = json.dumps(reading, sort_keys=True, separators=(",", ":")).encode()
+            pid = residency["processes"][0]["host_pid"]
+            return {pid: (reading, {"host_pid": pid, "dev": 2, "ino": len(sampled), "seals": 15,
+                                    "size": len(content), "sha256": hashlib.sha256(content).hexdigest()})}
+        monkeypatch.setattr(worker.CalibrationMemorySampler, "trace", trace_window)
+        monkeypatch.setattr(worker, "calibration_memfd_sample", read_allocator)
     monkeypatch.setattr(worker, "cancelled", lambda *args: mode == "expired" or mode == "cancel_during_sample" and len(sampled) == 2)
     monkeypatch.setattr(worker.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(worker, "calibration_memory", lambda *_, **kwargs: ([1234], [18766]) if len(phases) == 0 else None)
     monkeypatch.setattr(worker.time, "sleep", lambda _: None)
-    if mode not in {"success", "ranked"}:
+    if mode != "success" and not ranked:
         with pytest.raises((ValueError, InterruptedError)):
             worker.run_calibration(tmp_path, req, op, record)
         if mode in {"cancel_during_sample", "timed_out"}:
@@ -1088,6 +1134,16 @@ def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp
                "scope": {"boot_id": "boot", "machine_identity": "machine"}}
     verified = checked_calibration(row, binding)
     assert verified["cleanup_confirmed"] and not verified["capacity_verified"]
+    if collect_allocator:
+        assert sampled == list(worker.CALIBRATION_PHASES)
+        summary = verified["observations"]["rank_allocator_high_water"]
+        assert ("rank_allocator_high_water" in verified["missing_measurements"]) == (mode == "allocator_missing")
+        assert "phase_memory_peaks" in verified["missing_measurements"]
+        if mode == "allocator":
+            assert summary["ranks"][0]["checkpoints"]["warmed"]["reserved_peak_bytes"] == 24
+        else:
+            assert summary is None
+        return
     assert verified["observations"]["state_pool_log"]["rows"][0]["slots"] == 127
     gaps = {"phase_memory_peaks", "phase_memory_samples", "device_memory_samples"}
     if mode == "ranked":

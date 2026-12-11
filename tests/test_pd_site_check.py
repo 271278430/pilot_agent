@@ -191,6 +191,63 @@ def test_owner_cli_and_dispatch_only_accept_a_registered_node(tmp_path, monkeypa
     assert result["server_id"] == "node" and result["ssh"] == "disabled" and not result["ready"]
 
 
+def test_owner_registers_rotates_and_removes_pd_service_identities_offline(tmp_path, monkeypatch, capsys):
+    from pilot_infra.pd_site_adapter import _site_nodes
+
+    node = registered()
+    monkeypatch.setattr(ResourceRegistry, "get", lambda _, sid: node if sid == "node" else pytest.fail("wrong node"))
+    monkeypatch.setattr(FleetTransport, "observe_files", lambda *_: pytest.fail("contacted a real node"))
+    infra = InfraService(tmp_path, spawn_jobs=False)
+    def write(args):
+        return infra.dispatch("distributed-site-save", "", "owner", args)
+    def read():
+        business(["--root", str(tmp_path), "distributed", "site-registration", "--server-id", "node"])
+        return json.loads(capsys.readouterr().out)
+    def change(view, **fields):
+        return {"server_id": "node", "server_revision": view["server_revision"], "expected_version": view["version"], **fields}
+
+    blank = read()
+    command = change(blank, **UIDS)
+    for op in ("distributed-site-registration", "distributed-site-save"):
+        with pytest.raises(ValueError, match="Owner"):
+            infra.dispatch(op, "other-session", "infra", {"server_id": "node"})
+    private = tmp_path / "input.json"
+    private.write_text(json.dumps(command))
+    business(["--root", str(tmp_path), "distributed", "site-save", "--file", str(private)])
+    enrolled = json.loads(capsys.readouterr().out)
+    assert enrolled == read() == write(command)
+    assert enrolled["version"] != blank["version"] and _site_nodes(tmp_path) == {"node": UIDS}
+    assert "private-host" not in json.dumps(enrolled) and not enrolled["route_changed"]
+    assert "private-host" not in (tmp_path / ".local/pd-site.json").read_text()
+    with pytest.raises(ValueError, match="重新读取"):
+        write({**command, "observer_uid": 333})
+    for replacement in ({"observer_uid": 0}, {"observer_uid": 111}, {"control_uid": True}, {"control_uid": "111"}):
+        with pytest.raises(ValueError):
+            write(change(enrolled, **{**UIDS, **replacement}))
+    with infra.store.db() as db:
+        db.execute("CREATE TABLE IF NOT EXISTS pd_tasks(id TEXT PRIMARY KEY,request_id TEXT UNIQUE,data TEXT)")
+        task = {"plan": {"mode": "sglang_pd", "nodes": [{"server_id": "node"}]}, "status": "running"}
+        db.execute("INSERT INTO pd_tasks VALUES(?,?,?)", ("active", "one", json.dumps(task)))
+    with pytest.raises(ValueError, match="待结算"):
+        write(change(enrolled, remove=True))
+    with infra.store.db() as db:
+        db.execute("UPDATE pd_tasks SET data=json_set(data,'$.status','failed')")
+        db.execute("INSERT INTO locks VALUES('node:gpu:0','active')")
+    with pytest.raises(ValueError, match="待结算"):
+        write(change(enrolled, remove=True))
+    with infra.store.db() as db:
+        db.execute("DELETE FROM locks")
+    node["revision"] += 1
+    node["connection"]["target"]["fingerprint"] = "SHA256:" + "b" * 43
+    assert _site_nodes(tmp_path) == {} and read()["route_changed"]
+    with pytest.raises(ValueError, match="服务器登记"):
+        write(change(enrolled, remove=True))
+    rotated = write(change(read(), control_uid=333, observer_uid=444))
+    assert not rotated["route_changed"] and _site_nodes(tmp_path)["node"]["control_uid"] == 333
+    removed = write(change(rotated, remove=True))
+    assert removed == read() and removed["control_uid"] is None and not (tmp_path / ".local/pd-site.json").exists()
+
+
 def exercise_anonymous_site_transport():
     """Linux kernel acceptance without opening a listener or creating a socket file."""
     checks = []

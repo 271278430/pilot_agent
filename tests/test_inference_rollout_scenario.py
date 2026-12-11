@@ -17,7 +17,7 @@ from tests.test_resource_authority import approved, fixture, proposal
 from tests.test_serving_control import route_ids
 
 
-@pytest.mark.pilot_scenario
+@pytest.mark.pilot_scenario("online_optimization")
 def test_authorized_tuning_http_traffic_canary_recovery_and_retirement(tmp_path, monkeypatch):
     infra, resources, observation = fixture(tmp_path)
     for card in observation["gpus"]:
@@ -194,6 +194,12 @@ def test_authorized_tuning_http_traffic_canary_recovery_and_retirement(tmp_path,
                 assert ongoing.result(20)["task_id"] == original
             settle(member(serving("reconcile"), original)["job_id"])
             assert serving("reconcile")["lifecycle"] == "retired" and not live
+            for tid, count, correct in ((original, 2, 1), (target, 1, 0)):
+                allocation = optimize("inspect", task_id=tid)["allocation"]
+                online = allocation["online_requests"]
+                assert online["assigned"] == online["succeeded"] == count and online["unresolved"] == 0
+                assert online["quality_checked"] == 1 and online["quality_passed"] == correct
+                assert online["gpu_seconds_per_success"] == pytest.approx(allocation["gpu_seconds"] / count)
             assert len({rid for _, rid, _ in received}) == len(received)
             with infra.store.db() as db:
                 assert not db.execute("SELECT 1 FROM locks WHERE task_id IN (?,?)", (target, original)).fetchone()

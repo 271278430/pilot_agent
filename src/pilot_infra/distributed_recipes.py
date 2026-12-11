@@ -59,6 +59,8 @@ def render_commands(raw):
             ]
             if plan.pd_transport == "rdma":
                 commands[node.role] += ["--disaggregation-ib-device", ",".join(node.rdma_devices) if node.rdma_devices else node.rdma_device]
+            if node.role == "decode" and plan.pd_decode_radix_cache:
+                commands[node.role].append("--disaggregation-decode-enable-radix-cache")
         commands["router"] = [
             "python3", "-m", "sglang_router.launch_router", "--pd-disaggregation",
             "--prefill", f"http://{addresses['prefill']}:{prefill.ports['api']}", str(prefill.ports["bootstrap"]),

@@ -13,7 +13,10 @@ from .store import digest
 
 def metrics(db, service_id, *, task_id=None, since=None, lane=None, revision=None, through_rowid=None, started_through=None):
     where, params = ["service_id=?"], [service_id]
-    for column, value in (("task_id", task_id), ("lane", lane), ("revision", revision)):
+    if task_id is not None:
+        where.append("task_id IN (SELECT value FROM json_each(?))")
+        params.append(json.dumps([task_id] if isinstance(task_id, str) else task_id))
+    for column, value in (("lane", lane), ("revision", revision)):
         if value is not None:
             where.append(f"{column}=?")
             params.append(value)
@@ -76,7 +79,8 @@ class ServingRequests:
                        (status, stamp, reason, service_id, row["request_id"]))
             if status == "unknown":
                 db.execute("UPDATE serving_members SET phase='uncertain',reason='dispatcher_exited' "
-                           "WHERE service_id=? AND task_id=? AND phase='ready'", (service_id, row["task_id"]))
+                           "WHERE service_id=? AND task_id=? AND (phase='ready' OR "
+                           "(phase='unhealthy' AND json_extract(snapshot,'$.backend')='pd_site_v1'))", (service_id, row["task_id"]))
 
     @staticmethod
     def receipt(row):
@@ -89,8 +93,10 @@ class ServingRequests:
 
     @staticmethod
     def alerts(db, service_id, task_id, since):
-        scope = " AND task_id=?" if task_id else ""
-        params = (service_id, since, task_id) if task_id else (service_id, since)
+        scope = " AND task_id IN (SELECT value FROM json_each(?))" if task_id is not None else ""
+        params = [service_id, since]
+        if task_id is not None:
+            params.append(json.dumps([task_id] if isinstance(task_id, str) else task_id))
         rows = db.execute("""
             WITH incidents AS (
                 SELECT rowid AS sequence,request_id,attempt_id,ended,
@@ -116,13 +122,16 @@ class ServingRequests:
                           "AND r.task_id=m.task_id AND r.status='running') AS active, "
                           "(SELECT max(r.started) FROM serving_requests r WHERE r.service_id=m.service_id "
                           "AND r.task_id=m.task_id) AS recent FROM serving_members m WHERE service_id=? AND phase='ready' "
-                          "AND role=? ORDER BY active,recent,task_id", (service_id, lane)).fetchall()
+                          "AND role=? AND (json_type(snapshot,'$.deadline') IS NULL OR json_extract(snapshot,'$.deadline')>?) "
+                          "ORDER BY active,recent,task_id", (service_id, lane, time.time())).fetchall()
         rows = [r for r in rows if (allowed is None or r["task_id"] in allowed)
                 and json.loads(r["snapshot"])["max_output_tokens"] >= output_limit]
         if lane == "baseline" and not rows:
             return ServingRequests.member(db, service_id, "fallback", policy, allowed, output_limit)
-        if rows and rows[0]["active"] < policy["per_replica"]:
-            return rows[0]
+        for row in rows:
+            frozen = json.loads(row["snapshot"])
+            if row["active"] < min(policy["per_replica"], frozen.get("max_concurrency", policy["per_replica"])):
+                return row
 
     def claim(self, db, row, group, allowed, output_limit):
         sid, rid = row["service_id"], row["request_id"]
@@ -149,9 +158,14 @@ class ServingRequests:
         target = {key: frozen[key] for key in ("machine_id", "candidate_id", "digest", "launch_id", "test_id")}
         if "gpu_ids" in frozen:
             target["allocated_gpu_ids"] = frozen["gpu_ids"]
+        if "allocated_nodes" in frozen:
+            target.update(backend=frozen["backend"], allocated_nodes=frozen["allocated_nodes"], run_id=frozen["run_id"])
+        evidence = {"deployment": target}
+        if "allocated_nodes" in frozen:
+            evidence["max_tokens"] = output_limit
         db.execute("UPDATE serving_requests SET status='running',attempt_id=?,task_id=?,lane=?,revision=?,started=?,evidence=? "
                    "WHERE service_id=? AND request_id=?", (uuid.uuid4().hex, member["task_id"], lane, group["revision"],
-                                                           time.time(), json.dumps({"deployment": target}), sid, rid))
+                                                           time.time(), json.dumps(evidence), sid, rid))
         return frozen
 
     def cancel(self, request, allowed):
@@ -203,14 +217,14 @@ class ServingRequests:
             frozen = None if reason else self.claim(db, row, group, allowed, request.max_tokens)
             if not reason and not frozen:
                 pending = db.execute("SELECT count(*) FROM serving_requests WHERE service_id=? AND status='queued'", (sid,)).fetchone()[0]
+                capacity = db.execute("SELECT max(json_extract(snapshot,'$.max_output_tokens')) FROM serving_members WHERE service_id=? "
+                                      "AND role IN ('baseline','fallback','canary') AND phase='ready' AND (json_type(snapshot,'$.deadline') "
+                                      "IS NULL OR json_extract(snapshot,'$.deadline')>?)", (sid, stamp)).fetchone()[0]
                 if pending > policy["max_queue"]:
                     reason = "queue_full"
-                elif not db.execute("SELECT 1 FROM serving_members WHERE service_id=? AND role IN ('baseline','fallback','canary') "
-                                    "AND phase='ready'", (sid,)).fetchone():
+                elif capacity is None:
                     reason = "no_healthy_replica"
-                elif not db.execute("SELECT 1 FROM serving_members WHERE service_id=? AND role IN ('baseline','fallback','canary') "
-                                    "AND phase='ready' AND json_extract(snapshot,'$.max_output_tokens')>=?",
-                                    (sid, request.max_tokens)).fetchone():
+                elif capacity < request.max_tokens:
                     reason = "request_budget"
             if reason:
                 db.execute("UPDATE serving_requests SET status='rejected',reason=?,ended=? WHERE service_id=? AND request_id=?",
@@ -230,6 +244,8 @@ class ServingRequests:
     def execute(self, request, frozen, deadline, received):
         sid, rid = request.service_id, request.request_id
         replicas = self.control.replicas
+        pd = frozen.get("backend") == "pd_site_v1"
+        deadline = min(deadline, frozen.get("deadline", deadline))
         with self.store.db() as db:
             row = self.lookup(db, sid, rid)
             attempt, evidence = row["attempt_id"], json.loads(row["evidence"])
@@ -258,14 +274,19 @@ class ServingRequests:
                            (json.dumps(evidence), sid, rid))
 
         try:
-            with replicas.engine(frozen) as engine:
-                progress({"identity_before_send": True})
+            with replicas.engine(frozen, verify_pd=False) as engine:
                 reason = "stream_interrupted"
-                text, sample = serving_transport.generate(engine.endpoint(), engine.model["id"], request, attempt,
-                                                         deadline, interrupted, progress, received)
+                if pd:
+                    text, sample = engine.generate(request, attempt, deadline, interrupted, progress, received)
+                    evidence["pd_attempt_settled"] = True
+                else:
+                    progress({"identity_before_send": True})
+                    text, sample = serving_transport.generate(engine.endpoint(), engine.model["id"], request, attempt,
+                                                             deadline, interrupted, progress, received)
                 evidence.update(sample)
                 reason = "identity_changed"
-                replicas.identity(engine, frozen)
+                if not pd:
+                    replicas.identity(engine, frozen)
                 evidence["identity_after_stream"] = True
                 reason = "authorization_changed"
                 replicas.authority(frozen)
@@ -280,13 +301,17 @@ class ServingRequests:
             if row["cancel"] or time.time() >= deadline:
                 status = "cancelled" if row["cancel"] else "expired"
                 reason, quarantine = ("owner_cancelled" if row["cancel"] else "deadline"), False
+            uncertain = pd and evidence.get("pd_dispatch_intent") and not evidence.get("pd_attempt_settled")
+            if uncertain and status == "failed":
+                status = "unknown"
             quality = None if request.expected_output is None else int(status == "succeeded" and text == request.expected_output)
             db.execute("UPDATE serving_requests SET status=?,reason=?,ended=?,quality=?,evidence=? "
                        "WHERE service_id=? AND request_id=? AND status='running'",
                        (status, reason, time.time(), quality, json.dumps(evidence), sid, rid))
-            if quarantine:
-                db.execute("UPDATE serving_members SET phase='unhealthy',reason=? WHERE service_id=? AND task_id=? "
-                           "AND phase='ready' AND snapshot=?", (reason, sid, frozen["task_id"], json.dumps(frozen)))
+            if quarantine or uncertain:
+                db.execute("UPDATE serving_members SET phase=?,reason=? WHERE service_id=? AND task_id=? "
+                           "AND (phase='ready' OR (phase='unhealthy' AND ?)) AND snapshot=?",
+                           ("uncertain" if uncertain else "unhealthy", reason, sid, frozen["task_id"], bool(uncertain), json.dumps(frozen)))
             result = self.receipt(self.lookup(db, sid, rid))
         if result["status"] == "succeeded":
             result["text"] = text

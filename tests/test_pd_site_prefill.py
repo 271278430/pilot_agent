@@ -149,6 +149,76 @@ def test_source_receipt_binds_independent_request_buffers_to_the_acknowledged_fi
     assert all("transfer_source" not in r for r in diagnostic_receipt(record)["diagnostic"]["ranks"])
 
 
+@pytest.mark.parametrize("defect", ["source", "destination", "byte_count", "peer_changed", "scope_missing", "gap",
+                                    "duplicate_schedule", "short_tail", "early_terminal", "missing_binding",
+                                    "premature_sample", "overlapped_ack", "old_single_chunk_pin"])
+def test_chunked_source_requires_every_page_mapping_and_one_peer(capture, monkeypatch, defect):
+    from tests.test_pd_site_content import chunked_prefill_packets, decode_content_packets
+
+    frozen, window, inspect = capture
+    pins = {"image_digest": "sha256:" + "a" * 64, "model_digest": "c" * 64, "node_identity": "e" * 64}
+    frozen["scope"].update(pins)
+    window["scope"].update(pins)
+    frozen.update(loaded_sources=pd.PREFILL_CANDIDATE, route_pid=33, acceptance_probe_id="1" * 32,
+                  pd_state_manifest={**pins, "schema_version": 1, "inspection_complete": True, "ranks": [
+                      {"rank": i, "gpu_id": gpu, "required_types": ["mamba"]} for i, gpu in enumerate(frozen["gpu_ids"])]})
+    _, summaries, locations = decode_content_packets(monkeypatch, frozen, 71, "decode", hybrid=True)
+    packets = chunked_prefill_packets(monkeypatch, frozen, 71, "prefill", summaries, locations, hybrid=True)
+    window["packets"] = [{**p, "event": {**p["event"], "seq": p["sequence"]}} for p in packets if p["pid"] != 33]
+    assert [r["chunk_count"] for r in inspect()["rank_diagnostics"]] == [2, 2]
+    events = [p["event"] for p in window["packets"] if p["pid"] == frozen["rank_pids"][0]]
+    first = next(e for e in events if e["kind"] == "batch_return")
+    if defect == "old_single_chunk_pin":
+        from pilot_infra.pd_site_prefill_capture import diagnostic_receipt
+
+        record = {"source_sha256": pd.SINGLE_CHUNK_SOURCES, "producer_tail_verified": True, "scope": frozen["scope"],
+                  "request_id": frozen["acceptance_probe_id"], "engine_request_id": "prefill", "engine_identity": frozen["engine_identity"],
+                  "diagnostic": inspect(), "status": "observed"}
+        assert all(row.get("transfer_blocker") and "transfer_source" not in row for row in diagnostic_receipt(record)["diagnostic"]["ranks"])
+        frozen.update(loaded_sources=pd.SINGLE_CHUNK_SOURCES, loaded_connector_sha256=pd.SINGLE_CHUNK_SOURCES[pd.CONNECTOR])
+        assert all(row.get("transfer_blocker") and "transfer_source" not in row for row in inspect()["rank_diagnostics"])
+        return
+    if defect == "overlapped_ack":
+        ack = next(e for e in events if e["kind"] == "direct_return" and not e["final"])
+        for item in events:
+            if item["seq"] > ack["seq"]:
+                item["seq"] -= 1
+        ack["seq"] = len(events)
+        assert [r["chunk_count"] for r in inspect()["rank_diagnostics"]] == [2, 2]
+        return
+    if defect == "premature_sample":
+        sample = next(e for e in events if e["kind"] == "expected_content")
+        schedule = next(e for e in events if e["kind"] == "schedule")
+        for item in events:
+            if schedule["seq"] <= item["seq"] < sample["seq"]:
+                item["seq"] += 1
+        sample["seq"] = 2
+    elif defect in ("source", "destination"):
+        first[defect + "_location_sha256"] = "3" * 64
+    elif defect == "byte_count":
+        first["submitted_bytes"] += 1
+    elif defect == "peer_changed":
+        first["peer_session_sha256"] = "7" * 64
+    elif defect == "scope_missing":
+        del next(e for e in events if e["kind"] == "expected_content")["chunk_locations_sha256"]
+    elif defect in ("gap", "short_tail"):
+        for e in events:
+            if e["final"]:
+                e["start" if defect == "gap" else "stop"] += 1
+    elif defect == "duplicate_schedule":
+        e = next(e for e in events if e["kind"] == "schedule")
+        window["packets"].append({"pid": frozen["rank_pids"][0], "uid": frozen["engine_uid"], "event": {**e, "seq": len(events)+1}})
+    elif defect == "missing_binding":
+        window["packets"].pop(0)
+    else:
+        ack = next(e for e in events if e["kind"] == "direct_return" and e["final"])
+        terminal = next(e for e in events if e["kind"] == "state_layout")
+        ack["seq"], terminal["seq"] = terminal["seq"], ack["seq"]
+    rejected, valid = inspect()["rank_diagnostics"]
+    assert rejected["transfer_blocker"] == "prefill_content_unverified" and "chunk_count" not in rejected
+    assert valid["chunk_count"] == 2
+
+
 @pytest.mark.parametrize("case", ["match", "unknown_layout", "wrong_model", "wrong_gpu", "missing_type",
                                   "partial_map", "byte_count", "missing_observation", "extra_slot", "legacy"])
 def test_reviewed_state_coverage_requires_matching_inventory_full_mapping_and_sync_bytes(capture, case):
@@ -406,7 +476,7 @@ def test_scheduler_reads_request_page_table_only_for_supported_final_observation
         if case in ("unsupported", "duplicate_page"):
             raise ValueError("unsupported layout")
         return {"pages": 3}, "c" * 64, []
-    monkeypatch.setattr(pd, "_pilot_pd_content", content)
+    monkeypatch.setattr("pilot_infra.pd_site_content._pilot_pd_content", content)
     monkeypatch.setattr(pd, "_pilot_prefill_measured", set())
     monkeypatch.setitem(sys.modules, "sglang.srt.disaggregation.mooncake.conn", SimpleNamespace(
         MooncakeKVManager=Manager, _pilot_site_pages={(os.getpid(), "rank-0"): (bytes([case != "inactive"]), None)},
@@ -547,6 +617,15 @@ def test_original_scheduler_calls_observation_at_the_successful_send_boundary(ar
 
     sources = pd.build_site_prefill_sources(archived_prefill_sources)
     scheduler = ast.parse(sources[pd.SCHEDULER])
+    bootstrap, = [n for n in ast.walk(scheduler) if isinstance(n, ast.FunctionDef) and n.name == "finalize_bootstrap"]
+    calls = []
+    request = SimpleNamespace(pending_bootstrap=True, metadata_buffer_index=7, origin_input_ids=[1, 2, 3],
+        time_stats=SimpleNamespace(set_bootstrap_done_time=lambda: None), disagg_kv_sender=SimpleNamespace(
+            pop_decode_prefix_len=lambda: calls.append("read") or 2, init=lambda pages, slot: calls.append((pages, slot))))
+    scope = {"kv_to_page_num": lambda length, size: (length + size - 1) // size}
+    exec(compile(ast.Module(body=[bootstrap], type_ignores=[]), pd.SCHEDULER, "exec", flags=__future__.annotations.compiler_flag), scope)
+    assert scope["finalize_bootstrap"](SimpleNamespace(ensure_metadata_buffer=lambda req: True, token_to_kv_pool=SimpleNamespace(page_size=2)), request)
+    assert calls == ["read", (1, 7)] and request._pilot_decode_prefix_len == request.start_send_idx == 2
     method, = [node for node in ast.walk(scheduler) if isinstance(node, ast.FunctionDef) and node.name == "send_kv_chunk"]
     seen = []
     req = SimpleNamespace(start_send_idx=0, origin_input_ids=[9, 4], extend_range=SimpleNamespace(end=2), req_pool_idx=10,

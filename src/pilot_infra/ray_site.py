@@ -66,7 +66,7 @@ class RaySiteAdapter(DistributedRecoveryAdapter):
         if (not isinstance(result, dict) or result.get("gpu_uuid") != row["ray_gpu_uuid"]
                 or result.get("network_id") != plan["ray_site"]["network_id"]):
             raise ValueError("Ray overlay or physical GPU differs from node observation")
-        return result
+        return {**result, "completion_protocol": 2}
 
     def preflight(self, task, checked):
         if not checked["ready_for_review"] or any(not n.get("ray_site_binding") for n in checked["nodes"]):
@@ -105,8 +105,15 @@ class RaySiteAdapter(DistributedRecoveryAdapter):
         head = next(n for n in nodes if n["role"] == "head")
         probe = {"port": head["ports"]["api"], "request": task["acceptance_probe_id"], "model": task["plan"]["served_model_name"]}
         while time.time() < task["deadline"]:
-            http = self.call(task, head, "probe", probe=probe)
-            if not http.get("pending"):
+            health = self.call(task, head, "health", probe=probe)
+            if not isinstance(health, dict) or type(health.get("ready")) is not bool:
+                raise ValueError("Ray readiness response is invalid")
+            if health["ready"] and time.time() < task["deadline"]:
+                from .ray_node import completion_receipt
+
+                http = self.call(task, head, "probe", probe=probe)
+                if not isinstance(http, dict) or completion_receipt(probe, http.get("completion_response")) != http:
+                    raise ValueError("Ray completion response differs from its recorded evidence")
                 workers = [row for node in nodes for row in self.call(task, node, "collect")]
                 return {"passed": True, "http": http, "ray": {"workers": workers}, "run_id": task["run_id"],
                         "review_digest": task["review"]["digest"]}
@@ -131,6 +138,17 @@ def verified_site_workers(task, evidence):
             or type(http.get("completion_tokens")) is not int or not 1 <= http["completion_tokens"] <= 8):
         return False
     scope = {row["server_id"]: row for row in task["review"]["scope"]["nodes"]}
+    protocols = [(row.get("ray_site_binding") or {}).get("completion_protocol") for row in scope.values()]
+    if any(v is not None for v in protocols) or "completion_response" in http:
+        from .ray_node import completion_receipt
+
+        if not all(type(v) is int and v == 2 for v in protocols):
+            return False
+        try:
+            if completion_receipt({"request": probe, "model": task["plan"]["served_model_name"]}, http.get("completion_response")) != http:
+                return False
+        except (KeyError, TypeError, ValueError):
+            return False
     ranks, groups, bundles = set(), set(), set()
     for worker in workers:
         expected = scope[worker["server_id"]]

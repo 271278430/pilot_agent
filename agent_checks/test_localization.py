@@ -26,6 +26,9 @@ def test_english_catalogue_covers_guide_and_architecture_source():
 
     for name in ("usage_guide", "architecture"):
         visit(json.loads((root / "src/pilot_infra" / f"{name}.json").read_text(encoding="utf-8")))
+    for client in (root / "harness/runtime/plugins").glob("*/client.js"):
+        for literal in re.finditer(r"""\bT\(\s*(['"])([^'"\\\n]*)\1\s*\)""", client.read_text(encoding="utf-8")):
+            visit(literal.group(2))
     assert not missing, f"Add English translations for {len(missing)} new product strings"
 
 

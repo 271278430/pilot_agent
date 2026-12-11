@@ -150,7 +150,7 @@ def test_pd_rdma_live_and_offline_site_review_share_originals_and_never_authoriz
         servers[sid] = {"id": sid, "enabled": True, "revision": 2, "policy_revision": 1,
             "connection": {"transport": "ssh", "target": {"fingerprint": "SHA256:" + "a" * 43}},
             "last_node_check": {"server_revision": 2, "node_identity": raw["node_identity"]}}
-    monkeypatch.setattr(service.registry, "get", lambda sid: copy.deepcopy(servers[sid]))
+    monkeypatch.setattr(type(service.registry), "get", lambda self, sid: copy.deepcopy(servers[sid]))
     def run(check):
         return service.probe({"task_id": task["id"], "check": check}, session_id="original-root")
     def cli(action):
@@ -177,6 +177,11 @@ def test_pd_rdma_live_and_offline_site_review_share_originals_and_never_authoriz
     assert not any(secret in json.dumps(result) for secret in ("assigned-vf", "10.0.0.", "0000:41:", "fingerprint"))
     assert run("rdma_record") == {**result, "scope": "rdma_record"} and len(calls) == 2
     assert cli("rdma-record") == {**result, "scope": "rdma_record"} and len(calls) == 2
+    servers["node-1"]["policy_revision"] += 1
+    archived = cli("rdma-record")
+    assert archived["nodes"][0]["status"] == "verified"
+    assert archived["nodes"][1]["status"] == "registration_changed" and archived["nodes"][1]["checks"] == {}
+    assert archived["observed_at"] == result["observed_at"] and len(calls) == 2
     with pytest.raises(ValueError, match="another session"):
         service.probe({"task_id": task["id"], "check": "rdma_record"}, session_id="other-root")
     with service.store.db() as db:

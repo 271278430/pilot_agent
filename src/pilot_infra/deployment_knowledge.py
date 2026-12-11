@@ -18,9 +18,15 @@ REFERENCES = {
     },
 }
 
+TOOLKIT_SOURCES = {"cuda": "cuda_version_json", "musa": "musa_toolkit_package"}
+VERSIONED_GUIDES = {
+    "cuda": {v: f"https://docs.nvidia.com/cuda/archive/{v}/" for v in ("12.4.0", "12.4.1", "12.8.0", "12.8.1", "12.8.2")},
+    "musa": {v: f"https://docs.mthreads.com/musa-sdk/version-{v}/introduction/" for v in ("4.3.x", "5.1.0", "5.2.0")},
+}
 
-def _records(db, model_digest, nodes):
-    if not db or not nodes or not re.fullmatch(r"[a-f0-9]{64}", str(model_digest)):
+
+def _records(db, model_digest, nodes, *, current_images=False):
+    if not db or not nodes or not current_images and not re.fullmatch(r"[a-f0-9]{64}", str(model_digest)):
         return []
     tables = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('fleet_operations','fleet_assets')")
     if len(tables.fetchall()) != 2:
@@ -34,9 +40,10 @@ def _records(db, model_digest, nodes):
                  ) AS position
           FROM fleet_operations o
           WHERE json_valid(o.data)
+            AND json_type(o.data,'$.node.result')='object'
             AND json_extract(o.data,'$.server_id') IN (SELECT value FROM json_each(?))
-            AND json_extract(o.data,'$.node.result.environment.probe_model.manifest_digest')=?
-            AND json_extract(o.data,'$.node.result.environment.probe_profile')='sglang_pd'
+            AND (? OR (json_extract(o.data,'$.node.result.environment.probe_model.manifest_digest')=?
+                       AND json_extract(o.data,'$.node.result.environment.probe_profile')='sglang_pd'))
             AND json_extract(o.data,'$.status')='completed'
         )
         SELECT o.id, o.asset_id, json_extract(o.data,'$.server_id'),
@@ -45,13 +52,14 @@ def _records(db, model_digest, nodes):
                json_extract(o.data,'$.node.result'),
                json_extract(o.data,'$.probe_gpu_id'), a.revision, json_extract(a.data,'$.status'),
                json_extract(a.data,'$.operation_id'), json_extract(a.data,'$.prepared.digest'),
-               CASE WHEN json_type(a.data,'$.prepared.environment')='object' THEN json_extract(a.data,'$.prepared.environment') END
+               CASE WHEN json_type(a.data,'$.prepared.environment')='object' THEN json_extract(a.data,'$.prepared.environment') END,
+               json_extract(o.data,'$.probe_driver'), json_extract(o.data,'$.executor_snapshot.machine_identity')
         FROM probes p JOIN fleet_operations o ON o.rowid=p.record JOIN fleet_assets a ON a.id=o.asset_id
         WHERE p.position=1 AND json_valid(a.data) AND json_extract(a.data,'$.kind')='image'
           AND json_extract(a.data,'$.server_id')=json_extract(o.data,'$.server_id')
           AND json_extract(o.data,'$.asset_id')=o.asset_id AND json_extract(o.data,'$.id')=o.id
         ORDER BY o.asset_id
-        """, (json.dumps(sorted(nodes)), model_digest))
+        """, (json.dumps(sorted(nodes)), current_images, model_digest))
 
 
 _MODULE_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
@@ -139,9 +147,9 @@ def _import_evidence(environment):
     return status, next_step, evidence
 
 
-def _experience(row, nodes, images):
+def _image_evidence(row, nodes, images):
     (op, asset, server_id, revision, platform, identity, server_revision, raw, gpu, current_revision, asset_status,
-     pending, registered_digest, registered_env) = row
+     pending, registered_digest, registered_env, probe_driver, machine_identity) = row
     if (platform not in REFERENCES or not re.fullmatch(r"[a-f0-9]{32}", str(op))
             or not re.fullmatch(r"[a-f0-9]{64}", str(identity)) or not isinstance(raw, str)):
         return None
@@ -166,25 +174,74 @@ def _experience(row, nodes, images):
     elif result["digest"] != current.get("digest") or registered_digest != result["digest"]:
         reason = "image_changed"
     elif (type(revision) is not int or revision != current_revision or current.get("fleet_asset_revision") != revision
-            or current.get("engine") != "sglang" or current.get("environment") != env
+            or current.get("environment") != env
             or not isinstance(registered_env, str) or json.loads(registered_env) != env):
         reason = "environment_changed"
-    elif (not isinstance(env.get("modules"), dict) or env["modules"].get("sglang") is not True
-          or gpu != result.get("probe_gpu_id") or (gpu is None) != (env.get("probe_accelerator") is None)
+    elif (gpu != result.get("probe_gpu_id") or (gpu is None) != (env.get("probe_accelerator") is None)
           or (gpu is not None and (type(gpu) is not int or not 0 <= gpu <= 127 or env["probe_accelerator"] != platform))):
+        reason = "probe_inconclusive"
+    return ({"server_id": server_id, "image_asset": asset, "platform": platform, "operation_id": op, "evidence_sha256": digest(result)},
+            env, current, reason, gpu, probe_driver, machine_identity)
+
+
+def _experience(row, nodes, images):
+    if not (verified := _image_evidence(row, nodes, images)):
+        return None
+    scope, env, image, reason, gpu, probe_driver, machine_identity = verified
+    node = nodes[scope["server_id"]]
+    if not reason and gpu is not None and (not machine_identity or machine_identity != node.get("observed_machine")
+                                            or not probe_driver or probe_driver != node.get("gpu_drivers", {}).get(gpu)):
+        reason = "environment_changed"
+    if not reason and (image.get("engine") != "sglang" or not isinstance(env.get("modules"), dict) or env["modules"].get("sglang") is not True):
         reason = "probe_inconclusive"
     status, next_step, evidence = (None, "repeat_import_probe", {}) if reason else _import_evidence(env)
     if not status:
         status = "needs_revalidation"
         reason = reason or "probe_inconclusive"
     return {
-        "server_id": server_id, "image_asset": asset, "platform": platform, "engine": "sglang",
-        "check": "model_class_import", "status": status, "operation_id": op, "evidence_sha256": digest(result),
+        **scope, "engine": "sglang", "check": "model_class_import", "status": status,
         "next_step": next_step,
         **({"reason": reason} if reason else {}),
         **evidence,
         **({"probe_gpu_id": gpu} if type(gpu) is int and 0 <= gpu <= 127 else {}),
     }
+
+
+def _version_scopes(db, nodes, images):
+    scopes = {}
+    for key, image in images.items():
+        platform = nodes[key[0]].get("observed_platform") or image.get("platform")
+        if platform in REFERENCES:
+            scopes[key] = {"server_id": key[0], "image_asset": key[1], "platform": platform}
+    covered_servers = {key[0] for key in scopes}
+    for sid, node in nodes.items():
+        if node.get("observed_platform") in REFERENCES and sid not in covered_servers:
+            scopes[sid, ""] = {"server_id": sid, "platform": node["observed_platform"]}
+    if images:
+        for row in _records(db, None, nodes, current_images=True):
+            verified = _image_evidence(row, nodes, images)
+            if not verified:
+                continue
+            evidence, env, image, reason, *_ = verified
+            scope = scopes.get((evidence["server_id"], evidence["image_asset"]))
+            if reason or not scope:
+                continue
+            scope.update(evidence)
+            platform, engine = scope["platform"], image.get("engine")
+            packages = env.get("packages")
+            if (engine in {"sglang", "vllm"} and isinstance(packages, dict) and isinstance(packages.get(engine), str)
+                    and re.fullmatch(r"[0-9][0-9A-Za-z.+_-]{0,39}", packages[engine])):
+                scope.update(engine=engine, engine_version=packages[engine])
+            source = TOOLKIT_SOURCES[platform]
+            observed = env["toolkits"].get(source) if isinstance(env.get("toolkits"), dict) else None
+            if isinstance(observed, str) and re.fullmatch(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}", observed):
+                scope.update(toolkit_version=observed, toolkit_source=source)
+                match = "4.3.x" if platform == "musa" and observed.startswith("4.3.") else observed
+                if url := VERSIONED_GUIDES[platform].get(match):
+                    scope.update(guide_version=match, guide_url=url)
+    for scope in scopes.values():
+        scope["drivers"] = nodes[scope["server_id"]].get("observed_drivers", [])
+    return [scopes[key] for key in sorted(scopes)]
 
 
 def lookup(db, *, model_digest, images, servers, platforms=()):
@@ -199,9 +256,11 @@ def lookup(db, *, model_digest, images, servers, platforms=()):
     covered = {(e["server_id"], e["image_asset"]) for e in experience}
     if {e["server_id"] for e in experience} != set(nodes) or set(current).difference(covered):
         steps.add("verify_environment")
+    versions = _version_scopes(db, nodes, current)
     return {
         "method": "controlled_baseline", "platforms": known,
         "references": [{"platform": platform, **REFERENCES[platform]} for platform in known],
         "experience": experience[:8], "experience_count": len(experience),
+        **({"version_scopes": versions} if versions else {}),
         "next_step": steps.pop() if len(steps) == 1 else "verify_environment",
     }

@@ -10,6 +10,7 @@ from .fleet_worker import (
     calibration_memory_windows,
     calibration_rank_mapping,
     calibration_workload,
+    rank_allocator_high_water,
     rank_state_pool,
 )
 from .pd_container import checked_state_pool_log, parse_state_pool_log
@@ -241,7 +242,8 @@ def trace_observations(raw, receipt, gpu_uuids, platform, total_mib):
         raise ValueError("Invalid reviewed device memory totals")
     if raw == {}:
         return {}
-    if not isinstance(raw, dict) or set(raw) not in ({"rank_evidence", "memory_trace"}, {"rank_evidence", "memory_trace", "pool_evidence"}):
+    core = {"rank_evidence", "memory_trace"}
+    if not isinstance(raw, dict) or set(raw) not in (core, core | {"pool_evidence"}, core | {"pool_evidence", "allocator_evidence"}):
         raise ValueError("Incomplete calibration trace envelope")
     ids = receipt["gpu_ids"]
     binding = {"container_id": receipt["container_id"], "operation_id": receipt["node_operation_id"]}
@@ -264,6 +266,11 @@ def trace_observations(raw, receipt, gpu_uuids, platform, total_mib):
     observations = {"rank_device_mapping": ranks, "phase_memory_samples": phases}
     if "pool_evidence" in raw:
         observations["rank_state_pool"] = rank_state_pool(raw["pool_evidence"], ranks, rank_evidence, gpu_uuids, total_mib)
+    if "allocator_evidence" in raw:
+        if platform != "cuda":
+            raise ValueError("CUDA allocator collection requires a CUDA calibration")
+        observations["rank_allocator_high_water"] = rank_allocator_high_water(raw["allocator_evidence"], rank_evidence,
+                                                                             ids, gpu_uuids, total_mib, trace)
     return observations
 
 
@@ -297,11 +304,12 @@ def checked_calibration(row, binding):
     readings = value.get("observations")
     if not isinstance(readings, dict) or set(readings) != {"device_free_mib", "output_token_sha256"}:
         raise ValueError("Invalid fixed-load observations")
-    raw = {key: value[key] for key in ("rank_evidence", "memory_trace", "pool_evidence") if key in value}
+    raw = {key: value[key] for key in ("rank_evidence", "memory_trace", "pool_evidence", "allocator_evidence") if key in value}
     totals = request.get("gpu_total_mib")
     if ("gpu_total_mib" in request and (not raw or totals is None)
+            or ("allocator_evidence" in raw) != (request.get("calibration_schema") == 4)
             or "calibration_schema" in request and
-            (type(request["calibration_schema"]) is not int or request["calibration_schema"] != 3 or "pool_evidence" not in raw or totals is None)):
+            (type(request["calibration_schema"]) is not int or request["calibration_schema"] not in {3, 4} or "pool_evidence" not in raw or totals is None)):
         raise ValueError("Incomplete calibration trace envelope or reviewed device memory totals")
     traces = trace_observations(raw, value, request.get("gpu_uuids"), request.get("recipe", {}).get("platform"), totals)
     observations = {**readings, "state_pool_log": allocation, **traces}
@@ -316,7 +324,8 @@ def checked_calibration(row, binding):
 def calibration_measurements(observations, gpu_ids, workload, total_mib=None):
     base = {"state_pool_log", "device_free_mib", "output_token_sha256"}
     measured = base | {"rank_device_mapping", "phase_memory_samples"}
-    if not isinstance(observations, dict) or set(observations) not in (base, measured, measured | {"rank_state_pool"}):
+    if not isinstance(observations, dict) or set(observations) not in (base, measured, measured | {"rank_state_pool"},
+                                                                       measured | {"rank_state_pool", "rank_allocator_high_water"}):
         raise ValueError("Invalid calibration observations")
     rows = observations["output_token_sha256"]
     if (not isinstance(rows, list) or len(rows) != workload["concurrency"]
@@ -332,6 +341,8 @@ def calibration_measurements(observations, gpu_ids, workload, total_mib=None):
     if observations.get("rank_device_mapping") is None:
         missing.append("rank_device_mapping")
     missing.append("phase_memory_peaks")
+    if "rank_allocator_high_water" in observations and observations["rank_allocator_high_water"] is None:
+        missing.append("rank_allocator_high_water")
     windows = observations.get("phase_memory_samples")
     if "phase_memory_samples" in observations and (windows is None or any(
             phase["sample_count"] == 0 or phase["failed_samples"] > 0 for phase in windows.values())):

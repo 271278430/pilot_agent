@@ -19,7 +19,7 @@ from pathlib import Path
 from .pd_site_decode import CANDIDATE, DECODE_PINS, collect_site_decode, read_engine_packet
 from .pd_site_runtime import observe_runtime
 
-MAX_PACKETS = 512
+MAX_PACKETS = 9 * 512
 
 
 def _sync_directory(folder):
@@ -195,7 +195,7 @@ class _SiteCapture:
                 packet = self._packet()
             except BlockingIOError:
                 return
-            if self.count >= MAX_PACKETS:
+            if self.count >= min(MAX_PACKETS, (1 + len(self.frozen["gpu_ids"])) * 512):
                 raise ValueError("PD capture exceeded its event budget")
             self.count += 1
             if earlier:

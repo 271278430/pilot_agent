@@ -8,7 +8,7 @@ import time
 from contextvars import ContextVar
 
 from .pd_participants import prefill_state_requirements
-from .pd_site_content import _pilot_pd_content, valid_content
+from .pd_site_content import _pilot_pd_content, _pilot_pd_ranges, valid_content, valid_reuse
 from .pd_site_decode import (
     CHAT,
     ORIGINAL,
@@ -20,7 +20,7 @@ from .pd_site_runtime import observe_runtime, validate_watch
 
 CONNECTOR = "srt/disaggregation/mooncake/conn.py"
 ORIGINAL_SHA256 = "c149d3444cacb94604fc296b4429dd9a082f7b8c2453761af1e74f7396ab8f31"
-CANDIDATE_SHA256 = "a3e58ae70758f423d74ceb8c39400a7326ee20a0439239703868946cf4931bdf"
+CANDIDATE_SHA256 = "fecc0cf1956de08bc50d23cd4fd780f94beeba45b367ac9945f1413a56c0b454"
 TCP_ONLY_SHA256 = "55dba45264a06ca03e0228451ae5b2d52a6c2eccc15b2a5f1f109a274930e85c"
 SLOT_ONLY_SHA256 = "5fb2f7ac900db449fcd637bf9fb9b35e51f289b3aeeb348654876fc3e9ff086a"
 UNMETERED_LAYOUT_SHA256 = "de68633a42c20192d585193444901323faa2e0745adf781444d9593659d0bd99"
@@ -28,8 +28,11 @@ SCHEDULER = "srt/disaggregation/prefill.py"
 PREFILL_ORIGINAL = {CHAT: ORIGINAL[CHAT], SCHEDULER: "479fa850b27f590a0078da2ac66e719ab1bf4cd25a51a30bcb00b2f024d06cac",
                     CONNECTOR: ORIGINAL_SHA256}
 PREFILL_CANDIDATE = {CHAT: "5ccced292852d01a9e86ab4649650bb583cdf2170ddb2025238295bf6926c08e",
-                     SCHEDULER: "23039da8c386fa56b56b41ea4804de8320c4494eff53a07a179a98813a2e5b37",
+                     SCHEDULER: "49e1f0ffac180c278917bc28eb7fd481eaec0e88fa71dceac814a3e2d284ead3",
                      CONNECTOR: CANDIDATE_SHA256}
+FULL_TRANSFER_SOURCES = {**PREFILL_CANDIDATE, SCHEDULER: "ec34c27fadc546a4efe5c09f4122537be00bb05386f8ef134d31e28d1c7364f1"}
+SINGLE_CHUNK_SOURCES = {**PREFILL_CANDIDATE, SCHEDULER: "23039da8c386fa56b56b41ea4804de8320c4494eff53a07a179a98813a2e5b37",
+                        CONNECTOR: "a3e58ae70758f423d74ceb8c39400a7326ee20a0439239703868946cf4931bdf"}
 PRE_CONTENT_SOURCES = {**PREFILL_CANDIDATE, SCHEDULER: "8beb7396ba95180dd5f2b449f12b07ee7cc78095ffc5fa62bb955a4df8819534",
                        CONNECTOR: "39a187abde28a5c394191a7ca3e643d39c8a057d95e0b54fc75de711237ce0a2"}
 _pilot_batch_scope = ContextVar("pilot_site_kv_batch", default=None)
@@ -133,28 +136,40 @@ def _pilot_kv_mapping(src, dst, sizes, src_layers, dst_layers, src_pages, dst_pa
         import hashlib
         import json
         args = manager.kv_args
-        if (not chunk.is_last_chunk or chunk.room != peer.room or manager.attn_tp_size != registration.dst_attn_tp_size
+        if (chunk.room != peer.room or manager.attn_tp_size != registration.dst_attn_tp_size
                 or manager.attn_tp_rank != registration.dst_tp_rank or list(registration.dst_kv_ptrs) != dst
                 or any(size != registration.dst_kv_item_len for size in sizes)
-                or len(peer.dst_kv_indices) != pages or list(map(operator.index, peer.dst_kv_indices)) != target):
+                or not 0 <= interval.start < interval.stop <= len(peer.dst_kv_indices) <= 2048
+                or interval.step not in (None, 1)
+                or chunk.is_last_chunk != (interval.stop == len(peer.dst_kv_indices))):
+            return
+        all_targets = list(map(operator.index, peer.dst_kv_indices))
+        if all_targets[interval] != target or min(all_targets) < 0 or len(set(all_targets)) != len(all_targets):
             return
         state_ptrs = [list(map(operator.index, group)) for group in args.state_data_ptrs]
         state_sizes = [list(map(operator.index, group)) for group in args.state_item_lens]
         indices = chunk.state_indices
         remote = peer.dst_state_indices
-        if (len(state_ptrs) != len(state_sizes) or len(state_ptrs) > 1 or indices is None or len(indices) != len(state_ptrs)
+        if (len(state_ptrs) != len(state_sizes) or len(state_ptrs) > 1
+                or chunk.is_last_chunk and (indices is None or len(indices) != len(state_ptrs))
                 or len(registration.dst_state_data_ptrs) != len(state_ptrs) or registration.dst_state_item_lens != state_sizes
                 or len(remote) != len(state_ptrs)):
             return
-        if state_ptrs and (len(indices[0]) != 1 or len(remote[0]) != 1):
+        if state_ptrs and (len(remote[0]) != 1 or chunk.is_last_chunk and len(indices[0]) != 1):
             return
-        source_slot = operator.index(indices[0][0]) if state_ptrs else None
+        source_state = bool(state_ptrs) and chunk.is_last_chunk
+        source_slot = operator.index(indices[0][0]) if source_state else None
         target_slot = operator.index(remote[0][0]) if state_ptrs else None
+        if pages != len(all_targets):
+            session = peer.mooncake_session_id
+            if not isinstance(session, str) or not 0 < len(session) <= 256:
+                return
+            facts["peer_session_sha256"] = hashlib.sha256(session.encode()).hexdigest()
         for name, location in (
-                ("source", [first, source_slot, src, sizes, state_ptrs, state_sizes]),
-                ("destination", [target, target_slot, dst, sizes, registration.dst_state_data_ptrs, state_sizes])):
+                ("source", [first, source_slot, src, sizes, state_ptrs if source_state else [], state_sizes if source_state else []]),
+                ("destination", [all_targets, target_slot, dst, sizes, registration.dst_state_data_ptrs, state_sizes])):
             facts[name + "_location_sha256"] = hashlib.sha256(json.dumps(location, separators=(",", ":")).encode()).hexdigest()
-            if state_ptrs:
+            if source_state:
                 state = [location[1], location[4][0], location[5][0]]
                 facts[name + "_state_sha256"] = hashlib.sha256(json.dumps(state, separators=(",", ":")).encode()).hexdigest()
     except Exception:
@@ -448,18 +463,28 @@ def _pilot_prefill_expected(scheduler, req, last_chunk, end_idx):
             return
         key = (os.getpid(), "rank-" + str(manager.attn_tp_rank))
         gate = connector._pilot_site_pages.get(key)
-        if gate is None or gate[0][0] != 1 or not last_chunk or req.start_send_idx != 0:
+        if gate is None or gate[0][0] != 1 or key in _pilot_prefill_measured:
             return
         length = len(req.origin_input_ids)
         prefix = getattr(req, "prefix_indices", None)
         args = manager.kv_args
         page_size = args.page_size
-        if (not 0 < length == end_idx <= 65536 or req.extend_range.end < length
-                or (prefix is not None and len(prefix)) or getattr(req, "host_hit_length", 0)
+        cached = getattr(req, "_pilot_decode_prefix_len", 0)
+        start = req.start_send_idx
+        if (type(start) is not int or type(end_idx) is not int or not 0 <= start < end_idx <= length <= 65536
+                or req.extend_range.end < end_idx or last_chunk and end_idx != length
+                or (not cached and prefix is not None and len(prefix) > start) or getattr(req, "host_hit_length", 0)
                 or type(page_size) is not int or not 1 <= page_size <= 65536
+                or type(cached) is not int or not 0 <= cached <= start or cached % page_size or cached and args.state_types
+                or start % page_size or not last_chunk and end_idx % page_size
                 or scheduler.token_to_kv_pool_allocator.page_size != page_size
-                or scheduler.token_to_kv_pool_allocator.get_kvcache() is not queue.token_to_kv_pool
-                or key in _pilot_prefill_measured):
+                or scheduler.token_to_kv_pool_allocator.get_kvcache() is not queue.token_to_kv_pool):
+            return
+        boundaries = getattr(req, "_pilot_sent_page_ends", ())
+        if len(boundaries) >= 32 or start // page_size != (boundaries[-1] if boundaries else cached // page_size):
+            return
+        if not last_chunk:
+            req._pilot_sent_page_ends = (*boundaries, end_idx // page_size)
             return
         _pilot_prefill_measured.add(key)
         tokens = scheduler.req_to_token_pool.req_to_token[req.req_pool_idx, :length].detach().cpu().tolist()
@@ -473,9 +498,23 @@ def _pilot_prefill_expected(scheduler, req, last_chunk, end_idx):
             if scheduler.req_to_token_pool.mamba_pool is not queue.token_to_kv_pool.mamba_pool:
                 return
             state_slot = scheduler.req_to_token_pool.req_index_to_mamba_index_mapping[req.req_pool_idx].item()
-        summary, location, _ = _pilot_pd_content(queue.token_to_kv_pool, args, pages, state_slot, scheduler.model_config.num_hidden_layers)
+        (summary, location, _), reuse, _ = _pilot_pd_ranges(queue.token_to_kv_pool, args, pages, state_slot,
+            scheduler.model_config.num_hidden_layers, cached, req.origin_input_ids)
+        ranges = {"reused_prefix": reuse} if reuse else {}
+        if boundaries:
+            import hashlib
+            import json
+            parts = []
+            first = cached // page_size
+            for stop in (*boundaries, len(pages)):
+                final = stop == len(pages)
+                layout = [pages[first:stop], state_slot if final else None, args.kv_data_ptrs, args.kv_item_lens,
+                          args.state_data_ptrs if final else [], args.state_item_lens if final else []]
+                parts.append(hashlib.sha256(json.dumps(layout, separators=(",", ":")).encode()).digest())
+                first = stop
+            ranges["chunk_locations_sha256"] = hashlib.sha256(b"".join(parts)).hexdigest()
         connector._pilot_chunk_event(manager, req.bootstrap_room, None, False, "expected_content",
-                                     rid=req.rid, summary=summary, location_sha256=location)
+                                     rid=req.rid, summary=summary, location_sha256=location, **ranges)
     except Exception:
         return
 
@@ -494,10 +533,12 @@ def _request_sources(originals):
         result[name] = originals[name].replace(anchor, call + anchor) + "\n\n" + prefix + inspect.getsource(helper)
         if name == SCHEDULER:
             send = "        req.disagg_kv_sender.send(page_indices, state_indices)\n"
-            if result[name].count(send) != 1:
+            bootstrap = "        req.start_send_idx = decode_prefix_len\n"
+            if result[name].count(send) != 1 or result[name].count(bootstrap) != 1:
                 raise ValueError("Unsupported SGLang Prefill send boundary")
-            result[name] = (result[name].replace(send, "        _pilot_prefill_expected(self, req, last_chunk, end_idx)\n" + send)
-                            + "\n\n_pilot_prefill_measured = set()\n\n" + inspect.getsource(_pilot_pd_content)
+            result[name] = (result[name].replace(bootstrap, bootstrap + "        req._pilot_decode_prefix_len = decode_prefix_len\n")
+                            .replace(send, "        _pilot_prefill_expected(self, req, last_chunk, end_idx)\n" + send)
+                            + "\n\n_pilot_prefill_measured = set()\n\n" + inspect.getsource(_pilot_pd_content) + "\n\n" + inspect.getsource(_pilot_pd_ranges)
                             + "\n\n" + inspect.getsource(_pilot_prefill_expected))
         compile(result[name], name, "exec")
     return result
@@ -676,7 +717,7 @@ def _chunks(events, room):
         elif kind == "batch_return":
             row["batches"].append(_batch(event))
             row.update(_location_digests(event, ("source_location_sha256", "destination_location_sha256",
-                                                 "source_state_sha256", "destination_state_sha256")))
+                                                 "source_state_sha256", "destination_state_sha256", "peer_session_sha256")))
             if "registered_kv_mapping" in event:
                 if type(event["registered_kv_mapping"]) is not bool:
                     raise ValueError("Invalid KV mapping observation")
@@ -693,20 +734,35 @@ def read_prefill_packet(receiver):
 
 
 def _transfer_source(events, room, row, required):
-    if len(row["chunks"]) != 1 or not row["complete_direct_kv"] or not row["reviewed_state_slots_covered"]:
+    chunks = row["chunks"]
+    if not 1 <= len(chunks) <= 32 or not row["complete_direct_kv"] or not row["reviewed_state_slots_covered"]:
         return None
-    chunk = row["chunks"][0]
+    chunk = chunks[-1]
     selected = sorted((e for e in events if e["room"] == room), key=lambda e: e["seq"])
-    if ([e["kind"] for e in selected[:6]] != ["request_binding", "expected_content", "schedule", "peer", "batch_return", "direct_return"]
-            or any(not e["kind"].startswith(("state_", "aux_")) for e in selected[6:])):
+    bindings = [e for e in selected if e["kind"] == "request_binding"]
+    samples = [e for e in selected if e["kind"] == "expected_content"]
+    final_schedule = next(e for e in selected if e["kind"] == "schedule" and e["final"])
+    final_return = next(e["seq"] for e in selected if e["kind"] == "direct_return" and e["final"])
+    if (len(bindings) != 1 or bindings[0] != selected[0] or len(samples) != 1
+            or not bindings[0]["seq"] < samples[0]["seq"] < final_schedule["seq"]
+            or any(e["seq"] >= samples[0]["seq"] for e in selected if e["kind"] == "schedule" and not e["final"])
+            or any(e["seq"] < final_return for e in selected if e["kind"].startswith(("state_", "aux_")))):
         return None
-    binding, expected = selected[:2]
+    binding, expected = bindings[0], samples[0]
     summary = expected.get("summary")
     if (binding.get("fake") is not False or not isinstance(binding.get("rid"), str) or not 0 < len(binding["rid"]) <= 128
             or binding["rid"] != expected.get("rid") or not valid_content(summary)
-            or not chunk.get("source_location_sha256") or chunk["source_location_sha256"] != expected.get("location_sha256")
-            or not chunk.get("destination_location_sha256") or chunk["stop"] != summary["pages"]
-            or chunk["batches"][0]["acknowledged_bytes"] != summary["kv_bytes"]):
+            or chunk["stop"] != summary["pages"] or not chunk.get("destination_location_sha256")
+            or any(not part.get("source_location_sha256") or part.get("destination_location_sha256") != chunk["destination_location_sha256"]
+                   or part["batches"][0]["acknowledged_bytes"] * summary["pages"] != summary["kv_bytes"] * (part["stop"] - part["start"])
+                   for part in chunks)):
+        return None
+    if len(chunks) == 1:
+        if chunk["source_location_sha256"] != expected.get("location_sha256") or "chunk_locations_sha256" in expected:
+            return None
+    elif (not chunk.get("peer_session_sha256") or any(part.get("peer_session_sha256") != chunk["peer_session_sha256"] for part in chunks)
+          or hashlib.sha256(b"".join(bytes.fromhex(part["source_location_sha256"]) for part in chunks)).hexdigest()
+          != expected.get("chunk_locations_sha256")):
         return None
     states = [e for e in chunk["terminal_transfers"] if e["kind"].startswith("state_")]
     if required == {"mamba"}:
@@ -718,7 +774,14 @@ def _transfer_source(events, room, row, required):
             return None
     elif required != set() or summary["state_buffers"]:
         return None
-    return {"transfer_source": summary, "destination_location_sha256": chunk["destination_location_sha256"]}
+    proof = {"transfer_source": summary, "destination_location_sha256": chunk["destination_location_sha256"]}
+    if "reused_prefix" in expected:
+        if required or not valid_reuse(expected["reused_prefix"], summary):
+            return None
+        proof["reused_prefix"] = expected["reused_prefix"]
+    if len(chunks) > 1:
+        proof["chunk_count"] = len(chunks)
+    return proof
 
 
 def inspect_site_prefill(frozen, room, read_window):
@@ -732,7 +795,7 @@ def inspect_site_prefill(frozen, room, read_window):
     gpus, pids, watch = frozen["gpu_ids"], frozen["rank_pids"], frozen["engine_watch"]
     validate_watch(watch)
     if (type(room) is not int or room <= 0 or scope.get("role") != "prefill"
-            or frozen.get("loaded_connector_sha256") not in (CANDIDATE_SHA256, PRE_CONTENT_SOURCES[CONNECTOR],
+            or frozen.get("loaded_connector_sha256") not in (CANDIDATE_SHA256, SINGLE_CHUNK_SOURCES[CONNECTOR], PRE_CONTENT_SOURCES[CONNECTOR],
                                                             TCP_ONLY_SHA256, UNMETERED_LAYOUT_SHA256, SLOT_ONLY_SHA256)
             or not isinstance(gpus, list)
             or not 1 <= len(gpus) <= 8 or not isinstance(pids, list) or len(gpus) != len(pids)
@@ -774,7 +837,7 @@ def inspect_site_prefill(frozen, room, read_window):
             good = (chunk["events"] == ["schedule", "peer", "batch_return", "direct_return"]
                     and chunk.get("sender_skipped") is False and chunk.get("dummy_peer") is False
                     and chunk["direct_return_codes"] == [0] and len(chunk["batches"]) == 1
-                    and frozen["loaded_connector_sha256"] in (CANDIDATE_SHA256, PRE_CONTENT_SOURCES[CONNECTOR])
+                    and frozen["loaded_connector_sha256"] in (CANDIDATE_SHA256, SINGLE_CHUNK_SOURCES[CONNECTOR], PRE_CONTENT_SOURCES[CONNECTOR])
                     and chunk.get("registered_kv_mapping") is True
                     and chunk["batches"][0]["return_code"] == 0 and chunk["batches"][0]["acknowledged_bytes"] > 0
                     and chunk["start"] == cursor and type(chunk["stop"]) is int and chunk["stop"] > cursor
@@ -796,8 +859,12 @@ def inspect_site_prefill(frozen, room, read_window):
                        "aux_tcp_sends": _tcp_sends(aux, room, rank) if tcp_peer else [],
                        "reviewed_state_slots_covered": complete and _covered_state_types(states, required.get(rank)),
                        "observed_sync_state_slots": complete and _observed_sync_states(states), "chunks": chunks})
-        if frozen.get("loaded_sources") == PREFILL_CANDIDATE and frozen["loaded_connector_sha256"] == CANDIDATE_SHA256:
+        if frozen.get("loaded_sources") in (PREFILL_CANDIDATE, FULL_TRANSFER_SOURCES, SINGLE_CHUNK_SOURCES) and frozen["loaded_connector_sha256"] == frozen["loaded_sources"][CONNECTOR]:
             proof = _transfer_source(events, room, result[-1], required.get(rank))
+            if proof and len(chunks) > 1 and frozen["loaded_sources"] == SINGLE_CHUNK_SOURCES:
+                proof = None
+            if proof and "reused_prefix" in proof and frozen["loaded_sources"] != PREFILL_CANDIDATE:
+                proof = None
             result[-1].update(proof or {"transfer_blocker": "prefill_content_unverified"})
     if observe_runtime(watch, frozen["engine_netns"]) != identity or time.time() >= frozen["lease_deadline"]:
         raise ValueError("Prefill diagnostic engine or lease changed during collection")

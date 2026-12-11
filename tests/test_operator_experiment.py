@@ -22,8 +22,12 @@ from tests.test_pilot_infra import create, plan, start
 MODULE = "sglang/srt/layers/sampler.py"
 
 
-def fixture_service(root):
+def fixture_service(root, bf16_shape=None):
     service, source, _ = fixture(root, create_task=False)
+    if bf16_shape is not None:
+        assets = service.assets.read()
+        assets["images"][0]["platform"] = "cuda"
+        service.assets.path.write_text(json.dumps(assets))
     seed = record_tp_test(service, [1, 2])
     seed_task = service.store.get(service.store.operation(seed)["task_id"])
     raw = json.loads(service.store.path(seed_task["id"], f"jobs/{seed}/result.json").read_bytes())
@@ -46,7 +50,7 @@ def fixture_service(root):
     second = candidate(service, task, first["id"])
     build(second)
     build_id = uuid.uuid4().hex
-    workbench = operator_benchmark()
+    workbench = operator_benchmark(bf16_shape)
     workbench["files"]["kernel.py"] = second["engine_source"]["files"][MODULE]
     scope = {"image_digest": second["image_digest"], "platform": "cuda", "gpu_ids": [7], "server_id": task["plan"]["machine_id"]}
     workbench["execution_scope"] = scope
@@ -63,7 +67,7 @@ def fixture_service(root):
     return service, task, (first, second), raw, build_id
 
 
-def materialize(service, tid, candidate, op, launch, raw, epoch, ttft, defect=None):
+def materialize(service, tid, candidate, op, launch, raw, epoch, ttft, defect=None, trace_inputs=None):
     from pilot_infra import benchmark
 
     store = service.store
@@ -91,8 +95,9 @@ def materialize(service, tid, candidate, op, launch, raw, epoch, ttft, defect=No
                 (event["meta_info"] if "meta_info" in event else event)["id"] = uuid.uuid4().hex
         folder = base / "container-state" / ("profile-" + op)
         folder.mkdir(parents=True)
+        shapes, types = trace_inputs or ([[2048, 4096]], ["Half"])
         events = [{"cat": "cpu_op", "ph": "X", "name": "aten::rms_norm", "args": {"External id": 123,
-                  "Input Dims": [[2048, 4096]], "Input type": ["Half"]}},
+                  "Input Dims": shapes, "Input type": types}},
                   {"cat": "kernel", "ph": "X", "dur": 44, "name": "rms_norm_forward_kernel", "args": {"External id": 123}}]
         if defect != "unseen_function":
             events.append({"cat": "python_function", "ph": "X", "dur": 20, "name": "/engine/" + MODULE + "(1): run"})
@@ -121,39 +126,68 @@ def materialize(service, tid, candidate, op, launch, raw, epoch, ttft, defect=No
     store.update(tid, active_job=None, service_candidate=cid, experiments=task["state"]["experiments"] + ([saved] if op != launch else []))
 
 
-@pytest.mark.parametrize("defect", [None, "unseen_function", "reused_request"])
-def test_service_hotspot_workbench_artifact_and_rollback(tmp_path, defect):
-    service, task, candidates, seed, build = fixture_service(tmp_path)
+@pytest.mark.parametrize("bf16_shape,defect", [
+    (None, None), (None, "unseen_function"), (None, "reused_request"),
+    pytest.param([64, 2048], None, marks=pytest.mark.pilot_scenario("online_optimization")),
+    ([64, 2048], "regression"), ([64, 2048], "secondary_argument"), ([64, 2048], "wrong_dtype"),
+    ([64, 2048], "wrong_width")])
+def test_service_hotspot_workbench_artifact_and_rollback(tmp_path, bf16_shape, defect):
+    service, task, candidates, seed, build = fixture_service(tmp_path, bf16_shape)
     first, changed = candidates
     tid = task["id"]
+    inputs = ([bf16_shape, []], ["c10::BFloat16", ""]) if bf16_shape else ([[2048, 4096]], ["Half"])
+    if defect == "secondary_argument":
+        inputs = ([[1, 32], bf16_shape], ["Half", "BFloat16"])
+    if defect == "wrong_dtype":
+        inputs = ([bf16_shape], ["Half"])
+    if defect == "wrong_width":
+        inputs = ([[64, 1024]], ["BFloat16"])
+    def run(candidate, op, launch, epoch, ttft, fault=None):
+        materialize(service, tid, candidate, op, launch, seed, epoch, ttft, fault, inputs)
     launch = service.submit(task, "launch", first["id"])["job_id"]
-    materialize(service, tid, first, launch, launch, seed, 10, 50)
+    run(first, launch, launch, 10, 50)
     baseline = service.submit(task, "test", first["id"])["job_id"]
-    materialize(service, tid, first, baseline, launch, seed, 20, 50)
+    run(first, baseline, launch, 20, 50)
     domain = OptimizationService(service)
-    report = domain.dispatch("prepare", {"task_id": tid, "baseline_job_id": baseline, "request_id": "operator-test",
-        "factor": "operator_build", "value": build, "objective": "ttft_p95_ms", "minimum_gain_pct": 10.0}, owner=True)
-    assert report["hotspot"]["input_shapes"] == [[2048, 4096]]
+    request = {"task_id": tid, "baseline_job_id": baseline, "request_id": "operator-test",
+               "factor": "operator_build", "value": build, "objective": "ttft_p95_ms", "minimum_gain_pct": 10.0}
+    if defect in ("secondary_argument", "wrong_dtype", "wrong_width"):
+        with pytest.raises(ValueError, match="matching_service_hotspot_shape_missing"):
+            domain.dispatch("prepare", request, owner=True)
+        return
+    report = domain.dispatch("prepare", request, owner=True)
+    assert report["hotspot"]["input_shapes"] == inputs[0]
+    if bf16_shape:
+        reviewed = domain.dispatch("inspect", {"task_id": tid, "profile_job_id": baseline}, owner=True)
+        assert reviewed["suggested_operator_recipes"] == [{"template": "rmsnorm_bf16_cuda", "benchmark_shape": bf16_shape}]
     ref = {"task_id": tid, "experiment_id": report["experiment_id"]}
     def stage(name):
         return domain.dispatch("advance", ref, owner=True)["jobs"][name]
     launch = stage("launch")
-    materialize(service, tid, changed, launch, launch, seed, 40, 20)
+    run(changed, launch, launch, 40, 20)
     measured = stage("test")
-    materialize(service, tid, changed, measured, launch, seed, 50, 20, defect)
+    run(changed, measured, launch, 50, 70 if defect == "regression" else 20, defect)
     if defect is None:
         confirm = stage("confirm")
-        materialize(service, tid, changed, confirm, launch, seed, 70, 20)
+        run(changed, confirm, launch, 70, 20)
         report = domain.dispatch("advance", ref, owner=True)
         assert report["status"] == "accepted" and report["assessment"]["cases"][0]["gain_pct"] == 60
         assert report["assessment"]["operator_execution"]["module"] == MODULE
+        assert report["assessment"]["operator_execution"]["benchmark_dtype"] == ("torch.bfloat16" if bf16_shape else "torch.float16")
+        if bf16_shape:
+            assert report["assessment"]["operator_execution"]["bf16_accuracy"] == {"reference_dtype": "torch.float64",
+                "compute_capability": [8, 0], "max_scaled_error": .003, "tolerance": 1 / 128}
+        assert domain.dispatch("inspect", ref, owner=True)["assessment"] == report["assessment"]
     else:
         report = domain.dispatch("inspect", ref, owner=True)
-        assert report["reason"] == ("operator_function_execution_unverified" if defect == "unseen_function" else "profile_request_reused")
+        if defect == "regression":
+            assert report["status"] == "rollback_required" and not report["initial_assessment"]["accepted"]
+        else:
+            assert report["reason"] == ("operator_function_execution_unverified" if defect == "unseen_function" else "profile_request_reused")
         restored = stage("rollback")
-        materialize(service, tid, first, restored, restored, seed, 70, 50)
+        run(first, restored, restored, 70, 50)
         check = stage("rollback_test")
-        materialize(service, tid, first, check, restored, seed, 80, 50)
+        run(first, check, restored, 80, 50)
         assert domain.dispatch("advance", ref, owner=True)["status"] == "restored"
 
 
@@ -224,7 +258,7 @@ def test_registered_sglang_profile_rechecks_approval_launch_and_private_chunks(t
 
 
 @pytest.mark.parametrize("observed_function", [True, False])
-@pytest.mark.pilot_scenario
+@pytest.mark.pilot_scenario("online_optimization")
 def test_registered_operator_review_launch_and_rollback_on_missing_execution(tmp_path, monkeypatch, observed_function):
     import base64
     import gzip

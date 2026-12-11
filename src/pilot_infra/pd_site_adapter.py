@@ -3,7 +3,6 @@
 import json
 import math
 import re
-import stat
 import time
 import uuid
 from functools import cache
@@ -15,6 +14,8 @@ from .distributed_recovery import node_restoration
 from .fleet_transport import FleetTransport
 from .node_authority import require_operation
 from .node_source import node_source
+from .pd_online_client import PDOnlineClient
+from .pd_participants import prefill_state_requirements
 from .pd_site_check import ssh_route_status
 from .pd_site_probe import expected_word, probe_body
 from .pd_site_protocol import (
@@ -30,6 +31,7 @@ from .pd_site_protocol import (
     checked_socket_path,
     site_socket_path,
 )
+from .pd_site_registration import checked_nodes as _site_nodes
 from .resource_registry import ResourceRegistry
 from .store import digest
 
@@ -47,53 +49,8 @@ class SiteReceiptUnavailable(ValueError):
     """The site operation may already have finished without returning its receipt."""
 
 
-def _unique_dict(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("Duplicate PD site configuration key")
-        result[key] = value
-    return result
-
-
-def _site_nodes(root, *, rdma=False):
-    path = Path(root) / ".local" / "pd-site.json"
-    if path.parent.is_symlink() or path.is_symlink():
-        raise ValueError("PD 站点配置路径不能使用符号链接")
-    try:
-        if not stat.S_ISREG(path.stat().st_mode):
-            raise ValueError("PD 站点配置必须是普通文件")
-        with path.open("rb") as stream:
-            data = stream.read(32769)
-    except FileNotFoundError:
-        return {}
-    except OSError:
-        raise ValueError("PD 站点配置无法读取") from None
-    try:
-        if len(data) > 32768:
-            raise ValueError
-        value = json.loads(data, object_pairs_hook=_unique_dict)
-        if (type(value) is not dict or set(value) != {"schema_version", "nodes"}
-                or type(value["schema_version"]) is not int or value["schema_version"] != 1
-                or type(value["nodes"]) is not dict or not 1 <= len(value["nodes"]) <= 64):
-            raise ValueError
-        from .rdma_site import validate_pins
-
-        result = {}
-        for name, pins in value["nodes"].items():
-            if (not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) or type(pins) is not dict
-                    or set(pins) not in ({"control_uid", "observer_uid"}, {"control_uid", "observer_uid", "rdma_namespace"})
-                    or any(type(pins[k]) is not int or not 1 <= pins[k] < 2**32 - 1 for k in ("control_uid", "observer_uid"))
-                    or pins["control_uid"] == pins["observer_uid"]):
-                raise ValueError
-            if rdma and "rdma_namespace" in pins:
-                validate_pins(pins["rdma_namespace"])
-                result[name] = pins["rdma_namespace"]
-            if not rdma:
-                result[name] = {k: pins[k] for k in ("control_uid", "observer_uid")}
-        return result
-    except (TypeError, ValueError, RecursionError):
-        raise ValueError("PD 站点配置无效，须登记节点及两个不同的非 root 服务 UID") from None
+class UnsupportedSiteObservation(ValueError):
+    pass
 
 
 def load_pd_site_adapter(root, **kwargs):
@@ -171,7 +128,7 @@ def _relay():
     role = inputs["endpoint"]
     actions = {"control": {"admit", "lane_probe", "launch", "fence", "settle"},
                "observer": {"inventory", "baseline", "readiness", "probe", "read_probe", "collect", "read_collection",
-                            "close_observation", "restoration"}}
+                            "close_observation", "restoration", "serving_capability", "serving_identity", "serving_begin", "serving_read", "serving_cancel"}}
     uid = inputs["uid"]
     if (role not in actions or request["action"] not in actions[role]
             or type(uid) is not int or uid <= 0 or request["protocol"] != "pilot-pd-site-v1"):
@@ -188,7 +145,7 @@ def relay_source():
                      (site_socket_path, checked_socket_directory, checked_socket_path, check_peer_uid, _exchange_frame, _socket_exchange, _relay)) + "\n_relay()"
 
 
-class PDSiteAdapter:
+class PDSiteAdapter(PDOnlineClient):
     """Dispatch only reviewed PD recipes through the registered SSH route."""
 
     def __init__(self, root, *, assets=None, registry=None, transport=None, clock=time.time,
@@ -200,6 +157,13 @@ class PDSiteAdapter:
         self.clock = clock
         self.sleep = sleep
         self.monotonic = monotonic
+
+    def confirm_pins(self, rows):
+        pins = _site_nodes(self.root)
+        for row in rows:
+            binding = row["pd_site_binding"]
+            if pins.get(row["server_id"]) != {key: binding[key] for key in ("control_uid", "observer_uid")}:
+                raise ValueError("站点登记已变化，请重新读取")
 
     def _binding(self, node, row, *, cleanup=False):
         from .fleet_contracts import require_shared_backend
@@ -327,7 +291,7 @@ class PDSiteAdapter:
                              "model_path": row["model_path"], "recipe": self._node_recipe(task, node, row)})
         return {"review_digest": review["digest"], "nodes": profiles}
 
-    def _call(self, task, node, action, body=None, *, with_recipe=False):
+    def _call(self, task, node, action, body=None, *, with_recipe=False, call_deadline=None):
         plan = task["plan"]
         scope = task["review"]["scope"]
         if (plan["mode"] != "sglang_pd" or node not in plan["nodes"] or digest(plan) != task["plan_digest"]
@@ -338,10 +302,12 @@ class PDSiteAdapter:
         if len(rows) != 1:
             raise ValueError("PD 站点操作缺少唯一的节点审阅")
         row = rows[0]
-        cleanup = action in {"fence", "settle", "close_observation", "restoration"}
+        cleanup = action in {"fence", "settle", "close_observation", "restoration", "serving_cancel"}
         server, binding = self._binding(node, row, cleanup=cleanup)
         if row.get("pd_site_binding") != binding:
             raise ValueError("PD 站点绑定已变化，无法核验原节点")
+        if action.startswith("serving_") and not cleanup and server.get("policy_revision") != row.get("policy_revision"):
+            raise ValueError("节点授权已变化，请重新审阅在线 PD 计划")
         identity = {**self._scope(task["plan_digest"], node, row), "task_id": task["id"],
                     "review_digest": task["review"]["digest"]}
         lease = None
@@ -351,20 +317,43 @@ class PDSiteAdapter:
             if task.get("status") != "draft" or task.get("run_id") or plan.get("pd_transport") != "ssh_tcp" or with_recipe:
                 raise ValueError("CPU 通道探测需要尚未启动的 SSH/TCP PD 草稿")
             _, _, lease = validate_step(identity, body or {}, self.clock())
-        elif action != "admit":
+        elif action not in {"admit", "serving_capability"}:
             if not re.fullmatch(r"[a-f0-9]{32}", str(task.get("run_id", ""))):
                 raise ValueError("缺少正式 PD 运行身份")
             identity["run_id"] = task["run_id"]
             if not cleanup:
                 lease = task["deadline"]
+                if action == "serving_begin":
+                    lease = min(lease, body["deadline"])
         if with_recipe:
             body = {**self._node_recipe(task, node, row), **(body or {})}
+        if call_deadline is not None:
+            lease = min(lease, call_deadline) if lease is not None else call_deadline
         return self._exchange(server, binding, action, identity, body or {}, lease=lease)
 
     def preflight(self, task, checked):
         if checked.get("ready_for_review") is not True or checked["nodes"] != task["review"]["scope"]["nodes"]:
             raise ValueError("PD 站点准入需要与审阅一致的预检")
+        nodes = {n["role"]: n for n in task["plan"]["nodes"]}
+        if (len(nodes["prefill"]["gpu_ids"]) != len(nodes["decode"]["gpu_ids"])
+                or (task["plan"].get("pd_parallel") or {}).get("dp_size", 1) != 1):
+            raise UnsupportedSiteObservation("当前 PD 逐请求采集器支持同宽 TP 和一个 DP 组。请选择可核验的布局。")
+        if task["plan"].get("pd_online_serving") and any(row.get("platform") != "musa" for row in checked["nodes"]):
+            raise UnsupportedSiteObservation("当前在线 PD 站点适配器需要两组已登记的 MUSA 设备。")
+        row = next(r for r in checked["nodes"] if r["role"] == "prefill")
+        requirements = prefill_state_requirements(row["pd_state_manifest"], row, nodes["prefill"]["gpu_ids"])
+        if task["plan"].get("pd_decode_radix_cache") and any(requirements.values()):
+            raise UnsupportedSiteObservation("Decode 设备前缀缓存需要逐卡核验为纯 K/V 的模型")
+        if any(types - {"mamba"} for types in requirements.values()):
+            raise UnsupportedSiteObservation("当前 PD 逐请求采集器支持直接 K/V 和 Mamba。此模型还需要额外状态采集适配。")
         for node in task["plan"]["nodes"]:
+            if task["plan"].get("pd_online_serving"):
+                try:
+                    capability = self._call(task, node, "serving_capability")
+                except (ValueError, TimeoutError):
+                    capability = None
+                if capability != {"online_protocol": "pd-sse-v1"}:
+                    raise UnsupportedSiteObservation("节点观察服务尚未确认支持受租约约束的在线 PD 请求，请更新站点组件后重新审阅。")
             try:
                 result = self._call(task, node, "admit", with_recipe=True)
             except AdmissionIssue as error:

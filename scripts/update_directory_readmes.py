@@ -98,6 +98,8 @@ WORDS = {
     "single": "单角色", "ml": "机器学习", "issue": "问题",
 }
 FILES = {
+    "rmsnorm_bf16_check.py": "在已分配的 CUDA 设备上核验 BF16 RMSNorm 的误差与独立计时。",
+    "pd_site_registration.py": "按 SSH 连接登记本机控制与观察端 UID，核对版本及在途运行后轮换或移除。",
     "inference_optimization.py": "冻结单因素推理实验，核对独立复测、成本和回滚作业。",
     "operator_experiment.py": "把服务热点、工作台算子和冻结制品关联到同负载验收。",
     "remote_operator.py": "按登记节点、镜像和依赖锁定 SGLang 算子模块，核对任务制品与原模块。",
@@ -116,6 +118,11 @@ FILES = {
     "serving_replicas.py": "核对服务副本的租约、实例身份、启动和排空回执。",
     "serving_requests.py": "按原尝试冻结路由去向，记录流式检点、取消和断线，并按窗口汇总请求告警。",
     "serving_transport.py": "向已核验的服务实例转发推理流并记录响应。",
+    "inference_stream.py": "核对一次流式推理的响应身份、输出分支、终止原因和 token 用量。",
+    "serving_pd.py": "将获批的活跃双机 PD 运行绑定为服务副本，并核对资源、请求与双端恢复。",
+    "pd_online_client.py": "核对两端服务代次，通过原站点提交一次请求并读取同一次流式输出。",
+    "pd_site_serving.py": "在原路由命名空间执行在线推理，按请求限制并发、访问时间和结果保留。",
+    "test_pd_site_serving.py": "用实际环回 HTTP 流与双端站点状态核对在线生成、取消、丢失回执与重复派发保护。",
     "calibration_evidence.py": "从节点原件核验固定负载输出、各阶段显存、逐 rank 状态池及回收结果。",
     "test_capacity_calibration.py": "验证从资源审批、唯一作业到回收及按原件回填推荐的完整校准流程。",
     "owner_rpc.py": "CLI 通过当前本机 Host 的 Owner 会话提交业务或设置操作。",

@@ -58,6 +58,7 @@ def test_node_readiness_includes_serving_operation_permissions():
 
     from pilot_infra import fleet_worker
     from pilot_infra.asset_service import AssetService
+    from pilot_infra.resource_registry import ResourceRegistry
 
     server = {
         "id": "node", "enabled": True, "revision": 1, "connection": {"transport": "local"},
@@ -67,7 +68,7 @@ def test_node_readiness_includes_serving_operation_permissions():
         "policy": Authority(mode="review", approvable_gpu_ids=[0], operations=["inference"]).model_dump(),
     }
     service = object.__new__(AssetService)
-    service.registry = SimpleNamespace(catalog=lambda: [server])
+    service.registry = SimpleNamespace(catalog=lambda: [server], operator_registration_supported=ResourceRegistry.operator_registration_supported)
     service.rows = lambda _: [{"server_id": "node", "status": "ready", "kind": k} for k in ("model", "image")]
     executor = {"server_id": "node", "server_revision": 1, "enabled": True, "node_identity": "fixture-node",
                 "root": "/data/pilot-node", "asset_root": "/data/pilot-node/assets", "storage_devices": {"root": 42, "asset_root": 42}}

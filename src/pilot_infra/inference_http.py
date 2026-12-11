@@ -8,6 +8,36 @@ import uuid
 
 import httpx
 
+from .inference_stream import GenerationStream
+
+MEASUREMENT_STREAM_BYTES = 8 << 20
+MAX_STREAM_FRAMES = 4096
+
+
+async def stream_events(response, byte_limit):
+    if response.headers.get("Content-Encoding", "identity").strip().lower() != "identity":
+        raise ValueError("Unexpected stream encoding")
+    total = count = 0
+    buffer = bytearray()
+    async for chunk in response.aiter_bytes():
+        total += len(chunk)
+        if total > byte_limit:
+            raise ValueError("Response exceeds stream byte limit")
+        for part in chunk.splitlines(keepends=True):
+            buffer.extend(part)
+            if not part.endswith((b"\n", b"\r")):
+                continue
+            if buffer.startswith(b"data:"):
+                count += 1
+                if count > MAX_STREAM_FRAMES:
+                    raise ValueError("Response exceeds stream event limit")
+                yield bytes(buffer[5:]).strip()
+            buffer.clear()
+    if buffer.startswith(b"data:"):
+        if count >= MAX_STREAM_FRAMES:
+            raise ValueError("Response exceeds stream event limit")
+        yield bytes(buffer[5:]).strip()
+
 
 class RequestGuard:
     def __init__(self, cancelled=lambda: False, deadline_epoch=None):
@@ -50,34 +80,6 @@ class RequestGuard:
         self.thread.join(timeout=0.5)
 
 
-def stream_frame(item, sglang_native, output, usage):
-    if item.get("error") is not None:
-        raise ValueError("Inference stream reported an engine error")
-    if sglang_native:
-        text = item.get("text", output)
-        if not isinstance(text, str):
-            raise ValueError("Native text generation returned an invalid text snapshot")
-        changed = bool(text and text != output)
-        meta = item.get("meta_info") or {}
-        usage = dict(usage)
-        if changed:
-            usage.pop("completion_tokens", None)
-        usage.update(meta)
-        finish = meta.get("finish_reason")
-        if isinstance(finish, dict):
-            finish = finish.get("type", "unknown")
-    else:
-        choice = (item.get("choices") or [{}])[0]
-        finish = choice.get("finish_reason")
-        delta = choice.get("text") or choice.get("delta", {}).get("content") or ""
-        changed = bool(delta)
-        text = output + delta
-        usage = item.get("usage") or usage
-    if finish not in (None, "stop", "length"):
-        raise ValueError("Engine did not finish the requested text generation")
-    return text, usage, changed
-
-
 def cached_input_tokens(usage):
     return usage.get("cached_tokens", (usage.get("prompt_tokens_details") or {}).get("cached_tokens"))
 
@@ -85,27 +87,26 @@ def cached_input_tokens(usage):
 async def _stream(url, payload, sglang_native, timeout, guard, client_request_id):
     started = time.perf_counter()
     first, last_content, content_chunks = None, None, 0
-    final, events, ended, output = {}, [], False, ""
+    stream = GenerationStream(sglang_native, payload.get("model"))
+    events, ended = [], False
 
     async def consume():
-        nonlocal first, last_content, content_chunks, final, ended, output
+        nonlocal first, last_content, content_chunks, ended
         async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
             body = {**payload, "stream": True}
             # SGLang routers can drop headers but forward the OpenAI user field.
             if not sglang_native and httpx.URL(url).path.endswith("/chat/completions"):
                 body.setdefault("user", client_request_id)
-            async with client.stream("POST", url, json=body, headers={"X-Request-ID": client_request_id}) as response:
+            headers = {"X-Request-ID": client_request_id, "Accept-Encoding": "identity"}
+            async with client.stream("POST", url, json=body, headers=headers) as response:
                 response.raise_for_status()
-                async for line in response.aiter_lines():
-                    if line.startswith("data:") and line[5:].strip() == "[DONE]":
+                async for data in stream_events(response, MEASUREMENT_STREAM_BYTES):
+                    if data == b"[DONE]":
                         ended = True
                         break
-                    if not line.startswith("data:"):
-                        continue
-                    item = json.loads(line[5:].strip())
+                    item = json.loads(data)
                     events.append(item)
-                    output, final, changed = stream_frame(item, sglang_native, output, final)
-                    if changed:
+                    if stream.accept(item):
                         stamp = time.perf_counter() - started
                         if first is None:
                             first = stamp
@@ -134,6 +135,7 @@ async def _stream(url, payload, sglang_native, timeout, guard, client_request_id
             return {"ok": False, "error": "Request total timeout reached", "events": events,
                     "latency_ms": (time.perf_counter() - started) * 1000}
         consumer.result()
+        output, final = stream.output, stream.usage
         tokens = final.get("completion_tokens")
         complete = ended and bool(output) and first is not None and type(tokens) is int and tokens > 0
         return {

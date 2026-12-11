@@ -363,6 +363,31 @@ def test_reviewed_executor_and_materials_survive_registry_changes(tmp_path):
     assert s.cleanup(t["id"])["restored"]
 
 
+def test_cuda_bf16_recipe_freezes_registered_shape_on_the_approved_task(tmp_path):
+    from pilot_infra.build_contracts import RecipeSave
+
+    domain = service(tmp_path)
+    recipe = {"id": "bf16-rms", "label": "CUDA BF16 RMS", "server_id": "fixture-server",
+              "image_digest": "sha256:" + "d" * 64, "template": "rmsnorm_bf16_cuda"}
+    assert RecipeSave(recipe=recipe).recipe.benchmark_shape == [2048, 4096]
+    request = {**plan(), "profile_id": recipe["id"], "gpu_ids": [1]}
+    for invalid in ([0, 512], [True, 64], [4, 16385], [8193, 64], [2048, 8192], [64]):
+        with pytest.raises(ValueError):
+            domain.save_profile({"recipe": {**recipe, "benchmark_shape": invalid}})
+    with pytest.raises(ValueError):
+        domain.save_profile({"recipe": {**recipe, "template": "rmsnorm_torch", "benchmark_shape": [1, 32]}})
+    domain.save_profile({"recipe": {**recipe, "benchmark_shape": [128, 2048]}})
+    with pytest.raises(ValueError, match="RMSNorm"):
+        domain.create({**request, "gpu_ids": [1, 2]})
+    task = domain.create(request)
+    domain.save_profile({"expected_revision": 1, "recipe": {**recipe, "benchmark_shape": [1, 32]}})
+    snapshot = json.loads((tmp_path / ".local/build-executors" / (task["id"] + ".json")).read_text())
+    assert snapshot["materials"]["profile"]["steps"][0]["argv"][-2:] == ["128", "2048"]
+    assert domain.task(task["id"])["benchmark_shape"] == [128, 2048]
+    registered = next(p for p in domain.catalog()["profiles"] if p["id"] == recipe["id"])
+    assert registered["benchmark_shape"] == [1, 32]
+
+
 def test_musa_resource_limits_are_reviewed_and_not_silently_escalated(tmp_path, monkeypatch):
     from pilot_infra.resource_contracts import Authority
     from pilot_infra.resource_registry import ResourceRegistry

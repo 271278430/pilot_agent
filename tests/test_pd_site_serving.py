@@ -1,0 +1,370 @@
+import copy
+import hashlib
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
+
+import pytest
+
+from pilot_host.bridge import HostDomain
+from pilot_infra import pd_site_serving
+from pilot_infra.pd_site_adapter import PDSiteAdapter
+from pilot_infra.pd_site_observer import PDSiteObserver
+from pilot_infra.pd_site_observer_store import PDObserverStore
+from pilot_infra.pd_site_serving import PDOnlineRequests
+from tests.test_distributed_planning import plan
+from tests.test_pd_host_lifecycle import prepare_host_site
+
+
+class Router(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        router = self.server
+        router.sent.append((self.path, self.headers["X-Request-ID"], body))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+
+        def frame(text, *, finish=None, usage=None, model=None):
+            data = {"id": "router-response", "model": model or body["model"], "usage": usage,
+                    "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": finish}]}
+            self.wfile.write(("data: " + json.dumps(data) + "\n\n").encode())
+            self.wfile.flush()
+
+        try:
+            frame("春", usage={"prompt_tokens": 4, "completion_tokens": 0})
+            router.first.set()
+            router.proceed.wait(8)
+            frame("天", finish="stop", usage={"prompt_tokens": 4, "completion_tokens": 2},
+                  model="different-model" if router.mode == "wrong-model" else None)
+            if router.mode != "truncated":
+                self.wfile.write(b"data: [DONE]\n\n")
+        except (OSError, ValueError):
+            pass
+
+
+@pytest.fixture
+def router():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Router)
+    server.sent = []
+    server.mode = "ok"
+    server.first, server.proceed = threading.Event(), threading.Event()
+    server.proceed.set()
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.proceed.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(2)
+
+
+def topology():
+    value = {**plan(), "pd_transport": "ssh_tcp", "pd_online_serving": True, "max_concurrency": 1}
+    for node in value["nodes"]:
+        node["rdma_device"] = None
+    return value
+
+
+@pytest.fixture
+def online_site(tmp_path, monkeypatch, router):
+    call, data, runtime, _ = prepare_host_site(tmp_path, monkeypatch)
+    value = topology()
+    value["nodes"][0]["ports"]["router"] = router.server_port
+    data.registry.get("node-0")["policy"]["network_ports"].append(router.server_port)
+    tid = call("create", **value)["id"]
+    review = call("review", task_id=tid)
+    assert review["review_digest"], review["preflight"]
+    task = call("start", task_id=tid, expected_digest=review["review_digest"])
+    assert data.verified_evidence(task, task["evidence"])
+    assert task["status"] == "running"
+    sites, scopes = {}, {}
+    live = copy.deepcopy(task["site_readiness"])
+    for node in task["plan"]["nodes"]:
+        role, server = node["role"], node["server_id"]
+        scope = next(req["scope"] for _, action, req in runtime.calls if action == "collect" and req["scope"]["role"] == role)
+        scopes[role] = scope
+        folder = tmp_path / role
+        folder.mkdir(mode=0o700)
+        PDObserverStore(folder, initialize=True)
+        obs = sites[role] = PDSiteObserver(folder)
+        obs.store.boot_id = lambda: "fixture-boot"
+        frozen = {"boot_id": obs.store.boot_id(), "lease_deadline": task["deadline"], "served_model_name": value["served_model_name"],
+                  "acceptance_probe_id": task["acceptance_probe_id"]}
+        if role == "prefill":
+            frozen.update(router_netns=[1, 2], site_netns=[1, 3], router_port=router.server_port, router_watch={"role_pids": [9]},
+                          router_identity={k: live[server]["router"][k] for k in ("container_id", "runtime_sha256")})
+        with obs.store._db(write=True) as db:
+            db.execute("INSERT INTO runs(run_id,scope,frozen,lifecycle,probe_state) VALUES(?,?,?,?,?)",
+                       (task["run_id"], json.dumps(scope, sort_keys=True, separators=(",", ":")), json.dumps(frozen),
+                        "active" if role == "prefill" else "baselined", "completed" if role == "prefill" else "unclaimed"))
+            obs.store._event(db, task["run_id"], "baseline_recorded")
+        monkeypatch.setattr(obs, "_readiness", lambda scope, *, arm: live[scope["server_id"]])
+        monkeypatch.setattr(obs, "_sealed_" + role, lambda scope, *_: task["site_collection"][scope["role"]]["receipt"])
+    monkeypatch.setattr(pd_site_serving, "_current_netns", lambda: [1, 2])
+    monkeypatch.setattr(pd_site_serving, "observe_runtime", lambda *args: {"container_id": "e"*64, "runtime_sha256": "7"*64})
+    monkeypatch.setattr(pd_site_serving, "verify_router_connection", lambda frozen, sock, end: (
+        sock.getpeername() == ("127.0.0.1", router.server_port) or pytest.fail("Unexpected socket destination")))
+    state = SimpleNamespace(call=call, task=task, adapter=PDSiteAdapter(tmp_path), data=data, router=router, live=live,
+                            sites=sites, scopes=scopes, lost=None, requests=[], samples=[])
+    exchange = runtime.observe_files
+
+    def transport(server, command, arguments, timeout):
+        req = arguments["request"]
+        if not req["action"].startswith("serving_"):
+            return exchange(server, command, arguments, timeout)
+        state.requests.append(copy.deepcopy(req))
+        response = sites[req["scope"]["role"]].handle(req)
+        if req["action"] == state.lost:
+            state.lost = None
+            raise ConnectionResetError()
+        return {**{k: req[k] for k in ("protocol", "action", "nonce", "scope")}, "result": response}
+
+    runtime.observe_files = transport
+    state.request = SimpleNamespace(service_id="live-pd", request_id="first", prompt="private prompt fixture", max_tokens=8)
+    state.attempt = "a" * 32
+
+    def generate(*, cancelled=lambda: False, progress=None, deadline=None):
+        return state.adapter.online_generate(task, state.request, state.attempt, deadline or time.time() + 10, cancelled,
+                                             progress or state.samples.append, time.monotonic())
+
+    state.generate = generate
+    try:
+        yield state
+    finally:
+        router.proceed.set()
+        for site in sites.values():
+            site.close()
+        assert data.get(tid)["restored"] or call("stop", task_id=tid)["restored"]
+
+
+@pytest.mark.pilot_scenario("cross_node")
+def test_original_pd_request_stream_lost_submit_restart_and_redacted_receipt(online_site):
+    s = online_site
+    s.lost = "serving_begin"
+    text, sample = s.generate()
+    assert text == "春天" and sample["output_chars"] == 2 and sample["content_chunks"] == 2
+    assert sample["completion_tokens"] == 2 and sample["prompt_tokens"] == 4
+    assert sample["output_sha256"] == hashlib.sha256(text.encode()).hexdigest() and sample["ttft_ms"] > 0
+    assert s.samples[0] == {"identity_before_send": True, "pd_dispatch_intent": True}
+    assert [(path, attempt, body["messages"]) for path, attempt, body in s.router.sent] == [
+        ("/v1/chat/completions", s.attempt, [{"role": "user", "content": s.request.prompt}])]
+    assert s.router.sent[0][2]["user"] == s.attempt != s.task["acceptance_probe_id"]
+    begin, = [req for req in s.requests if req["action"] == "serving_begin"]
+    assert s.sites["prefill"].handle(begin) == {"status": "succeeded"}
+    s.sites["prefill"].close()
+    s.sites["prefill"].online = PDOnlineRequests(s.sites["prefill"])
+    result = s.adapter.online_attempt(s.task, s.request.service_id, s.request.request_id, s.attempt)
+    assert set(result) == {"status", "sample"} and result["status"] == "succeeded"
+    assert result["sample"]["output_sha256"] == sample["output_sha256"]
+    with s.sites["prefill"].store._db() as db:
+        row, = db.execute("SELECT * FROM online_requests")
+        stored = str(tuple(row))
+        assert s.request.prompt not in stored and text not in stored
+    assert len(s.router.sent) == 1
+
+
+@pytest.mark.parametrize("defect", ["wrong-model", "truncated", "socket-owner"])
+def test_pd_request_does_not_confirm_unowned_or_incomplete_stream(online_site, monkeypatch, defect):
+    s = online_site
+    s.router.mode = defect
+    if defect == "socket-owner":
+        def changed(*_):
+            raise ValueError("socket peer changed")
+        monkeypatch.setattr(pd_site_serving, "verify_router_connection", changed)
+    with pytest.raises(ValueError):
+        s.generate()
+    result = s.adapter.online_attempt(s.task, s.request.service_id, s.request.request_id, s.attempt)
+    assert result["status"] == "failed" and len(s.router.sent) == int(defect != "socket-owner")
+    if defect != "socket-owner":
+        assert max(sample.get("output_chars", 0) for sample in s.samples) >= 1
+    s.request.request_id, s.attempt = "later", "b"*32
+    with pytest.raises(ValueError):
+        s.generate()
+    assert len(s.router.sent) == int(defect != "socket-owner")
+
+
+@pytest.mark.parametrize("defect", ["opt-out", "changed-plan", "decode", "prefill", "revocation", "policy-replaced", "sealed", "token-budget"])
+def test_original_plan_both_engines_and_current_node_policy_required(online_site, defect):
+    s = online_site
+    if defect == "opt-out":
+        s.task["plan"].pop("pd_online_serving")
+    if defect == "changed-plan":
+        s.task["plan"]["max_new_tokens"] += 1
+    if defect in {"decode", "prefill"}:
+        server = "node-0" if defect == "prefill" else "node-1"
+        s.live[server]["router" if defect == "prefill" else "engine"]["runtime_sha256"] = "d"*64
+    if defect == "revocation":
+        s.data.registry.get("node-1")["policy"]["operations"].remove("inference")
+    if defect == "policy-replaced":
+        s.data.registry.get("node-1")["policy_revision"] += 1
+    if defect == "sealed":
+        s.task["site_collection"]["decode"]["receipt"]["ranks"][0].pop("received_content")
+    if defect == "token-budget":
+        s.request.max_tokens = s.task["plan"]["max_new_tokens"] + 1
+    with pytest.raises(ValueError):
+        s.generate()
+    assert not s.samples and not s.router.sent
+    assert not any(req["action"] == "serving_begin" for req in s.requests)
+
+
+def test_original_observer_fencing_closes_an_in_flight_stream(online_site):
+    s = online_site
+    site = s.sites["prefill"]
+    s.router.proceed.clear()
+    closed = threading.Event()
+
+    def progress(sample):
+        if sample.get("output_chars") and not closed.is_set():
+            closed.set()
+            assert site._close_observation(s.scopes["prefill"]) == {"closed": True}
+            assert not site.online.live
+
+    with pytest.raises(ValueError):
+        s.generate(progress=progress)
+    assert closed.is_set() and len(s.router.sent) == 1
+
+
+def test_bounded_prompt_with_escaped_and_multibyte_text_uses_the_original_wire_budget(online_site):
+    s = online_site
+    s.request.prompt = "\x02\n" * 32000 + "推" * 512
+    assert len(s.request.prompt.encode()) == 65536
+    assert s.generate()[0] == "春天"
+    assert s.router.sent[0][2]["messages"][0]["content"] == s.request.prompt
+    begin, = [req for req in s.requests if req["action"] == "serving_begin"]
+    assert len(json.dumps(begin, separators=(",", ":")).encode()) < 128 * 1024
+
+
+def test_refuse_unknown_submission_and_cancel_does_not_replay(online_site):
+    s = online_site
+    s.router.proceed.clear()
+    called = threading.Event()
+
+    def progress(sample):
+        s.samples.append(sample)
+        if sample.get("output_chars"):
+            called.set()
+
+    with pytest.raises(InterruptedError):
+        s.generate(progress=progress, cancelled=called.is_set)
+    assert s.router.first.is_set() and called.is_set()
+    assert s.adapter.online_attempt(s.task, s.request.service_id, s.request.request_id, s.attempt)["status"] == "cancelled"
+    site = s.sites["prefill"]
+    other = PDOnlineRequests(site)
+    try:
+        begin = next(req for req in s.requests if req["action"] == "serving_begin")
+        key = {k: begin["body"][k] for k in ("attempt", "service_id", "request_id")}
+        assert other.handle({**begin, "action": "serving_read", "body": key})["status"] == "cancelled"
+        with pytest.raises(ValueError):
+            other.handle({**begin, "body": {**begin["body"], "request_id": "another", "attempt": "b"*32}})
+        assert len(s.router.sent) == 1
+    finally:
+        other.close()
+
+
+def test_cancel_before_begin_and_no_arbitrary_http_destination(online_site):
+    s = online_site
+    assert s.adapter.online_attempt(s.task, s.request.service_id, s.request.request_id, s.attempt, cancel=True)["status"] == "cancelled"
+    with pytest.raises(ValueError):
+        s.generate()
+    begin = next(req for req in s.requests if req["action"] == "serving_begin")
+    for extra in ({"url": "http://outside.invalid/"}, {"port": 443}, {"path": "/different"}, {"headers": {}}):
+        with pytest.raises(ValueError):
+            s.sites["prefill"].handle({**begin, "body": {**begin["body"], **extra}})
+    with pytest.raises(ValueError, match="approved"):
+        s.sites["prefill"].handle({**begin, "body": {**begin["body"], "plan": {**begin["body"]["plan"], "max_concurrency": 8}}})
+    assert not s.router.sent
+
+
+def test_old_observer_blocks_review_before_any_device_is_started(tmp_path, monkeypatch):
+    call, _, runtime, _ = prepare_host_site(tmp_path, monkeypatch)
+    value = topology()
+    tid = call("create", **value)["id"]
+    runtime.fail = "serving_capability"
+    review = call("review", task_id=tid)
+    assert not review["review_digest"] and not review["preflight"]["ready_for_execution"]
+    assert any("在线 PD" in reason for reason in review["preflight"]["execution_blockers"])
+    assert not any(action == "launch" for _, action, _ in runtime.calls)
+
+
+
+@pytest.mark.pilot_scenario("cross_node")
+def test_owner_attaches_generates_reopens_and_retires_the_original_two_nodes(online_site, tmp_path):
+    s = online_site
+    def owner(action, **values):
+        return HostDomain(tmp_path).call("infra-serving-" + action, role="owner", arguments={"service_id": "live-pd", **values})
+
+    installed = owner("create", task_id=s.task["id"])
+    assert installed["members"][0]["phase"] == "ready"
+    try:
+        payload = {"request_id": "route", "prompt": s.request.prompt, "expected_output": "春天", "max_tokens": 8}
+        s.lost = "serving_read"
+        result = owner("generate", **payload)
+        assert result["status"] == "succeeded" and result["text"] == "春天"
+        assert result["identity_before_send"] and result["identity_after_stream"] and result["pd_attempt_settled"]
+        assert result["deployment"]["run_id"] == s.task["run_id"] and result["output_chars"] == result["completion_tokens"] == 2
+        saved = owner("view", request_id="route")["receipt"]
+        assert saved["output_sha256"] == result["output_sha256"] and "text" not in saved
+        assert owner("generate", **payload)["attempt_id"] == result["attempt_id"]
+        assert len(s.router.sent) == 1 and s.request.prompt not in json.dumps(saved)
+    finally:
+        owner("retire", request_id="retire", expected_revision=installed["revision"])
+        retired = owner("reconcile")
+    assert retired["lifecycle"] == "retired" and retired["members"][0]["phase"] == "released"
+    restored = s.call("inspect", task_id=s.task["id"], run_id=s.task["run_id"])["formal_run"]
+    assert restored["request_verified"] and restored["restored_roles"] == {"prefill": True, "decode": True}
+
+
+def test_expiry_preserves_confirmed_prefix_and_original_binding(online_site):
+    s = online_site
+    s.router.proceed.clear()
+    deadline = time.time() + 2
+    with pytest.raises((InterruptedError, ValueError, TimeoutError)):
+        s.generate(deadline=deadline)
+    assert s.router.first.is_set()
+    assert any(sample.get("output_sha256") == hashlib.sha256("春".encode()).hexdigest() for sample in s.samples)
+    begin, = [req for req in s.requests if req["action"] == "serving_begin"]
+    assert begin["expires_at"] <= deadline
+    assert len(s.router.sent) == 1 and s.adapter.online_attempt(s.task, s.request.service_id, s.request.request_id, s.attempt)["status"] != "succeeded"
+
+
+def test_restart_while_original_dispatcher_owns_a_request_cannot_claim_a_slot_or_renew(online_site):
+    s = online_site
+    s.router.proceed.clear()
+    checked = threading.Event()
+    def inspect(sample):
+        if not sample.get("output_chars") or checked.is_set():
+            return
+        checked.set()
+        site = s.sites["prefill"]
+        restarted = PDOnlineRequests(site)
+        begin = next(req for req in s.requests if req["action"] == "serving_begin")
+        key = {k: begin["body"][k] for k in ("attempt", "service_id", "request_id")}
+        stream, = site.online.live.values()
+        heartbeat = stream.heartbeat
+        recovered = site.handle({**begin, "action": "serving_read", "body": key})
+        assert "text" not in recovered and stream.heartbeat == heartbeat
+        assert restarted.handle({**begin, "action": "serving_read", "body": key}) == {"status": "unknown"}
+        with pytest.raises(ValueError):
+            restarted.handle({**begin, "body": {**begin["body"], "request_id": "other", "attempt": "c"*32}})
+        restarted.close()
+        s.router.proceed.set()
+    assert s.generate(progress=inspect)[0] == "春天" and checked.is_set()
+    assert len(s.router.sent) == 1
+
+
+def test_frozen_decode_archive_change_blocks_delivery_even_when_engine_ids_match(online_site, monkeypatch):
+    s = online_site
+    receipt = copy.deepcopy(s.task["site_collection"]["decode"]["receipt"])
+    receipt["ranks"][0]["engine_request_id"] = "different-original"
+    monkeypatch.setattr(s.sites["decode"], "_sealed_decode", lambda *_: receipt)
+    with pytest.raises(ValueError):
+        s.generate()
+    assert not s.samples and not s.router.sent

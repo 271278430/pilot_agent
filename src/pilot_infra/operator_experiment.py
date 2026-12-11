@@ -11,7 +11,7 @@ from .deployment_comparison import (
     require,
 )
 from .engine_source import EngineSource
-from .service_profile import review_profile, validated_operator
+from .service_profile import review_profile, rms_primary_inputs, validated_operator
 from .store import deployment_assets, digest
 
 LOCAL_CHECKS = ("devices", "image", "labels", "command", "mounts", "environment", "isolation", "user", "limits",
@@ -121,14 +121,8 @@ def select_operator(infra, db, task, first, build_id):
     device = first[1][1][task["plan"]["gpu_ids"][0]]
     require(verified["device"] == device[0] and verified["driver"] == device[2], "operator_environment_mismatch")
     target = verified["benchmark_shape"]
-    hits = []
-    rms = {"aten::rms_norm", "aten::_fused_rms_norm", "aten.rms_norm.default", "aten._fused_rms_norm.default"}
-    for trace in first[0]["profile"]["traces"]:
-        summary = trace["summary"]
-        kernels = [r["name"] for r in summary["top"] if r["category"] == "kernel"][:1]
-        hits.extend(hit for hit in summary.get("operator_shapes", []) if hit["kernel"] in kernels and hit["operator"] in rms and any(
-            shape == target and precision.lower() in {"half", "c10::half", "torch.float16", "float16"} for
-            shape, precision in zip(hit["input_shapes"], hit["input_dtypes"], strict=True)))
+    hits = [hit for hit, dtype in rms_primary_inputs(first[0]["profile"]["traces"])
+            if hit["input_shapes"][0] == target and dtype == verified["benchmark_dtype"]]
     require(hits, "matching_service_hotspot_shape_missing")
     candidates = []
     for candidate in task["state"]["candidates"]:

@@ -8,14 +8,16 @@ import pytest
 
 from pilot_infra.build_validation import build_validation, trusted_template
 from pilot_infra.build_worker import RUNNER, perform
-from pilot_infra.software_templates import RMS_CHECK, RMS_NATIVE_SEED, material
+from pilot_infra.software_templates import RMS_NATIVE_SEED, material
 
 
-def candidate():
+def candidate(bf16_shape=None):
     files = {"kernel.py": "a" * 64}
+    template = "rmsnorm_bf16_cuda" if bf16_shape is not None else "rmsnorm_torch"
+    spec = material(template, "/usr/bin/python3", bf16_shape)
     checks = {name: hashlib.sha256(value.encode()).hexdigest() for name, value in {
-        "verify.py": RMS_CHECK, "runner.py": RUNNER,
-        "steps.json": json.dumps(material("rmsnorm_torch", "/usr/bin/python3")["steps"], ensure_ascii=False),
+        "verify.py": spec["checks"]["verify.py"], "runner.py": RUNNER,
+        "steps.json": json.dumps(spec["steps"], ensure_ascii=False),
         "policy.json": json.dumps({"timeout": 120, "gpu_execution": True}, ensure_ascii=False),
     }.items()}
     cases = [{"shape": list(shape), "dtype": dtype, "max_abs_error": 0.0,
@@ -27,11 +29,20 @@ def candidate():
              "benchmark_dtype": "torch.float16", "timing_method": "cuda_events_alternating_20",
              "timings_ms": [[2.0, 1.0] for _ in range(20)], "baseline_ms": 2.0,
              "candidate_ms": 1.0, "speedup": 2.0}
+    if bf16_shape is not None:
+        rows = [(shape, "contiguous", 1e-6) for shape in dict.fromkeys(((1, 32), (17, 137), (256, 1024), tuple(bf16_shape)))]
+        rows.extend([((17, 137), "noncontiguous", 1e-6), ((17, 137), "custom_eps", .125)])
+        proof.pop("extra_cases")
+        proof.update(protocol="pilot-rmsnorm-cuda-bf16-v1", reference_dtype="torch.float64", native_bf16=True,
+                     compute_capability=[8, 0], device="Native BF16 fixture", benchmark_dtype="torch.bfloat16", benchmark_shape=list(bf16_shape),
+                     cases=[{"shape": list(shape), "layout": layout, "eps": eps, "dtype": "torch.bfloat16",
+                             "max_scaled_error": .003, "tolerance": 1/128} for shape, layout, eps in rows])
     run = {"candidate_id": "c1", "source_manifest": files, "frozen_source_unchanged": True,
            "checks_manifest": checks, "checks_unchanged": True, "status": "completed", "passed": True,
            "steps": [{"stage": "operator_validation", "exit_code": 0}], "gpu_execution": True,
            "business_evidence": proof}
-    return {"kind": "operator", "validation_template": "rmsnorm_torch", "status": "prepared",
+    return {"kind": "operator", "validation_template": template, "status": "prepared",
+            **({"benchmark_shape": list(bf16_shape)} if bf16_shape is not None else {}),
             "validation_python": "/usr/bin/python3", "validation_timeout": 120, "gpu_execution": True,
             "pipeline_stages": ["operator_validation"], "checks_manifest": checks, "files": files,
             "candidates": [{"candidate_id": "c1", "files": files}], "results": [run]}
@@ -43,6 +54,52 @@ def test_native_candidate_and_verifier_are_packaged_and_compile():
     assert spec["files"]["kernel.py"] == RMS_NATIVE_SEED
     compile(spec["files"]["kernel.py"], "kernel.py", "exec")
     compile(spec["checks"]["verify.py"], "verify.py", "exec")
+
+
+@pytest.mark.parametrize("field,value", [
+    ("native_bf16", False), ("compute_capability", [7, 5]), ("compute_capability", [8, True]),
+    ("reference_dtype", "torch.float16"), ("protocol", "pilot-rmsnorm-cuda-v2"),
+    ("cases", []), ("timing_method", "cpu_timer"), ("benchmark_shape", [2048, 4096]),
+    ("benchmark_dtype", "torch.float16"),
+])
+def test_bf16_checks_source_native_capability_oracle_and_timing_shape(field, value):
+    task = candidate([64, 2048])
+    assert build_validation(task)["operator_performance"] == "improved"
+    proof = task["results"][0]["business_evidence"]
+    proof[field] = value
+    assert build_validation(task)["operator_performance"] == "not_validated"
+
+
+@pytest.mark.parametrize("field,value", [("max_scaled_error", .01), ("tolerance", .010), ("max_scaled_error", float("nan")),
+                                         ("layout", "contiguous"), ("eps", 1e-6), ("dtype", "torch.float16")])
+def test_bf16_rechecks_every_case_and_bound_shape(field, value):
+    task = candidate([17, 137])
+    task["results"][0]["business_evidence"]["cases"][-1][field] = value
+    assert build_validation(task)["gpu_numerical"] == "not_validated"
+    task = candidate([17, 137])
+    assert build_validation(task)["gpu_numerical"] == "passed"
+    task["benchmark_shape"] = [1, 32]
+    assert not trusted_template(task, {"rmsnorm_bf16_cuda"})
+
+
+@pytest.mark.parametrize("capability,native", [((7, 5), True), ((8, 0), False)])
+def test_bf16_packaged_verifier_refuses_unsupported_hardware_before_generating_samples(monkeypatch, capability, native):
+    import sys
+    from types import SimpleNamespace
+
+    spec = material("rmsnorm_bf16_cuda", "/usr/bin/python3", [64, 2048])
+    assert spec["steps"][0]["argv"][-2:] == ["64", "2048"]
+    namespace = {"__name__": "test_verifier"}
+    exec(compile(spec["checks"]["verify.py"], "verify.py", "exec"), namespace)
+    def supported(*, including_emulated):
+        assert including_emulated is False
+        return native
+    cuda = SimpleNamespace(is_available=lambda: True, get_device_capability=lambda: capability, is_bf16_supported=supported)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda, version=SimpleNamespace(cuda="test")))
+    monkeypatch.setitem(sys.modules, "kernel", SimpleNamespace())
+    with pytest.raises(RuntimeError, match="Native CUDA BF16"):
+        namespace["verify"](64, 2048)
 
 
 def test_worker_materials_match_the_reviewed_template(tmp_path):

@@ -11,6 +11,148 @@ from pilot_infra.inference_http import request
 from pilot_infra.metrics import compare_measurements, summarize, target_assessment
 
 
+@pytest.mark.parametrize("name,transport,checked", [("sglang", "ssh", True), ("vllm", "local", True), ("sglang", "ssh", False)])
+def test_registered_engine_emits_benchmark_origin_from_the_checked_command(tmp_path, monkeypatch, name, transport, checked):
+    from pilot_infra.engine import SGLangEngine
+    from pilot_infra.remote_engine import RemoteEngine, timing_origin
+
+    engine = object.__new__(RemoteEngine)
+    engine.endpoint = lambda: "fixture"
+    engine.registry = SimpleNamespace(root=tmp_path)
+    engine.server = {"connection": {"transport": transport}}
+    engine.model = {"id": "model"}
+    engine.task = {"plan": {"gpu_ids": [0]}}
+    engine.image = {"stack_recipe": {"engine": name}}
+    engine.candidate = {"serving": {"context_length": 512, "mem_fraction_static": .65, "disable_cuda_graph": False, "attention_backend": "triton"}}
+    monkeypatch.setattr(SGLangEngine, "test", lambda *args: {"identity": {"checks": {"command": checked}}, "limits": []})
+    result = engine.test("adapter")
+    assert result["limits"][-1].endswith(transport)
+    if checked:
+        assert result["measurement_origin"] == {**timing_origin(tmp_path, transport), "dtype": "bfloat16"}
+    else:
+        assert "measurement_origin" not in result
+
+
+@pytest.mark.parametrize(("engines", "defect", "reason"), [
+    pytest.param(("sglang", "sglang"), None, None, marks=pytest.mark.pilot_scenario("resource_selection")),
+    pytest.param(("vllm", "vllm"), None, None, marks=pytest.mark.pilot_scenario("resource_selection")),
+    (("sglang", "vllm"), None, "engine_protocol_mismatch"),
+    (("sglang", "sglang"), "missing", "measurement_origin_missing"),
+    (("sglang", "sglang"), "client", "measurement_origin_mismatch"),
+    (("sglang", "sglang"), "route", "measurement_origin_mismatch"),
+    (("sglang", "sglang"), "warmup", "workload_mismatch"),
+    (("sglang", "sglang"), "machine", "device_mismatch")])
+def test_cross_server_measurements_use_one_client_and_engine_and_archive_exact_scope(tmp_path, monkeypatch, capsys, engines, defect, reason):
+    from types import SimpleNamespace
+
+    from pilot_infra import benchmark
+    from pilot_infra.engine import VLLMEngine
+    from pilot_infra.remote_engine import timing_origin
+    from pilot_infra.store import digest
+    from tests.test_pd_runtime_recipe import make_plan_catalog
+
+    domain, servers, observations, models, images = make_plan_catalog(tmp_path, monkeypatch)
+    monkeypatch.setattr("pilot_infra.distributed_service.DistributedService", lambda _: domain)
+    query = {"model_asset": "model-0", "server_ids": list(servers), "context_length": 512, "concurrency": 2, "objective": "latency"}
+    if engines[0] == engines[1]:
+        query["comparison_engine"] = engines[0]
+    files = [{"path": "model.safetensors", "bytes": 1024**3, "sha256": "a"*64},
+             {"path": "tokenizer.json", "bytes": 128, "sha256": "b"*64}]
+    for i, (model, image, engine) in enumerate(zip(models, images, engines, strict=True)):
+        key = model["server_id"]
+        servers[key]["connection"]["transport"] = "ssh"
+        obs = observations[key]
+        machine = ("1" if i == 0 or defect == "machine" else "2") * 64
+        executor = domain.assets.executor(key)
+        executor.update(platform="cuda", machine_identity=machine)
+        executor["probe"]["boot_id"] = "boot-"+key
+        obs["identity"]["machine_fingerprint"] = machine
+        obs["gpus"][0].update(platform="cuda", name="CUDA device "+str(i), uuid="GPU-"+key)
+        obs.update(accelerator_platform="cuda", digest="b"*64)
+        model["manifest_digest"] = digest(files)
+        model["manifest"].update(files=files, digest=digest(files))
+        image.update(platform="cuda", engine=engine)
+        image["stack_recipe"].update(engine=engine, platform="cuda")
+        image["runtime_fingerprint"] = {"schema_version": 1, "image_digest": image["digest"], "runtime_sha256": "c"*64}
+        env = image["environment"]
+        env.update(packages={engine: "1.0", "torch": "1.0"}, modules={engine: True, "torch": True}, cli_checks={}, probe_profile="standard")
+        env.pop("probe_model", None)
+    def advice(**kwargs):
+        return domain.readiness(query, **kwargs)["deployment_advice"]
+    initial = advice(owner=True)
+    origin = timing_origin(tmp_path, "ssh")
+    assert origin and origin == timing_origin(tmp_path, "ssh") and origin["client_sha256"] != timing_origin(tmp_path / "other", "ssh")["client_sha256"]
+
+    def record_option(option):
+        key = option["nodes"][0]["server_id"]
+        i = list(servers).index(key)
+        model, image, engine = models[i], images[i], engines[i]
+        def samples(plan, result, launch):
+            result["measurement_origin"] = {**origin, "dtype": "bfloat16"}
+            case, = result["cases"]
+            if i:
+                for row in case["rows"]:
+                    row["ttft_ms"] *= 0.5
+                if defect == "client":
+                    result["measurement_origin"]["client_sha256"] = "9"*64
+                if defect == "route":
+                    result["measurement_origin"]["transport"] = "local"
+                if defect == "missing":
+                    result.pop("measurement_origin")
+            workload, length = plan["workload"], case["input_length"]
+            base = {"sampling_params": {"max_new_tokens": workload["max_new_tokens"], "temperature": 0, "ignore_eos": True}}
+            if engine == "vllm":
+                launch["engine"] = result["identity"]["engine"] = engine
+                result["protocol"] = "pilot-quality-smoke-v2+vllm-completions-matrix-v2"
+                for row in [*case["warmup"], *case["rows"]]:
+                    frame, = row["events"]
+                    usage = frame["meta_info"]
+                    row["events"] = [{"id": usage.pop("id"), "model": model["id"], "choices": [{"text": frame["text"]}], "usage": usage}]
+                length, workload = case["input_length"], plan["workload"]
+                base = VLLMEngine.performance_payload(SimpleNamespace(model=model), length, workload)
+                case["input_payload_digests"] = [digest(benchmark.payload(base, length, workload, f"{case['concurrency']}:sample-{j}",
+                                                benchmark.model_vocabulary(model))) for j in range(len(case["rows"]))]
+            if not (i and defect == "warmup"):
+                case["warmup_payload_digests"] = [digest(benchmark.payload(base, length, workload, f"{case['concurrency']}:warmup-{j}",
+                                                  benchmark.model_vocabulary(model))) for j in range(2)]
+        record_tp_test(domain.infra, option["nodes"][0]["gpu_ids"], placement={"template": option["proposal_template"], "model": model,
+                       "image": image, "observation": observations[key], "boot_id": "boot-"+key}, transform_result=samples)
+    for option in (initial["preferred"], *initial["alternatives"]):
+        if option["topology"] == "single_gpu":
+            record_option(option)
+    final = advice(owner=True)
+    report = final["layout_comparison"]
+    assert report["comparison_scope"] == "across_servers" and report["reason"] == reason, [
+        (option["topology"], (option.get("observed_baseline") or {}).get("status"), (option.get("observed_baseline") or {}).get("reason"))
+        for option in [final["preferred"], *final["alternatives"]]]
+    if reason:
+        assert report["status"] == "not_comparable" and "evidence_sha256" not in report
+        return
+    assert report["winner"]["server_id"] == "node-1" and report["winner"]["peak_client_concurrency"] == 2
+    assert report["cost_scope"] == "timed_gpu_seconds_only" and report["timing_scope"] == "host_client_end_to_end"
+    assert origin["client_sha256"] not in json.dumps(report)
+    dispatch = domain.infra.dispatch
+    saved = dispatch("layout-decision-save", "", "owner", {"query": query, "expected_sha256": report["evidence_sha256"]})
+    assert saved["report"] == report and saved["source_status"] == "verified"
+    session = "site-decision-recipient"
+    domain.store.bind(session, report["results"][0]["task_id"])
+    dispatch("layout-decision-share", session, "owner", {"id": saved["id"]})
+    shared = domain.infra.call_tool("distributed_readiness", session, "infra-lead", query)["deployment_advice"]["shared_layout_decision"]
+    assert shared["winner"]["server_id"] == "node-1" and shared["comparison_scope"] == "across_servers"
+    assert "results" not in shared and "image_asset" not in shared["winner"]
+    assert "shared_layout_decision" not in domain.readiness({**query, "server_ids": ["node-0"]}, session_id=session)["deployment_advice"]
+    assert "shared_layout_decision" not in advice(session_id="unrelated")
+    from pilot_host.business_cli import main
+
+    main(["--root", str(tmp_path), "distributed", "recommend", "--server-id", "node-1", "--server-id", "node-0",
+          "--model-asset", "model-0", "--comparison-engine", engines[0], "--context-length", "512", "--concurrency", "2", "--objective", "latency"])
+    assert json.loads(capsys.readouterr().out)["deployment_advice"]["layout_comparison"]["evidence_sha256"] == saved["id"]
+    target = report["winner"]
+    domain.store.path(target["task_id"], f"jobs/{target['job_id']}/result.json").write_text("{}")
+    assert dispatch("layout-decision-get", "", "owner", {"id": saved["id"]})["source_status"] == "changed_or_missing"
+    assert "winner" not in advice(session_id=session)["shared_layout_decision"]
+
+
 def record_tp_test(service, gpu_ids, defect=None, *, placement=None, concurrency=1, requests=2, runtime_settings=None, transform_result=None,
                    ttft_slo_ms=100):
     import hashlib

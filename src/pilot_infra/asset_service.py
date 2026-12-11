@@ -837,6 +837,9 @@ class AssetService:
             }
             if gpu_scope is not None:
                 value["probe_gpu_id"] = request.probe_gpu_id
+                drivers = [gpu.get("driver") for gpu in observation.get("gpus", []) if gpu.get("index") == request.probe_gpu_id]
+                if len(drivers) == 1 and isinstance(drivers[0], str) and re.fullmatch(r"[0-9][0-9A-Za-z.+_-]{0,39}", drivers[0]):
+                    value["probe_driver"] = drivers[0]
             if request.probe_model_asset_id:
                 value["probe_model_asset_id"] = request.probe_model_asset_id
             origin = self._experiment_origin(db, asset["asset_id"], asset["revision"])

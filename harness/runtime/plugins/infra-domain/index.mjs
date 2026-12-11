@@ -44,21 +44,37 @@ export function apply(ctx) {
     if (endpoint==='runtime-diagnostics') return ctx.pilotWorkspace.runtimeDiagnostics()
     if (endpoint==='workspace-create') return ctx.pilotWorkspace.createWorkspace(args)
     if (endpoint==='workspace-session') return ctx.pilotWorkspace.newWorkspaceSession(args)
+    if(endpoint==='serving-candidates'||endpoint==='serving-target'){
+      if(id)throw new Error('Use the global Owner service workbench')
+      if(endpoint==='serving-target'){
+        const [candidate,members]=await Promise.all([bridge('serving-scope','',{action:'view',input:{task_id:args.task_id}},signal),
+          bridge('serving-scope','',{action:'view',input:{service_id:args.service_id}},signal)])
+        if(candidate?.length!==1||candidate[0]?.task_id!==args.task_id||!candidate[0].session_id||candidate[0].kind==='distributed_pd'||
+          !Array.isArray(members)||!members.length||members.some(m=>!m?.task_id||!m.session_id&&m.kind!=='distributed_pd'))
+          throw new Error('Select the owning Pilot task Session')
+        for(const session of new Set([...candidate,...members].map(t=>t.session_id).filter(Boolean)))
+          if(!await canTestCurrentService(await resolveAgent(session),signal))throw new Error('Service changes require an idle reviewed Pilot root Session')
+      }
+      return bridge(endpoint,'',args,signal)
+    }
     if (endpoint.startsWith('optimization-') || endpoint.startsWith('serving-')) {
       const serving=endpoint.startsWith('serving-'), action=endpoint.slice(endpoint.indexOf('-')+1)
       const allowed=serving?['list','view','create','scale','release','rollback','retire','reconcile','generate','cancel']:['inspect','prepare','advance']
       if(!allowed.includes(action))throw new Error('Unsupported Infra operation')
       const read=action==='inspect'||action==='list'||action==='view'
       if(read&&!id)return bridge(endpoint,'',args,signal)
+      if(serving&&read&&!args.task_id&&!args.service_id)return bridge(endpoint,id,args,signal)
       const scope=serving
         ? await bridge('serving-scope','',{action,input:args},signal)
         : [await bridge('operation-session','',{task_id:args.task_id},signal)]
-      if(!Array.isArray(scope)||!scope.length||scope.some(item=>!item?.session_id)
-          || id&&!scope.some(item=>item.session_id===id))
+      if(!Array.isArray(scope)||!scope.length||scope.some(row=>!row?.task_id||!row.session_id&&(!serving||row.kind!=='distributed_pd')))
+        throw new Error('Select the owning Pilot task Session')
+      const sessions=new Set(scope.map(row=>row.session_id))
+      if(id&&(!sessions.has(id)||sessions.size>1&&scope.some(row=>row.kind==='distributed_pd')))
         throw new Error('Select the owning Pilot task Session')
       if(!read&&action!=='cancel'){
-        for(const session of new Set(scope.map(item=>item.session_id))){
-          if(!await canTestCurrentService(await resolveAgent(session),signal))
+        for(const session of sessions){
+          if(session&&!await canTestCurrentService(await resolveAgent(session),signal))
             throw new Error('Service changes require an idle reviewed Pilot root Session')
         }
       }
@@ -81,6 +97,15 @@ export function apply(ctx) {
         }
         return bridge(endpoint,'',args,signal)
       })
+    }
+    if (endpoint==='distributed-online-target'){
+      const scope=await bridge('serving-scope','',{action:'view',input:{task_id:args.task_id}},signal)
+      const task=scope?.[0]
+      if(scope?.length!==1||!task||task.kind!=='distributed_pd'||task.task_id!==args.task_id||id&&id!==task.session_id)
+        throw new Error('Select the owning Pilot task Session')
+      if(task.session_id&&!await canTestCurrentService(await resolveAgent(task.session_id),signal))
+        throw new Error('Service changes require an idle reviewed Pilot root Session')
+      return bridge(endpoint,task.session_id||'',args,signal)
     }
     if (endpoint.startsWith('distributed-')) return bridge(endpoint,'',args,signal)
     if (endpoint.startsWith('network-')) {
@@ -262,7 +287,7 @@ export function apply(ctx) {
     const key = endpoint.startsWith('workspace-') ? 'workspace-'+payload?.request_id :
       endpoint.startsWith('serving-') && payload?.service_id ? 'serving-'+payload.service_id :
       endpoint.startsWith('distributed-') && payload?.task_id ? 'distributed-'+payload.task_id : payload?.session_id ?? payload?.task_id ?? 'new-task'
-    const mutation = !['optimization-inspect','distributed-view','serving-list','serving-view','serving-generate','serving-cancel','workspace-catalog','runtime-diagnostics','catalog', 'view', 'evidence', 'evidence-download', 'report', 'probe', 'guide', 'architecture', 'evaluation-catalog', 'compare-deployments', 'layout-decision-list', 'layout-decision-get', 'resource-catalog', 'resource-review', 'resource-assess','asset-catalog','asset-match','asset-review-retirement','asset-refresh','network-catalog','network-view','distributed-catalog','distributed-readiness','distributed-preflight','distributed-inspect','distributed-probe','distributed-site-check','distributed-workload-result','distributed-paired-settings'].includes(endpoint)
+    const mutation = !['optimization-inspect','distributed-view','distributed-online-target','serving-list','serving-view','serving-candidates','serving-target','serving-generate','serving-cancel','workspace-catalog','runtime-diagnostics','catalog', 'view', 'evidence', 'evidence-download', 'report', 'probe', 'guide', 'architecture', 'evaluation-catalog', 'compare-deployments', 'layout-decision-list', 'layout-decision-get', 'resource-catalog', 'resource-review', 'resource-assess','asset-catalog','asset-match','asset-review-retirement','asset-refresh','network-catalog','network-view','distributed-catalog','distributed-readiness','distributed-preflight','distributed-inspect','distributed-probe','distributed-site-check','distributed-site-registration','distributed-workload-result','distributed-paired-settings'].includes(endpoint)
     const cleanup = endpoint==='distributed-stop'||endpoint==='distributed-recover'
     let claimed = false
     try {

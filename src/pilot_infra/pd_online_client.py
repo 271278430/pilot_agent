@@ -1,0 +1,137 @@
+import base64
+import hashlib
+import math
+import re
+import time
+
+from .pd_evidence import ready_component_identity
+from .store import digest
+
+
+class PDOnlineClient:
+    def online_identity(self, task, *, sealed=True, deadline=None):
+        from .distributed_service import DistributedService
+
+        evidence = task.get("evidence")
+        if (task.get("status") != "running" or task.get("execution_backend") != "pd_site_v1"
+                or task["plan"].get("pd_transport") != "ssh_tcp" or task["plan"].get("pd_online_serving") is not True
+                or self.clock() >= task["deadline"] or not isinstance(evidence, dict) or not evidence.get("site_collection_sha256")
+                or not DistributedService.verified_evidence(task, evidence)):
+            raise ValueError("Online PD requires the original accepted running deployment")
+        identities = {}
+        for node in task["plan"]["nodes"]:
+            names = ("engine", "router") if node["role"] == "prefill" else ("engine",)
+            expected = {name: ready_component_identity(task, node, name) for name in names}
+            body = {"plan": task["plan"]}
+            if sealed:
+                body["receipt_sha256"] = digest(task["site_collection"][node["role"]]["receipt"])
+            else:
+                body["runtime_only"] = True
+            result = self._call(task, node, "serving_identity", body, call_deadline=deadline)
+            if result != {"components": expected}:
+                raise ValueError("Original PD router or engine identity changed")
+            identities[node["role"]] = expected
+        return identities
+
+    def online_attempt(self, task, service_id, request_id, attempt, *, cancel=False, renew=False, deadline=None):
+        prefill = next(node for node in task["plan"]["nodes"] if node["role"] == "prefill")
+        body = {"service_id": service_id, "request_id": request_id, "attempt": attempt}
+        if renew and not cancel:
+            body["renew"] = True
+        result = self._call(task, prefill, "serving_cancel" if cancel else "serving_read", body, call_deadline=deadline)
+        if (type(result) is not dict or set(result) - {"status", "sample", "text"} or result.get("status") not in
+                {"running", "succeeded", "failed", "unknown", "cancelled"}):
+            raise ValueError("Invalid original online PD attempt receipt")
+        if result["status"] == "succeeded" and not _sample(result.get("sample"), result.get("text"),
+                                                            task["plan"]["max_new_tokens"], complete=True):
+            raise ValueError("No complete original online PD attempt measurement")
+        return result
+
+    def online_generate(self, task, request, attempt, deadline, cancelled, progress, received):
+        from .pd_site_adapter import SiteReceiptUnavailable
+
+        end = min(deadline, task["deadline"])
+        key = (task, request.service_id, request.request_id, attempt)
+        if (not re.fullmatch("[a-f0-9]{32}", attempt) or not 0 < end - self.clock() <= 300 or cancelled()
+                or not 0 < len(request.prompt.encode()) <= 65536 or not 1 <= request.max_tokens <= task["plan"]["max_new_tokens"]):
+            raise ValueError("Online PD attempt expired before dispatch")
+        identities = self.online_identity(task, deadline=end)
+        prefill = next(node for node in task["plan"]["nodes"] if node["role"] == "prefill")
+        body = {"plan": task["plan"], "components": identities["prefill"], "deadline": end, "attempt": attempt,
+                "receipt_sha256": digest(task["site_collection"]["prefill"]["receipt"]), "prompt_b64": base64.b64encode(request.prompt.encode()).decode("ascii"),
+                "service_id": request.service_id, "request_id": request.request_id, "max_tokens": request.max_tokens}
+        if self.clock() >= end or cancelled():
+            raise InterruptedError("Online PD authorization changed before dispatch")
+        first = None
+        previous = ""
+        success = False
+        refresh = time.monotonic() + 3
+        pause = .15
+        retry_read = True
+        progress({"identity_before_send": True, "pd_dispatch_intent": True})
+        try:
+            try:
+                self._call(task, prefill, "serving_begin", body)
+            except (SiteReceiptUnavailable, TimeoutError):
+                pass
+            while self.clock() < end and not cancelled():
+                if time.monotonic() >= refresh:
+                    if self.online_identity(task, sealed=False, deadline=end) != identities:
+                        raise ValueError("Original PD service changed during the request")
+                    refresh = time.monotonic() + 3
+                if cancelled() or self.clock() >= end:
+                    break
+                try:
+                    result = self.online_attempt(*key, renew=True, deadline=end)
+                    retry_read = True
+                except (SiteReceiptUnavailable, TimeoutError):
+                    if not retry_read:
+                        raise
+                    retry_read = False
+                    continue
+                status = result["status"]
+                sample, text = result.get("sample"), result.get("text")
+                if type(text) is not str or not text.startswith(previous) or len(text) > 65536:
+                    raise ValueError("Online PD stream prefix is unavailable")
+                if not _sample(sample, text, request.max_tokens):
+                    raise ValueError("Invalid online PD measurement")
+                if text and first is None:
+                    first = time.monotonic()
+                sample = {**sample, "router_ttft_ms": (first - received) * 1000 if first is not None else None}
+                progress(sample)
+                previous = text
+                if status not in {"running", "succeeded"}:
+                    raise ValueError("Original online PD request did not complete")
+                if status == "succeeded":
+                    if (not text or sample["ttft_ms"] is None or not sample["prompt_tokens"] or not sample["completion_tokens"]
+                            or self.online_identity(task, deadline=end) != identities or self.clock() >= end or cancelled()):
+                        raise ValueError("Online PD completion is no longer attributable")
+                    success = True
+                    return text, sample
+                self.sleep(min(pause, max(0, end - self.clock())))
+                pause = min(1, pause * 1.5)
+            raise InterruptedError("Online PD request cancelled or expired")
+        finally:
+            if not success:
+                try:
+                    receipt = self.online_attempt(*key, cancel=True)
+                    measured = receipt.get("sample")
+                    if (_sample(measured, None, request.max_tokens) and measured["output_chars"] >= len(previous)
+                            and (measured["output_chars"] != len(previous) or measured["output_sha256"] == hashlib.sha256(previous.encode()).hexdigest())):
+                        progress(measured)
+                except (ValueError, OSError, RuntimeError):
+                    pass
+
+
+def _sample(value, text, max_tokens, *, complete=False):
+    fields = {"output_chars", "output_sha256", "content_chunks", "ttft_ms", "tpot_estimate_ms", "prompt_tokens", "completion_tokens"}
+    return (type(value) is dict and set(value) == fields and type(value["output_chars"]) is int and 0 <= value["output_chars"] <= 65536
+            and type(value["output_sha256"]) is str and re.fullmatch("[a-f0-9]{64}", value["output_sha256"])
+            and (text is None or type(text) is str and value["output_chars"] == len(text) and value["output_sha256"] == hashlib.sha256(text.encode()).hexdigest())
+            and type(value["content_chunks"]) is int and 0 <= value["content_chunks"] <= min(4096, value["output_chars"])
+            and bool(value["output_chars"]) == bool(value["content_chunks"]) == (value["ttft_ms"] is not None)
+            and all(v is None or type(v) in (int, float) and math.isfinite(v) and 0 <= v <= 300000
+                    for v in (value["ttft_ms"], value["tpot_estimate_ms"]))
+            and all(v is None or type(v) is int and v >= 0 for v in (value["prompt_tokens"], value["completion_tokens"]))
+            and (not complete or value["output_chars"] and value["prompt_tokens"] and value["completion_tokens"])
+            and (value["completion_tokens"] is None or value["completion_tokens"] <= max_tokens))

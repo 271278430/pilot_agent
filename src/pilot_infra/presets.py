@@ -79,10 +79,13 @@ DESCRIPTIONS = {
     "distributed_readiness": (
         "Resolve the model with asset_catalog. Compare the fleet or selected server_ids for the requested "
         "context_length, concurrency and objective. Set ttft_slo_ms for timely requests per second or "
-        "pd_transport to filter PD. Read deployment_advice for the baseline, alternatives, blockers and "
+        "pd_transport to filter PD. Set comparison_engine and select the server_ids to compare measured placements on the same engine. "
+        "For comparisons across servers, report client end-to-end latency and timed GPU-seconds. Read deployment_advice for the baseline, alternatives, blockers and "
         "one experiment at the same workload. For hybrid models, calibration identifies measurement "
         "targets, an optional reviewed Job template, phase-end measurements and missing evidence. Startup slots alone cannot establish capacity. Cite applicable "
-        "receipts and label estimates. Omit model_asset for inventory."
+        "receipts and label estimates. For compose_pair_draft, direct the Owner to adopt the two-node recommendation "
+        "in the distributed workspace, enter the site interfaces and ports there, then review the saved draft. "
+        "Omit model_asset for inventory."
     ),
     "distributed_inspect": "Read a saved cross-node draft or its run_id. Online PD acceptance requires the same real request's Prefill, KV receive and Decode evidence. Report missing receipts, workload counts, timing and cleanup. For measured single-node comparisons pass comparison with candidate run_id, baseline_run_id and optional objective.",
     "distributed_probe": "Check a saved SGLang PD plan on its registered nodes. Use resources for GPUs, ports and topology, site_services for control and observer socket identities, rdma_site for the registered isolated network namespace and VF devices, or rdma_record to recheck the saved RDMA observations offline. These checks do not authorize deployment or prove request-level RDMA transfer.",

@@ -78,8 +78,9 @@ class SoftwareRecipe(Contract):
     platform: Literal["cpu", "cuda", "musa"] = "cpu"
     kind: Literal["script", "build", "operator", "profile", "pd"] = "build"
     minimum_gpu_mib: int = Field(default=512, ge=128, le=32768)
-    template: Literal["http_metrics", "rmsnorm_cuda", "rmsnorm_torch", "rmsnorm_musa", "cpu_profile",
+    template: Literal["http_metrics", "rmsnorm_cuda", "rmsnorm_torch", "rmsnorm_musa", "rmsnorm_bf16_cuda", "cpu_profile",
                       "gpu_profile_cuda", "gpu_profile_musa", "pd_vllm_shared"] | None = None
+    benchmark_shape: list[Annotated[int, Field(strict=True)]] | None = Field(default=None, min_length=2, max_length=2)
     model_asset_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,80}$")
     steps: list[RecipeStep] = Field(default_factory=list, max_length=8)
     files: dict[str, str] = Field(default_factory=dict, max_length=64)
@@ -87,6 +88,15 @@ class SoftwareRecipe(Contract):
 
     @model_validator(mode="after")
     def interpreter(self):
+        from .software_templates import valid_bf16_shape
+
+        if self.template == "rmsnorm_bf16_cuda":
+            if self.benchmark_shape is None:
+                self.benchmark_shape = [2048, 4096]
+            if not valid_bf16_shape(self.benchmark_shape):
+                raise ValueError("BF16 基准形状须为两维，最多 8192 行、16384 列和 8388608 个元素")
+        elif self.benchmark_shape is not None:
+            raise ValueError("只有 CUDA BF16 RMSNorm 配方支持选择基准形状")
         if self.template == "pd_vllm_shared" and not self.model_asset_id:
             raise ValueError("PD验证需固定本节点已准备模型资产")
         if not self.steps and self.template is None:

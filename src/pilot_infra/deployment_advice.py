@@ -54,6 +54,7 @@ def advice_result(request, candidates=(), checks=(), exploratory=(), *, hybrid_c
     return {
         "model_asset": request.model_asset, "objective": request.objective, "context_length": request.context_length or 1024,
         "concurrency": request.concurrency or 1, "preferred": preferred, "alternatives": alternatives,
+        **({"comparison_engine": request.comparison_engine} if request.comparison_engine else {}),
         "alternatives_total": len(others), "status": "baseline_available" if preferred else "needs_evidence",
         "blocking_checks": [] if preferred else sorted(set(checks)),
         "next_experiment": experiment,
@@ -217,7 +218,7 @@ def calibrated_trial(target, model, observation, ttft_slo_ms):
     if (not pools or [row["gpu_id"] for row in pools] != ids or not capacity
             or any(row["slots"] < target["concurrency"] or row["layers"] != capacity["linear_attention_layers"] for row in pools)):
         return None, "verify_rank_state_pool"
-    if set(source["missing_measurements"]) - {"phase_memory_peaks"} or not readings.get("phase_memory_samples"):
+    if set(source["missing_measurements"]) - {"phase_memory_peaks", "rank_allocator_high_water"} or not readings.get("phase_memory_samples"):
         return None, "verify_phase_samples"
     template = target["proposal_template"]
     plan = template["plan"]

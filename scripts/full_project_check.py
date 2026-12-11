@@ -171,24 +171,58 @@ def node_counts(log: Path) -> dict | None:
     return {key: int(found[key]) for key in ("tests", "pass", "fail", "skipped")} if len(found) == 4 else None
 
 
+def scenario_summary(report: Path) -> dict:
+    groups = dict.fromkeys(("resource_selection", "cross_node", "online_optimization"), 0)
+    counts = dict.fromkeys(("tests", "passed", "failures", "errors", "skipped"), 0)
+    xml = report / "pytest.xml"
+    if xml.is_file():
+        for case in ET.parse(xml).iter("testcase"):
+            markers = case.findall("./properties/property[@name='pilot_scenario']")
+            if not markers:
+                continue
+            counts["tests"] += 1
+            if len(markers) == 1 and markers[0].get("value") in groups:
+                groups[markers[0].get("value")] += 1
+            status = next((key for tag, key in (("error", "errors"), ("failure", "failures"), ("skipped", "skipped"))
+                           if case.find(tag) is not None), "passed")
+            counts[status] += 1
+    return {"groups": groups, "counts": counts, "scope": "local_host_browser_and_simulated_accelerators",
+            "passed": all(groups.values()) and sum(groups.values()) == counts["tests"] == counts["passed"]}
+
+
+def source_revision(root: Path) -> dict | None:
+    try:
+        commit = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD"], cwd=root, stderr=subprocess.DEVNULL, timeout=10).strip()
+        status = subprocess.check_output(["git", "status", "--porcelain"], cwd=root, stderr=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if re.fullmatch(b"(?:[a-f0-9]{40}|[a-f0-9]{64})", commit):
+        return {"commit": commit.decode("ascii"), "clean": not status}
+    return None
+
+
 def scenario_run(report: Path) -> int:
     files = [str(path) for path in discover(ROOT / "tests")["python"]
              if "pytest.mark.pilot_scenario" in path.read_text(encoding="utf-8")]
     if not files:
         raise RuntimeError("No marked product scenarios were found")
+    source = source_revision(ROOT)
     report.mkdir(parents=True, exist_ok=False)
     result = run_command("scenarios", [sys.executable, "-B", "-m", "pytest", "-v", "-rs", "--tb=short",
                          "--strict-markers", "-m", "pilot_scenario", *files, f"--junitxml={report / 'pytest.xml'}"], report)
     counts = pytest_counts(report)
-    complete = bool(result["exit_code"] == 0 and counts and counts["tests"] and counts["passed"] == counts["tests"])
-    result.update(counts=counts, passed=complete, scope="local_host_browser_and_simulated_accelerators")
+    scenarios = scenario_summary(report)
+    complete = bool(result["exit_code"] == 0 and scenarios["passed"] and counts == scenarios["counts"])
+    result.update({**scenarios, "counts": counts, "passed": complete, "source_at_start": source, "source_at_finish": source_revision(ROOT)})
     (report / "summary.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     if counts and counts["skipped"]:
         print("Scenario acceptance is incomplete. See the reported skip reasons and docs/DEVELOPMENT.md.")
+    if not all(scenarios["groups"].values()):
+        print("Missing scenario groups:", ", ".join(group for group, selected in scenarios["groups"].items() if not selected))
     return 0 if complete else 1
 
 
-def full_run(report: Path) -> int:
+def full_run(report: Path, require_scenarios=False) -> int:
     inventory = discover(ROOT / "tests")
     if not inventory["python"] or not inventory["node"]:
         raise RuntimeError("Expected both Python and Node test scripts; refusing an incomplete suite")
@@ -199,7 +233,7 @@ def full_run(report: Path) -> int:
     if not node:
         raise RuntimeError("Node.js is required for the complete suite")
     report.mkdir(parents=True, exist_ok=False)
-    state = {"test_scripts": {key: len(value) for key, value in inventory.items()},
+    state = {"source_at_start": source_revision(ROOT), "test_scripts": {key: len(value) for key, value in inventory.items()},
              "supplemental_test_scripts": {name: {key: len(value) for key, value in suite.items()}
                                            for name, suite in supplemental.items()}, "stages": []}
 
@@ -239,6 +273,7 @@ def full_run(report: Path) -> int:
     save(result)
     result = run_command("pytest", [python, "-B", "-m", "pytest", "-v", "--tb=short", str(ROOT / "tests"), f"--junitxml={report / 'pytest.xml'}"], report)
     result["counts"] = pytest_counts(report)
+    state["scenarios"] = scenario_summary(report)
     save(result)
     # Each Python tree has a different temporary-directory guard, so run it
     # separately instead of loading all conftest.py files in one invocation.
@@ -253,7 +288,10 @@ def full_run(report: Path) -> int:
                                      f"--junitxml={report / junit}"], report)
         result["counts"] = pytest_counts(report, junit)
         save(result)
-    state["passed"] = all(stage["exit_code"] == 0 for stage in state["stages"])
+    state["source_at_finish"] = source_revision(ROOT)
+    state["passed"] = all(stage["exit_code"] == 0 for stage in state["stages"]) and (not require_scenarios or state["scenarios"]["passed"])
+    if require_scenarios and not state["scenarios"]["passed"]:
+        print("Required product scenarios are incomplete. See the scenario groups and counts in summary.json.")
     (report / "summary.json").write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"\nOverall: {'passed' if state['passed'] else 'failed'}", flush=True)
     return 0 if state["passed"] else 1
@@ -264,6 +302,7 @@ def main() -> int:
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--list", action="store_true", help="List automatically discovered test scripts")
     action.add_argument("--scenarios", action="store_true", help="Run the cross-module product scenarios and require every selected case to pass")
+    action.add_argument("--require-scenarios", action="store_true", help="Run the full suite and require each marked product scenario to pass within it")
     action.add_argument("--update-catalog", action="store_true", help="Regenerate the test catalogue")
     action.add_argument("--check-catalog", action="store_true", help="Fail if the test catalogue is stale")
     parser.add_argument("--report-dir", type=Path, help="New report directory; existing directories are never overwritten")
@@ -290,7 +329,7 @@ def main() -> int:
             return 1
         print("Test catalogue matches current scripts")
         return 0
-    return run_with_reports(ROOT, "full", args.report_dir, full_run)
+    return run_with_reports(ROOT, "full", args.report_dir, lambda report: full_run(report, require_scenarios=args.require_scenarios))
 
 
 if __name__ == "__main__":

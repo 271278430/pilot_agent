@@ -260,6 +260,13 @@ def _seed_roles(request, inventory, observations, servers, executors, matches, i
     return (fallback, []) if fallback else (None, sorted(findings))
 
 
+def adoption_digest(proposal, query, nodes):
+    keys = ("server_id", "server_revision", "policy_revision", "node_identity", "executor_epoch", "observation_digest",
+            "model_digest", "model_revision", "image_digest", "image_revision", "stack_digest", "environment_digest")
+    return digest([query, {k: v for k, v in proposal.items() if k != "adoption_sha256"},
+                   [{k: node.get(k) for k in keys} for node in nodes]])
+
+
 def _owner_drafts(db, request, matches, mode="sglang_pd"):
     """Filter by exact asset identities before loading and ranking a bounded set of distinct recipes."""
     selected = json.dumps(list(matches))
@@ -349,10 +356,8 @@ def _ray_advice(service, drafts, matches, images, observations, executors, locks
     return options, checks
 
 
-def _observed_platform(resources, server, observation):
-    if observation:
-        return observation.get("accelerator_platform")
-    observation = resources.latest(server["id"], required=False)
+def _knowledge_observation(resources, server, observation):
+    observation = observation or resources.latest(server["id"], required=False)
     if (not observation or observation.get("server_id") != server["id"]
             or observation.get("schema_version") != 1 or observation.get("scope") != "whole-machine"
             or not re.fullmatch(r"[a-f0-9]{64}", str((observation.get("identity") or {}).get("machine_fingerprint")))):
@@ -361,13 +366,18 @@ def _observed_platform(resources, server, observation):
         resources.fresh(server, observation)
     except (KeyError, TypeError, ValueError):
         return None
-    return observation.get("accelerator_platform")
+    return observation
 
 
 def _deployment_knowledge(service, advice, servers, model_digest=None, images=(), observations=None, baseline_targets=()):
-    platforms = {key: _observed_platform(service.infra.resources, server, (observations or {}).get(key))
-                 for key, server in servers.items()}
-    nodes = {key: {**server, "observed_platform": platforms[key]} for key, server in servers.items()}
+    nodes = {}
+    for key, server in servers.items():
+        obs = _knowledge_observation(service.infra.resources, server, (observations or {}).get(key)) or {}
+        drivers = {gpu["index"]: gpu["driver"] for gpu in obs.get("gpus", []) if isinstance(gpu, dict) and type(gpu.get("index")) is int
+                   and isinstance(gpu.get("driver"), str) and re.fullmatch(r"[0-9][0-9A-Za-z.+_-]{0,39}", gpu["driver"])}
+        nodes[key] = {**server, "observed_platform": obs.get("accelerator_platform"), "gpu_drivers": drivers,
+                      "observed_machine": (obs.get("identity") or {}).get("machine_fingerprint"), "observed_drivers": sorted(set(drivers.values()))}
+    platforms = {key: node["observed_platform"] for key, node in nodes.items()}
     with service.registry.db() as db:
         knowledge = lookup(db, model_digest=model_digest, images=images, servers=nodes)
     available_images = {(image["server_id"], image["id"]) for image in images}
@@ -438,7 +448,7 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
             evidence = signature if key == target else _model_evidence(service.assets, server, other)
             if evidence and evidence["manifest"]["digest"] == model_digest:
                 matches[key] = {**evidence, "server_id": server["id"], "revision": other.get("revision")}
-    _, images = service.assets.projected()
+    models, images = service.assets.projected()
     pending = {a["asset_id"] for a in registered_assets if a.get("operation_id")}
     images = [i for i in images if i["id"] not in pending]
     images_by_node = {(image["server_id"], image["id"]): image for image in images}
@@ -517,6 +527,26 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
     result["next_checks"] = ["inspect_saved_plan"] if candidates else ["verify_peer_model"]
     if has_peer_model and not any(c["static_review_passed"] and (request.pd_transport or c["backend_check"] == "review_musa_tcp_site") for c in candidates):
         proposal, steps = _seed_roles(request, inventory, observations, registered, executors, matches, images)
+        if owner and proposal and proposal["proposed_transport"] in {"ssh_tcp", "rdma"}:
+            projected_models = {(model["server_id"], model["id"]): model for model in models if model.get("server_id")}
+            inputs = []
+            for role in proposal["roles"]:
+                node = role["server_id"]
+                image = images_by_node[node, role["image_asset"]]
+                model = projected_models.get((node, role["model_asset"]))
+                observation = observations[node]
+                epoch = (executors[node].get("probe") or {}).get("executor_epoch")
+                if (not model or not model.get("manifest_digest") or not observation.get("digest")
+                        or not epoch or not executors[node].get("node_identity")):
+                    break
+                inputs.append({"server_id": node, "server_revision": registered[node]["revision"],
+                               "policy_revision": registered[node]["policy_revision"], "node_identity": executors[node]["node_identity"],
+                               "executor_epoch": epoch, "observation_digest": observation["digest"],
+                               "model_digest": model["manifest_digest"], "model_revision": model.get("fleet_asset_revision"),
+                               "image_digest": image["digest"], "image_revision": image.get("fleet_asset_revision"),
+                               "stack_digest": digest(image["stack_recipe"]), "environment_digest": digest(image["environment"])})
+            if len(inputs) == 2:
+                proposal["adoption_sha256"] = adoption_digest(proposal, request.model_dump(exclude_none=True), inputs)
         result["asset_proposal"] = proposal
         result["next_checks"] = ["inspect_saved_plan"] if candidates else []
         result["next_checks"].extend(["compose_pair_draft"] if proposal else steps)

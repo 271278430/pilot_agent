@@ -5,6 +5,7 @@ from contextlib import contextmanager
 
 from repopilot.storage import now
 
+from . import serving_pd
 from .process_engine import engine_for
 
 
@@ -16,6 +17,15 @@ def close(engine):
 class ServingReplicas:
     def __init__(self, infra):
         self.infra = infra
+        self._distributed = None
+
+    @property
+    def distributed(self):
+        if self._distributed is None:
+            from .distributed_service import DistributedService
+
+            self._distributed = DistributedService(self.infra)
+        return self._distributed
 
     @staticmethod
     def snapshot(task, candidate):
@@ -25,6 +35,13 @@ class ServingReplicas:
                 "max_output_tokens": candidate["serving"]["max_new_tokens"]}
 
     def freeze(self, task_id, *, allow_cold=False):
+        with self.infra.store.db() as db:
+            pd = serving_pd.registered(db, task_id)
+        if pd:
+            task = self.distributed.get(task_id)
+            frozen = serving_pd.snapshot(task)
+            with self.engine(frozen):
+                return frozen
         task = self.infra.store.get(task_id)
         if task["plan"]["kind"] != "deploy_verify" or task["state"].get("active_job"):
             raise ValueError("An idle registered deployment task is required")
@@ -65,6 +82,10 @@ class ServingReplicas:
         return candidate
 
     def authority(self, frozen):
+        if frozen.get("backend") == "pd_site_v1":
+            engine = serving_pd.PDReplica(self.distributed, None, frozen)
+            engine.authority()
+            return engine
         task = self.infra.store.get(frozen["task_id"])
         if (task["state"].get("service_candidate") != frozen["candidate_id"] or task["state"].get("active_job")
                 or task["state"]["status"] in {"cancelled", "failed"} or task["state"].get("authority_stop_reason")
@@ -75,7 +96,13 @@ class ServingReplicas:
         return task, candidate, grant
 
     @contextmanager
-    def engine(self, frozen):
+    def engine(self, frozen, *, verify_pd=True):
+        if frozen.get("backend") == "pd_site_v1":
+            engine = self.authority(frozen)
+            if verify_pd:
+                engine.identity()
+            yield engine
+            return
         task, candidate, grant = self.authority(frozen)
         change = self.infra.latest_service_change(task["id"], frozen["test_id"])
         if not change or change["id"] != frozen["launch_id"] or change.get("after_test"):
@@ -90,6 +117,9 @@ class ServingReplicas:
 
     @staticmethod
     def identity(engine, frozen):
+        if frozen.get("backend") == "pd_site_v1":
+            engine.identity()
+            return
         live = engine.verify_identity(ready=False)
         if (live.get("passed") is not True or live.get("container_id") != frozen["container_id"]
                 or live.get("started_at") != frozen["started_at"] or live.get("config_digest") != frozen["digest"]

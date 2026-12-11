@@ -4,7 +4,7 @@ PROTOCOL = "pilot-pd-site-v1"
 AUX_TCP_ENV = "SGLANG_MOONCAKE_SEND_AUX_TCP"
 CONTROL = frozenset({"admit", "lane_probe", "launch", "fence", "settle"})
 OBSERVER = frozenset({"inventory", "baseline", "readiness", "probe", "read_probe", "collect", "read_collection",
-                      "close_observation", "restoration"})
+                      "close_observation", "restoration", "serving_capability", "serving_identity", "serving_begin", "serving_read", "serving_cancel"})
 ADMISSION = frozenset({"container_isolation", "device_mapping", "port_isolation", "idle_devices",
                        "asset_digests", "lease_expiry", "durable_fencing"})
 ADMISSION_ISSUES = {
@@ -27,7 +27,8 @@ class AdmissionIssue(ValueError):
 SITE_TIMEOUTS = {"inventory": 30, "admit": 60, "lane_probe": 20, "baseline": 30, "launch": 60,
                  "readiness": 15, "probe": 600, "read_probe": 15, "collect": 60, "read_collection": 15,
                  "fence": 30, "settle": 120,
-                 "close_observation": 15, "restoration": 60}
+                 "close_observation": 15, "restoration": 60,
+                 "serving_capability": 15, "serving_identity": 15, "serving_begin": 15, "serving_read": 15, "serving_cancel": 15}
 
 
 def site_socket_path(role):

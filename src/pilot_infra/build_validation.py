@@ -7,7 +7,7 @@ import re
 import statistics
 
 from .operator_trace import GPU_CATEGORIES, MAX_EVENTS, MAX_GROUPS
-from .software_templates import GPU_PROFILE_TEMPLATES, RMS_TEMPLATES
+from .software_templates import GPU_PROFILE_TEMPLATES, RMS_TEMPLATES, valid_bf16_shape
 
 
 def trusted_template(task, allowed):
@@ -21,7 +21,10 @@ def trusted_template(task, allowed):
     python, timeout, gpu = task.get("validation_python"), task.get("validation_timeout"), task.get("gpu_execution")
     if not isinstance(python, str) or type(timeout) is not int or type(gpu) is not bool:
         return False
-    spec = material(template, python)
+    shape = task.get("benchmark_shape")
+    if template == "rmsnorm_bf16_cuda" and not valid_bf16_shape(shape):
+        return False
+    spec = material(template, python, shape)
     expected = {
         **spec["checks"],
         "runner.py": RUNNER,
@@ -101,6 +104,66 @@ def hotspot_experiment(task, candidate_id, run, profile):
     return experiment
 
 
+def legacy_rms_numerics(evidence, musa):
+    cases = evidence.get("cases", [])
+    return (
+        evidence.get("protocol") == ("pilot-rmsnorm-musa-v1" if musa else "pilot-rmsnorm-cuda-v2")
+        and evidence.get("correctness_passed") is True
+        and evidence.get("extra_cases") == ["noncontiguous", "custom_eps"]
+        and isinstance(cases, list)
+        and len(cases) == 8
+        and all(
+            isinstance(c, dict)
+            and isinstance(c.get("shape"), list)
+            and len(c["shape"]) == 2
+            and all(type(n) is int for n in c["shape"])
+            and isinstance(c.get("dtype"), str)
+            for c in cases
+        )
+        and {(tuple(c.get("shape", [])), c.get("dtype")) for c in cases if isinstance(c, dict)}
+        == {
+            (shape, dtype)
+            for shape in [(1, 32), (17, 137), (256, 1024), (2048, 4096)]
+            for dtype in ["torch.float16", "torch.float32"]
+        }
+        and all(
+            isinstance(c, dict)
+            and type(c.get("max_abs_error")) in {int, float}
+            and math.isfinite(c["max_abs_error"])
+            and isinstance(c.get("tolerance"), (int, float))
+            and math.isfinite(c["tolerance"])
+            and 0 <= c["max_abs_error"] <= c["tolerance"]
+            and c["tolerance"] == (0.003 if c.get("dtype") == "torch.float16" else 0.00003)
+            for c in cases
+        )
+    )
+
+
+def bf16_numerics(evidence, shape):
+    capability, cases = evidence.get("compute_capability"), evidence.get("cases")
+    if (evidence.get("protocol") != "pilot-rmsnorm-cuda-bf16-v1" or evidence.get("native_bf16") is not True
+            or evidence.get("reference_dtype") != "torch.float64" or evidence.get("correctness_passed") is not True
+            or not isinstance(evidence.get("device"), str) or not evidence["device"].strip()
+            or not isinstance(capability, list) or len(capability) != 2 or any(type(n) is not int for n in capability)
+            or not (8 <= capability[0] <= 99 and 0 <= capability[1] <= 99) or not isinstance(cases, list)):
+        return False
+    expected = {(s, "contiguous", 1e-6) for s in ((1, 32), (17, 137), (256, 1024), tuple(shape))}
+    expected.update({((17, 137), "noncontiguous", 1e-6), ((17, 137), "custom_eps", .125)})
+    if len(cases) != len(expected):
+        return False
+    for case in cases:
+        if (not isinstance(case, dict) or not valid_bf16_shape(case.get("shape")) or case.get("dtype") != "torch.bfloat16"
+                or not isinstance(case.get("layout"), str) or type(case.get("eps")) is not float
+                or type(case.get("max_scaled_error")) not in (int, float)
+                or case.get("tolerance") != 1 / 128 or not 0 <= case["max_scaled_error"] <= 1 / 128):
+            return False
+        key = (tuple(case["shape"]), case["layout"], case["eps"])
+        if key not in expected:
+            return False
+        expected.remove(key)
+    return not expected
+
+
 def run_validation(task, candidate, run):
     candidate_id = candidate["candidate_id"] if candidate else None
     state, reason = "not_run", "no_candidate_run"
@@ -143,39 +206,11 @@ def run_validation(task, candidate, run):
         and run.get("gpu_execution") is True
         and trusted_template(task, RMS_TEMPLATES)
     ):
-        cases = evidence.get("cases", [])
         musa = task.get("validation_template") == "rmsnorm_musa"
-        if (
-            evidence.get("protocol") == ("pilot-rmsnorm-musa-v1" if musa else "pilot-rmsnorm-cuda-v2")
-            and evidence.get("correctness_passed") is True
-            and evidence.get("extra_cases") == ["noncontiguous", "custom_eps"]
-            and isinstance(cases, list)
-            and len(cases) == 8
-            and all(
-                isinstance(c, dict)
-                and isinstance(c.get("shape"), list)
-                and len(c["shape"]) == 2
-                and all(type(n) is int for n in c["shape"])
-                and isinstance(c.get("dtype"), str)
-                for c in cases
-            )
-            and {(tuple(c.get("shape", [])), c.get("dtype")) for c in cases if isinstance(c, dict)}
-            == {
-                (shape, dtype)
-                for shape in [(1, 32), (17, 137), (256, 1024), (2048, 4096)]
-                for dtype in ["torch.float16", "torch.float32"]
-            }
-            and all(
-                isinstance(c, dict)
-                and type(c.get("max_abs_error")) in {int, float}
-                and math.isfinite(c["max_abs_error"])
-                and isinstance(c.get("tolerance"), (int, float))
-                and math.isfinite(c["tolerance"])
-                and 0 <= c["max_abs_error"] <= c["tolerance"]
-                and c["tolerance"] == (0.003 if c.get("dtype") == "torch.float16" else 0.00003)
-                for c in cases
-            )
-        ):
+        bf16 = task.get("validation_template") == "rmsnorm_bf16_cuda"
+        benchmark_shape = task["benchmark_shape"] if bf16 else [2048, 4096]
+        correct = bf16_numerics(evidence, benchmark_shape) if bf16 else legacy_rms_numerics(evidence, musa)
+        if correct:
             numerical = "passed"
             speedup = evidence.get("speedup")
             times = [evidence.get("baseline_ms"), evidence.get("candidate_ms")]
@@ -185,8 +220,9 @@ def run_validation(task, candidate, run):
                 and math.isfinite(speedup)
                 and speedup > 0
                 and evidence.get("timing_method") == ("musa_events_alternating_20" if musa else "cuda_events_alternating_20")
-                and evidence.get("benchmark_shape") == [2048, 4096]
-                and evidence.get("benchmark_dtype") == "torch.float16"
+                and evidence.get("benchmark_shape") == benchmark_shape
+                and (not bf16 or valid_bf16_shape(evidence.get("benchmark_shape")))
+                and evidence.get("benchmark_dtype") == ("torch.bfloat16" if bf16 else "torch.float16")
                 and isinstance(pairs, list) and len(pairs) == 20
                 and all(isinstance(pair, list) and len(pair) == 2 and all(
                     type(t) in {int, float} and math.isfinite(t) and t > 0 for t in pair
@@ -281,7 +317,8 @@ def build_validation(task):
         return verdict
     scope = task.get('execution_scope')
     environment = benchmark_environment(latest, scope)
-    if environment is None or not re.fullmatch(r'[a-f0-9]{32}', str(latest.get('operation_id', ''))):
+    if (environment is None or task.get("validation_template") == "rmsnorm_bf16_cuda" and environment["platform"] != "cuda"
+            or not re.fullmatch(r'[a-f0-9]{32}', str(latest.get('operation_id', '')))):
         verdict['operator_retest'] = 'missing_environment'
         return verdict
     verdict['operator_retest'] = 'needs_retest'
@@ -295,6 +332,9 @@ def build_validation(task):
         verdict['operator_retest'] = 'different_conditions'
     elif run_validation(task, candidate, previous)['operator_performance'] != 'improved':
         verdict['operator_retest'] = 'no_reproducible_gain'
+    elif (task.get("validation_template") == "rmsnorm_bf16_cuda" and any(
+            latest["business_evidence"][k] != previous["business_evidence"][k] for k in ("compute_capability", "device"))):
+        verdict['operator_retest'] = 'different_conditions'
     else:
         verdict.update(operator_retest='reproduced', business_goal='passed')
     return verdict

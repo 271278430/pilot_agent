@@ -454,7 +454,7 @@ def test_single_gpu_image_probe_uses_one_time_scope_and_shared_lease(tmp_path, c
         with pytest.raises(ValueError, match="可审批"):
             service.request_prepare({**args, "probe_gpu_id": 127}, "root")
         return
-    transport.observation.update(scope="whole-machine", gpus=[{"index": gpu, "uuid": "GPU-test"}],
+    transport.observation.update(scope="whole-machine", gpus=[{"index": gpu, "uuid": "GPU-test", "driver": "2.7.1"}],
                                  gpu_processes_known=case != "unknown",
                                  gpu_processes=[{"gpu_uuid": "GPU-test"}] if case == "busy" else [])
     store = InfraStore(tmp_path)
@@ -479,6 +479,7 @@ def test_single_gpu_image_probe_uses_one_time_scope_and_shared_lease(tmp_path, c
         op = service.decide_prepare(decision, "root")["operation"]["id"]
     submitted = next(payload["request"] for action, payload in transport.calls if action == "submit")
     assert submitted["probe_gpu"]["id"] == gpu and not submitted["allow_download"]
+    assert service.operation(op)["probe_driver"] == "2.7.1"
     with pytest.raises(ValueError, match="owned"):
         store.acquire(other)
     transport.jobs[op] = {"status": "unknown"}

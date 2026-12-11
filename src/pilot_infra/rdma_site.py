@@ -214,6 +214,15 @@ def review_site(service, task, plan, check):
         expected = identity.get("node_identity") if identity.get("server_revision") == server["revision"] else None
         return server, pin, expected
 
+    def matches_registration(node, scope, pins, node_identity):
+        try:
+            server, current_pins, expected = registration(node)
+            return bool(server and server["enabled"] and ssh_route_status(server["connection"]) == "pinned"
+                        and server["revision"] == scope["revision"] and server["policy_revision"] == scope["policy_revision"]
+                        and expected == node_identity and current_pins == pins)
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+
     def observation(node):
         row = {"role": node.role, "server_id": node.server_id, "status": "unavailable", "checks": {}}
         try:
@@ -232,9 +241,7 @@ def review_site(service, task, plan, check):
             scope["source_sha256"] = hashlib.sha256(source.encode()).hexdigest()
             raw = service.assets.transport.observe_files(server, ["python3", "-I", "-B", "-c", source],
                     {"scope": scope, "pins": pins, "peer": peers[node.server_id]}, 26)
-            current, current_pins, current_identity = registration(node)
-            if (not current or not current["enabled"] or current["revision"] != scope["revision"] or current["policy_revision"] != scope["policy_revision"]
-                    or current_pins != pins or current_identity != expected or raw.get("node_identity") != expected):
+            if raw.get("node_identity") != expected or not matches_registration(node, scope, pins, expected):
                 return {**row, "status": "registration_changed"}
             if raw.get("scope") != scope or len(json.dumps(raw, allow_nan=False)) > 150000:
                 return {**row, "status": "evidence_incomplete"}
@@ -254,6 +261,8 @@ def review_site(service, task, plan, check):
                         or scope["server_id"] != node.server_id or scope["registration_digest"] != digest(pins)
                         or raw["scope"] != scope or set(pins["hcas"]) != set(node.rdma_devices or [node.rdma_device])):
                     row.update(status="evidence_incomplete", checks={})
+                elif not matches_registration(node, scope, pins, raw["node_identity"]):
+                    row.update(status="registration_changed", checks={})
                 else:
                     verify = check_capture(raw, pins, node.address, peers[node.server_id])
                     row.update(checks=verify, status="verified" if all(verify.values()) else "evidence_incomplete")

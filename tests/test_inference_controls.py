@@ -61,6 +61,62 @@ def test_request_wall_timeout_is_a_failed_sample_and_closes_stream(monkeypatch):
     assert state["closed"]
 
 
+@pytest.mark.parametrize("defect", ["id", "native_id", "model", "choice", "bytes", "events", "ok"])
+def test_measurements_bind_one_bounded_generation_to_the_original_attempt(monkeypatch, defect):
+    from pilot_infra.metrics import summarize
+
+    native = defect == "native_id"
+    first = ({"text": "OK", "meta_info": {"id": "engine"}} if native else
+             {"id": "engine", "model": "alias", "choices": [{"index": 0, "text": "OK"}]})
+    final = ({"meta_info": {"id": "other", "completion_tokens": 1}} if native else
+             {"id": "other" if defect == "id" else "engine", "model": "bad" if defect == "model" else "alias",
+              "choices": [{"index": int(defect == "choice"), "finish_reason": "stop"}], "usage": {"completion_tokens": 1}})
+    padding = {"bytes": b":" + b"x" * 2048, "events": b"data: {}\n" * 8}.get(defect, b"")
+    prefix = b"data: " + json.dumps(first).encode() + b"\r"
+    suffix = b"\n" + padding + b"\ndata: " + json.dumps(final).encode() + b"\rdata: [DONE]"
+    closed = []
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield prefix[:9]
+            yield prefix[9:]
+            yield suffix
+
+        async def aclose(self):
+            closed.append(True)
+
+    original = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, stream=Stream()))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original(transport=transport, **kwargs))
+    monkeypatch.setattr("pilot_infra.inference_http.MEASUREMENT_STREAM_BYTES", 1024)
+    monkeypatch.setattr("pilot_infra.inference_http.MAX_STREAM_FRAMES", 4)
+    result = request("http://fixture.invalid/generate", {"model": "alias"}, sglang_native=native)
+    assert result["ok"] is (defect == "ok") and closed
+    assert result["events"][0] == first and len(result["events"]) <= 4
+    summary = summarize([result], 1)
+    assert summary["attempted"] == 1 and summary["successful"] == int(defect == "ok")
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("trailer", [False, True])
+def test_usage_matches_the_last_content_frame(monkeypatch, native, trailer):
+    def frame(part, counts):
+        if native:
+            return {**({"text": part} if part else {}), "meta_info": counts}
+        return {"choices": [{"delta": {"content": part}}] if part else [], "usage": counts}
+
+    frames = [frame("a", {"prompt_tokens": 3, "completion_tokens": 1}), frame("ab" if native else "b", {})]
+    if trailer:
+        frames.append(frame("", {"completion_tokens": 2}))
+    body = "".join("data: " + json.dumps(item) + "\n\n" for item in frames) + "data: [DONE]\n\n"
+    original = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, content=body))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original(transport=transport, **kwargs))
+    result = request("http://fixture.invalid", {}, sglang_native=native)
+    assert result["ok"] is trailer and result["output"] == "ab" and result["input_tokens"] == 3
+    assert result["output_tokens"] == (2 if trailer else None)
+
+
 def test_warmup_cancellation_sends_no_further_samples(tmp_path, monkeypatch):
     service = setup(tmp_path)
     task = start(service, create(service))

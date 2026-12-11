@@ -15,13 +15,20 @@ from pathlib import Path
 
 from .pd_participants import device_partition, prefill_state_requirements
 from .pd_site_capture import MAX_PACKETS, SiteDecodeCapture
-from .pd_site_content import valid_content
-from .pd_site_decode import AUX_SOURCES, CANDIDATE, DECODE_PINS, LEGACY_AUX_SOURCES
+from .pd_site_content import valid_content, valid_reuse
+from .pd_site_decode import AUX_PINS, AUX_SOURCES, CANDIDATE, CONTENT_PINS, DECODE_PINS
 from .pd_site_observer_store import PDObserverStore, _private, _read, _site_scope
-from .pd_site_prefill import CONNECTOR, PRE_CONTENT_SOURCES, PREFILL_CANDIDATE
+from .pd_site_prefill import (
+    CONNECTOR,
+    FULL_TRANSFER_SOURCES,
+    PRE_CONTENT_SOURCES,
+    PREFILL_CANDIDATE,
+    SINGLE_CHUNK_SOURCES,
+)
 from .pd_site_prefill_capture import SitePrefillCapture, diagnostic_receipt
 from .pd_site_probe import _reject_number, _unique
 from .pd_site_runtime import observe_runtime
+from .pd_site_serving import PDOnlineRequests
 
 
 def observation_digest(value):
@@ -108,8 +115,10 @@ class PDSiteObserver:
         self.root = self.store.root
         self._captures = {}
         self._lock = threading.RLock()
+        self.online = PDOnlineRequests(self)
 
     def close(self):
+        self.online.close()
         with self._lock:
             for capture in self._captures.values():
                 capture.close()
@@ -280,7 +289,7 @@ class PDSiteObserver:
         if (type(summary) is not dict or type(result) is not dict
                 or summary.get("scope") != scope or summary.get("request_id") != marker
                 or summary.get("source_sha256") not in DECODE_PINS
-                or ("aux_tcp_writes" in result) != (summary["source_sha256"] in (AUX_SOURCES, LEGACY_AUX_SOURCES))
+                or ("aux_tcp_writes" in result) != (summary["source_sha256"] in AUX_PINS)
                 or not _sha(summary.get("packets_sha256"))
                 or summary.get("result_sha256") != observation_digest(result)
                 or summary.get("engine_identity") != identity or result.get("engine_identity") != identity):
@@ -289,13 +298,15 @@ class PDSiteObserver:
         if (type(ranks) is not list or len(ranks) != len(gpus)
                 or any(type(row) is not dict or row.get("rank") != i or row.get("gpu_id") != gpu
                        or ("received_content" in row) != ("received_location_sha256" in row)
-                       or "received_content" in row and (summary["source_sha256"] not in (CANDIDATE, AUX_SOURCES)
+                       or "reused_prefix" in row and (summary["source_sha256"] not in (CANDIDATE, AUX_SOURCES)
+                            or not valid_reuse(row["reused_prefix"], row.get("received_content")))
+                       or "received_content" in row and (summary["source_sha256"] not in CONTENT_PINS
                             or not valid_content(row["received_content"]) or not _sha(row["received_location_sha256"]))
                        for i, (row, gpu) in enumerate(zip(ranks, gpus, strict=True)))):
             raise ValueError("Sealed Decode ranks differ from observed physical devices")
         marks = summary.get("watermarks")
         if (type(marks) is not dict or set(marks) != {"route", *(f"rank-{i}" for i in range(len(ranks)))}
-                or any(type(v) is not dict or type(v.get("attempts")) is not int or v["attempts"] < 1
+                or any(type(v) is not dict or type(v.get("attempts")) is not int or not 1 <= v["attempts"] <= 512
                        or v.get("lost") is not False or v.get("busy") is not False for v in marks.values())
                 or type(summary.get("received_events")) is not int or summary["received_events"] > MAX_PACKETS
                 or summary["received_events"] != sum(v["attempts"] for v in marks.values())):
@@ -306,14 +317,14 @@ class PDSiteObserver:
         try:
             folder, gpus = self._original_capture(scope, body, frozen)
             seal = _capture_json(folder, "diagnostic-seal.json")
-            # Chunk diagnostics may cover all 512 packets across the reviewed ranks.
-            record = _capture_json(folder, "diagnostic.json", max_bytes=2 * 1024**2)
+            record = _capture_json(folder, "diagnostic.json", max_bytes=min(MAX_PACKETS, (len(gpus) + 1) * 512) * 4096)
         except FileNotFoundError:
             raise ValueError("Original Prefill capture has no sealed diagnostic") from None
         if (type(record) is not dict or record.get("scope") != scope
                 or record.get("request_id") != frozen["acceptance_probe_id"]
                 or record.get("engine_identity") != body["engine_identity"] or record.get("formal_acceptance") is not False
-                or record.get("status") not in ("observed", "unconfirmed") or record.get("source_sha256") not in (PREFILL_CANDIDATE, PRE_CONTENT_SOURCES)
+                or record.get("status") not in ("observed", "unconfirmed")
+                or record.get("source_sha256") not in (PREFILL_CANDIDATE, FULL_TRANSFER_SOURCES, SINGLE_CHUNK_SOURCES, PRE_CONTENT_SOURCES)
                 or type(seal) is not dict or not _gpu_ids(seal.get("gpu_ids")) or seal["gpu_ids"] != gpus
                 or seal.get("diagnostic_sha256") != observation_digest(record)):
             raise ValueError("Sealed Prefill diagnostic differs from its original capture")
@@ -373,6 +384,7 @@ class PDSiteObserver:
         return {"closed": True}
 
     def _release_capture(self, run_id):
+        self.online.close_run(run_id)
         capture = self._captures.get(run_id)
         if capture is not None:
             capture.close()
@@ -387,7 +399,12 @@ class PDSiteObserver:
         action, scope, body = request["action"], request["scope"], request["body"]
         if action == "inventory":
             return self._inventory(scope, body)
+        if action == "serving_capability" and not body and type(scope) is dict and "run_id" not in scope:
+            _site_scope({**scope, "run_id": "0" * 32})
+            return {"online_protocol": "pd-sse-v1"}
         _site_scope(scope)
+        if action.startswith("serving_"):
+            return self.online.handle(request)
         if action == "baseline":
             result = self.store.baseline(request, await_sample=self.await_baseline)
             with self._lock:

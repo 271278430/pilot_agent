@@ -141,6 +141,8 @@ class DistributedPlan(Contract):
     mode: Literal["sglang_pd", "sglang_ray", "vllm_ray"]
     pd_transport: Literal["rdma", "ssh_tcp"] = "rdma"
     pd_memory_fraction: float | None = Field(default=None, strict=True, gt=0, lt=1, allow_inf_nan=False)
+    pd_decode_radix_cache: bool = Field(default=False, strict=True)
+    pd_online_serving: bool = Field(default=False, strict=True)
     nodes: list[DistributedNode] = Field(min_length=2, max_length=2)
     served_model_name: str = Field(pattern=r"^[A-Za-z0-9_.-]{1,80}$")
     context_length: int = Field(default=4096, ge=512, le=262144)
@@ -165,6 +167,10 @@ class DistributedPlan(Contract):
         for key in ("ray_parallel", "ray_site", "ray_gpu_memory_utilization"):
             if fields.get(key) is None:
                 fields.pop(key, None)
+        if not self.pd_decode_radix_cache:
+            fields.pop("pd_decode_radix_cache", None)
+        if not self.pd_online_serving:
+            fields.pop("pd_online_serving", None)
         return fields
 
     @property
@@ -177,6 +183,12 @@ class DistributedPlan(Contract):
 
     @model_validator(mode="after")
     def topology(self):
+        if self.pd_online_serving and (self.mode != "sglang_pd" or self.pd_transport != "ssh_tcp"
+                or len(self.nodes[0].gpu_ids) != len(self.nodes[1].gpu_ids) or self.pd_parallel and self.pd_parallel.dp_size != 1):
+            raise ValueError("Online PD serving requires a reviewed SSH/TCP plan with equal TP groups and one DP group")
+        if self.pd_decode_radix_cache and (self.mode != "sglang_pd" or self.pd_transport != "ssh_tcp"
+                or self.pd_parallel is not None or len(self.nodes[0].gpu_ids) != len(self.nodes[1].gpu_ids)):
+            raise ValueError("Decode prefix reuse requires an SSH/TCP PD plan with equal TP groups")
         if self.ray_gpu_memory_utilization is not None and self.mode != "vllm_ray":
             raise ValueError("Ray GPU memory utilization requires the vLLM Ray executor")
         if self.ray_parallel is not None:
@@ -306,6 +318,7 @@ class DistributedReadiness(Contract):
     # Empty selects the registered nodes; this is a summary, not a plan.
     server_ids: list[str] = Field(default_factory=list, max_length=50)
     model_asset: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,80}$")
+    comparison_engine: Literal["sglang", "vllm"] | None = None
     pd_transport: Literal["rdma", "ssh_tcp"] | None = None
     context_length: int | None = Field(default=None, strict=True, ge=512, le=262144)
     concurrency: int | None = Field(default=None, strict=True, ge=1, le=8)
@@ -317,10 +330,16 @@ class DistributedReadiness(Contract):
         import re
 
         if self.model_asset is None and (self.objective != "resource_efficiency"
-                or any(v is not None for v in (self.pd_transport, self.context_length, self.concurrency, self.ttft_slo_ms))):
+                or any(v is not None for v in (self.pd_transport, self.context_length, self.concurrency, self.ttft_slo_ms, self.comparison_engine))):
             raise ValueError("筛选部署方案需指定模型资产 ID")
         if len(set(self.server_ids)) != len(self.server_ids):
             raise ValueError("选择的服务器不能重复")
         if any(not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value) for value in self.server_ids):
             raise ValueError("服务器标识无效")
         return self
+
+
+class DistributedAdoption(Contract):
+    query: DistributedReadiness
+    expected_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    plan: DistributedPlan

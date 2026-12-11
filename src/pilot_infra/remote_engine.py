@@ -2,22 +2,42 @@
 
 import base64
 import contextlib
+import os
 import re
 import select
 import socketserver
 import threading
 import time
 import uuid
+from pathlib import Path
 
 from .asset_service import AssetService
 from .engine import SGLangEngine, VLLMEngine
-from .fleet_worker import checked_page_size, layout_observer_available
+from .fleet_worker import checked_page_size, layout_observer_available, node_engine_command
 from .resource_registry import ResourceRegistry
 from .store import digest
 
 
 def node_operation_id(host_job, action):
     return uuid.uuid5(uuid.NAMESPACE_URL, "pilot:" + host_job + ":" + action).hex
+
+
+def timing_origin(root, transport):
+    try:
+        if os.name == "nt":
+            import winreg
+
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography") as key:
+                identity = winreg.QueryValueEx(key, "MachineGuid")[0]
+        else:
+            identity = Path("/etc/machine-id").read_text(encoding="ascii").strip()
+        machine = uuid.UUID(identity)
+    except (AttributeError, OSError, ValueError):
+        return None
+    if not machine.int or transport not in {"local", "ssh", "ssh_chain", "existing_tunnel"}:
+        return None
+    return {"method": "host_perf_counter_httpx_sse_v1", "client_sha256": digest([str(machine), str(Path(root).resolve())]),
+            "transport": transport}
 
 
 def startup_observation(sample):
@@ -216,6 +236,8 @@ class RemoteEngine(SGLangEngine):
         previous = self.call("lookup", {"operation_id": operation})
         if previous:
             request.update({k: previous["request"][k] for k in ("deadline", "boot_id") if k in previous["request"]})
+            if action == "calibrate" and request.get("calibration_schema") == 4 and previous["request"].get("calibration_schema") == 3:
+                request["calibration_schema"] = 3
             if not same_node_request(previous, request):
                 raise ValueError("Original remote operation has different effects")
         if action == "launch":
@@ -292,7 +314,9 @@ class RemoteEngine(SGLangEngine):
         request = {"gpu_uuids": gpu_uuids, "min_free_mib": min_free_mib,
                    "workload": {"input_tokens": inputs[0], "concurrency": concurrency[0], "output_tokens": load["max_new_tokens"]}}
         if gpu_total_mib is not None:
-            request.update(gpu_total_mib=gpu_total_mib, calibration_schema=3)
+            versions = (self.image.get("environment") or {}).get("packages") or {}
+            inspect_allocator = self.image.get("stack_recipe", {}).get("platform") == "cuda" and versions.get("sglang") == "0.5.17"
+            request.update(gpu_total_mib=gpu_total_mib, calibration_schema=4 if inspect_allocator else 3)
         return self.operation("calibrate", cancelled, request)
 
     def verify_identity(self, ready=True):
@@ -469,7 +493,11 @@ class RemoteEngine(SGLangEngine):
     def test(self, adapter, cancelled=lambda: False, plan=None):
         self.endpoint()
         result = super().test(adapter, cancelled, plan)
-        result["limits"].append(
-            "Remote timings include the scoped SSH tunnel and network, not pure engine/kernel latency"
-        )
+        origin = timing_origin(self.registry.root, self.server["connection"]["transport"])
+        if origin and (result.get("identity") or {}).get("checks", {}).get("command") is True:
+            command = node_engine_command({"recipe": self.image["stack_recipe"], "image": self.image, "model": self.model,
+                                           "candidate": self.candidate, "gpu_ids": self.task["plan"]["gpu_ids"]}, None,
+                                          self.candidate["serving"].get("page_size"))
+            result["measurement_origin"] = {**origin, "dtype": command[command.index("--dtype") + 1]}
+        result["limits"].append("Client timings include the request path over " + self.server["connection"]["transport"])
         return result

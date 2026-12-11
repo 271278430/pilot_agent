@@ -21,7 +21,9 @@ node harness/runtime/session-repair-store.mjs --apply
 
 模型设置单独评测使用 `python scripts/check_model_settings.py`。测试范围见 [模型设置评测](../model_tests/README.md)。
 
-运行 `python scripts/full_project_check.py --scenarios` 可复跑部署选型、跨机请求与在线优化三个组合案例。加上 `--report-dir 新目录` 会保留 JUnit 逐项结果、汇总及日志。任何跳过都会使本次组合验收返回非零状态。现场模型、GPU 和性能记录见[目标与验收计划](PLAN.md#已有证据和边界)。
+运行 `python scripts/full_project_check.py --scenarios` 可复跑部署选型、跨机请求与在线优化三个组合案例。加上 `--report-dir 新目录` 会保留 JUnit 逐项结果、汇总及日志。摘要按资源选型、跨节点部署和在线优化三组计数。任一组缺席、失败或跳过都会使组合验收返回非零状态。现场模型、GPU 和性能记录见[目标与验收计划](PLAN.md#已有证据和边界)。
+
+发布时使用 `python scripts/full_project_check.py --require-scenarios`。它运行全量检查，从同一次 pytest 的逐项结果核对三个组合案例，三组计数及状态写入同一份 `summary.json`。GitHub CI 也使用这个入口。
 
 - 评测覆盖模型供应商设置、对话选模与协议；不代表其他业务或真实供应商已验收。
 - 业务使用说明以 `src/pilot_infra/usage_guide.json` 为源，运行 `python scripts/update_usage_guide.py` 更新文档。

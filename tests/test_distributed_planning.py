@@ -79,6 +79,21 @@ def test_topology_rejects_duplicate_nodes_missing_ports_and_unsupported_addresse
             DistributedPlan.model_validate(changed)
 
 
+def test_decode_prefix_cache_is_frozen_only_in_the_reviewed_ssh_tcp_role():
+    topology = {**plan(), "pd_transport": "ssh_tcp"}
+    for node in topology["nodes"]:
+        node["rdma_device"] = None
+    assert DistributedPlan.model_validate(topology).model_dump() == DistributedPlan.model_validate(
+        {**topology, "pd_decode_radix_cache": False}).model_dump()
+    enabled = {**topology, "pd_decode_radix_cache": True}
+    assert DistributedPlan.model_validate(enabled).model_dump()["pd_decode_radix_cache"] is True
+    assert [k for k, args in render_commands(enabled).items() if "--disaggregation-decode-enable-radix-cache" in args] == ["decode"]
+    for invalid in ({**plan(), "pd_decode_radix_cache": True}, {**plan("vllm_ray"), "pd_decode_radix_cache": True},
+                    {**topology, "pd_decode_radix_cache": "true"}):
+        with pytest.raises(ValidationError):
+            DistributedPlan.model_validate(invalid)
+
+
 def test_agent_distributed_readiness_never_uses_stale_or_unknown_gpu_occupancy(tmp_path):
     from tests.test_resource_authority import fixture
 

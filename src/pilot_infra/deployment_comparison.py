@@ -11,7 +11,7 @@ from .asset_service import validated_runtime_fingerprint
 from .container_runtime import runtime_digest
 from .engine import QUALITY, VLLMEngine
 from .fleet_worker import layout_observer_available, pid_limit_matches
-from .inference_http import cached_input_tokens, stream_frame
+from .inference_http import GenerationStream, cached_input_tokens
 from .metrics import allocated_gpu_count, gpu_seconds_per_success, summarize
 from .parallel_layout import single_layout
 from .parallel_measurement import verify_layout
@@ -116,14 +116,15 @@ def runtime_conditions(image):
             ("architecture", "platform", "engine", "device_templates", "shared_devices")}, stack.get("python_path"))
 
 
-def frozen_conditions(assets, limits, plan, candidate, result):
+def frozen_conditions(assets, limits, plan, candidate, result, *, placement=False):
     model, image = assets["model"], assets["image"]
     identity, manifest, stack = result["identity"], model["manifest"], image["stack_recipe"]
     environment = image["environment"]
     platform = image["platform"]
     engine = image["engine"]
     require(stack["platform"] == platform and platform in ("musa", "cuda") and stack["engine"] == identity["engine"] == engine
-            and (engine == "sglang" or layout_observer_available(image, plan["serving"]))
+            and (engine == "sglang" or layout_observer_available(image, plan["serving"])
+                 or placement and engine == "vllm" and platform == "cuda" and not plan["serving"].get("parallel"))
             and image["backend"] == "docker" and identity["runtime"] == "remote-docker",
             "unsupported_runtime")
     filenames = {f["path"] for f in manifest["files"]}
@@ -197,12 +198,17 @@ def peak_client_concurrency(rows):
 
 def measured_cases(result, plan, model, gpu_count, started):
     quality = result["quality"]
-    require(len(quality) == len(QUALITY) and all(
-        row["ok"] is True and row["passed"] is True and row["prompt"] == prompt and check(row["output"])
-        and row["events"] and all(e.get("model") == plan["model_asset"] for e in row["events"])
-        and row["output"] == "".join((choice.get("text") or choice.get("delta", {}).get("content") or "")
-                                     for event in row["events"] for choice in event.get("choices", []))
-        for row, (prompt, check) in zip(quality, QUALITY, strict=True)), "quality_failed")
+    require(len(quality) == len(QUALITY), "quality_failed")
+    for row, (prompt, check) in zip(quality, QUALITY, strict=True):
+        replay = GenerationStream(model=plan["model_asset"])
+        try:
+            for event in row["events"]:
+                require(event.get("model") == plan["model_asset"], "quality_failed")
+                replay.accept(event)
+        except ValueError as exc:
+            raise Incomparable("quality_failed") from exc
+        require(row["ok"] is True and row["passed"] is True and row["prompt"] == prompt
+                and row["output"] == replay.output and check(replay.output), "quality_failed")
     require(result["gates"]["quality"] is True and result["gates"]["test_complete"] is True, "incomplete_measurements")
     workload = plan["workload"]
     matrix = {(length, concurrency) for length in workload["input_lengths"] for concurrency in workload["concurrency"]}
@@ -223,18 +229,22 @@ def measured_cases(result, plan, model, gpu_count, started):
         upper = benchmark.model_vocabulary(model)
         hashes = [digest(benchmark.payload(base, length, workload, f"{concurrency}:sample-{i}", upper)) for i in range(len(rows))]
         require(hashes == case["input_payload_digests"], "workload_mismatch")
+        if "warmup_payload_digests" in case:
+            require(case["warmup_payload_digests"] == [digest(benchmark.payload(base, length, workload, f"{concurrency}:warmup-{i}", upper))
+                                                        for i in range(len(warm))], "workload_mismatch")
         for row in [*warm, *rows]:
             samples.append(row)
-            text, usage = "", {}
+            replay = GenerationStream(native=not vllm, model=plan["model_asset"] if vllm else None)
             try:
                 for event in row["events"]:
                     if vllm:
                         require(event.get("model") == plan["model_asset"], "incomplete_measurements")
-                    text, usage, _ = stream_frame(event, not vllm, text, usage)
+                    replay.accept(event)
             except ValueError as exc:
                 raise Incomparable("incomplete_measurements") from exc
             cached = row.get("cached_input_tokens")
-            require(row["ok"] is True and text and text == row["output"]
+            usage = replay.usage
+            require(row["ok"] is True and replay.output and replay.output == row["output"]
                     and row["input_tokens"] == usage.get("prompt_tokens") == length
                     and type(usage.get("completion_tokens")) is int and row["output_tokens"] == usage["completion_tokens"] == expected
                     and (type(cached) is int and 0 <= cached <= length or vllm and cached is None and workload["cache_mode"] == "cold")
@@ -277,7 +287,7 @@ def measured_cases(result, plan, model, gpu_count, started):
     return output, client_ids | server_ids
 
 
-def load_run(service, db, summary, *, max_bytes=None, optimization=None, operator_module=False):
+def load_run(service, db, summary, *, max_bytes=None, optimization=None, operator_module=False, placement=False):
     job_id = summary["job_id"]
     job = db.execute("SELECT * FROM operations WHERE id=?", (job_id,)).fetchone()
     require(job, "job_not_found")
@@ -327,7 +337,13 @@ def load_run(service, db, summary, *, max_bytes=None, optimization=None, operato
         plan = {**plan, "serving": candidate["serving"]}
         summary["effective_settings"] = result.get("runtime_settings", {})
     require(assets["image"]["platform"] == observation["accelerator_platform"], "device_mismatch")
-    conditions = frozen_conditions(assets, limits, plan, candidate, result)
+    conditions = frozen_conditions(assets, limits, plan, candidate, result, placement=placement)
+    if placement:
+        config = assets["model"]["manifest"]["config"]
+        conditions["comparison"] = {"origin": result.get("measurement_origin"), "engine": assets["image"]["engine"],
+                                    "protocol": result["protocol"], "workload_digest": result["protocol_digest"],
+                                    "model_config": digest(config), "platform": assets["image"]["platform"],
+                                    "warmup_verified": all("warmup_payload_digests" in case for case in result["cases"])}
     devices, conditions["gpu_type"] = device_identity(observation, identity, plan["gpu_ids"])
     for operation_id in (change["id"], job_id):
         probe = service.store.path(task_id, f"jobs/{operation_id}/probe.json")
@@ -386,6 +402,34 @@ def layout_difference(first_run, second_run, *, compare_recipes=False):
     if not smaller.items() <= larger.items():
         return "device_mismatch"
     if first.keys() != second.keys() or any(first[k]["cached_input_tokens"] != second[k]["cached_input_tokens"] for k in first):
+        return "workload_mismatch"
+    return None
+
+
+def placement_difference(first_run, second_run):
+    (a, left, first, a_requests, a_container), (b, right, second, b_requests, b_container) = first_run, second_run
+    if a_container == b_container or a_requests & b_requests:
+        return "reused_evidence"
+    if a["node"][0] == b["node"][0]:
+        return layout_difference(first_run, second_run, compare_recipes=True)
+    if a["node"][1] == b["node"][1] or set(left.values()) & set(right.values()):
+        return "device_mismatch"
+    ca, cb = a["comparison"], b["comparison"]
+    if ca["protocol"] != cb["protocol"] or ca["engine"] != cb["engine"]:
+        return "engine_protocol_mismatch"
+    if a["assets"][0] != b["assets"][0] or ca["model_config"] != cb["model_config"]:
+        return "asset_mismatch"
+    origins = [data["origin"] for data in (ca, cb)]
+    if not all(isinstance(o, dict) and set(o) == {"method", "client_sha256", "transport", "dtype"} and
+               o["method"] == "host_perf_counter_httpx_sse_v1" and sha(o["client_sha256"]) and
+               o["transport"] in {"ssh", "ssh_chain", "existing_tunnel", "local"} and o["dtype"] == "bfloat16" for o in origins):
+        return "measurement_origin_missing"
+    if origins[0] != origins[1]:
+        return "measurement_origin_mismatch"
+    sa, sb = a["settings"], b["settings"]
+    if (sa[0]["context_length"] != sb[0]["context_length"] or sa[1:4] != sb[1:4] or sa[-2:] != sb[-2:]
+            or not ca["warmup_verified"] or not cb["warmup_verified"] or ca["workload_digest"] != cb["workload_digest"] or first.keys() != second.keys()
+            or any(first[k]["cached_input_tokens"] != second[k]["cached_input_tokens"] for k in first)):
         return "workload_mismatch"
     return None
 

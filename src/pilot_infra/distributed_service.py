@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .asset_service import AssetService, validated_runtime_fingerprint
 from .distributed_contracts import (
+    DistributedAdoption,
     DistributedDraftCopy,
     DistributedInspection,
     DistributedPlan,
@@ -164,10 +165,10 @@ class DistributedService:
             from .pd_recommend import recommend
 
             result = recommend(self, request, servers, owner=owner, session_id=session_id)
-            if session_id and not owner and len(servers) == 1 and result.get("model_manifest_digest"):
+            if session_id and not owner and servers and result.get("model_manifest_digest"):
                 from .deployment_decision import shared_decision
 
-                if shared := shared_decision(self, session_id, request, result["model_manifest_digest"], servers[0]["id"]):
+                if shared := shared_decision(self, session_id, request, result["model_manifest_digest"], [s["id"] for s in servers]):
                     result["deployment_advice"]["shared_layout_decision"] = shared
             return result
         readiness = {item["server_id"]: item for item in self.assets.node_readiness()}
@@ -547,7 +548,42 @@ class DistributedService:
                 "execution_blockers": blockers,
                 "limitations": limitations}
 
-    def create(self, args, session_id=None):
+    def adopt(self, args):
+        adoption = DistributedAdoption.model_validate(args)
+        query = adoption.query.model_dump(exclude_none=True)
+        with self.store.db() as db:
+            existing = db.execute("SELECT 1 FROM pd_tasks WHERE request_id=?", (adoption.plan.request_id,)).fetchone()
+        proposal = None if existing else self.readiness(query, owner=True).get("asset_proposal")
+        return self.create(adoption.plan.model_dump(), adoption={"query": query, "sha256": adoption.expected_digest},
+                           proposal=proposal)
+
+    def _check_adoption(self, db, plan, adoption, proposal):
+        from .pd_recommend import adoption_digest
+
+        stale = "双机资源建议已变化，请重新比较后采纳。"
+        if not proposal or proposal.get("adoption_sha256") != adoption["sha256"]:
+            raise ValueError(stale)
+        nodes = [{**role, "limits": proposal["limits_per_node"],
+                  **{k: supplied[k] for k in ("address", "ports", "rdma_device", "rdma_devices")}}
+                 for role, supplied in zip(proposal["roles"], plan["nodes"], strict=True)]
+        expected = {k: plan[k] for k in ("request_id", "title", "served_model_name")}
+        expected.update(mode="sglang_pd", pd_transport=proposal["proposed_transport"], nodes=nodes,
+                        context_length=proposal["context_length"], max_concurrency=proposal["max_concurrency"],
+                        pd_memory_fraction=proposal["mem_fraction_static"], duration_seconds=proposal["limits_per_node"]["duration_seconds"])
+        for option in ("pd_decode_radix_cache", "pd_online_serving"):
+            if plan.get(option) is True:
+                expected[option] = True
+        if DistributedPlan.model_validate(expected).model_dump() != plan:
+            raise ValueError("草稿布局、负载或限额与采纳的双机建议不符。")
+        current = self.preflight(plan)
+        if not current["ready_for_review"]:
+            raise ValueError(current["issues"][0] if current["issues"] else stale)
+        if adoption_digest(proposal, adoption["query"], current["nodes"]) != adoption["sha256"]:
+            raise ValueError(stale)
+        if any(db.execute("SELECT 1 FROM locks WHERE resource=?", (key,)).fetchone() for key in self.resources({"plan": plan})):
+            raise ValueError("设备或端口已由其他Pilot任务预留")
+
+    def create(self, args, session_id=None, *, adoption=None, proposal=None):
         plan = DistributedPlan.model_validate(args).model_dump()
         request_digest = digest(plan)
         with self.store.db() as db:
@@ -560,13 +596,19 @@ class DistributedService:
                 if (task["plan_digest"] != digest(task["plan"])
                         or DistributedPlan.model_validate(task["plan"]).model_dump() != plan):
                     raise ValueError("任务请求ID已用于不同拓扑")
+                if adoption and (task.get("adoption") != adoption or task.get("session_id")):
+                    raise ValueError("任务请求ID已用于其他资源建议。")
                 if session_id and task.get("session_id") != session_id:
                     raise ValueError("跨机草稿属于其他会话")
                 return task
             self.store.require_available_assets(*(node[k] for node in plan["nodes"] for k in ("image_asset", "model_asset")))
+            if adoption:
+                self._check_adoption(db, plan, adoption, proposal)
             task = {"id": uuid.uuid4().hex, "plan": plan, "plan_digest": request_digest,
                     "server_ids": [n["server_id"] for n in plan["nodes"]], "status": "draft",
                     "restored": True, "created_at": self.clock()}
+            if adoption:
+                task["adoption"] = adoption
             if session_id:
                 task["session_id"] = session_id
             db.execute("INSERT INTO pd_tasks VALUES(?,?,?)",
@@ -673,15 +715,16 @@ class DistributedService:
                     **{key: result[key] for key in ("comparison", "limitations", "retest", "formal_acceptance") if key in result}}
         plan = DistributedPlan.model_validate(task["plan"])
         formal = self._formal_run_summary(task)
+        options = {key: True for key in ("pd_decode_radix_cache", "pd_online_serving") if getattr(plan, key)}
         if request.run_id:
             if plan.mode != "sglang_pd":
                 raise ValueError("A historical PD inspection requires a PD plan")
             if formal and formal["run_id"] == request.run_id:
                 return {"task_id": request.task_id, "selected_run_id": request.run_id, "integrity": True,
-                        "mode": plan.mode, "formal_run": formal, "ready_for_execution": False}
+                        "mode": plan.mode, "formal_run": formal, "ready_for_execution": False, **options}
             return {"task_id": request.task_id, "selected_run_id": request.run_id, "integrity": True,
                     "title": plan.title, "mode": plan.mode, "served_model_name": plan.served_model_name,
-                    "ready_for_execution": False, **self._archived_observations(request, task, plan)}
+                    "ready_for_execution": False, **options, **self._archived_observations(request, task, plan)}
         assets = {(a["server_id"], a["kind"], a["asset_id"]): a for a in self.assets.rows("fleet_assets")}
         models, images = self.assets.projected()
         projected = {(a["server_id"], kind, a["id"]): a for kind, group in (("model", models), ("image", images)) for a in group}
@@ -769,6 +812,7 @@ class DistributedService:
             **({"prior_single_node_baselines": baselines} if baselines else {}),
             "pd_parallel": plan.pd_parallel.model_dump() if plan.pd_parallel else None,
             "pd_runtime": plan.pd_runtime.model_dump() if plan.pd_runtime else None,
+            **options,
             **({"ray_parallel": plan.ray_parallel.model_dump()} if plan.ray_parallel else {}),
             **({"ray_capacity": role_capacity_inputs(plan, plan.nodes[0])} if plan.mode != "sglang_pd" else {}),
             "ready_for_execution": False,
@@ -930,7 +974,7 @@ class DistributedService:
         return {**checked, "nodes": [{**row, **observed[row["server_id"]]} for row in checked["nodes"]]}
 
     def review(self, task_id):
-        from .pd_site_adapter import SiteAdmissionPending
+        from .pd_site_adapter import SiteAdmissionPending, UnsupportedSiteObservation
 
         if service := self.ray_service(self.get(task_id)):
             return service.review(task_id)
@@ -957,6 +1001,7 @@ class DistributedService:
         review_digest = digest(scope)
         review = {"digest": review_digest, "scope": scope, "created_at": self.clock()}
         enrollment = None
+        supported = True
         if task["plan"].get("ray_site") and checked["ready_for_review"]:
             self.adapter.preflight({**task, "review": review}, checked)
             checked = {**checked, "ready_for_execution": True, "execution_blockers": []}
@@ -969,6 +1014,9 @@ class DistributedService:
                 raise ValueError(self.execution_blocker)
             try:
                 self.adapter.preflight(candidate, checked)
+            except UnsupportedSiteObservation as error:
+                supported = False
+                checked = {**checked, "ready_for_execution": False, "execution_blockers": [str(error)]}
             except SiteAdmissionPending as pending:
                 # The control profile pins this very digest. Let the Owner take the
                 # material to each site without installing a startable review.
@@ -985,12 +1033,12 @@ class DistributedService:
                     or current["plan_digest"] != task["plan_digest"]
                     or digest(current["plan"]) != current["plan_digest"]):
                 raise ValueError("任务状态已变化，请重新审阅")
-            if enrollment is None:
+            if enrollment is None and supported:
                 current["review"] = review
             db.execute("UPDATE pd_tasks SET data=? WHERE id=?", (json.dumps(current), task_id))
         if enrollment is not None:
             return {"task": current, "preflight": checked, "review_digest": None, "site_enrollment": enrollment}
-        return {"task": current, "preflight": checked, "review_digest": review_digest}
+        return {"task": current, "preflight": checked, "review_digest": review_digest if supported else None}
 
     @staticmethod
     def resources(task):
@@ -1327,8 +1375,7 @@ class DistributedService:
         current_scope = self._scope(task, checked)
         if not checked["ready_for_review"] or digest(current_scope) != expected_digest:
             raise ValueError("节点观测、授权或资产变化；请重新审阅")
-        if (task["plan"]["mode"] == "sglang_pd"
-                and self.reviewed_pd_state_requirements(task) is None):
+        if task["plan"]["mode"] == "sglang_pd" and self.reviewed_pd_state_requirements(task) is None:
             raise ValueError("模型额外状态的逐设备独立核验尚未接入；不能启动在线PD")
         # Adapter readiness must be read-only and precede any resource lock.
         if self.execution_blocker:
@@ -1349,6 +1396,8 @@ class DistributedService:
             # and this claim cannot start a task with a stale review.
             locked_check = self.preflight(current["plan"])
             material = current_review_material(current["plan"], site=current_scope.get("auxiliary_transport") == "tcp")
+            if confirm_pins := getattr(self.adapter, "confirm_pins", None):
+                confirm_pins(current_scope["nodes"])
             # External observations are already authenticated and compared above.
             # Under the lock compare every local input again without contacting a node.
             if (not locked_check["ready_for_review"] or digest(locked_check["nodes"]) != local_nodes_digest
@@ -1447,10 +1496,30 @@ class DistributedService:
                 raise ValueError("任务操作已变化，不覆盖当前状态")
             db.execute("UPDATE pd_tasks SET data=? WHERE id=?", (json.dumps(task), task["id"]))
 
-    def _stop(self, task, failed=False, recovering=False):
+    def _stop(self, task, failed=False, recovering=False, serving_member=None):
         with self.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
             current = json.loads(db.execute("SELECT data FROM pd_tasks WHERE id=?", (task["id"],)).fetchone()[0])
+            if self.store.online_member(db, task["id"]):
+                from os import getpid
+
+                from repopilot.environment import process_running, process_start_id
+
+                member = db.execute("SELECT * FROM serving_members WHERE task_id=? AND phase!='released'", (task["id"],)).fetchone()
+                frozen = json.loads(member["snapshot"])
+                if (not serving_member or serving_member[0] != member["service_id"] or member["role"] != "drain" and member["phase"] != "cleanup"
+                        or frozen.get("run_id") != current.get("run_id") or frozen.get("digest") != current["review"]["digest"]):
+                    raise ValueError("Retire the online PD member through its serving service")
+                if current["status"] in {"stopped", "failed"} and current.get("restored") is True:
+                    return current
+                worker = current.get("serving_stop_worker")
+                if (worker and process_running(worker["pid"], worker["start"]) or db.execute(
+                        "SELECT 1 FROM serving_requests WHERE service_id=? AND task_id=? AND status='running'",
+                        (member["service_id"], task["id"])).fetchone()):
+                    return current
+                current["serving_stop_worker"] = {"ticket": serving_member[1], "pid": getpid(), "start": process_start_id(getpid())}
+            elif serving_member:
+                raise ValueError("Original online PD member changed during retirement")
             allowed = ({"starting", "stopping", "unknown"} if recovering else
                        {"starting", "unknown"} if failed else {"running", "unknown"})
             if current["status"] not in allowed or current.get("run_id") != task.get("run_id"):

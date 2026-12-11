@@ -58,6 +58,21 @@ window.__ModuleLoader__.load({
       ['Unknown layout decision','未找到该比较结论。'],
       ['Saved layout decision changed','已保存的比较结论未通过校验。'],
       ['Select the owning Pilot task Session','请选择任务所属的对话。'],
+      ['Service changes require an idle reviewed Pilot root Session','服务变更要求所属的主对话处于空闲状态，并开启审阅执行。'],
+      ['PD deployment belongs to another session','此 PD 部署属于其他对话。'],
+      ['Online PD service belongs to another session','此 PD 在线服务属于其他对话。'],
+      ['Use the global Owner service workbench','请从全局 Owner 服务工作台选择部署。'],
+      ['The PD baseline or service revision changed','PD 基线或服务版本已变化。'],
+      ['The selected deployment no longer matches the PD baseline','所选部署已不符合该 PD 基线。'],
+      ['The selected deployment changed after acceptance','所选部署在验收后已变化。'],
+      ['Online PD requires an explicitly approved, accepted and unexpired running deployment','原 PD 运行须已批准在线请求、通过验收且仍在租约内。'],
+      ['Online PD requires matching MUSA groups and immutable model weights','两端须使用等宽 MUSA 卡组和相同的已核验模型。'],
+      ['Original PD deployment is unavailable','原 PD 部署已不可用。'],
+      ['PD generation, acceptance, lease or device reservations changed','原 PD 运行、验收结果、租约或设备预留已变化。'],
+      ['The registered PD site does not support online inference','登记的 PD 站点尚不支持在线推理。'],
+      ['Original PD site permission or resource grant changed','原 PD 站点的权限或资源授权已变化。'],
+      ['The accepted PD generation changed','已验收的 PD 运行已变化。'],
+      ['Cannot retire a different PD generation','只能退役原来绑定的 PD 运行。'],
       ['Pilot root Session required','请选择任务所属的对话。'],
     ])
     const localizedMap = entries => new Proxy(entries, { get: (target, key) => typeof target[key] === 'string' ? T(target[key]) : target[key] })
@@ -568,19 +583,24 @@ window.__ModuleLoader__.load({
       }
       function SoftwareRecipeForm({onSaved}) {useLocale();
         const [models,setModels]=useState([]),[modelId,setModelId]=useState('')
+        const [rows,setRows]=useState('2048'),[width,setWidth]=useState('4096')
         const [servers,setServers]=useState([]),[node,setNode]=useState(''),[images,setImages]=useState([]),[image,setImage]=useState(''),[template,setTemplate]=useState('http_metrics'),[id,setId]=useState(''),[label,setLabel]=useState(''),[python,setPython]=useState('/usr/bin/python3'),[error,setError]=useState(''),[busy,setBusy]=useState(false)
         useEffect(()=>{let active=true;rpc('resource-catalog',{}).then(v=>{if(active){setServers(v.servers);setNode(v.servers[0]?.id??'')}}).catch(e=>setError(e.message));return()=>{active=false}},[])
         useEffect(()=>{let active=true;setModelId('');rpc('asset-catalog',{}).then(v=>{if(active)setModels(v.assets.filter(a=>a.server_id===node&&a.kind==='model'&&a.status==='ready'))}).catch(e=>{if(active)setError(e.message)});return()=>{active=false}},[node])
         useEffect(()=>{let active=true;setImages([]);setImage('');setError('');if(node)rpc('asset-docker-inventory',{server_id:node}).then(v=>{if(active){setImages(v.images);setImage(v.images[0]?.Id??'');setError('')}}).catch(e=>{if(active)setError(e.message)});return()=>{active=false}},[node])
-        const input=(name,value,change)=>h('label',null,name,h('input',{value,required:true,disabled:busy,onChange:e=>change(e.target.value)}))
+        const isBf16=template==='rmsnorm_bf16_cuda',shape=[Number(rows),Number(width)]
+        const validShape=shape.every(n=>Number.isSafeInteger(n)&&n>0)&&shape[0]<=8192&&shape[1]<=16384&&shape[0]*shape[1]<=8388608
+        const input=(name,value,change,options={})=>h('label',null,name,h('input',{value,required:true,disabled:busy,onChange:e=>change(e.target.value),...options}))
         return h('details',{className:'infra-card'},h('summary',null,T('登记软件验证配方')),h('p',null,T('固定节点、已有镜像、镜像内解释器与独立检查。自定义编译配方也可通过业务 CLI 登记。')),
-          h('form',{onSubmit:async e=>{e.preventDefault();setBusy(true);setError('');try{await rpc('workbench-save-profile',{expected_revision:0,recipe:{id,label,server_id:node,image_digest:image,python,template,timeout:template==='pd_vllm_shared'?600:120,...template==='pd_vllm_shared'?{model_asset_id:modelId}:{}}});await onSaved()}catch(e){setError(e.message)}finally{setBusy(false)}}},
+          h('form',{onSubmit:async e=>{e.preventDefault();if(isBf16&&!validShape)return;setBusy(true);setError('');try{await rpc('workbench-save-profile',{expected_revision:0,recipe:{id,label,server_id:node,image_digest:image,python,template,timeout:template==='pd_vllm_shared'?600:120,...isBf16?{benchmark_shape:shape}:{},...template==='pd_vllm_shared'?{model_asset_id:modelId}:{}}});await onSaved()}catch(e){setError(e.message)}finally{setBusy(false)}}},
             input(T('配方ID'),id,setId),input(T('配方名称'),label,setLabel),h('label',null,T('已登记服务器'),h('select',{value:node,disabled:busy,onChange:e=>setNode(e.target.value)},...servers.map(s=>h('option',{key:s.id,value:s.id},s.label)))),
             h('label',null,T('节点已有固定镜像'),h('select',{value:image,disabled:busy,onChange:e=>setImage(e.target.value)},...images.map(i=>h('option',{key:i.Id,value:i.Id},(i.RepoTags??[]).join(', ')+' · '+i.Id.slice(7,19))))),
-            input(T('镜像内 Python 绝对路径'),python,setPython),h('label',null,T('独立验证模板'),h('select',{value:template,disabled:busy,onChange:e=>setTemplate(e.target.value)},h('option',{value:'http_metrics'},T('推理评测指标脚本')),h('option',{value:'cpu_profile'},'CPU profiling'),h('option',{value:'gpu_profile_cuda'},T('CUDA 热点采集')),h('option',{value:'gpu_profile_musa'},T('MUSA 热点采集')),h('option',{value:'rmsnorm_cuda'},T('CUDA RMSNorm 数值与性能')),h('option',{value:'rmsnorm_torch'},T('PyTorch RMSNorm 候选')),h('option',{value:'rmsnorm_musa'},T('MUSA RMSNorm 候选')),h('option',{value:'pd_vllm_shared'},T('vLLM 0.8.5 同机1P1D KV复用验证')))),
+            input(T('镜像内 Python 绝对路径'),python,setPython),h('label',null,T('独立验证模板'),h('select',{value:template,disabled:busy,onChange:e=>setTemplate(e.target.value)},h('option',{value:'http_metrics'},T('推理评测指标脚本')),h('option',{value:'cpu_profile'},'CPU profiling'),h('option',{value:'gpu_profile_cuda'},T('CUDA 热点采集')),h('option',{value:'gpu_profile_musa'},T('MUSA 热点采集')),h('option',{value:'rmsnorm_cuda'},T('CUDA RMSNorm 数值与性能')),h('option',{value:'rmsnorm_torch'},T('PyTorch RMSNorm 候选')),h('option',{value:'rmsnorm_musa'},T('MUSA RMSNorm 候选')),h('option',{value:'rmsnorm_bf16_cuda'},T('CUDA BF16 RMSNorm 数值与性能')),h('option',{value:'pd_vllm_shared'},T('vLLM 0.8.5 同机1P1D KV复用验证')))),
+            isBf16&&h('section',null,input(T('服务热点输入行数'),rows,setRows,{type:'number',min:1,max:8192}),input(T('服务热点输入宽度'),width,setWidth,{type:'number',min:1,max:16384}),
+              h('p',{className:'infra-meta'},T('按服务 trace 中的 BF16 主输入填写二维形状，最多 8388608 个元素。'))),
             template==='pd_vllm_shared'&&h('section',null,h('label',null,T('本节点已核验模型'),h('select',{required:true,value:modelId,disabled:busy,onChange:e=>setModelId(e.target.value)},h('option',{value:''},T('请选择模型')),...models.map(m=>h('option',{key:m.asset_id,value:m.asset_id},m.label)))),h('p',{className:'infra-meta'},T('使用上游 SharedStorageConnector 的调试路径，验证实际KV存取和输出一致性；不建立在线或跨机器PD服务。'))),
             h('p',{className:'infra-meta'},T('指标脚本验证统计口径；CUDA和MUSA模板验证数值与固定形状性能。GPU任务启动前检查配额与占用。')),
-            h('button',{type:'submit',disabled:busy||!image,className:'infra-primary'},T('保存软件配方'))),error&&h('p',{role:'alert',className:'infra-error'},error))
+            h('button',{type:'submit',disabled:busy||!image||(isBf16&&!validShape),className:'infra-primary'},T('保存软件配方'))),error&&h('p',{role:'alert',className:'infra-error'},error))
       }
       const prepChecks = localizedMap({authority:'节点授权',executor:'节点执行器',observation:'整机观测',devices:'所选设备',model:'模型资产',image:'镜像资产',server_cli:'服务命令入口',router_cli:'路由命令入口',sglang_runtime_import:'服务运行时导入',sglang_model_class_import:'所选模型类导入'})
       const prepActions = localizedMap({register_server:'登记该节点',review_policy:'核对节点权限和配额',prepare_executor:'核验并启用执行器',verify_node:'重新核验节点目录',refresh_observation:'刷新整机观测',check_selected_gpus:'检查所选卡号及显存',wait_for_idle_gpus:'等待所选设备空闲',register_asset:'登记节点上的资产',verify_local_asset:'核验本地资产',settle_asset_operation:'核对原资产操作',complete_runtime_recipe:'补全运行配方',verify_image_cli:'检查镜像命令入口',fix_image_dependencies:'补齐镜像依赖',verify_on_idle_gpu:'使用空闲卡核验入口',align_image_flags:'核对配方与镜像参数',verify_runtime_import:'核验服务运行时',verify_model_import:'选择当前模型并核验模型类'})
@@ -621,10 +641,44 @@ window.__ModuleLoader__.load({
       const sitePins=localizedMap({configured:'已登记两个服务身份',missing:'请登记控制端和观察端的 UID',invalid:'请修正站点身份登记'})
       const siteSSH=localizedMap({verified:'SSH 身份已核验',disabled:'服务器已停用',unsupported:'此接入方式不支持站点检查',unverified:'请核对 SSH 主机指纹',unavailable:'无法连接已登记的 SSH 节点'})
       const siteEndpoints=localizedMap({verified:'已核对套接字对端身份',missing:'缺少站点目录或套接字',untrusted:'请核对套接字路径、权限和属主',unpinned:'缺少可核对的服务身份',unavailable:'无法核对监听服务',unchecked:'尚未检查'})
-      function PDSiteCheck({serverId}) {useLocale();
+      function PDSiteCheck({serverId,registrationRevision}) {useLocale();
         const [report,setReport]=useState(null),[busy,setBusy]=useState(false),[failed,setFailed]=useState(false)
         const pending=useRef(null)
-        useEffect(()=>()=>{pending.current=null},[serverId])
+        const [registration,setRegistration]=useState(null),[control,setControl]=useState(''),[observer,setObserver]=useState('')
+        const [saving,setSaving]=useState(false),[registrationError,setRegistrationError]=useState(''),[removing,setRemoving]=useState(false)
+        const [registrationNotice,setRegistrationNotice]=useState('')
+        const registrationCall=useRef(null)
+        useEffect(()=>{
+          setBusy(false);setFailed(false);setReport(null);setSaving(false);setRegistration(null)
+          setRegistrationError('');setRegistrationNotice('');setRemoving(false)
+          return()=>{pending.current=null;registrationCall.current=null}
+        },[serverId,registrationRevision])
+        const editable=Number.isSafeInteger(registrationRevision)&&registrationRevision>=1
+        const active=editable&&registration?.server_id===serverId&&registration.server_revision===registrationRevision?registration:null
+        const uid=n=>Number.isSafeInteger(n)&&n>=1&&n<=4294967294
+        const valid=uid(Number(control))&&uid(Number(observer))&&Number(control)!==Number(observer)
+        async function changeRegistration(action){
+          if(!editable||registrationCall.current||action!=='read'&&!active||action==='save'&&!valid||action==='remove'&&!removing)return
+          const ticket={};registrationCall.current=ticket;setSaving(true);setRegistrationError('');setRegistrationNotice('');setRemoving(false)
+          if(action!=='read'){pending.current=null;setBusy(false);setFailed(false);setReport(null)}
+          try{
+            const write=action!=='read'
+            const payload={server_id:serverId,...write?{server_revision:registrationRevision,expected_version:active.version}:{},
+              ...action==='save'?{control_uid:Number(control),observer_uid:Number(observer)}:action==='remove'?{remove:true}:{}}
+            const row=await rpc(write?'distributed-site-save':'distributed-site-registration',payload)
+            if(registrationCall.current!==ticket)return
+            const empty=row?.control_uid===null&&row?.observer_uid===null
+            if(row?.server_id!==serverId||row.server_revision!==registrationRevision||typeof row.version!=='string'||!/^[a-f0-9]{64}$/.test(row.version)||
+              typeof row.has_rdma!=='boolean'||typeof row.route_changed!=='boolean'||(empty?(row.has_rdma||row.route_changed):
+              (!uid(row.control_uid)||!uid(row.observer_uid)||row.control_uid===row.observer_uid))||
+              (action==='remove'&&!empty)||(action==='save'&&(row.control_uid!==payload.control_uid||row.observer_uid!==payload.observer_uid||
+              row.has_rdma!==active.has_rdma||row.route_changed)))throw new Error(T('回执与当前操作不符'))
+            setRegistration(row);setControl(String(row.control_uid??''));setObserver(String(row.observer_uid??''))
+            if(write)setRegistrationNotice(action==='save'?'已保存本机服务身份，可重新检查 PD 站点服务。':'已删除本机站点登记。')
+          }catch(error){
+            if(registrationCall.current===ticket){setRegistration(null);setRegistrationError(error.message)}
+          }finally{if(registrationCall.current===ticket){registrationCall.current=null;setSaving(false)}}
+        }
         async function check(){
           if(pending.current)return
           const ticket={};pending.current=ticket
@@ -640,14 +694,29 @@ window.__ModuleLoader__.load({
           finally{if(pending.current===ticket){pending.current=null;setBusy(false)}}
         }
         return h('div',{className:'infra-evidence'},
-          btn(T(busy?'正在检查 PD 站点服务…':'检查 PD 站点服务'),check,busy),
+          btn(T(busy?'正在检查 PD 站点服务…':'检查 PD 站点服务'),check,busy||saving),
           failed&&h('p',{role:'alert'},T('未取得该节点的站点检查结果，请重试。')),
           report?.server_id===serverId&&h('div',{role:'status'},
             h('p',null,siteSSH[report.ssh]+' · '+sitePins[report.pins]),
             ...[['control','控制服务'],['observer','独立观察服务']].map(([role,label])=>
               h('p',{key:role},T(label)+' · '+siteEndpoints[report.endpoints[role].status])),
             h('small',null,T('最近检查')+' · ',h('time',{dateTime:new Date(report.received_at*1000).toISOString()},
-              new Date(report.received_at*1000).toLocaleString(locale?.getSnapshot().active??'zh-CN')))))
+              new Date(report.received_at*1000).toLocaleString(locale?.getSnapshot().active??'zh-CN')))),
+          editable&&h('details',{onToggle:e=>{if(e.currentTarget.open&&!active&&!registrationError)changeRegistration('read')}},
+            h('summary',null,T('PD 站点服务身份登记')),
+            registrationError&&h('p',{role:'alert'},domainDiagnostic(registrationError)),
+            registrationNotice&&h('p',{role:'status'},T(registrationNotice)),
+            btn(T('重新读取站点登记'),()=>changeRegistration('read'),saving),
+            active&&h('div',null,
+              active.route_changed&&h('p',{role:'status'},T(active.has_rdma?'SSH 接入已变化，请先删除含 RDMA 绑定的旧登记。':'SSH 接入已变化，请核对服务身份后重新保存。')),
+              h('label',null,T('控制服务 UID'),h('input',{type:'number',min:1,max:4294967294,step:1,value:control,disabled:saving||removing,onChange:e=>setControl(e.target.value)})),
+              h('label',null,T('独立观察服务 UID'),h('input',{type:'number',min:1,max:4294967294,step:1,value:observer,disabled:saving||removing,onChange:e=>setObserver(e.target.value)})),
+              h('p',{className:'infra-meta'},T('填写节点上两个不同的非 root 服务 UID。登记保存在本机。')),
+              btn(T('保存服务身份'),()=>changeRegistration('save'),saving||removing||!valid||(active.route_changed&&active.has_rdma)||
+                (!active.route_changed&&Number(control)===active.control_uid&&Number(observer)===active.observer_uid)),
+              active.control_uid!==null&&(removing?h('div',null,h('p',{role:'status'},T('删除将清除此节点的两个服务身份和已登记的 RDMA 绑定。')),
+                btn(T('确认删除站点登记'),()=>changeRegistration('remove'),saving),btn(T('取消'),()=>setRemoving(false),saving)):
+                btn(T('删除站点登记'),()=>setRemoving(true),saving)))))
       }
       const rdmaSiteStates=localizedMap({not_registered:'尚未登记',untrusted_route:'SSH 接入身份尚未核验',unavailable:'无法读取节点',
         registration_changed:'节点登记已变化',evidence_incomplete:'站点证据不完整',verified:'站点四项检查通过',no_record:'尚无站点核验记录'})
@@ -1088,7 +1157,7 @@ window.__ModuleLoader__.load({
             rayCapacity(data.mode,data.ray_capacity),
             !rayRun&&(data.formal_execution_blocker||!data.formal_run)&&h('p',{className:'infra-meta'},T(data.formal_execution_blocker??'正式跨机推理待验收')),
             rayRun,
-            data.mode==='sglang_pd'&&formalPDRun(data.formal_run),
+            data.mode==='sglang_pd'&&formalPDRun(data.formal_run,data.pd_decode_radix_cache),
             data.mode==='sglang_pd'&&h('label',null,T('导入试跑回执'),h('input',{type:'file',accept:'.json,application/json',disabled:importing,onChange:importReceipt})),
             data.mode==='sglang_pd'&&h('label',null,T('导入推理负载测量'),h('input',{type:'file',accept:'.json,application/json',disabled:importing,onChange:e=>importReceipt(e,true)})),
             importError&&h('p',{role:'alert'},domainDiagnostic(importError)),
@@ -1256,6 +1325,21 @@ window.__ModuleLoader__.load({
         const platforms=rows('platforms')
         const references=rows('references').filter(row=>row&&platforms.includes(row.platform)&&
           Object.hasOwn(platformGuidance,row.guidance)&&typeof row.title==='string'&&typeof row.url==='string'&&isHttpsReference(row.url))
+        const versionScopes=rows('version_scopes').filter(row=>row&&scope.has(row.server_id)&&platforms.includes(row.platform)&&['cuda','musa'].includes(row.platform))
+        function versionDetails(row){
+          const toolkit=row.platform==='cuda'?'CUDA Toolkit':'MUSA Toolkit'
+          const source=row.platform==='cuda'?'cuda_version_json':'musa_toolkit_package'
+          const observed=row.toolkit_source===source&&typeof row.toolkit_version==='string'&&/^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(row.toolkit_version)&&runId(row.operation_id)&&sha(row.evidence_sha256)
+          const origin=row.platform==='cuda'?'https://docs.nvidia.com/cuda/archive/':'https://docs.mthreads.com/musa-sdk/version-'
+          const match=observed&&(row.guide_version===row.toolkit_version||(row.platform==='musa'&&row.guide_version==='4.3.x'&&row.toolkit_version.startsWith('4.3.')))
+          const url=row.platform==='cuda'?origin+row.guide_version+'/':origin+row.guide_version+'/introduction/'
+          return h('div',{key:row.server_id+'/'+(row.image_asset??'')},
+            h('strong',null,[row.server_id,row.image_asset].filter(Boolean).join(' · ')),
+            h('p',null,T('GPU 驱动')+' · '+(Array.isArray(row.drivers)&&row.drivers.length?row.drivers.join(', '):T('待核对'))+' · '+toolkit+' · '+(observed?row.toolkit_version:T('待核对'))+
+              ' · '+T('引擎版本')+' · '+(row.engine_version&&runId(row.operation_id)&&sha(row.evidence_sha256)?row.engine+' '+row.engine_version:T('待核对'))),
+            observed&&(match&&row.guide_url===url?h('a',{href:url,target:'_blank',rel:'noopener noreferrer'},toolkit+' '+row.guide_version):
+              h('span',null,T('此版本暂无收录的专版资料。'))))
+        }
         const next=Object.hasOwn(knowledgeSteps,knowledge.next_step)?knowledgeSteps[knowledge.next_step]:knowledgeSteps.verify_environment
         const failure=observations.find(row=>row.status==='observed_failure'||row.status==='observed_success'&&row.runtime_import?.status==='observed_failure')
         return h('details',{'aria-label':T('部署知识与实测经验')},
@@ -1293,6 +1377,7 @@ window.__ModuleLoader__.load({
           knowledge.method==='controlled_baseline'&&h('details',null,h('summary',null,T('通用验证流程')),
             h('p',null,T('核验资源与环境，固定模型和负载测量基线。根据观测一次只调整一个因素，复测质量和性能，归档结果并核对现场恢复。'))),
           references.length>0&&h('details',null,h('summary',null,T('厂商参考资料')),
+            ...versionScopes.map(versionDetails),
             ...references.map(row=>h('p',{key:row.url},h('a',{href:row.url,target:'_blank',rel:'noopener noreferrer'},row.title),
               ' · '+platformGuidance[row.guidance]))))
       }
@@ -1474,9 +1559,30 @@ window.__ModuleLoader__.load({
         return h('details',null,h('summary',null,T('阶段内采到的最大已用显存')),h('p',null,T('读数来自整张 GPU。采样间隔内可能出现更高的占用。')),
           h('dl',{className:'infra-readiness'},...rows))
       }
+      function allocatorHighWater(value,gpus){
+        if(value?.source!=='torch_cuda_native_allocator'||value.scope!=='process_since_init_or_last_reset'||
+          !Array.isArray(value.ranks)||value.ranks.length!==gpus.length)return null
+        const phases=localizedMap({loaded:'加载后',warmed:'预热后',generated:'生成后'})
+        const rows=[]
+        for(const [i,rank] of value.ranks.entries()){
+          if(rank?.rank!==i||rank.gpu_id!==gpus[i])return null
+          for(const [phase,label] of Object.entries(phases)){
+            const reading=rank.checkpoints?.[phase]
+            if(!reading||![reading.allocated_peak_bytes,reading.reserved_peak_bytes].every(n=>Number.isSafeInteger(n)&&n>=0)||
+              reading.allocated_peak_bytes>reading.reserved_peak_bytes)return null
+            rows.push(h('div',{key:i+'-'+phase},h('dt',null,'Rank '+i+' · GPU '+rank.gpu_id+' · '+label),
+              h('dd',null,T('已分配峰值')+' '+measurementNumber(reading.allocated_peak_bytes/1048576)+' MiB · '+
+                T('已预留峰值')+' '+measurementNumber(reading.reserved_peak_bytes/1048576)+' MiB')))
+          }
+        }
+        return h('details',null,h('summary',null,T('PyTorch 进程显存高水位')),
+          h('p',null,T('各检查点读取本进程分配器自初始化或上次重置以来的峰值。')),
+          h('dl',{className:'infra-readiness'},...rows))
+      }
       function calibrationMeasurementsView(observations,missing,gpus){
         const gaps=localizedMap({rank_device_mapping:'Rank 与物理设备的对应关系',phase_memory_peaks:'分阶段显存峰值',phase_memory_samples:'阶段内显存采样不完整',
-          state_pool_allocation:'状态池分配量',rank_state_pool:'各 rank 的状态池分配',device_memory_samples:'设备剩余显存采样'})
+          state_pool_allocation:'状态池分配量',rank_state_pool:'各 rank 的状态池分配',device_memory_samples:'设备剩余显存采样',
+          rank_allocator_high_water:'PyTorch 进程显存高水位'})
         const stages=localizedMap({before_start:'启动前',loaded:'加载后',warmed:'预热后',generated:'生成后'})
         const unmeasured=Array.isArray(missing)?missing.filter(key=>Object.hasOwn(gaps,key)):[]
         const mapping=observations?.rank_device_mapping
@@ -1497,6 +1603,7 @@ window.__ModuleLoader__.load({
             ...pools.map(row=>h('p',{key:row.rank},'Rank '+row.rank+' → GPU '+row.gpu_id+' · '+T('槽数')+' '+row.slots+' · '+T('层数')+' '+row.layers,
               h('br'),T('实际存储')+' '+row.storage_bytes+' B · Conv '+row.conv_bytes+' B ('+row.conv_dtypes.join(', ')+') · SSM '+row.ssm_bytes+' B ('+row.ssm_dtype+')'))),
           calibrationMemoryWindows(observations?.phase_memory_samples,gpus),
+          mapped&&!unmeasured.includes('rank_allocator_high_water')&&allocatorHighWater(observations?.rank_allocator_high_water,gpus),
           samples.length>0&&h('details',null,h('summary',null,T('阶段结束时的剩余显存')),...samples),
           observations?.state_pool_log&&statePoolLog(observations.state_pool_log))
       }
@@ -1541,14 +1648,23 @@ window.__ModuleLoader__.load({
       const layoutMetrics={resource_efficiency:['gpu_seconds_per_success','每个成功请求的 GPU·秒'],
         latency:['ttft_p95_ms','首 token 延迟 P95 (ms)'],throughput:['ttft_goodput.requests_per_second','每秒达标请求']}
       const layoutReasons=localizedMap({needs_ttft_slo:'请设置首 token 延迟目标，以测量每秒达标请求。',awaiting_tests:'请完成其余布局的独立验收后再次比较。',
+        engine_protocol_mismatch:'计时接口不同。请选择同一引擎比较服务器。',measurement_origin_missing:'缺少客户端计时来源或精度回执，请重新测量。',
+        measurement_origin_mismatch:'计时客户端或连接方式不同，请用同一客户端和连接方式重新测量。',
         candidate_limit:'候选过多。请缩小节点范围后再次比较。',tied:'本批测量的最优值并列。',slo_unmet:'本批布局都未满足首 token 延迟目标。'})
       function layoutEvidence(report,candidates){
         const rows=report.results
         if(!evidenceSha(report.evidence_sha256)||report.tested_layouts!==report.total_layouts||
            !Array.isArray(rows)||rows.length!==report.total_layouts||new Set(rows.map(row=>row?.job_id)).size!==rows.length)return false
+        const sites=report.comparison_scope==='across_servers'
+        if(sites&&(!Array.isArray(report.server_ids)||report.server_ids.length<2||JSON.stringify(report.server_ids)!==JSON.stringify([...new Set(rows.map(r=>r?.server_id))].sort())||
+           report.timing_scope!=='host_client_end_to_end'||report.cost_scope!=='timed_gpu_seconds_only'||report.precision!=='bfloat16'||
+           !['local','ssh','ssh_chain','existing_tunnel'].includes(report.transport)))return false
         if(!rows.every(row=>row&&jobId(row.job_id)&&jobId(row.task_id)&&evidenceSha(row.evidence_sha256)&&jobId(row.launch_job_id)&&
           evidenceSha(row.launch_evidence_sha256)&&evidenceSha(row.model_manifest_sha256)&&/^sha256:[a-f0-9]{64}$/.test(row.image_digest)&&
-          (!row.calibration||calibrationSource(row.calibration))&&row.server_id===rows[0].server_id&&typeof row.server_id==='string'&&
+          (!row.calibration||calibrationSource(row.calibration))&&typeof row.server_id==='string'&&
+          (sites?row.model_manifest_sha256===rows[0].model_manifest_sha256&&['sglang','vllm'].includes(row.engine)&&row.engine===rows[0].engine&&
+            (!report.comparison_engine||row.engine===report.comparison_engine)&&
+            ['cuda','musa'].includes(row.platform)&&Number.isFinite(row.gpu_seconds_per_success)&&row.gpu_seconds_per_success>=0:row.server_id===rows[0].server_id)&&
           Number.isSafeInteger(row.input_tokens)&&row.input_tokens>0&&Number.isSafeInteger(row.output_tokens)&&row.output_tokens>0&&
           (row.peak_client_concurrency===undefined||Number.isSafeInteger(row.peak_client_concurrency)&&row.peak_client_concurrency===report.concurrency)&&
           Array.isArray(row.gpu_ids)&&row.gpu_ids.length>0&&new Set(row.gpu_ids).size===row.gpu_ids.length&&row.gpu_ids.every(n=>Number.isSafeInteger(n)&&n>=0)&&
@@ -1558,6 +1674,8 @@ window.__ModuleLoader__.load({
             const sample=obs?.cases?.[0]
             const value=report.objective==='throughput'?sample?.ttft_goodput?.requests_per_second:sample?.[report.metric]
             return candidate?.nodes.length===1&&candidate.nodes[0].server_id===row.server_id&&JSON.stringify(candidate.nodes[0].gpu_ids)===JSON.stringify(row.gpu_ids)&&
+              (!sites||candidate.engine===row.engine&&candidate.nodes[0].model_asset===row.model_asset&&candidate.nodes[0].image_asset===row.image_asset&&
+                sample?.gpu_seconds_per_success===row.gpu_seconds_per_success)&&
               obs?.status==='measured'&&obs.task_id===row.task_id&&obs.job_id===row.job_id&&obs.evidence_sha256===row.evidence_sha256&&
               obs.launch_job_id===row.launch_job_id&&obs.launch_evidence_sha256===row.launch_evidence_sha256&&
               obs.model_manifest_sha256===row.model_manifest_sha256&&obs.image_digest===row.image_digest&&
@@ -1574,7 +1692,7 @@ window.__ModuleLoader__.load({
           !Number.isSafeInteger(report.tested_layouts)||!Number.isSafeInteger(report.total_layouts)||report.total_layouts<2||
           report.tested_layouts<0||report.tested_layouts>report.total_layouts)return null
         const metric=T(layoutMetrics[report.objective][1])
-        const heading=T('同负载布局比较'),measured=report.status==='measured'
+        const heading=T(report.comparison_scope==='across_servers'?'同负载跨服务器比较':'同负载布局比较'),measured=report.status==='measured'
         if(measured&&!layoutEvidence(report,candidates))return h('p',{role:'alert'},T('比较结论与本次实测作业不一致。'))
         const reason=layoutReasons[report.reason]??deploymentComparisonReasons[report.reason]
         if(!measured)return ['not_comparable','awaiting_tests'].includes(report.status)&&h('section',{'aria-label':heading},h('h5',null,heading),
@@ -1582,8 +1700,11 @@ window.__ModuleLoader__.load({
         const winner=report.winner
         return h('section',{'aria-label':heading},h('h5',null,heading),h('p',null,winner?
           T('本批实测优选')+' · '+winner.server_id+' · TP '+winner.gpu_ids.length+' · '+metric+' '+measurementNumber(winner.value):reason),
+          report.comparison_scope==='across_servers'&&h('p',null,T('从同一客户端测量端到端请求，包含到各服务器的网络耗时。成本按计时批次的 GPU 秒计。')+' · '+report.precision+' · '+report.transport),
           h('details',null,h('summary',null,T('已测布局')+' '+report.tested_layouts+' / '+report.total_layouts),
             ...report.results.map(row=>h('div',{key:row.job_id},h('p',null,row.server_id+' · GPU '+row.gpu_ids.join(', ')+' · '+metric+' '+measurementNumber(row.value)),
+              row.engine&&h('p',null,[row.engine+' '+(row.engine_version??''),row.gpu_model,row.driver,
+                T('每个成功请求的 GPU·秒')+' '+measurementNumber(row.gpu_seconds_per_success)].filter(Boolean).join(' · ')),
               h('p',null,T('输入 / 输出 token')+' '+row.input_tokens+' / '+row.output_tokens+' · '+T('计时请求')+' '+row.successful+'/'+row.attempted,
                 Number.isFinite(row.mem_fraction_static)&&' · '+T('静态显存比例')+' '+row.mem_fraction_static),
               row.peak_client_concurrency!==undefined&&h('p',null,T('客户端在途请求峰值')+' '+row.peak_client_concurrency),
@@ -1649,6 +1770,7 @@ window.__ModuleLoader__.load({
       function deploymentAdviceView(advice,label,openDraft,scope,modelDigest,requestControl,openTask,saveControl){
         const report=advice.layout_comparison
         const sameLoad=report?.objective===advice.objective&&report.context_length===advice.context_length&&report.concurrency===advice.concurrency&&
+          (report.comparison_engine??null)===(advice.comparison_engine??null)&&
           (report.ttft_slo_ms??null)===(advice.experiment_protocol?.ttft_slo_ms??null)
         const card=(row,index)=>h('section',{key:index},h('h5',null,deploymentTopologies[row.topology]+' · '+row.engine),
           h('p',null,T(row.basis==='calibrated_trial'?'按本次负载完成校准':row.basis==='reviewed_draft'?'草稿已通过静态预检':'根据容量估算'),' · GPU '+row.total_gpus,
@@ -1694,10 +1816,65 @@ window.__ModuleLoader__.load({
           advice.alternatives.length>0&&h('details',null,h('summary',null,T('其他可比较方案')), ...advice.alternatives.map(card)),
           hybridCapacity(advice,modelDigest),deploymentKnowledge(advice,scope))
       }
-      function PDRecommendation({tasks,models,servers=[],openDraft,openProposal,openTask,conversation}){
+      function PairDraftAdoption({proposal,query,onSaved}){
+        const [title,setTitle]=useState(T('双节点推理方案')),[model,setModel]=useState('')
+        const [prefix,setPrefix]=useState(false),[online,setOnline]=useState(false)
+        const [site,setSite]=useState({prefill:{},decode:{}}),[busy,setBusy]=useState(false),[error,setError]=useState(''),[saved,setSaved]=useState(null)
+        const submission=useRef({}),current=useRef(true)
+        useEffect(()=>{current.current=true;return ()=>{current.current=false}},[])
+        const limits=proposal.limits_per_node,rdma=proposal.proposed_transport==='rdma'
+        const ports=role=>role==='prefill'?['api','bootstrap','router']:['api']
+        const field=(role,name,label,type='text')=>h('label',{key:name},label,h('input',{type,required:true,disabled:busy||Boolean(saved),
+          value:site[role][name]??'',...(type==='number'?{min:1024,max:65535,step:1}:{}),
+          onChange:e=>{const value=e.target.value;setError('');setSite(prev=>({...prev,[role]:{...prev[role],[name]:value}}))}}))
+        async function submit(event){
+          event.preventDefault()
+          if(submission.current.busy||saved)return
+          const nodes=proposal.roles.map(row=>{
+            const values=site[row.role],devices=rdma?(values.rdma??'').split(/[,，]/).map(s=>s.trim()).filter(Boolean):[]
+            return {...row,address:(values.address??'').trim(),limits,rdma_device:devices.length===1?devices[0]:null,
+              rdma_devices:devices.length>1?devices:[],ports:Object.fromEntries(ports(row.role).map(k=>[k,Number(values[k])]))}
+          })
+          if(title.trim().length<2||!/^[a-zA-Z0-9_.-]{1,80}$/.test(model.trim())||nodes.some(n=>!n.address||
+            Object.values(n.ports).some(v=>!Number.isInteger(v)||v<1024||v>65535)||rdma&&!n.rdma_device&&!n.rdma_devices.length)){
+            setError(T('请补齐方案名称、服务模型名及两端接口和端口。'));return
+          }
+          const plan={title:title.trim(),served_model_name:model.trim(),mode:'sglang_pd',nodes,pd_transport:proposal.proposed_transport,
+            context_length:proposal.context_length,max_concurrency:proposal.max_concurrency,pd_memory_fraction:proposal.mem_fraction_static,
+            duration_seconds:limits.duration_seconds}
+          if(!rdma&&prefix)plan.pd_decode_radix_cache=true
+          if(!rdma&&online)Object.assign(plan,{pd_online_serving:true,max_new_tokens:32})
+          const key=JSON.stringify(plan)
+          if(submission.current.key!==key)submission.current={key,id:crypto.randomUUID()}
+          plan.request_id=submission.current.id;submission.current.busy=true;setBusy(true);setError('')
+          try{
+            const task=await rpc('distributed-adopt',{query,expected_digest:proposal.adoption_sha256,plan})
+            if(!current.current)return
+            if(!jobId(task?.id)||!evidenceSha(task.plan_digest)||task.adoption?.sha256!==proposal.adoption_sha256||!sameFields(query,task.adoption.query)||
+              task.plan?.request_id!==plan.request_id||!sameFields(plan,task.plan)||
+              ['pd_online_serving','pd_decode_radix_cache'].some(key=>(task.plan[key]===true)!==(plan[key]===true)))
+              throw new Error(T('返回的准备状态与当前方案不一致。请重新读取。'))
+            setSaved(task);await onSaved(task.id)
+          }catch(e){if(current.current)setError(e.message)}
+          finally{submission.current.busy=false;if(current.current)setBusy(false)}
+        }
+        return h('details',null,h('summary',null,T('采纳双机建议')),h('form',{onSubmit:submit},
+          h('label',null,T('方案名称'),h('input',{required:true,maxLength:100,value:title,disabled:busy||Boolean(saved),onChange:e=>setTitle(e.target.value)})),
+          h('label',null,T('统一服务模型名'),h('input',{required:true,maxLength:80,value:model,disabled:busy||Boolean(saved),onChange:e=>setModel(e.target.value)})),
+          !rdma&&h('label',{className:'infra-check'},h('input',{type:'checkbox',checked:prefix,disabled:busy||Boolean(saved),onChange:e=>setPrefix(e.target.checked)}),T('启用 Decode 设备前缀缓存')),
+          !rdma&&h('label',{className:'infra-check'},h('input',{type:'checkbox',checked:online,disabled:busy||Boolean(saved),onChange:e=>setOnline(e.target.checked)}),T('验收通过后允许在线请求')),
+          !rdma&&online&&onlinePDScope({pd_online_serving:true,max_concurrency:proposal.max_concurrency,max_new_tokens:32,duration_seconds:limits.duration_seconds}),
+          ...proposal.roles.map(row=>h('fieldset',{key:row.role},h('legend',null,row.role+' · '+row.server_id),
+            field(row.role,'address',T('节点专用 IPv4')),...ports(row.role).map(name=>field(row.role,name,T('端口')+' · '+name,'number')),
+            rdma&&field(row.role,'rdma',T('RDMA 设备名')+' ('+T('逗号分隔')+')'))),
+          error&&h('p',{role:'alert'},domainDiagnostic(error)),saved?h('p',{role:'status'},T(saved.status==='draft'?'已保存待审阅的双机草稿':'已找到原双机任务'),' · ',saved.id):
+            h('button',{type:'submit',disabled:busy,className:'infra-primary'},T('核对资源并保存草稿'))))
+      }
+      function PDRecommendation({tasks,models,servers=[],openDraft,openProposal,openTask,onAdopted,conversation}){
         const [model,setModel]=useState(''),[transport,setTransport]=useState(''),[result,setResult]=useState(null),[busy,setBusy]=useState(false),[error,setError]=useState('')
         const [contextLength,setContextLength]=useState(''),[concurrency,setConcurrency]=useState(''),[ttftSlo,setTtftSlo]=useState('')
         const [objective,setObjective]=useState('resource_efficiency'),[selected,setSelected]=useState([])
+        const [comparisonEngine,setComparisonEngine]=useState('')
         const ticket=useRef(0),pending=useRef(false),requests=useRef(new Map())
         const [,refreshRequests]=useState(0)
         const [savedDecision,setSavedDecision]=useState(''),[saving,setSaving]=useState(false),savingRef=useRef(false)
@@ -1724,6 +1901,7 @@ window.__ModuleLoader__.load({
           pending.current=true;setBusy(true);setError('');setResult(null)
           try{
             const query={model_asset:model,server_ids:selected,objective,...(transport?{pd_transport:transport}:{}),
+              ...(comparisonEngine?{comparison_engine:comparisonEngine}:{}),
               ...(contextLength?{context_length:Number(contextLength)}:{}),...(concurrency?{concurrency:Number(concurrency)}:{}),
               ...(ttftSlo?{ttft_slo_ms:Number(ttftSlo)}:{})}
             const value=await rpc('distributed-readiness',query)
@@ -1743,10 +1921,20 @@ window.__ModuleLoader__.load({
                 Array.isArray(row.required_checks)&&row.required_checks.every(v=>typeof v==='string')&&row.required_checks.includes('review_ray_site'))&&
               (row.basis!=='calibrated_trial'||calibratedTrial(row,advice,value.model_manifest_digest))&&
               (row.proposal_template==null||row.nodes.length===1&&row.topology!=='prefill_decode'&&matchesProposal(row.proposal_template,row.nodes[0],'deploy_verify',value.model_manifest_digest))
+            const pair=value?.asset_proposal
+            if(pair?.adoption_sha256&&(!evidenceSha(pair.adoption_sha256)||!['ssh_tcp','rdma'].includes(pair.proposed_transport)||
+              transport&&pair.proposed_transport!==transport||pair.context_length!==(query.context_length??1024)||pair.max_concurrency!==(query.concurrency??1)||
+              !Number.isInteger(pair.tensor_ranks_per_node)||pair.tensor_ranks_per_node<1||pair.tensor_ranks_per_node>8||
+              !Number.isFinite(pair.mem_fraction_static)||pair.mem_fraction_static<=0||pair.mem_fraction_static>=1||
+              !['cpu_cores','memory_gib','disk_gib','duration_seconds'].every(k=>Number.isFinite(pair.limits_per_node?.[k])&&pair.limits_per_node[k]>0)||
+              !Array.isArray(pair.roles)||pair.roles.length!==2||new Set(pair.roles.map(n=>n?.server_id)).size!==2||
+              !pair.roles.every((n,i)=>n?.role===['prefill','decode'][i]&&scope.has(n.server_id)&&typeof n.model_asset==='string'&&typeof n.image_asset==='string'&&
+                Array.isArray(n.gpu_ids)&&n.gpu_ids.length===pair.tensor_ranks_per_node&&n.gpu_ids.every(g=>Number.isInteger(g)&&g>=0)&&new Set(n.gpu_ids).size===n.gpu_ids.length)))
+              throw new Error(T('部署建议与本次筛选条件不一致，请重新比较。'))
             if(!value||(value.model_asset!==undefined&&value.model_asset!==model)||(advice!==undefined&&
               (!advice||advice.objective!==objective||!Number.isInteger(advice.context_length)||!Number.isInteger(advice.concurrency)||
                (contextLength&&advice.context_length!==Number(contextLength))||(concurrency&&advice.concurrency!==Number(concurrency))||
-               (advice.experiment_protocol?.ttft_slo_ms??null)!==(ttftSlo?Number(ttftSlo):null)||
+               (advice.experiment_protocol?.ttft_slo_ms??null)!==(ttftSlo?Number(ttftSlo):null)||(advice.comparison_engine??'')!==comparisonEngine||
                !['baseline_available','needs_evidence'].includes(advice.status)||!Object.hasOwn(deploymentExperiments,advice.next_experiment)||
                (advice.preferred!==null&&!acceptable(advice.preferred))||!Array.isArray(advice.alternatives)||!advice.alternatives.every(acceptable)||
                !Array.isArray(advice.blocking_checks)||!advice.blocking_checks.every(k=>typeof k==='string')||
@@ -1823,6 +2011,8 @@ window.__ModuleLoader__.load({
                 'aria-invalid':!validConcurrency,onChange:e=>change(setConcurrency,e.target.value)})),
               h('label',null,T('首 token 延迟目标（毫秒，可选）'),h('input',{type:'number',min:0,max:600000,step:'any',value:ttftSlo,
                 'aria-invalid':!validTtft,onChange:e=>change(setTtftSlo,e.target.value)})),
+              h('label',null,T('实测比较使用的引擎'),h('select',{'aria-label':T('实测比较使用的引擎'),value:comparisonEngine,onChange:e=>change(setComparisonEngine,e.target.value)},
+                h('option',{value:''},T('全部引擎')),h('option',{value:'sglang'},'SGLang'),h('option',{value:'vllm'},'vLLM'))),
               h('label',null,T('PD 传输方式'),h('select',{'aria-label':T('PD 传输方式'),value:transport,onChange:e=>change(setTransport,e.target.value)},h('option',{value:''},T('全部传输方式')),h('option',{value:'rdma'},'RDMA'),h('option',{value:'ssh_tcp'},'SSH/TCP'))))),
           issue&&h('p',{role:'alert'},issue),
           btn(T('比较当前条件'),recommend,busy||!valid,true,{'aria-busy':busy}),error&&h('p',{role:'alert'},domainDiagnostic(error)),
@@ -1857,7 +2047,9 @@ window.__ModuleLoader__.load({
               result.asset_proposal.limits_per_node&&h('p',null,T('每个节点的拟用配额')+' · '+result.asset_proposal.limits_per_node.cpu_cores+' CPU · '+
                 result.asset_proposal.limits_per_node.memory_gib+' GiB RAM · '+result.asset_proposal.limits_per_node.disk_gib+' GiB disk · '+result.asset_proposal.limits_per_node.duration_seconds+' s'),
               ...result.asset_proposal.roles.map(n=>h('p',{key:n.role},n.role+' · '+n.server_id+' · GPU '+n.gpu_ids.join(', ')+' · '+n.model_asset+' · '+n.image_asset)),
-              h('p',null,result.asset_proposal.next_checks.map(label).join(' / '))),
+              h('p',null,result.asset_proposal.next_checks.map(label).join(' / ')),
+              onAdopted&&result.asset_proposal.adoption_sha256&&h(PairDraftAdoption,{key:result.asset_proposal.adoption_sha256,
+                query:result.query,proposal:result.asset_proposal,onSaved:onAdopted})),
             ...(result.nodes??[]).map(n=>h('p',{key:n.server_id,className:'infra-meta'},n.server_id+' · '+(n.model_assets??[]).map(a=>a.id).join(', ')+(n.next_checks?.length?' · '+n.next_checks.map(label).join(' / '):''))))),
           h(SavedLayoutDecisions,{openTask,updated:savedDecision,conversation}))
       }
@@ -1888,6 +2080,7 @@ window.__ModuleLoader__.load({
         request_mismatch:'两端记录未关联到同一请求',
         rank_mismatch:'收发记录与预期 rank 布局不符',
         destination_mismatch:'发送目标页或状态槽与 Decode 实际分配不符',
+        prefix_mismatch:'缓存前缀与本次请求的授权或收发记录不符',
         expected_range_missing:'缺少独立的应传范围清单',
         kv_mismatch:'KV 页与应传范围不符',
         state_mismatch:'模型附加状态与应传范围不符',
@@ -1897,21 +2090,38 @@ window.__ModuleLoader__.load({
         decode_unconfirmed:'未确认同一请求的 Decode 提交',
         auxiliary_unconfirmed:'未确认辅助缓冲区传输'
       })
-      function transferVerification(value){
+      function prefixReceipt(value,enabled){
+        const tokens=value?.reused_tokens,pages=value?.reused_pages_per_rank,transferred=value?.transferred_pages_per_rank
+        if(enabled!==true)return null
+        if(value?.status!=='verified'||!Number.isSafeInteger(tokens)||tokens<0||!Number.isSafeInteger(pages)||pages<0||
+          (tokens===0)!==(pages===0)||pages>0&&tokens%pages!==0||!Array.isArray(transferred)||
+          !transferred.length||transferred.length!==value.verified_ranks||!transferred.every(n=>Number.isSafeInteger(n)&&n>0))
+          return ' · '+T('Decode 前缀复用尚无有效测量')
+        const hit=tokens===0?T('本次请求未命中 Decode 前缀缓存'):T('Decode 复用前缀 token 数')+' '+tokens
+        return ' · '+hit+' · '+T('每个 rank 复用页数')+' '+pages+' · '+T('各 rank 实际传输页数')+' '+transferred.join(' / ')
+      }
+      function transferVerification(value,prefixEnabled){
         const verified=value?.status==='verified'
         const reason=value?.status==='unconfirmed'&&Object.hasOwn(transferReasons,value.reason)&&transferReasons[value.reason]
         const role=value?.role==='prefill'?'Prefill':value?.role==='decode'?'Decode':null
         return h('p',null,T(verified?'逐 rank 传输已核验':'逐 rank 传输待核验'),
           reason&&' · '+reason,role&&' · '+role,
           Number.isSafeInteger(value?.rank)&&value.rank>=0&&' · Rank '+value.rank,
-          Number.isSafeInteger(value?.verified_ranks)&&value.verified_ranks>=0&&' · '+T('已核验的 rank 数')+' '+value.verified_ranks)
+          Number.isSafeInteger(value?.verified_ranks)&&value.verified_ranks>=0&&' · '+T('已核验的 rank 数')+' '+value.verified_ranks,
+          verified&&Array.isArray(value.chunks_per_rank)&&' · '+T('各 rank 传输段数')+' '+value.chunks_per_rank.join(' / '),
+          prefixReceipt(value,prefixEnabled))
       }
-      function formalPDRun(run){
+      function onlinePDScope(plan){
+        if(plan?.pd_online_serving!==true)return null
+        return h('p',null,T('在线请求限于本次双端验收通过的运行和原租约'),' · ',T('最大并发'),' ',String(plan.max_concurrency),
+          ' · ',T('每次请求输出 token 上限'),' ',String(plan.max_new_tokens),' · ',T('任务时限（秒）'),' ',String(plan.duration_seconds))
+      }
+      function formalPDRun(run,prefixEnabled){
         if(!run||!jobId(run.run_id))return null
         const accepted=run.request_verified===true&&jobId(run.request_id)&&evidenceSha(run.evidence_sha256)
         return h('section',{'aria-label':T('正式请求验收')},h('h4',null,T('正式请求验收')),
           h('p',null,T(accepted?'本次模型请求已通过验收':'本次模型请求待验收'),' · ',T(accepted?'请求编号':'运行编号'),' ',h('code',null,accepted?run.request_id:run.run_id)),
-          transferVerification(run.transfer_verification),
+          transferVerification(run.transfer_verification,prefixEnabled),
           run.restored_roles&&h('p',null,T('节点恢复记录'),' · Prefill '+T(run.restored_roles.prefill===true?'已确认':'未确认'),
             ' · Decode '+T(run.restored_roles.decode===true?'已确认':'未确认')))
       }
@@ -1946,7 +2156,7 @@ window.__ModuleLoader__.load({
           h('p',null,'HTTP 200 · ',sample.http.model,' · ',h('code',null,sample.request_id)),
           ...['prefill','decode'].map(role=>h('p',{key:role},(role==='prefill'?'Prefill':'Decode')+' · '+T(
             sample[role]?.status==='collected'?'已保存站点回执':sample[role]?'未确认':'等待观测'))),
-          transferVerification(sample.transfer_verification),
+           transferVerification(sample.transfer_verification,task.plan.pd_decode_radix_cache),
           aux&&h('p',null,T(matched?'辅助 TCP 缓冲区已逐项匹配':'辅助 TCP 缓冲区尚未确认'),
             matched&&(' · '+T('{ranks} 个 rank，{buffers} 个缓冲区，{bytes} 字节')
               .replace('{ranks}',aux.ranks).replace('{buffers}',aux.buffers).replace('{bytes}',aux.payload_bytes))),
@@ -1971,6 +2181,8 @@ window.__ModuleLoader__.load({
         const [data,setData]=useState(null),[tasks,setTasks]=useState([]),[mode,setMode]=useState('sglang_pd'),[transport,setPdTransport]=useState('')
         const [inspected,setInspected]=useState(taskId??null)
         const [memoryFraction,setMemoryFraction]=useState('')
+        const [decodePrefix,setDecodePrefix]=useState(false)
+        const [onlinePD,setOnlinePD]=useState(false),[onlineLimits,setOnlineLimits]=useState({max_concurrency:'2',max_new_tokens:'32',duration_seconds:'1800'})
         const [rayLayout,setRayLayout]=useState(null)
         const [raySite,setRaySite]=useState(null)
         const [rayFraction,setRayFraction]=useState(''),[rayConcurrency,setRayConcurrency]=useState('2')
@@ -1987,6 +2199,8 @@ window.__ModuleLoader__.load({
         const operationPending=useRef(false),cleanupPending=useRef(false),refreshPending=useRef(false),catalogRevision=useRef(0)
         const busy=working||settling
         const [recordParallel,setRecordParallel]=useState(false),[parallel,setParallel]=useState({dp_size:1,ep_size:1,dp_attention:false,dp_lm_head:false,moe_a2a_backend:'none',prefill_memory_fraction:0.18,decode_memory_fraction:0.18,prefill_max_running_requests:2,decode_max_running_requests:2,decode_nextn:false})
+        const prefixSupported=mode==='sglang_pd'&&pdTransport==='ssh_tcp'&&!recordParallel
+        useEffect(()=>{if(!prefixSupported){setDecodePrefix(false);setOnlinePD(false)}},[prefixSupported])
         const portKeys={prefill:['api','bootstrap','router'],decode:['api'],head:['gcs','api','nccl','dashboard','ray_client','node_manager','object_manager','agent_http','agent_grpc','runtime_env','metrics','worker_1','worker_2','worker_3','worker_4'],worker:['node_manager','object_manager','agent_http','agent_grpc','runtime_env','metrics','worker_1','worker_2','worker_3','worker_4']}
         if(mode==='vllm_ray'&&rayLayout&&!raySite){
           for(const [role,node] of [['head',left],['worker',right]]){
@@ -2019,6 +2233,17 @@ window.__ModuleLoader__.load({
           else if(mode==='vllm_ray'&&rayLayout)tuning={ray_parallel:rayLayout}
           else if(mode==='sglang_pd'&&recordParallel)tuning={pd_parallel:parallel}
           else if(mode==='sglang_pd'&&memoryFraction!=='')tuning={pd_memory_fraction:Number(memoryFraction)}
+          if(prefixSupported&&decodePrefix){
+            if(numberList(left.gpus).length!==numberList(right.gpus).length)throw new Error(T('Decode 前缀缓存要求两端 TP 卡数相同。'))
+            tuning.pd_decode_radix_cache=true
+          }
+          if(prefixSupported&&onlinePD){
+            if(numberList(left.gpus).length!==numberList(right.gpus).length)throw new Error(T('PD 在线接流要求两端 TP 卡数相同。'))
+            const c=Number(onlineLimits.max_concurrency),n=Number(onlineLimits.max_new_tokens),s=Number(onlineLimits.duration_seconds)
+            if(![c,n,s].every(Number.isInteger)||c<1||c>8||n<8||n>256||s<120||s>14400)
+              throw new Error(T('请核对在线请求的并发、输出和租约上限。'))
+            Object.assign(tuning,{pd_online_serving:true,max_concurrency:c,max_new_tokens:n,duration_seconds:s})
+          }
           if(mode!=='sglang_pd'){
             const concurrency=Number(rayConcurrency)
             if(!Number.isInteger(concurrency)||concurrency<1||concurrency>8)throw new Error(T('并发须为 1 到 8 之间的整数。'))
@@ -2029,7 +2254,9 @@ window.__ModuleLoader__.load({
             if(!Number.isFinite(fraction)||fraction<=0||fraction>=1)throw new Error(T('显存使用比例须大于 0 且小于 1。'))
             tuning.ray_gpu_memory_utilization=fraction
           }
-          return {request_id:crypto.randomUUID(),title,mode,pd_transport:mode==='sglang_pd'?pdTransport:'rdma',served_model_name:modelName,nodes:[build(left,mode==='sglang_pd'?'prefill':'head'),build(right,mode==='sglang_pd'?'decode':'worker')],...tuning}
+          const drafted=[build(left,mode==='sglang_pd'?'prefill':'head'),build(right,mode==='sglang_pd'?'decode':'worker')]
+          if(tuning.pd_online_serving)for(const node of drafted)node.limits={duration_seconds:tuning.duration_seconds}
+          return {request_id:crypto.randomUUID(),title,mode,pd_transport:mode==='sglang_pd'?pdTransport:'rdma',served_model_name:modelName,nodes:drafted,...tuning}
         }
         async function act(action,args={}){
           const cleanup=action==='recover'||action==='stop'
@@ -2047,7 +2274,12 @@ window.__ModuleLoader__.load({
             else if(action==='review'){
               if(selection!==inspectionRevision.current)return
               const draft=tasks.find(task=>task.id===args.task_id)
-              if(value.task?.id!==args.task_id||!draft||draft.plan_digest&&draft.plan_digest!==value.task.plan_digest)
+              if(value.task?.id!==args.task_id||!draft||draft.plan_digest&&draft.plan_digest!==value.task.plan_digest||
+                (draft.plan?.pd_decode_radix_cache===true)!==(value.task.plan?.pd_decode_radix_cache===true)||
+                (draft.plan?.pd_online_serving===true)!==(value.task.plan?.pd_online_serving===true)||
+                (value.task.plan?.pd_decode_radix_cache===true||value.task.plan?.pd_online_serving===true)&&
+                  (!evidenceSha(draft.plan_digest)||!sameFields(draft.plan,value.task.plan)||
+                    value.task.review&&value.task.review.scope?.plan_digest!==value.task.plan_digest))
                 throw new Error(T('返回的准备状态与当前方案不一致。请重新读取。'))
               const enrollment=reviewSiteEnrollment(value)
               const canStart=value.task.status==='draft'&&value.preflight?.ready_for_execution===true&&
@@ -2069,7 +2301,8 @@ window.__ModuleLoader__.load({
           btn(T('刷新任务状态'),refreshStatus,refreshing),
           starting&&['draft','starting'].includes(tasks.find(t=>t.id===starting)?.status)&&h('p',{role:'status'},T('正在执行已审阅的部署，可刷新任务状态查看进度。')),
           inspected&&h(DistributedPreparation,{key:'inspection-'+inspected,taskId:inspected}),
-          data?h(PDRecommendation,{tasks,models:data.assets?.models??[],servers:data.servers,openDraft:inspectPlan,openProposal,openTask,conversation}):
+          data?h(PDRecommendation,{tasks,models:data.assets?.models??[],servers:data.servers,openDraft:inspectPlan,openProposal,openTask,conversation,
+            onAdopted:async id=>{inspectPlan(id);await refresh()}}):
             !error&&h('p',{role:'status'},T('正在读取任务与资产…')),
           error&&h('p',{role:'alert',className:'infra-error'},domainDiagnostic(error)),
           h('details',{'aria-label':T('新建拓扑草稿')},h('summary',null,T('新建拓扑草稿')),
@@ -2093,6 +2326,15 @@ window.__ModuleLoader__.load({
             mode==='sglang_pd'&&!recordParallel&&h('label',null,T('静态显存比例（两端共用）'),h('input',{type:'number',
               min:'0.001',max:'0.999',step:'0.001',placeholder:'0.18',value:memoryFraction,disabled:busy,
               onChange:e=>{setMemoryFraction(e.target.value);setResult(null)}})),
+            prefixSupported&&h('label',{className:'infra-check'},h('input',{type:'checkbox',checked:decodePrefix,disabled:busy,
+              onChange:e=>{setDecodePrefix(e.target.checked);setResult(null)}}),T('启用 Decode 设备前缀缓存')),
+            prefixSupported&&decodePrefix&&h('p',{className:'infra-meta'},T('两端须使用相同数量的 TP 卡，模型须为纯 K/V。验收分别记录复用页和传输页。')),
+            prefixSupported&&h('label',{className:'infra-check'},h('input',{type:'checkbox',checked:onlinePD,disabled:busy,
+              onChange:e=>{setOnlinePD(e.target.checked);setResult(null)}}),T('验收通过后允许在线请求')),
+            prefixSupported&&onlinePD&&h('fieldset',null,h('legend',null,T('本次在线请求限额')),
+              ...[['max_concurrency','最大并发',1,8],['max_new_tokens','每次请求输出 token 上限',8,256],['duration_seconds','任务时限（秒）',120,14400]].map(([key,label,min,max])=>
+                h('label',{key},T(label),h('input',{type:'number',min,max,step:1,required:true,value:onlineLimits[key],disabled:busy,
+                  onChange:e=>{setOnlineLimits({...onlineLimits,[key]:e.target.value});setResult(null)}})))),
             mode==='sglang_pd'&&h('section',null,h('label',{className:'infra-check'},h('input',{type:'checkbox',checked:recordParallel,disabled:busy,onChange:e=>{setResult(null);setRecordParallel(e.target.checked)}}),T('记录 PD 并行需求')),
               recordParallel&&h('fieldset',null,h('legend',null,T('PD 并行需求（仅记录）')),h('p',{className:'infra-meta'},T('这些字段只记录部分需求，尚无完整配方和按请求核验，不能用于启动或证明兼容。')),
                 ...Object.entries({dp_size:T('DP 数量'),ep_size:T('EP 数量'),prefill_memory_fraction:T('Prefill 显存比例'),decode_memory_fraction:T('Decode 显存比例'),prefill_max_running_requests:T('Prefill 请求上限'),decode_max_running_requests:T('Decode 请求上限')}).map(([key,label])=>h('label',{key},label,h('input',{type:'number',step:key.endsWith('fraction')?'0.01':'1',value:parallel[key],disabled:busy,onChange:e=>{setResult(null);setParallel(v=>({...v,[key]:Number(e.target.value)}))}}))),
@@ -2101,6 +2343,8 @@ window.__ModuleLoader__.load({
             btn(T('静态预检'),()=>{try{act('preflight',payload())}catch(e){setError(e.message)}},busy),h('button',{type:'submit',disabled:busy,className:'infra-primary'},T('保存拓扑草稿')))),
           result&&h('section',null,h('h3',null,result.ready_for_review?T('静态条件已满足'):T('静态条件待处理')),h('p',null,T('方案：')+(result.plan?.title??'')),...(result.issues??[]).map((x,i)=>h('p',{key:i},domainDiagnostic(x))),...(result.execution_blockers??[]).map((x,i)=>h('p',{key:'block-'+i,className:'infra-meta'},T('执行待完成：')+T(x))),...(result.limitations??[]).map((x,i)=>h('p',{key:'limit-'+i,className:'infra-meta'},T(x))),
             !result.approval&&rayCapacity(result.plan?.mode,result.nodes?.find(n=>n.capacity_inputs)?.capacity_inputs),
+            !result.approval&&result.plan?.pd_decode_radix_cache===true&&h('p',null,T('本方案启用 Decode 设备前缀缓存')),
+            !result.approval&&onlinePDScope(result.plan),
             result.enrollment&&h('section',{className:'infra-evidence'},h('h4',null,T('待登记的站点配方')),
               h('p',null,T('首个未确认节点')+' · '+result.enrollment.unconfirmed_server_id),
               h('p',null,T('将各自的配方交给对应节点的管理员，补齐现场字段后重新审阅。')),
@@ -2109,6 +2353,8 @@ window.__ModuleLoader__.load({
                 ()=>saveComparisonJSON(profile,'pilot-pd-'+profile.role+'-'+profile.task_id+'.json'),busy,false,{key:profile.role}))),
             result.approval&&h('section',{className:'infra-evidence'},h('h4',null,T('本次启动范围')),
               h('p',null,result.plan.served_model_name+' · '+T('任务时限（秒）')+' '+result.plan.duration_seconds),
+              result.plan.pd_decode_radix_cache===true&&h('p',null,T('本方案启用 Decode 设备前缀缓存')),
+              onlinePDScope(result.plan),
               rayCapacity(result.plan.mode,result.approval.scope?.nodes?.[0]?.capacity_inputs),
               result.plan.ray_site&&h('p',null,T('站点 overlay 网络 ID'),' ',h('code',null,result.plan.ray_site.network_id)),
               ...result.plan.nodes.map(node=>{
@@ -2132,6 +2378,8 @@ window.__ModuleLoader__.load({
           ...tasks.map(t=>h('section',{key:t.id},
             h('p',null,t.plan.title+' · '+(distributedStates[t.status]??t.status)+(t.status==='draft'?'':T(' · 清理 ')+(t.restored?T('已确认'):T('未确认')))),
             btn(T('查看方案准备状态'),()=>inspectPlan(t.id),false,false,{'aria-pressed':inspected===t.id}),
+            t.plan.pd_online_serving===true&&t.execution_backend==='pd_site_v1'&&jobId(t.run_id)&&
+              h(PDOnlineOperations,{key:t.id+'-'+t.run_id,task:t,disabled:busy}),
             t.plan.pd_parallel&&h('p',{className:'infra-meta'},T(t.plan.pd_runtime?'PD 并行分组':'已记录 PD 并行需求（不可执行）')+' · DP '+t.plan.pd_parallel.dp_size+' · EP '+t.plan.pd_parallel.ep_size+' · '+t.plan.pd_parallel.moe_a2a_backend),
             t.error&&h('p',{className:'infra-error'},domainDiagnostic(t.error)),
             (t.execution_backend==='pd_site_v1'||t.site_readiness)&&h('section',{'aria-label':T('冷启动最近观测')},
@@ -2215,7 +2463,7 @@ window.__ModuleLoader__.load({
             error&&h('p',{className:'infra-error',role:'alert'},error),
             !data?h('p',null,T('正在读取工作区…')):!data.profiles.length?h('p',null,T('尚未登记环境与源码执行器，当前无法创建此类任务。')):
             h('form',{onSubmit:e=>{e.preventDefault();act('create',{request_id:crypto.randomUUID(),title,goal,profile_id:profile,gpu_ids:data.profiles.find(p=>p.id===profile)?.platform==='cpu'?[]:numberList(gpuText)})}},
-              h('div',{className:'infra-form-grid'},h('label',null,T('执行器'),h('select',{value:profile,disabled:busy,onChange:e=>setProfile(e.target.value)},...data.profiles.map(p=>h('option',{key:p.id,value:p.id},p.label)))),
+              h('div',{className:'infra-form-grid'},h('label',null,T('执行器'),h('select',{value:profile,disabled:busy,onChange:e=>setProfile(e.target.value)},...data.profiles.map(p=>h('option',{key:p.id,value:p.id},p.label+(p.benchmark_shape?' · BF16 '+p.benchmark_shape.join(' × '):''))))),
                 h('label',null,T('任务名称'),h('input',{required:true,minLength:2,value:title,disabled:busy,onChange:e=>setTitle(e.target.value)}))),
               h('label',null,T('目标与验证要求'),h('textarea',{required:true,minLength:5,value:goal,disabled:busy,onChange:e=>setGoal(e.target.value),rows:3})),
               data.profiles.find(p=>p.id===profile)?.platform!=='cpu'&&h('label',null,T('独立 GPU 编号（逗号分隔）'),h('input',{value:gpuText,required:true,disabled:busy,onChange:e=>setGpuText(e.target.value)})),
@@ -2227,6 +2475,7 @@ window.__ModuleLoader__.load({
             ...data.tasks.filter(t=>!serverFilter||(t.server_id??t.execution_scope?.server_id??T('未记录服务器'))===serverFilter).map(t=>btn(t.plan.title+' · '+(t.server_id??t.execution_scope?.server_id??T('未记录服务器'))+' · '+({operator:T('算子'),profile:T('性能剖析'),pd:T('PD验证'),build:T('构建')}[t.kind]??T('软件'))+' · '+(states[t.status]??t.status)+' · '+t.id.slice(0,8),()=>{setChosen(t.id);setSource(null);setCandidate(t.candidates.at(-1)?.candidate_id??'')},busy))),
           task&&h('section',{className:'infra-card'},h('h2',null,task.plan.title),h('p',null,task.plan.goal),h('p',null,states[task.status]??task.status),
             task.execution_scope&&h('section',{'aria-label':T('软件执行范围')},h('h3',null,T('方案与执行范围')),h('p',null,T('节点 ')+task.execution_scope.server_id+' · '+task.execution_scope.platform+' · GPU '+(task.execution_scope.gpu_ids.join(',')||T('无'))),h('p',null,T('目录 ')+task.execution_scope.directory),h('p',null,task.execution_scope.cpu_cores+' CPU / '+task.execution_scope.memory_gib+' GiB / '+task.execution_scope.timeout_seconds+T(' 秒')),h('details',null,h('summary',null,T('固定镜像')),h('code',null,task.execution_scope.image_digest))),
+            task.benchmark_shape&&h('p',null,T('基准主输入')+' · BF16 '+task.benchmark_shape.join(' × ')),
             task.session_id&&btn(T('任务对话'),()=>ctx.uiWorkspace.openSession(task.session_id),busy),
             task.status==='draft'&&btn(T('准备隔离工作区'),()=>act('prepare'),busy,true),
             task.status==='prepared'&&!task.active_operation&&h('div',null,
@@ -2576,6 +2825,7 @@ window.__ModuleLoader__.load({
         quality_sample_shortfall:'质量对照样本不足',ttft_sample_shortfall:'首 token 样本不足',request_sample_shortfall:'已完成请求样本不足',
         error_rate:'错误率超限',p95_ms:'端到端 P95 超限',ttft_p95_ms:'首 token P95 超限',quality_rate:'质量通过率低于门槛',
         owner_rollback:'Owner 手动回切',candidate_unhealthy:'候选副本异常',
+        pd_lease_expired:'原 PD 租约到期',release_expired:'灰度部署租约到期',
         rollback_objective_regression:'回滚后的目标指标超出容差',rollback_ttft_slo_unmet:'回滚后的首 token 延迟未达标',
         expired:'已过期',unknown:'需要核对',cancelled:'已取消',rejected:'已拒绝',running:'执行中',queued:'排队中',
         rate_limit:'已达请求速率上限',queue_full:'请求队列已满',request_budget:'请求超出配额',no_healthy_replica:'没有就绪副本',
@@ -2585,15 +2835,19 @@ window.__ModuleLoader__.load({
       const operationState=key=>Object.hasOwn(operationLabels,key)?operationLabels[key]:domainDiagnostic(key)
       function OnlineRequest({service,sessionId,disabled}){
         const serviceId=service.service_id
-        const ready=service.members.filter(m=>m.phase==='ready'&&['baseline','canary','fallback'].includes(m.role))
-        const cap=ready.length?Math.min(service.policy.max_output_tokens,...ready.map(m=>m.max_output_tokens)):0
+        function outputCap(){
+          const ready=service.members.filter(m=>m.phase==='ready'&&['baseline','canary','fallback'].includes(m.role)&&
+            (!m.allocated_nodes||Number.isFinite(m.deadline)&&m.deadline>Date.now()/1000))
+          return ready.length?Math.min(service.policy.max_output_tokens,...ready.map(m=>m.max_output_tokens)):0
+        }
+        const cap=outputCap()
         const [prompt,setPrompt]=useState(''),[receipt,setReceipt]=useState(null),[error,setError]=useState('')
         const [expected,setExpected]=useState(''),[tokenInput,setTokenInput]=useState('')
         const tokens=tokenInput===''?Math.min(32,cap):Number(tokenInput)
         const admitted=Number.isInteger(tokens)&&tokens>0&&tokens<=cap&&prompt.trim()&&new Blob([prompt]).size<=service.policy.max_input_bytes
         const [sending,setSending]=useState(false),pending=useRef(null),active=useRef(false)
         async function send(){
-          if(active.current||disabled||!admitted)return
+          if(active.current||disabled||!admitted||tokens>outputCap())return
           active.current=true
           if(!pending.current||pending.current.prompt!==prompt||pending.current.max_tokens!==tokens||(pending.current.expected_output??'')!==expected)
             pending.current={request_id:crypto.randomUUID(),prompt,max_tokens:tokens,...(expected?{expected_output:expected}:{})}
@@ -2617,7 +2871,7 @@ window.__ModuleLoader__.load({
           receipt&&h('p',{role:'status'},receipt.text||operationState(receipt.reason??receipt.status)),
           error&&h('p',{role:'alert'},domainDiagnostic(error)))
       }
-      function ServingObservation({service,sessionId}){
+      function ServingObservation({service,sessionId,taskId}){
         const [query,setQuery]=useState(''),[result,setResult]=useState(null),[error,setError]=useState(''),[busy,setBusy]=useState(false)
         const generation=useRef(0)
         useEffect(()=>()=>{generation.current++},[])
@@ -2625,9 +2879,10 @@ window.__ModuleLoader__.load({
           const ticket=++generation.current
           setQuery(rid);setBusy(true);setError('');setResult(null)
           try{
-            const reply=await rpc('serving-view',{session_id:sessionId,service_id:service.service_id,request_id:rid})
+            const response=await rpc('serving-view',{session_id:sessionId,service_id:service.service_id,request_id:rid,...(taskId?{task_id:taskId}:{})})
+            const reply=taskId?(response?.services?.length===1?response.services[0]:null):response
             if(reply?.service_id!==service.service_id||!Object.hasOwn(reply,'receipt')||
-              reply.receipt!==null&&(reply.receipt?.service_id!==service.service_id||reply.receipt?.request_id!==rid))
+              reply.receipt!==null&&(reply.receipt?.service_id!==service.service_id||reply.receipt?.request_id!==rid||taskId&&reply.receipt?.task_id!==taskId))
               throw new Error(T('回执与当前操作不符'))
             if(ticket===generation.current)setResult(reply)
           }catch(e){if(ticket===generation.current)setError(e.message)}
@@ -2641,38 +2896,108 @@ window.__ModuleLoader__.load({
           btn(T('查询请求回执'),()=>lookup(query),busy||!/^[a-zA-Z0-9_-]{1,100}$/.test(query)),error&&h('p',{role:'alert'},domainDiagnostic(error)),
           result&&!receipt&&h('p',{role:'status'},T('未找到这条请求的回执。')),
           receipt&&h('div',null,h('p',null,receipt.request_id+' · '+operationState(receipt.status)),
-            receipt.deployment&&h('p',null,receipt.deployment.machine_id+' · '+receipt.deployment.candidate_id+
-              (Array.isArray(receipt.deployment.allocated_gpu_ids)?' · GPU '+receipt.deployment.allocated_gpu_ids.join(', '):'')),
+            receipt.deployment&&(Array.isArray(receipt.deployment.allocated_nodes)?allocationList(receipt.deployment.allocated_nodes):
+              h('p',null,[receipt.deployment.machine_id,receipt.deployment.candidate_id,
+                Array.isArray(receipt.deployment.allocated_gpu_ids)&&'GPU '+receipt.deployment.allocated_gpu_ids.join(', ')].filter(Boolean).join(' · '))),
             h('pre',null,JSON.stringify(receipt,null,2))))
       }
-      function ServiceControlPanel({service,sessionId,tasks,act,busy,disabled}){
+      function allocationList(nodes){
+        return h('ul',null,...nodes.filter(n=>['prefill','decode'].includes(n?.role)&&Array.isArray(n.gpu_ids)).map(n=>
+          h('li',{key:n.role},n.role+' · '+n.server_id+' · GPU '+n.gpu_ids.join(', '))))
+      }
+      function TaskServiceSummary({service,sessionId,taskId}){
+        return h('section',null,h('h4',null,service.service_id),h('p',null,T('此处显示当前任务的副本和请求。')),
+          service.detailError&&h('p',{role:'alert'},domainDiagnostic(service.detailError)),
+          h('ul',null,...service.members.map(m=>h('li',{key:m.task_id},m.task_id+' · '+operationState(m.role)+' · '+operationState(m.phase),
+            m.reason&&' · '+operationState(m.reason)))),
+          Number.isSafeInteger(service.metrics?.sample_count)&&h('p',null,T('已结算请求')+' '+service.metrics.sample_count),
+          h(ServingObservation,{service,sessionId,taskId}))
+      }
+      function OrdinaryCandidatePicker({service,disabled,onTarget}){
+        const [rows,setRows]=useState(null),[chosen,setChosen]=useState(''),[error,setError]=useState(''),[busy,setBusy]=useState(false)
+        const generation=useRef(0),pending=useRef(false)
+        useEffect(()=>()=>{generation.current++},[])
+        async function read(verify){
+          if(pending.current||disabled)return
+          const ticket=++generation.current,id=service.service_id,row=rows?.find(r=>r.task_id===chosen)
+          if(verify&&!row)return
+          pending.current=true;setBusy(true);setError('');onTarget(null)
+          if(!verify){setRows(null);setChosen('')}
+          try{
+            const reply=await rpc(verify?'serving-target':'serving-candidates',{service_id:id,expected_revision:service.revision,...(verify?{task_id:chosen}:{})})
+            if(ticket!==generation.current)return
+            if(reply?.service_id!==id||reply.revision!==service.revision||!evidenceSha(reply.model_digest)||reply.model_digest!==service.model_digest)
+              throw new Error(T('回执与当前操作不符'))
+            if(verify){
+              if(!sameFields(row,reply)||!jobId(reply.launch_id)||!evidenceSha(reply.sha256)||reply.deadline<=Date.now()/1000)
+                throw new Error(T('所选部署在验收后已变化。'))
+              onTarget(reply)
+            }else{
+              if(!Array.isArray(reply.candidates)||reply.candidates.some(r=>!jobId(r.task_id)||!jobId(r.test_id)||typeof r.candidate_id!=='string'||
+                typeof r.title!=='string'||!Number.isFinite(r.deadline)))throw new Error(T('回执与当前操作不符'))
+              setRows(reply.candidates.filter(r=>r.deadline>Date.now()/1000))
+            }
+          }catch(e){if(ticket===generation.current)setError(e.message)}
+          finally{if(ticket===generation.current){pending.current=false;setBusy(false)}}
+        }
+        return h('section',null,btn(T('查找同模型的普通部署'),()=>read(false),disabled||busy),
+          rows?.length===0&&h('p',null,T('当前没有符合模型、验收和资源条件的普通部署。')),
+          rows?.length>0&&h('div',null,h('label',null,T('有验收记录的普通部署'),h('select',{value:chosen,disabled:disabled||busy,onChange:e=>{
+            setChosen(e.target.value);setError('');onTarget(null)}},h('option',{value:''},T('请选择')),
+            ...rows.map(r=>h('option',{key:r.task_id,value:r.task_id},r.title+' · '+r.task_id)))),
+            btn(T('核对所选部署的当前实例'),()=>read(true),disabled||busy||!chosen)),error&&h('p',{role:'alert'},domainDiagnostic(error)))
+      }
+      function ServiceControlPanel({service,sessionId,tasks=[],pdTarget,attachOnly=false,act,busy,disabled}){
         const [target,setTarget]=useState(''),[latency,setLatency]=useState(''),[firstToken,setFirstToken]=useState(''),[quality,setQuality]=useState(''),[samples,setSamples]=useState('8')
+        const [accepted,setAccepted]=useState(null)
+        useEffect(()=>{
+          if(!accepted)return
+          const timer=setTimeout(()=>{if(accepted.deadline<=Date.now()/1000)setAccepted(null)},Math.max(1,Math.ceil(accepted.deadline*1000-Date.now())))
+          return ()=>clearTimeout(timer)
+        },[accepted])
         const id=service.service_id, fields={service_id:id,expected_revision:service.revision}
         const live=service.members.filter(m=>m.phase!=='released')
         const baseline=live.filter(m=>m.role==='baseline').map(m=>m.task_id)
         const standby=live.filter(m=>m.role==='standby').map(m=>m.task_id)
         const members=new Set(live.map(m=>m.task_id))
         const options=tasks.map(t=>t.task??t).filter(t=>t.plan?.kind==='deploy_verify'&&t.state?.session_id&&!members.has(t.id))
+        if(pdTarget&&!members.has(pdTarget.task_id)&&pdTarget.model_digest===service.model_digest&&pdTarget.deadline>Date.now()/1000)
+          options.push({id:pdTarget.task_id,plan:{title:T('已核验的 PD 运行')}})
         const release=service.release?.state
         const retired=service.lifecycle==='retired',retiring=service.lifecycle==='retiring'
-        const choose=(action,payload)=>act('serving-'+action,{...fields,...payload})
+        const ordinaryOpen=!sessionId&&!attachOnly&&service.lifecycle==='active'&&!['active','retained'].includes(release)&&
+          live.some(m=>m.role==='baseline'&&m.phase==='ready'&&m.backend==='pd_site_v1'&&m.deadline>Date.now()/1000)
+        const pinned=ordinaryOpen&&accepted?.service_id===id&&accepted.revision===service.revision&&accepted.model_digest===service.model_digest&&
+          accepted.deadline>Date.now()/1000&&!members.has(accepted.task_id)?accepted:null
+        if(pinned)options.push({id:pinned.task_id,plan:{title:pinned.title}})
+        const choose=(action,payload)=>{
+          const attach=pinned&&(action==='release'&&payload.candidate_task_id===pinned.task_id||action==='scale'&&payload.task_ids.includes(pinned.task_id))
+          if(attach&&pinned.deadline<=Date.now()/1000)return
+          return act('serving-'+action,{...fields,...payload,...(attach?{expected_candidate:{task_id:pinned.task_id,sha256:pinned.sha256}}:{})})
+        }
         return h('section',null,h('h4',null,id),h('p',null,T('服务版本')+' '+service.revision+' · '+T('已结算请求')+' '+service.metrics.sample_count+
           (Number.isFinite(service.metrics.p95_ms)?' · E2E P95 '+service.metrics.p95_ms.toFixed(1)+' ms':'')+
           (Number.isFinite(service.metrics.router_ttft_p95_ms)?' · TTFT P95 '+service.metrics.router_ttft_p95_ms.toFixed(1)+' ms':'')),
           h('ul',null,...live.map(m=>h('li',{key:m.task_id},m.task_id+' · '+operationState(m.role)+' · '+operationState(m.phase),
-            m.role==='baseline'&&baseline.length>1&&btn(T('排空并移除此副本'),()=>choose('scale',{task_ids:baseline.filter(t=>t!==m.task_id),standby_task_ids:standby}),busy||disabled)))),
-          release&&h('p',null,T('灰度阶段')+' · '+operationState(release)+' · '+service.release.percent+'%',
+            m.reason&&' · '+operationState(m.reason),
+            m.allocated_nodes&&allocationList(m.allocated_nodes),
+            !attachOnly&&!['active','retained'].includes(release)&&m.role==='baseline'&&baseline.length>1&&btn(T('排空并移除此副本'),()=>choose('scale',{task_ids:baseline.filter(t=>t!==m.task_id),standby_task_ids:standby}),busy||disabled)))),
+          release&&h('p',null,T('灰度阶段')+' · '+(release==='expired'?T('租约到期'):operationState(release))+' · '+service.release.percent+'%',
             service.release.reason&&' · '+service.release.reason.split(',').map(operationState).join(' / ')),
-          !retired&&btn(T('核对副本并推进发布'),()=>act('serving-reconcile',{service_id:id}),busy||disabled),
+          !attachOnly&&!retired&&btn(T('核对副本并推进发布'),()=>act('serving-reconcile',{service_id:id}),busy||disabled),
           retiring&&h('p',{role:'status'},T('正在排空本服务')),
           retired&&h('p',{role:'status'},T('服务已退役')),
-          h(ServingObservation,{key:id,service,sessionId}),
-          ['active','retained'].includes(release)&&btn(T('回切原基线'),()=>choose('rollback',{}),busy||disabled),
-          !retired&&!retiring&&options.length>0&&h('details',null,h('summary',null,T('变更服务副本')),
+          !attachOnly&&h(ServingObservation,{key:id,service,sessionId}),
+          !attachOnly&&['active','retained'].includes(release)&&btn(T('回切原基线'),()=>choose('rollback',{}),busy||disabled),
+          ordinaryOpen&&h(OrdinaryCandidatePicker,{key:id+'/'+service.revision,service,disabled:busy||disabled,onTarget:value=>{setAccepted(value);setTarget(value?.task_id??'')}}),
+          pinned&&h('p',null,T('启动作业')+' · ',h('code',null,pinned.launch_id),' · '+T('验收作业')+' · ',h('code',null,pinned.test_id),
+            ' · '+T('租约到期时间')+' · ',acceptanceTime(pinned.deadline)),
+          !retired&&!retiring&&!['active','retained'].includes(release)&&options.length>0&&h('details',null,h('summary',null,T('变更服务副本')),
             h('label',null,T('目标部署任务'),h('select',{value:target,disabled:busy||disabled,onChange:e=>setTarget(e.target.value)},
               h('option',{value:''},T('请选择')),...options.map(t=>h('option',{value:t.id,key:t.id},t.plan.title+' · '+t.id)))),
             btn(T('加入基线副本'),()=>choose('scale',{task_ids:[...baseline,target],standby_task_ids:standby}),busy||disabled||!options.some(t=>t.id===target)),
-            btn(T('登记弹性备用副本'),()=>choose('scale',{task_ids:baseline,standby_task_ids:[...standby,target]}),busy||disabled||!options.some(t=>t.id===target)),
+            !pinned&&(!pdTarget||target!==pdTarget.task_id&&options.some(t=>t.id!==pdTarget.task_id))&&btn(T('登记弹性备用副本'),
+              ()=>choose('scale',{task_ids:baseline,standby_task_ids:[...standby,target]}),busy||disabled||!options.some(t=>t.id===target)),
             h('label',null,T('灰度 P95 上限（毫秒，可留空）'),h('input',{type:'number',min:1,max:600000,value:latency,onChange:e=>setLatency(e.target.value)})),
             h('label',null,T('灰度首 token P95 上限（毫秒，可留空）'),h('input',{type:'number',min:1,max:600000,value:firstToken,onChange:e=>setFirstToken(e.target.value)})),
             h('label',null,T('每组最少样本'),h('input',{type:'number',min:1,max:10000,value:samples,onChange:e=>setSamples(e.target.value)})),
@@ -2682,11 +3007,105 @@ window.__ModuleLoader__.load({
               ...(firstToken?{max_ttft_p95_ms:Number(firstToken)}:{})}),
               busy||disabled||!options.some(t=>t.id===target)||!(Number.isInteger(+samples)&&+samples>0&&+samples<=10000)||
               latency!==''&&!(+latency>0&&+latency<=600000)||firstToken!==''&&!(+firstToken>0&&+firstToken<=600000)||quality!==''&&!(+quality>=0&&+quality<=100))),
-          !retired&&!retiring&&h(OnlineRequest,{key:id,service,sessionId,disabled}),
-          !retired&&!retiring&&h('details',null,h('summary',null,T('退役在线服务')),h('p',null,T('停止接收新请求，等待在途请求结束，再逐个回收服务副本。')),
+          !attachOnly&&!retired&&!retiring&&h(OnlineRequest,{key:id,service,sessionId,disabled}),
+          !attachOnly&&!retired&&!retiring&&h('details',null,h('summary',null,T('退役在线服务')),h('p',null,T('停止接收新请求，等待在途请求结束，再逐个回收服务副本。')),
             btn(T('确认排空并退役'),()=>choose('retire',{}),busy||disabled)),
-          h('details',null,h('summary',null,T('路由策略与近期回执')),h('pre',null,JSON.stringify({policy:service.policy,release:service.release,
+          !attachOnly&&h('details',null,h('summary',null,T('路由策略与近期回执')),h('pre',null,JSON.stringify({policy:service.policy,release:service.release,
             metrics:service.metrics,history:service.history,requests:service.recent_requests},null,2))))
+      }
+      function pdLeaseOpen(task){
+        return task.status==='running'&&!task.restored&&task.execution_backend==='pd_site_v1'&&jobId(task.id)&&jobId(task.run_id)&&
+          task.plan?.mode==='sglang_pd'&&task.plan.pd_transport==='ssh_tcp'&&task.plan.pd_online_serving===true&&
+          Number.isFinite(task.deadline)&&task.deadline>Date.now()/1000&&evidenceSha(task.plan_digest)&&task.review?.scope?.plan_digest===task.plan_digest
+      }
+      function currentPDTarget(task,receipt){
+        if(!receipt||!pdLeaseOpen(task)||receipt.task_id!==task.id||receipt.run_id!==task.run_id||receipt.deadline!==task.deadline||
+          !evidenceSha(receipt.model_digest)||!Number.isSafeInteger(receipt.max_concurrency)||receipt.max_concurrency!==task.plan.max_concurrency||
+          !Number.isSafeInteger(receipt.max_output_tokens)||receipt.max_output_tokens!==task.plan.max_new_tokens)return false
+        const allocated=receipt.allocated_nodes,approved=task.plan.nodes,reviewed=task.review.scope.nodes
+        return [allocated,approved,reviewed].every(rows=>Array.isArray(rows)&&rows.length===2)&&['prefill','decode'].every(role=>{
+          const planned=approved.find(n=>n.role===role),actual=allocated.find(n=>n.role===role)
+          return planned&&actual&&planned.server_id===actual.server_id&&Array.isArray(planned.gpu_ids)&&planned.gpu_ids.length>0&&
+            sameFields(planned.gpu_ids,actual.gpu_ids)&&reviewed.find(n=>n.server_id===planned.server_id)?.model_digest===receipt.model_digest
+        })
+      }
+      function PDOnlineOperations({task,disabled}){
+        const [open,setOpen]=useState(false),[services,setServices]=useState(null),[target,setTarget]=useState(null)
+        const [name,setName]=useState(''),[selected,setSelected]=useState(''),[gpuLimit,setGpuLimit]=useState('')
+        const [error,setError]=useState(''),[busy,setBusy]=useState(false),[,setClock]=useState(0)
+        const generation=useRef(0),pending=useRef(false),command=useRef(null),current=useRef(task)
+        current.current=task
+        useEffect(()=>()=>{generation.current++},[])
+        useEffect(()=>{
+          if(!open||!pdLeaseOpen(task))return
+          const timer=setTimeout(()=>{
+            if(Date.now()/1000>=task.deadline){setTarget(null);setClock(n=>n+1)}
+          },Math.max(1,Math.ceil(task.deadline*1000-Date.now())))
+          return ()=>clearTimeout(timer)
+        },[open,task.deadline,task.status])
+        async function operate(method,args={}){
+          if(pending.current||disabled&&method&&method!=='distributed-online-target')return
+          const ticket=++generation.current
+          pending.current=true;setBusy(true);setError('')
+          try{
+            const verify=method==='distributed-online-target'
+            if(verify){
+              setTarget(null)
+              if(!pdLeaseOpen(current.current))throw new Error(T('当前 PD 运行的接流资格已失效。'))
+            }else if(method){
+              const isBinding=method==='serving-create'||method==='serving-release'&&args.candidate_task_id===task.id||method==='serving-scale'&&args.task_ids.includes(task.id)&&
+                !services?.some(s=>s.service_id===args.service_id&&s.members.some(m=>m.task_id===task.id&&m.phase!=='released'))
+              if(isBinding&&!currentPDTarget(current.current,target))throw new Error(T('当前 PD 运行的接流资格已失效。'))
+              const payload={...args}
+              if(['serving-release','serving-scale','serving-retire','serving-rollback'].includes(method)){
+                const key=JSON.stringify([method,args])
+                if(command.current?.key!==key)command.current={key,id:crypto.randomUUID()}
+                payload.request_id=command.current.id
+              }
+              await rpc(method,payload)
+              if(ticket!==generation.current)return
+              command.current=null
+            }
+            setTarget(null);setServices(null)
+            const listed=await rpc('serving-list',{})
+            if(ticket!==generation.current)return
+            if(!Array.isArray(listed?.services)||!listed.services.every(s=>typeof s?.service_id==='string'&&Array.isArray(s.members)&&s.metrics&&s.policy))
+              throw new Error(T('回执与当前操作不符'))
+            setServices(listed.services)
+            if(verify){
+              const result=await rpc('distributed-online-target',{task_id:task.id})
+              if(ticket!==generation.current)return
+              if(!currentPDTarget(current.current,result))throw new Error(T('当前 PD 运行的接流资格已失效。'))
+              setTarget(result)
+            }
+          }catch(e){if(ticket===generation.current){setTarget(null);setError(e.message)}}
+          finally{if(ticket===generation.current){pending.current=false;setBusy(false)}}
+        }
+        const eligible=currentPDTarget(task,target)
+        const attached=(services??[]).filter(s=>s.members.some(m=>m.task_id===task.id))
+        const available=eligible&&services&&!attached.some(s=>s.members.some(m=>m.task_id===task.id&&m.phase!=='released'))
+        const candidates=available?services.filter(s=>s.lifecycle==='active'&&s.model_digest===target.model_digest&&
+          !['active','retained'].includes(s.release?.state)&&!s.members.some(m=>m.task_id===task.id)): []
+        const chosen=candidates.find(s=>s.service_id===selected)
+        const gpus=eligible?target.allocated_nodes.reduce((sum,n)=>sum+n.gpu_ids.length,0):0,cap=gpuLimit===''?gpus:Number(gpuLimit)
+        return h('details',{onToggle:e=>{if(e.currentTarget.open&&!open){setOpen(true);operate()}}},h('summary',null,T('PD 在线接流与退役')),
+          open&&h('div',null,btn(T('刷新状态'),()=>operate(),busy),
+            pdLeaseOpen(task)&&btn(T('核对当前 PD 接流资格'),()=>operate('distributed-online-target'),busy||disabled),
+            error&&h('p',{role:'alert'},domainDiagnostic(error)),
+            eligible&&h('section',null,h('h4',null,T('已核验的 PD 运行')),h('code',null,target.run_id),
+              allocationList(target.allocated_nodes),onlinePDScope(task.plan),
+              h('p',null,T('租约到期时间')+' · ',h('time',{dateTime:new Date(task.deadline*1000).toISOString()},
+                new Date(task.deadline*1000).toLocaleString(locale?.getSnapshot().active??'zh-CN')))),
+            available&&h('div',null,h('label',null,T('在线服务名称'),h('input',{maxLength:64,value:name,disabled:busy,onChange:e=>setName(e.target.value)})),
+              h('label',null,T('GPU 总数上限'),h('input',{type:'number',value:gpuLimit,placeholder:String(gpus),min:gpus,max:256,step:1,disabled:busy,onChange:e=>setGpuLimit(e.target.value)})),
+              btn(T('绑定已验收部署'),()=>operate('serving-create',{service_id:name,task_id:task.id,policy:{max_concurrency:target.max_concurrency,
+                per_replica:target.max_concurrency,max_output_tokens:target.max_output_tokens,max_gpus:cap}}),
+                busy||disabled||!/^[a-zA-Z0-9_-]{1,64}$/.test(name)||services.some(s=>s.service_id===name)||!Number.isInteger(cap)||cap<gpus||cap>256),
+              candidates.length>0&&h('label',null,T('加入同一模型的服务'),h('select',{value:selected,disabled:busy,onChange:e=>setSelected(e.target.value)},
+                h('option',{value:''},T('请选择')),...candidates.map(s=>h('option',{key:s.service_id,value:s.service_id},s.service_id)))),
+              chosen&&h(ServiceControlPanel,{key:chosen.service_id,service:chosen,pdTarget:target,attachOnly:true,busy,disabled,act:operate})),
+            ...attached.map(s=>h(ServiceControlPanel,{key:s.service_id,service:s,act:operate,busy,disabled})),
+            services&&!attached.length&&!eligible&&h('p',null,T('此运行尚未绑定在线服务。'))))
       }
       function ServiceProfileEvidence({taskId,sessionId,jobs}){
         const [selected,setSelected]=useState(jobs.at(-1).job_id),[build,setBuild]=useState('')
@@ -2701,13 +3120,20 @@ window.__ModuleLoader__.load({
             setReceipt(record)
           }catch(e){setError(e.message)}finally{setBusy(false)}
         }
+        const primaryInputs=[...new Set((receipt?.traces??[]).flatMap(trace=>{
+          const first=trace.summary?.top?.find(row=>row.category==='kernel')?.name
+          return (trace.summary?.operator_shapes??[]).filter(row=>row.kernel===first&&row.input_shapes?.[0]?.length&&row.input_dtypes?.[0])
+            .map(row=>row.operator+' · '+row.input_dtypes[0]+' · '+row.input_shapes[0].join(' × '))
+        }))]
         return h('details',null,h('summary',null,T('核对服务算子采样')),h('label',null,T('验收作业'),h('select',{
           value:selected,disabled:busy,onChange:e=>{setSelected(e.target.value);setReceipt(null);setError('')}},
           ...jobs.map(job=>h('option',{key:job.job_id,value:job.job_id},job.candidate_id+' · '+job.job_id)))),
           h('label',null,T('算子构建任务编号（可留空）'),h('input',{value:build,disabled:busy,onChange:e=>{setBuild(e.target.value.trim());setReceipt(null);setError('')}})),
           btn(T('核对采样原件'),inspect,busy||!jobs.some(job=>job.job_id===selected)||!!build&&!/^[a-f0-9]{32}$/.test(build)),
           error&&h('p',{role:'alert'},domainDiagnostic(error)),receipt&&h('div',null,h('p',null,T('请求编号')+' · '+receipt.request_id),
-            h('pre',null,JSON.stringify(receipt,null,2))))
+            primaryInputs.length>0&&h('section',null,h('h4',null,T('首位内核关联的主输入')),h('ul',null,...primaryInputs.map(input=>h('li',{key:input},input)))),
+            receipt.suggested_operator_recipes?.map(p=>h('p',{key:p.template+String(p.benchmark_shape)},T('建议在软件工作区登记 CUDA BF16 RMSNorm 配方')+' · '+p.benchmark_shape.join(' × '))),
+            h('details',null,h('summary',null,T('实验与作业证据')),h('pre',null,JSON.stringify(receipt,null,2)))))
       }
       function DeploymentOperations({view,sessionId,tasks,baseline,disabled}){
         const taskId=view.task.id,scope={task_id:taskId,session_id:sessionId}
@@ -2716,17 +3142,27 @@ window.__ModuleLoader__.load({
         const [policy,setPolicy]=useState({})
         const [objective,setObjective]=useState('ttft_p95_ms'),[gain,setGain]=useState('5'),[price,setPrice]=useState('')
         const [rollbackTolerance,setRollbackTolerance]=useState('')
+        const allocation=data?.optimization?.allocation,online=allocation?.online_requests
         const generation=useRef(0),command=useRef(null),inflight=useRef(false)
         useEffect(()=>()=>{generation.current++},[])
         async function read(){
           const ticket=++generation.current
+          setData(null)
           const [optimization,listed]=await Promise.all([rpc('optimization-inspect',scope),rpc('serving-view',scope)])
           if(optimization?.task_id!==taskId||!Array.isArray(optimization.experiments)||!Array.isArray(listed?.services))
             throw new Error(T('回执与当前操作不符'))
-          const services=await Promise.all(listed.services.filter(s=>s.members?.some(m=>m.task_id===taskId)).map(async s=>{
-            const service=await rpc('serving-view',{service_id:s.service_id,session_id:sessionId})
-            if(service?.service_id!==s.service_id||!service.members.some(m=>m.task_id===taskId))throw new Error(T('回执与当前操作不符'))
-            return service
+          const services=await Promise.all(listed.services.map(async summary=>{
+            if(!summary.service_id||!Array.isArray(summary.members)||!summary.members.length||!summary.members.every(m=>m.task_id===taskId))
+              throw new Error(T('回执与当前操作不符'))
+            try{
+              const service=await rpc('serving-view',{service_id:summary.service_id,session_id:sessionId})
+              if(service?.service_id!==summary.service_id||!service.policy||!service.metrics||!service.members?.some(m=>m.task_id===taskId))
+                throw new Error(T('回执与当前操作不符'))
+              return service
+            }catch(e){
+              const scoped=['Select the owning Pilot task Session','Online PD service belongs to another session'].includes(e.message)
+              return {...summary,taskScoped:true,detailError:scoped?'':e.message}
+            }
           }))
           if(ticket===generation.current)setData({optimization,services})
         }
@@ -2773,7 +3209,8 @@ window.__ModuleLoader__.load({
         return h('details',{className:'infra-card',onToggle:e=>{if(e.currentTarget.open&&!opened){setOpened(true);act()}}},
           h('summary',null,T('在线服务与优化实验')),
           opened&&btn(T('刷新状态'),()=>act(),busy),error&&h('p',{role:'alert'},domainDiagnostic(error)),
-          data&&h('div',null,...data.services.map(s=>h(ServiceControlPanel,{key:s.service_id,service:s,sessionId,tasks,act,busy,disabled})),
+          data&&h('div',null,...data.services.map(s=>s.taskScoped?h(TaskServiceSummary,{key:s.service_id,service:s,sessionId,taskId}):
+            h(ServiceControlPanel,{key:s.service_id,service:s,sessionId,tasks,act,busy,disabled})),
             !data.services.some(s=>s.members.some(m=>m.task_id===taskId&&m.phase!=='released'))&&baseline&&h('div',null,h('label',null,T('在线服务名称'),h('input',{value:serviceId,maxLength:64,disabled,onChange:e=>setServiceId(e.target.value)})),
               h('details',null,h('summary',null,T('并发和资源上限')),...Object.entries({
                 max_concurrency:[T('并发数'),4,1,128],max_queue:[T('队列上限'),16,0,512],max_gpus:[T('GPU 总数上限'),16,1,256],
@@ -2811,7 +3248,14 @@ window.__ModuleLoader__.load({
                 ...(price!==''?{gpu_hour_price:Number(price)}:{})}),
                 busy||disabled||!value.trim()||!(Number(gain)>0&&Number(gain)<=100)||!(+rollbackTolerance>=0&&+rollbackTolerance<100)||price!==''&&!(+price>=0&&+price<=1e6)||
                 factor==='operator_build'&&!/^[a-f0-9]{32}$/.test(value.trim())||factor==='speculative_algorithm'&&value!=='NGRAM')),
-            h('details',null,h('summary',null,T('诊断与占卡时间')),h('pre',null,JSON.stringify({diagnostics:data.optimization.diagnostics,allocation:data.optimization.allocation},null,2)))))
+            h('details',null,h('summary',null,T('诊断与占卡时间')),
+              allocation?.status==='open'&&h('p',null,T('设备仍在预留，归还后结算占卡时间。')),
+              Number.isFinite(allocation?.gpu_seconds)&&h('p',null,T('任务累计占卡（GPU·秒）')+' · '+measurementNumber(allocation.gpu_seconds)),
+              online?.assigned>0&&h('p',null,T('在线生成成功 / 已分配请求')+' · '+online.succeeded+' / '+online.assigned,
+                online.unresolved>0&&' · '+T('结果待核对')+' '+online.unresolved,
+                online.quality_checked>0&&' · '+T('参考答案通过 / 已检查')+' '+online.quality_passed+' / '+online.quality_checked),
+              Number.isFinite(online?.gpu_seconds_per_success)&&h('p',null,T('每个成功在线请求分摊的任务 GPU·秒')+' · '+measurementNumber(online.gpu_seconds_per_success)),
+              h('details',null,h('summary',null,T('实验与作业证据')),h('pre',null,JSON.stringify({diagnostics:data.optimization.diagnostics,allocation},null,2))))))
       }
       function Task({ view, sessionId, busy, run, edit, evidence, openChat,assets={},tasks=[] }) {useLocale();
         const {task:t,candidates,budget}=view,s=t.state,p=t.plan
@@ -3089,7 +3533,7 @@ window.__ModuleLoader__.load({
               server.observation.gpus?.length>0&&h('p',{className:'infra-meta',role:'status'},server.observation.gpu_processes_known===true?T('GPU进程占用查询完整'):T('GPU进程占用未知，请刷新整机观测并检查设备查询；未知设备不推荐或执行。')),
               h('div',{className:'infra-table'},h('table',null,h('thead',null,h('tr',null,...['GPU',T('型号'),T('空闲 / 总显存 MiB'),T('占用进程'),T('可审批')].map(x=>h('th',{key:x},x)))),h('tbody',null,...server.observation.gpus.map(g=>h('tr',{key:g.index},h('td',null,g.index),h('td',null,g.name),h('td',null,(g.free_mib??T('未知'))+' / '+(g.total_mib??T('未知'))),h('td',null,server.observation.gpu_processes.filter(p=>p.gpu_uuid===g.uuid).map(p=>p.owner+' / PID '+p.pid).join('；')||(server.observation.gpu_processes_known===true?T('无'):T('未知'))),h('td',null,server.policy.approvable_gpu_ids.includes(g.index)?T('可提交审批'):T('仅观察'))))))),
               h('details',null,h('summary',null,T('CPU、全部磁盘与进程摘要')),h('pre',null,JSON.stringify({cpu:server.observation.cpu,memory:server.observation.memory,disks:server.observation.disks,processes:server.observation.processes,process_count:server.observation.process_count,limitations:server.observation.limitations},null,2))))),
-          server&&server.connection.transport!=='local'&&h(PDSiteCheck,{key:'site-'+server.id+'-'+server.revision,serverId:server.id}),
+          server&&server.connection.transport!=='local'&&h(PDSiteCheck,{key:'site-'+server.id+'-'+server.revision,serverId:server.id,registrationRevision:server.revision}),
           server&&h(ExecutorControl,{key:server.id,server}),
           server&&h(DockerControl,{key:'docker-'+server.id,server,onOpenTask:async c=>{if(c.kind==='software'){openBuild({taskId:c.task_id});return}try{const v=await rpc('open',{task_id:c.task_id});onTask(String(v.sessionId),true)}catch(e){setError(e.message)}}}),
           server&&policy&&h('details',{className:'infra-card'},h('summary',null,T('所有者权限上限 · 当前 ')+(policy.mode==='observe'?T('仅观察'):T('审阅执行'))),h('p',{className:'infra-meta'},T('上限允许 Agent 提交申请，不直接授权任务。每次变更会使旧方案和授权失效。')),

@@ -17,6 +17,46 @@ def valid_content(value):
             and value["kv_bytes"] + value["state_bytes"] <= 64 * 1024**2)
 
 
+def valid_reuse(value, suffix):
+    return (type(value) is dict and set(value) == {"tokens", "page_size", "content", "input_tokens", "input_ids_sha256"}
+            and type(value["page_size"]) is int and 1 <= value["page_size"] <= 65536
+            and type(value["tokens"]) is int and 0 < value["tokens"] < 65536
+            and type(value["input_tokens"]) is int and value["tokens"] < value["input_tokens"] <= 65536
+            and type(value["input_ids_sha256"]) is str and re.fullmatch("[a-f0-9]{64}", value["input_ids_sha256"]) is not None
+            and valid_content(value["content"]) and valid_content(suffix)
+            and not value["content"]["state_buffers"] and not suffix["state_buffers"]
+            and value["content"]["pages"] * value["page_size"] == value["tokens"]
+            and suffix["pages"] == (value["input_tokens"] - value["tokens"] + value["page_size"] - 1) // value["page_size"]
+            and value["content"]["kv_buffers"] == suffix["kv_buffers"]
+            and value["content"]["kv_bytes"] * suffix["pages"] == suffix["kv_bytes"] * value["content"]["pages"]
+            and value["content"]["pages"] + suffix["pages"] <= 2048
+            and value["content"]["segments"] + suffix["segments"] <= 4096
+            and value["content"]["kv_bytes"] + suffix["kv_bytes"] <= 64 * 1024**2)
+
+
+def _pilot_pd_ranges(pool, args, pages, slot, layers, prefix_tokens, input_ids):
+    import hashlib
+    import json
+
+    if type(prefix_tokens) is not int or prefix_tokens < 0 or prefix_tokens % args.page_size:
+        raise ValueError("Unsupported Decode prefix length")
+    count = prefix_tokens // args.page_size
+    if not count:
+        return _pilot_pd_content(pool, args, pages, slot, layers), None, None
+    sizes = args.kv_item_lens
+    if (slot is not None or args.state_types or not prefix_tokens < len(input_ids) <= 65536
+            or len(pages) != (len(input_ids) + args.page_size - 1) // args.page_size
+            or any(type(token) is not int or not 0 <= token < 2**31 for token in input_ids)
+            or not count < len(pages) <= 2048 or len(set(pages)) != len(pages)
+            or not 2 <= len(sizes) <= 4096 // len(pages) or any(type(s) is not int or s <= 0 for s in sizes)
+            or sum(sizes) * len(pages) > 64 * 1024**2):
+        raise ValueError("Unsupported cached KV page range")
+    prefix, prefix_location, _ = _pilot_pd_content(pool, args, pages[:count], None, layers)
+    suffix = _pilot_pd_content(pool, args, pages[count:], None, layers)
+    return suffix, {"tokens": prefix_tokens, "page_size": args.page_size, "content": prefix, "input_tokens": len(input_ids),
+                    "input_ids_sha256": hashlib.sha256(json.dumps(input_ids, separators=(",", ":")).encode()).hexdigest()}, prefix_location
+
+
 def _pilot_pd_content(pool, kv_args, pages, state_slot, num_layers):
     import hashlib
     import json

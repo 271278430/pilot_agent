@@ -252,13 +252,29 @@ def test_junit_summary_keeps_failures_and_skips_out_of_pass_count(tmp_path):
     assert pytest_counts(tmp_path) == {"tests": 4, "failures": 1, "errors": 1, "skipped": 1, "passed": 1}
 
 
+def test_report_identifies_clean_and_modified_checkouts_without_listing_private_paths(tmp_path):
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=tmp_path, stderr=subprocess.DEVNULL, text=True).strip()
+
+    git("init", "-q")
+    assert full_project_check.source_revision(tmp_path) is None
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "fixture")
+    commit = git("rev-parse", "HEAD")
+    assert full_project_check.source_revision(tmp_path) == {"commit": commit, "clean": True}
+    (tmp_path / "draft.local").write_text("untracked", encoding="utf-8")
+    assert full_project_check.source_revision(tmp_path) == {"commit": commit, "clean": False}
+
+
 @pytest.mark.parametrize(("total", "skipped", "code", "complete"), [
-    (9, 0, 0, True), (9, 1, 0, False), (0, 0, 0, False), (9, 0, 1, False),
+    (9, 0, 0, True), (9, 1, 0, False), (0, 0, 0, False), (2, 0, 0, False), (9, 0, 1, False),
 ])
 def test_product_scenarios_require_the_selected_workflows_to_finish(tmp_path, monkeypatch, total, skipped, code, complete):
     def run(stage, command, report):
         assert stage == "scenarios" and command[command.index("-m", 5) + 1] == "pilot_scenario"
-        (report / "pytest.xml").write_text(f'<testsuite tests="{total}" skipped="{skipped}"/>', encoding="utf-8")
+        groups = ("resource_selection", "cross_node", "online_optimization")
+        cases = "".join('<testcase><properties><property name="pilot_scenario" value="' + groups[i % 3]
+                        + '"/></properties></testcase>' for i in range(total))
+        (report / "pytest.xml").write_text(f'<testsuite tests="{total}" skipped="{skipped}">{cases}</testsuite>', encoding="utf-8")
         return {"stage": stage, "exit_code": code}
 
     monkeypatch.setattr(full_project_check, "run_command", run)
@@ -273,3 +289,18 @@ def test_node_summary_parses_tap_and_spec_reporters(tmp_path, prefix):
     log = tmp_path / "node.log"
     log.write_text(f"{prefix} tests 5\n{prefix} pass 3\n{prefix} fail 1\n{prefix} skipped 1\n", encoding="utf-8")
     assert node_counts(log) == {"tests": 5, "pass": 3, "fail": 1, "skipped": 1}
+
+
+@pytest.mark.parametrize(("group", "outcome", "passed"), [
+    ("resource_selection", "", True), ("resource_selection", "<skipped/>", False),
+    ("resource_selection", "<error/>", False), ("resource_selection", "<failure/>", False),
+    ("misspelled", "", False),
+])
+def test_full_suite_checks_product_scenarios_without_repeating_their_workloads(tmp_path, group, outcome, passed):
+    def case(name, result):
+        return f'<testcase><properties><property name="pilot_scenario" value="{name}"/></properties>{result}</testcase>'
+    cases = case(group, outcome) + case("cross_node", "") + case("online_optimization", "")
+    (tmp_path / "pytest.xml").write_text(f"<testsuite>{cases}<testcase><skipped/></testcase></testsuite>")
+    summary = full_project_check.scenario_summary(tmp_path)
+    assert summary["counts"]["tests"] == 3 and summary["passed"] is passed
+    assert summary["counts"]["passed"] == (2 if outcome else 3)

@@ -97,7 +97,7 @@ def _request(rank, room, rid, *, source, hybrid):
     return queue, dr, Indices(pages), slot if hybrid else None, blocks
 
 
-def decode_content_packets(monkeypatch, frozen, room, rid, *, hybrid=False):
+def decode_content_packets(monkeypatch, frozen, room, rid, *, hybrid=False, cached=False, wrong_prefix=False):
     uid = frozen["engine_uid"]
     packets = [{"pid": frozen["route_pid"], "uid": uid, "sequence": 1, "event": {
         "kind": "route", "marker": frozen["acceptance_probe_id"], "room": room, "path": "/v1/chat/completions"}}]
@@ -110,13 +110,21 @@ def decode_content_packets(monkeypatch, frozen, room, rid, *, hybrid=False):
         for rank, pid in enumerate(frozen["rank_pids"]):
             src, _, src_pages, src_slot, source = _request(rank, room, rid, source=True, hybrid=hybrid)
             dst, dr, dst_pages, dst_slot, destination = _request(rank, room, rid, source=False, hybrid=hybrid)
-            summary, src_location, _ = _pilot_pd_content(src.token_to_kv_pool, src.kv_manager.kv_args, list(src_pages),
+            offset = int(cached)
+            summary, src_location, _ = _pilot_pd_content(src.token_to_kv_pool, src.kv_manager.kv_args, list(src_pages[offset:]),
                                                         src_slot, src.scheduler.model_config.num_hidden_layers)
             observed = []
             patch.setattr(decode, "_pilot_emit_site_decode", lambda slot, event, out=observed: out.append(event))
-            decode._pilot_decode_before(dst, dr, dst_pages, [[NS(item=lambda s=dst_slot: s)]] if hybrid else [], 0)
-            for a, b in zip(source, destination, strict=True):
-                b.numpy()[:] = a.numpy()
+            if cached:
+                _radix_match(dst, dr)
+                for index in (0, 2):
+                    destination[index].numpy()[:] = source[index].numpy()
+                if wrong_prefix:
+                    destination[0].numpy()[0] ^= 1
+            decode._pilot_decode_before(dst, dr, dst_pages[offset:], [[NS(item=lambda s=dst_slot: s)]] if hybrid else [], offset * 2)
+            for index, (a, b) in enumerate(zip(source, destination, strict=True)):
+                if not cached or index in (1, 3):
+                    b.numpy()[:] = a.numpy()
             decode._pilot_decode_after(dst.transfer_queue, dr, room)
             assert [e["kind"] for e in observed] == ["receive_before", "receive_after"]
             receipt = observed[-1]
@@ -128,6 +136,140 @@ def decode_content_packets(monkeypatch, frozen, room, rid, *, hybrid=False):
             source_summaries.append(summary)
             destination_locations.append(receipt["location_sha256"])
     return packets, source_summaries, destination_locations
+
+
+def _radix_match(queue, dr):
+    dr.req.prefix_indices = queue.req_to_token_pool.req_to_token[0][:2]
+    dr.req.cache_protected_len = 2
+    queue.scheduler.server_args = NS(disaggregation_decode_enable_radix_cache=True)
+    dr.prefix_match = NS(l1_prefix_len=2, decode_prefix_len=2, restore_token_count=0, prefix_indices=dr.req.prefix_indices)
+
+
+@pytest.mark.parametrize("defect", ["host", "partial_page", "hybrid", "wrong_advertisement", "overlap", "edited_prefix",
+                                    "changed_match", "cold_suffix", "changed_ids", "changed_rank_map"])
+def test_cached_pages_and_actual_receive_must_stay_separate(monkeypatch, defect):
+    monkeypatch.setitem(sys.modules, "torch", NS(is_tensor=lambda x: isinstance(x, Buffer), uint8=Buffer.dtype, strided=Buffer.layout))
+    monkeypatch.setattr(decode, "_pilot_site_measured", set())
+    monkeypatch.setattr(decode, "_pilot_site_pages", {(os.getpid(), "rank-0"): (bytes([1]), None)})
+    events = []
+    monkeypatch.setattr(decode, "_pilot_emit_site_decode", lambda _, event: events.append(event))
+    q, dr, pages, _, blocks = _request(0, 9, "r", source=False, hybrid=defect == "hybrid")
+    _radix_match(q, dr)
+    prefix = 2
+    if defect == "host":
+        dr.prefix_match.l1_prefix_len = 0
+    if defect == "partial_page":
+        prefix = dr.req.cache_protected_len = 1
+    if defect == "overlap":
+        q.req_to_token_pool.req_to_token[0][2] = pages[0] * 2
+    decode._pilot_decode_before(q, dr, pages if defect == "wrong_advertisement" else pages[1:], [], prefix)
+    if defect in {"host", "partial_page", "hybrid", "wrong_advertisement", "overlap"}:
+        assert not events
+        return
+    if defect != "cold_suffix":
+        for i in (1, 3):
+            blocks[i].numpy()[0] = 1
+    if defect == "edited_prefix":
+        blocks[0].numpy()[0] = 1
+    if defect == "changed_match":
+        dr.prefix_match.prefix_indices = Indices(reversed(dr.req.prefix_indices))
+    if defect == "changed_ids":
+        dr.req.origin_input_ids[0] += 1
+    if defect == "changed_rank_map":
+        q.req_to_token_pool.req_to_token[0][0] += 2
+    decode._pilot_decode_after(q.transfer_queue, dr, 9)
+    if defect == "cold_suffix":
+        assert len(events) == 2 and events[1]["changed_segments"] == 0
+        assert decode._received_content(list(enumerate(events, 1)), 3, {"room": 9, "rid": "r", "rank": 0}, []) == {}
+    else:
+        assert [e["kind"] for e in events] == ["receive_before"]
+
+
+def chunked_prefill_packets(monkeypatch, frozen, room, rid, summaries, locations, *, hybrid, aux_sends=None, cached=False):
+    import hashlib
+
+    from pilot_infra import pd_site_prefill as prefill
+    from tests.pd_prefill_cpu_scenario import prefill_content_packets
+
+    packets = prefill_content_packets(frozen, room, rid, summaries, locations, aux_sends=aux_sends)
+    result = packets[:1]
+    for rank, pid in enumerate(frozen["rank_pids"]):
+        src, original, src_pages, src_slot, _ = _request(rank, room, rid, source=True, hybrid=hybrid)
+        dst, _, dst_pages, dst_slot, _ = _request(rank, room, rid, source=False, hybrid=hybrid)
+        manager, req = src.kv_manager, original.req
+        manager.attn_tp_rank, manager.attn_tp_size, manager.pp_size = rank, len(frozen["rank_pids"]), 1
+        args, target_args = manager.kv_args, dst.kv_manager.kv_args
+        registration = NS(dst_tp_rank=rank, dst_attn_tp_size=manager.attn_tp_size, dst_kv_item_len=args.kv_item_lens[0],
+                          dst_kv_ptrs=target_args.kv_data_ptrs, dst_state_data_ptrs=target_args.state_data_ptrs,
+                          dst_state_item_lens=target_args.state_item_lens)
+        offset = int(cached)
+        peer = NS(room=room, dst_kv_indices=dst_pages[offset:], dst_state_indices=[[dst_slot]] if hybrid else [], mooncake_session_id="fixture")
+        tokens = src.req_to_token_pool.req_to_token[0]
+
+        class Table:
+            def __getitem__(self, key, bound=tokens):
+                assert key == (0, slice(None, 3))
+                return NS(detach=lambda: NS(cpu=lambda: bound))
+
+        src.req_to_token_pool.req_to_token = Table()
+        src.scheduler.disagg_prefill_bootstrap_queue = src
+        src.scheduler.token_to_kv_pool_allocator = NS(page_size=args.page_size, get_kvcache=lambda pool=src.token_to_kv_pool: pool)
+        req.extend_range, req.prefix_indices = NS(end=3), []
+        req._pilot_decode_prefix_len = 2 * offset
+        gate = {(os.getpid(), f"rank-{rank}"): (bytes([1]), None)}
+        expectations, chunk_facts = [], []
+        with monkeypatch.context() as patch:
+            patch.setattr(prefill, "_pilot_site_pages", gate)
+            patch.setattr(prefill, "_pilot_prefill_measured", set())
+            patch.setitem(sys.modules, "torch", NS(is_tensor=lambda x: isinstance(x, Buffer), uint8=Buffer.dtype, strided=Buffer.layout))
+            patch.setitem(sys.modules, "sglang.srt.disaggregation.mooncake.conn", NS(
+                MooncakeKVManager=type(manager), _pilot_site_pages=gate, _pilot_chunk_event=lambda *a, out=expectations, **kw: out.append(kw)))
+            for index in range(offset, 2):
+                req.start_send_idx = 2 * index
+                final = index == 1
+                prefill._pilot_prefill_expected(src.scheduler, req, final, 3 if final else 2)
+                chunk = NS(room=room, index_slice=slice(index - offset, index - offset + 1), is_last_chunk=final,
+                           state_indices=([[src_slot]] if hybrid else []) if final else None)
+                first, target = src_pages[index:index+1], dst_pages[index:index+1]
+                layers = list(zip(args.kv_data_ptrs, target_args.kv_data_ptrs, args.kv_item_lens, strict=True))
+                blocks = [(s + first[0] * n, d + target[0] * n, n) for s, d, n in layers]
+                facts = {}
+                token = prefill._pilot_batch_scope.set((manager, chunk, facts, peer, registration))
+                try:
+                    prefill._pilot_kv_mapping(args.kv_data_ptrs, target_args.kv_data_ptrs, args.kv_item_lens,
+                                              args.kv_layer_ids, target_args.kv_layer_ids, first, target,
+                                              [first], [target], layers, blocks)
+                finally:
+                    prefill._pilot_batch_scope.reset(token)
+                assert facts["registered_kv_mapping"] and facts["destination_location_sha256"] == locations[rank]
+                chunk_facts.append(facts)
+        expected, = expectations
+        assert expected["summary"] == summaries[rank]
+        if not cached:
+            assert expected["chunk_locations_sha256"] == hashlib.sha256(
+                b"".join(bytes.fromhex(facts["source_location_sha256"]) for facts in chunk_facts)).hexdigest()
+        else:
+            assert expected["reused_prefix"]["tokens"] == 2 and "chunk_locations_sha256" not in expected
+        events = [p["event"] for p in packets if p["pid"] == pid]
+        binding, sample, schedule, selected_peer, batch, returned, *terminal = events
+        ordered = [binding]
+        for i, facts in enumerate(chunk_facts):
+            final = i + 1 == len(chunk_facts)
+            if final:
+                ordered.append({**sample, **expected})
+            for event in (schedule, selected_peer, batch, returned):
+                row = {**event, "start": i, "stop": i + 1, "final": final}
+                if event is batch:
+                    row = {k: v for k, v in row.items() if not k.endswith("_sha256")}
+                    row.update(facts, submitted_bytes=sum(args.kv_item_lens))
+                ordered.append(row)
+        for item in terminal:
+            item = {**item, "start": len(chunk_facts) - 1}
+            if item["kind"] == "state_mapping":
+                item.update({k: v for k, v in chunk_facts[-1].items() if k.endswith("_state_sha256")})
+            ordered.append(item)
+        result.extend({"pid": pid, "uid": frozen["engine_uid"], "sequence": i, "event": e} for i, e in enumerate(ordered, 1))
+    return result
 
 
 @pytest.mark.parametrize("hybrid", [False, True])

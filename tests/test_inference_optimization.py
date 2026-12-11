@@ -245,6 +245,37 @@ def test_allocation_records_release_and_preserves_existing_locks(tmp_path):
     assert info["status"] == "settled" and info["cost"] == pytest.approx(.1, abs=.005)
 
 
+def test_online_allocation_follows_assigned_attempts_and_keeps_uncertain_outcomes(tmp_path):
+    from pilot_infra.inference_optimization import allocation
+    from pilot_infra.serving_control import ServingControl
+    from tests.test_pilot_infra import plan
+
+    service = InfraService(tmp_path, spawn_jobs=False)
+    task = {"id": "a" * 32, "plan": plan(gpu_ids=[1])}
+    service.store.acquire(task)
+    ServingControl(service)
+    with service.store.db() as db:
+        db.executemany("""
+            INSERT INTO serving_requests(service_id,request_id,fingerprint,status,created,deadline,pid,attempt_id,task_id,ended,quality)
+            VALUES('service',?,'fingerprint',?,1,30,7,?,?,?,?)
+            """, [("r1", "succeeded", "a1", task["id"], 10, 0), ("r2", "failed", "a2", task["id"], 11, None),
+                  ("r3", "running", "a3", task["id"], None, None), ("other", "succeeded", "a4", "elsewhere", 14, 1),
+                  ("queued", "rejected", None, None, 15, None)])
+        stats = allocation(service.store, db, task["id"])["online_requests"]
+        assert stats == {"assigned": 3, "succeeded": 1, "unsuccessful": 1, "unresolved": 1, "quality_checked": 1,
+                         "quality_passed": 0, "gpu_seconds_per_success": None}
+        db.execute("UPDATE serving_requests SET status='unknown',ended=17 WHERE request_id='r3'")
+    service.store.release(task["id"])
+    with service.store.db() as db:
+        db.execute("UPDATE gpu_reservations SET acquired=released-120 WHERE task_id=?", (task["id"],))
+        assert allocation(service.store, db, task["id"])["online_requests"]["gpu_seconds_per_success"] is None
+        db.execute("UPDATE serving_requests SET status='succeeded',quality=1 WHERE request_id='r3'")
+        info = allocation(service.store, db, task["id"])
+        assert info["online_requests"] == {"assigned": 3, "succeeded": 2, "unsuccessful": 1, "unresolved": 0,
+                                          "quality_checked": 2, "quality_passed": 1, "gpu_seconds_per_success": 60}
+        assert info["cost"] is None and info["measured_requests"]["attempted"] == 0
+
+
 def test_owner_reopens_delivered_deployment_and_online_fence(tmp_path, monkeypatch):
     service, req = prepare_lab(tmp_path, monkeypatch)
     task = service.store.get(req["task_id"])

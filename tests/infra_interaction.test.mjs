@@ -119,6 +119,67 @@ test('service and optimization controls enforce the actual task Sessions and pre
   assert.equal((await running).value.action,'generate')
 })
 
+test('global PD service management checks every bound root and preserves the private session boundary',async()=>{
+  const pd='1'.repeat(32),one='2'.repeat(32),two='3'.repeat(32)
+  const roots=Object.fromEntries(['left','right'].map(id=>[id,{id,ctx:{},status:'idle',session:{header:{}}}]))
+  let scope=[{kind:'distributed_pd',task_id:pd,session_id:null}],observe=false
+  const commands=[],reads=[]
+  const rpc=rpcFixture(async(op,id,role,payload)=>{
+    if(op==='infra-distributed-online-target'){reads.push(id);return {task_id:payload.task_id}}
+    if(op==='infra-serving-list'){assert.equal(id,'left');return {services:[]}}
+    if(op==='infra-serving-scope')return scope
+    assert.equal(op,'infra-serving-authorized')
+    commands.push({id,tasks:Array.from(payload.allowed_tasks)});return {ok:true}
+  },{sessionController:{resolveAgent:async id=>({agent:roots[id]})},agents:{get:id=>roots[id]},subagents:{listChildren:async()=>[]},
+    agentPresets:{composedPreset:()=>'infra-lead'},permissionPresets:{current:()=>'review'},
+    sandboxPolicy:{resolve:({session})=>({mode:observe&&session===roots.right.session?'read-only':'workspace-write'})}})
+  const args={service_id:'site',task_id:pd}
+  assert.equal((await rpc('distributed-online-target','right',{task_id:pd})).ok,false)
+  assert.equal((await rpc('distributed-online-target','',{task_id:pd})).ok,true)
+  assert.equal((await rpc('distributed-online-target','',{task_id:pd},'agent')).ok,false)
+  assert.deepEqual(reads,[''])
+  assert.deepEqual(Array.from((await rpc('serving-list','left')).value.services),[])
+  assert.equal((await rpc('serving-create','',args)).ok,true)
+  assert.equal((await rpc('serving-create','left',args)).ok,false)
+  assert.deepEqual(commands,[{id:'',tasks:[pd]}])
+  scope=[{task_id:one,session_id:'left'},{task_id:two,session_id:'right'},...scope]
+  assert.equal((await rpc('serving-release','left',args)).ok,false)
+  assert.equal((await rpc('serving-release','',args)).ok,true)
+  observe=true;assert.equal((await rpc('serving-release','',args)).ok,false);observe=false
+  assert.equal((await rpc('serving-release','',args,'agent')).ok,false)
+  scope=[{kind:'distributed_pd',task_id:pd,session_id:'right'}];observe=true
+  assert.equal((await rpc('distributed-online-target','',{task_id:pd})).ok,false);assert.deepEqual(reads,[''])
+  observe=false;assert.equal((await rpc('distributed-online-target','',{task_id:pd})).ok,true);assert.deepEqual(reads,['','right'])
+  scope=[{kind:'distributed_pd',task_id:pd,session_id:'left'},{task_id:one,session_id:'left'}]
+  assert.equal((await rpc('serving-release','left',args)).ok,true)
+  for(const invalid of [[],[{task_id:one,session_id:null}],[{kind:'distributed_pd',session_id:null}]]){
+    scope=invalid;assert.equal((await rpc('serving-release','',args)).ok,false)
+  }
+  assert.deepEqual(commands.map(c=>c.tasks),[[pd],[one,two,pd],[pd,one]])
+})
+
+test('only the global Owner can list ordinary PD rollout candidates and both native grants precede live verification',async()=>{
+ const pd='a'.repeat(32),ordinary='b'.repeat(32),sessions=['pd-session','standard-session']
+ const roots=Object.fromEntries(sessions.map(id=>[id,{id,ctx:{},status:'idle',session:{header:{}}}]))
+ let blocked='';const remote=[]
+ const rpc=rpcFixture(async(op,id,role,args)=>{
+  assert.equal(id,'');assert.equal(role,'owner')
+  if(op==='infra-serving-scope')return args.input.task_id?[{task_id:ordinary,session_id:sessions[1]}]:
+    [{kind:'distributed_pd',task_id:pd,session_id:sessions[0]}]
+  remote.push(op);return {}
+ },{sessionController:{resolveAgent:async id=>({agent:roots[id]})},agents:{get:id=>roots[id]},subagents:{listChildren:async()=>[]},
+   agentPresets:{composedPreset:()=>'infra-lead'},permissionPresets:{current:()=>'review'},
+   sandboxPolicy:{resolve:({session})=>({mode:session===roots[blocked]?.session?'read-only':'workspace-write'})}})
+ const group={service_id:'chat',expected_revision:2},target={...group,task_id:ordinary}
+ for(const [endpoint,args] of [['serving-candidates',group],['serving-target',target]]){
+  assert.equal((await rpc(endpoint,sessions[0],args)).ok,false);assert.equal((await rpc(endpoint,'',args,'agent')).ok,false)
+ }
+ assert.equal((await rpc('serving-candidates','',group)).ok,true)
+ for(const session of sessions){blocked=session;assert.equal((await rpc('serving-target','',target)).ok,false)}
+ blocked='';assert.equal((await rpc('serving-target','',target)).ok,true)
+ assert.deepEqual(remote,['infra-serving-candidates','infra-serving-target'])
+})
+
 test('idle settlement reads skip live service verification',async()=>{
   const reads=[]
   const agent={id:'root',status:'idle',session:{header:{}}}
@@ -658,7 +719,8 @@ test('deployment operations load on demand, retry the original experiment and us
       assert.equal(payload.task_id,tid)
       if(method==='optimization-inspect')return {task_id:tid,experiments:[{experiment_id:'prior',factor:'max_running_requests',value:4,
         status:'restoration_failed',restoration:{configuration_verified:true,objective_recovered:false,maximum_rollback_regression_pct:2}}],
-        allocation:{},diagnostics:[]}
+        allocation:{status:'settled',gpu_seconds:245,online_requests:{assigned:4,succeeded:2,unresolved:1,quality_checked:2,quality_passed:1,
+          gpu_seconds_per_success:null}},diagnostics:[]}
       if(method==='serving-view')return {services:[]}
       assert.equal(method,'optimization-prepare')
       attempts.push({...payload})
@@ -671,6 +733,10 @@ test('deployment operations load on demand, retry the original experiment and us
     assert.equal(ui.requests.some(r=>r.method==='optimization-inspect'),false)
     ops.tree().props.onToggle({currentTarget:{open:true}});await settleUi()
     const translation=key=>language==='zh'?key:english[key]
+    assert.ok(text(ops.render()).includes(translation('任务累计占卡（GPU·秒）')+' · 245'))
+    assert.ok(text(ops.render()).includes(translation('在线生成成功 / 已分配请求')+' · 2 / 4'))
+    assert.ok(text(ops.render()).includes(translation('结果待核对')+' 1'))
+    assert.ok(!text(ops.render()).includes(translation('每个成功在线请求分摊的任务 GPU·秒')))
     const input=nodes(ops.render()).find(el=>el.type==='label'&&el.children[0]===translation('候选值')).children[1]
     input.props.onChange({target:{value:'0.33'}})
     const freeze=()=>nodes(ops.render()).find(n=>n.type==='button'&&text(n)===translation('冻结实验方案'))
@@ -737,6 +803,54 @@ test('the service panel follows an alert to the original request and clears stal
     setQuery('third');const wrong=click(lookup);await settleUi();respond({request_id:'other',service_id:'bound'});await wrong
     assert.ok(nodes(panel.render()).some(n=>n.props.role==='alert'))
   }
+})
+
+test('a mixed-session PD service exposes only current-task requests while the deployment keeps its optimization and owned service controls',async()=>{
+ const session='own',tid='a'.repeat(32),other='b'.repeat(32)
+ const view={task:{...task,id:tid,plan:{...task.plan,kind:'deploy_verify',gpu_ids:[0],serving:{context_length:512},workload:{input_lengths:[16],concurrency:[1]}},
+  state:{status:'running',session_id:session,deadline_epoch:Date.now()/1000+300,experiments:[],hypotheses:[],strategy:{mode:'single'},strategy_history:[]}},
+  actions:[],candidates:[],events:[],budget:{used_tokens:0,requests:0}}
+ for(const language of ['zh','en']){
+  const tr=k=>language==='zh'?k:english[k]
+  let denied=false,wrong=false
+  const scoped=sid=>({service_id:sid,members:[{task_id:tid,role:'baseline',phase:'ready'}],revision:3,metrics:{sample_count:4},alerts:[]})
+  const ui=receiptFixture({selected:session,locale:{getSnapshot:()=>({active:language})},handler:async(method,args)=>{
+   if(method==='catalog')return {assets:{ready:true},tasks:[view]}
+   if(method==='view')return view
+   assert.equal(args.session_id,session)
+   if(method==='optimization-inspect')return {task_id:tid,experiments:[{experiment_id:'mine',factor:'max_running_requests',value:4,status:'prepared'}]}
+   assert.equal(method,'serving-view')
+   if(args.request_id){
+    assert.equal(args.task_id,tid);assert.equal(args.service_id,'mixed')
+    return {services:[{service_id:'mixed',receipt:args.request_id==='unassigned'?null:{service_id:'mixed',request_id:args.request_id,
+      task_id:wrong?other:tid,status:'succeeded',deployment:{machine_id:wrong?'private-node':'own-node',candidate_id:'c1'}}}]}
+   }
+   if(args.task_id){assert.equal(args.task_id,tid);return {services:[scoped('mixed'),scoped('owned')]}}
+   if(args.service_id==='mixed'&&denied)throw new Error('Select the owning Pilot task Session')
+   return {...scoped(args.service_id),policy:{},release:{},members:[...scoped(args.service_id).members,{task_id:other,role:'canary',phase:'ready'}]}
+  }})
+  const body=ui.mount(ui.main());await settleUi()
+  const child=(parent,name)=>ui.mount(nodes(parent.render()).find(n=>n.type?.name===name))
+  const ops=child(child(body,'Task'),'DeploymentOperations')
+  ops.tree().props.onToggle({currentTarget:{open:true}});await settleUi()
+  const groups=()=>nodes(ops.render()).filter(n=>n.type?.name==='ServiceControlPanel').map(n=>n.props.service.service_id)
+  assert.deepEqual(groups(),['mixed','owned'])
+  denied=true;await nodes(ops.render()).find(n=>n.type==='button'&&text(n)===tr('刷新状态')).props.onClick()
+  assert.deepEqual(groups(),['owned'])
+  assert.ok(nodes(ops.render()).some(n=>n.type==='button'&&text(n)===tr('推进原实验')))
+  const summary=child(ops,'TaskServiceSummary')
+  assert.ok(text(summary.render()).includes(tr('此处显示当前任务的副本和请求。')))
+  assert.ok(!text(summary.render()).includes(other));assert.ok(!nodes(summary.render()).some(n=>n.type==='button'||n.type?.name==='OnlineRequest'))
+  const observation=child(summary,'ServingObservation')
+  async function lookup(id){
+   nodes(observation.render()).find(n=>n.type==='input').props.onChange({target:{value:id}})
+   await nodes(observation.render()).find(n=>n.type==='button').props.onClick()
+  }
+  await lookup('assigned');assert.ok(text(observation.render()).includes('own-node'))
+  wrong=true;await lookup('other');assert.ok(text(observation.render()).includes(tr('回执与当前操作不符')))
+  assert.ok(!text(observation.render()).includes('private-node'))
+  await lookup('unassigned');assert.ok(text(observation.render()).includes(tr('未找到这条请求的回执。')))
+ }
 })
 
 test('source deployment can review its captured service trace and bind the selected operator build',async()=>{

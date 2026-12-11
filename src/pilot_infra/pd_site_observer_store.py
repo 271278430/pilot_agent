@@ -115,6 +115,10 @@ class PDObserverStore:
 
     @staticmethod
     def _sampling_table(db):
+        db.execute("""CREATE TABLE IF NOT EXISTS online_requests (
+            run_id TEXT NOT NULL, service TEXT NOT NULL, request TEXT NOT NULL, attempt TEXT NOT NULL,
+            binding TEXT, deadline REAL NOT NULL, status TEXT NOT NULL, result TEXT,
+            PRIMARY KEY(run_id,service,request), UNIQUE(run_id,attempt))""")
         # These are Host request identifiers. Measurements enter through capture_baseline.
         db.execute("""CREATE TABLE IF NOT EXISTS baseline_requests (
             run_id TEXT PRIMARY KEY, binding TEXT NOT NULL, boot TEXT NOT NULL, expires REAL NOT NULL,
@@ -413,6 +417,7 @@ class PDObserverStore:
             if not row or row["lifecycle"] not in {"fenced", "retired"}:
                 raise ValueError("Fence the original observer enrollment before retirement")
             if row["lifecycle"] == "fenced":
+                db.execute("DELETE FROM online_requests WHERE run_id=?", (run_id,))
                 db.execute("UPDATE runs SET lifecycle='retired' WHERE run_id=?", (run_id,))
                 self._event(db, run_id, "retired")
 

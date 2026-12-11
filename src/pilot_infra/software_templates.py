@@ -3,7 +3,7 @@
 from pathlib import Path
 
 GPU_PROFILE_TEMPLATES = {"gpu_profile_cuda": "cuda", "gpu_profile_musa": "musa"}
-RMS_TEMPLATES = {"rmsnorm_cuda", "rmsnorm_torch", "rmsnorm_musa"}
+RMS_TEMPLATES = {"rmsnorm_cuda", "rmsnorm_torch", "rmsnorm_musa", "rmsnorm_bf16_cuda"}
 
 GPU_PROFILE_SEED = """def run(x):
     return x.square().mean(dim=-1)
@@ -103,8 +103,20 @@ print(json.dumps({'protocol':'pilot-cpu-profile-v1','passed':True,'profile':stre
 """
 
 
-def material(template, python):
+def valid_bf16_shape(shape):
+    return (isinstance(shape, list) and len(shape) == 2 and all(type(n) is int for n in shape)
+            and 1 <= shape[0] <= 8192 and 1 <= shape[1] <= 16384 and shape[0] * shape[1] <= 8388608)
+
+
+def material(template, python, benchmark_shape=None):
     from .pd_template import CHECK, SEED
+    if template == "rmsnorm_bf16_cuda":
+        if not valid_bf16_shape(benchmark_shape):
+            raise ValueError("BF16 基准形状须为两维，最多 8192 行、16384 列和 8388608 个元素")
+        check = Path(__file__).with_name("rmsnorm_bf16_check.py").read_text(encoding="utf-8")
+        return {"kind": "operator", "platform": "cuda", "files": {"kernel.py": RMS_NATIVE_SEED},
+                "checks": {"verify.py": check}, "steps": [{"stage": "operator_validation",
+                    "argv": [python, "-B", "/checks/verify.py", *map(str, benchmark_shape)], "timeout": 60}]}
     if template in GPU_PROFILE_TEMPLATES:
         platform = GPU_PROFILE_TEMPLATES[template]
         checks = {name: Path(__file__).with_name(source).read_text(encoding="utf-8")

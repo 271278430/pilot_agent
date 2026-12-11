@@ -5,6 +5,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import pairwise
 
@@ -50,6 +51,12 @@ def stream_handlers():
 @pytest.fixture
 def serving(tmp_path, monkeypatch, stream_handlers):
     infra = setup(tmp_path, gpu_ids=[0, 1, 2, 3])
+    with serving_lifecycle(tmp_path, monkeypatch, stream_handlers, infra) as runtime:
+        yield runtime
+
+
+@contextmanager
+def serving_lifecycle(tmp_path, monkeypatch, stream_handlers, infra):
     output, requests, stopped, generations, failing = {}, [], [], {}, set()
     first, resume = threading.Event(), threading.Event()
 
@@ -130,6 +137,30 @@ def route_ids(prefix="r"):
 def dispatch_checkpoint_stream(root, endpoint):
     infra = InfraService(root, engine_factory=serving_engine(endpoint, [], {}, set()), spawn_jobs=False)
     call(ServingControl(infra), "generate", request_id="checkpoint", prompt="private checkpoint prompt", timeout_seconds=45.0)
+
+
+@pytest.mark.parametrize("defect", ["id", "model", "choice"])
+def test_interleaved_generation_is_failed_without_replaying_or_counting_foreign_content(serving, stream_handlers, defect):
+    ctl, deploy, _, _, arrivals, *_ = serving
+    task = deploy(0)
+    call(ctl, "create", task_id=task)
+
+    def interleave(wire):
+        original = {"id": "engine-generated", "model": task, "choices": []}
+        other = {**original, "choices": [{"index": 1 if defect == "choice" else 0, "text": "foreign"}]}
+        if defect in {"id", "model"}:
+            other[defect] = "other-generation"
+        for frame in (original, other):
+            wire.write(b"data: " + json.dumps(frame).encode() + b"\n\n")
+        wire.flush()
+
+    stream_handlers["interleaved"] = interleave
+    inputs = {"request_id": "one-attempt", "prompt": "interleaved", "expected_output": "ok"}
+    receipt = call(ctl, "generate", **inputs)
+    assert receipt["status"] == "failed" and receipt["reason"] == "stream_interrupted"
+    assert receipt["output_chars"] == 2 and receipt["output_sha256"] == hashlib.sha256(b"ok").hexdigest()
+    assert "text" not in receipt
+    assert call(ctl, "generate", **inputs)["attempt_id"] == receipt["attempt_id"] and len(arrivals) == 1
 
 
 def test_crashed_dispatcher_preserves_last_confirmed_stream_prefix_without_replay(serving, stream_handlers):

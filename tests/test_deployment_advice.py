@@ -199,6 +199,129 @@ def test_three_node_inventory_selects_by_resources_and_results_are_stable(fleet)
     assert all(n["server_id"] != "node-0" for c in first["alternatives"] for n in c["nodes"])
 
 
+def pair_adoption(service):
+    query = {"model_asset": "model-0", "pd_transport": "ssh_tcp", "context_length": 512, "concurrency": 3}
+    proposal = service.readiness(query, owner=True)["asset_proposal"]
+    original = plan()
+    nodes = [{**row, "address": next(n["address"] for n in original["nodes"] if n["server_id"] == row["server_id"]),
+              "ports": next(n["ports"] for n in original["nodes"] if n["role"] == row["role"]),
+              "limits": dict(proposal["limits_per_node"])} for row in proposal["roles"]]
+    topology = {**original, "nodes": nodes, "request_id": "pair-adoption-01", "pd_transport": proposal["proposed_transport"],
+                "max_concurrency": proposal["max_concurrency"], "context_length": proposal["context_length"],
+                "pd_memory_fraction": proposal["mem_fraction_static"], "duration_seconds": proposal["limits_per_node"]["duration_seconds"]}
+    return {"query": query, "expected_digest": proposal["adoption_sha256"], "plan": topology}
+
+
+def test_adopting_online_pd_requires_explicit_consent_and_preserves_the_suggested_limits(fleet):
+    service, *_ = fleet
+    request = pair_adoption(service)
+    request["plan"]["pd_online_serving"] = True
+    with pytest.raises(ValueError, match="布局、负载或限额"):
+        service.adopt({**request, "plan": {**request["plan"], "max_new_tokens": 64}})
+    accepted = service.adopt(request)
+    assert accepted["status"] == "draft" and accepted["plan"]["pd_online_serving"] is True
+    assert accepted["plan"]["max_new_tokens"] == 32 and "pd_decode_radix_cache" not in accepted["plan"]
+
+
+@pytest.mark.pilot_scenario("cross_node")
+def test_owner_adopts_the_current_pair_through_cli_then_agent_copies_only_a_saved_draft(fleet, tmp_path, monkeypatch, capsys):
+    from pilot_host.bridge import HostDomain
+    from pilot_host.business_cli import main
+    from pilot_infra.service import InfraService
+
+    service, _, observations, _, _ = fleet
+    request = pair_adoption(service)
+    public = service.readiness(request["query"], session_id="conversation")
+    assert "adoption_sha256" not in public["asset_proposal"]
+    assert all(address not in json.dumps(public) for address in ("10.0.0.1", "10.0.0.2"))
+    infra = InfraService(tmp_path)
+    monkeypatch.setattr("pilot_infra.distributed_service.DistributedService", lambda _: service)
+    with pytest.raises(ValueError, match="Owner"):
+        infra.dispatch("distributed-adopt", "conversation", "infra-lead", request)
+    file = tmp_path / "pair.json"
+    file.write_text(json.dumps(request), encoding="utf-8-sig")
+    main(["--root", str(tmp_path), "distributed", "adopt", "--file", str(file)])
+    task = json.loads(capsys.readouterr().out)
+    assert task["status"] == "draft" and not task.get("review") and task["adoption"]["sha256"] == request["expected_digest"]
+    assert [n["limits"] for n in task["plan"]["nodes"]] == [n["limits"] for n in request["plan"]["nodes"]]
+    assert task["plan"]["max_concurrency"] == 3 and not task["plan"].get("pd_decode_radix_cache")
+    assert "pd_online_serving" not in task["plan"]
+    assert service.adopt(request)["id"] == task["id"] and len(service.list()) == 1
+    reviewed = HostDomain(tmp_path).call("infra-distributed-review", role="owner", arguments={"task_id": task["id"]})
+    assert reviewed["task"]["review"]["scope"]["plan_digest"] == task["plan_digest"] and reviewed["task"]["status"] == "draft"
+    assert reviewed["preflight"]["ready_for_execution"] is False
+    copy_args = {"request_id": "agent-copy-adopt", "source_task_id": task["id"]}
+    copy_result = infra.call_tool("distributed_plan", "conversation", "infra-lead", copy_args)
+    assert copy_result["requires_start"] and copy_result["execution_available"] is False
+    assert not any(address in json.dumps(copy_result) for address in ("10.0.0.1", "10.0.0.2"))
+    assert not service.get(copy_result["distributed_task"]["task_id"])["plan"].get("pd_decode_radix_cache")
+    explicit = service.create({**request["plan"], "request_id": "owner-cache-draft", "pd_decode_radix_cache": True})
+    copy_args.update(request_id="agent-cache-copy", source_task_id=explicit["id"])
+    copy_result = infra.call_tool("distributed_plan", "conversation", "infra-lead", copy_args)
+    assert copy_result["distributed_task"]["pd_decode_radix_cache"] is True
+    with pytest.raises(ValidationError):
+        service.copy_for_agent({**copy_args, "pd_decode_radix_cache": False}, "conversation")
+    observations["node-0"]["received_at"] -= 700
+    assert service.adopt(request)["id"] == task["id"]
+    with service.store.db() as db:
+        assert db.execute("SELECT COUNT(*) FROM locks").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("change", ["busy", "locked_port", "replaced_node", "policy", "image", "scope", "workload", "limits", "address"])
+def test_adopting_pair_rechecks_resources_and_does_not_persist_stale_inputs(fleet, change):
+    service, servers, observations, _, images = fleet
+    request = pair_adoption(service)
+    if change == "busy":
+        observations["node-0"]["gpu_processes"] = [{"gpu_uuid": observations["node-0"]["gpus"][0]["uuid"]}]
+    elif change == "locked_port":
+        with service.store.db() as db:
+            db.execute("INSERT INTO locks VALUES(?,?)", ("node-0:port:31001", "another-task"))
+    elif change == "replaced_node":
+        observations["node-0"]["digest"] = "2" * 64
+    elif change == "policy":
+        servers["node-0"]["policy_revision"] += 1
+    elif change == "image":
+        images[0]["digest"] = "sha256:" + "5" * 64
+    elif change == "scope":
+        request["query"]["server_ids"] = ["node-0"]
+    elif change == "workload":
+        request["plan"]["max_concurrency"] = 4
+    elif change == "limits":
+        request["plan"]["nodes"][0]["limits"]["cpu_cores"] = 1
+    else:
+        request["plan"]["nodes"][0]["address"] = "10.99.0.7"
+    with pytest.raises(ValueError):
+        service.adopt(request)
+    assert not service.list()
+
+
+def test_concurrent_adoption_creates_one_draft_and_rechecks_the_last_observation(fleet, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    service, _, observations, _, _ = fleet
+    request = pair_adoption(service)
+    recommendation = service.readiness(request["query"], owner=True)
+    monkeypatch.setattr(service, "readiness", lambda *args, **kw: recommendation)
+    observations["node-0"]["digest"] = "4" * 64
+    with pytest.raises(ValueError, match="重新比较"):
+        service.adopt(request)
+    assert not service.list()
+    observations["node-0"]["digest"] = "b" * 64
+    sync = Barrier(2)
+    def current(*args, **kwargs):
+        sync.wait(timeout=10)
+        return recommendation
+    monkeypatch.setattr(service, "readiness", current)
+    with ThreadPoolExecutor(2) as workers:
+        results = list(workers.map(service.adopt, [request, request]))
+    assert results[0]["id"] == results[1]["id"] and len(service.list()) == 1
+    other = copy.deepcopy(request)
+    other["query"]["context_length"] += 1
+    with pytest.raises(ValueError, match="其他资源建议"):
+        service.adopt(other)
+
+
 def test_tensor_parallel_uses_only_eligible_ranks_and_requires_a_compatible_stack(fleet):
     service, servers, observations, models, images = fleet
     server, obs = servers["node-0"], observations["node-0"]
@@ -271,7 +394,7 @@ def reviewable_calibration(tmp_path, monkeypatch, request):
     return calibration_fleet(tmp_path, monkeypatch, getattr(request, "param", [0]))
 
 
-def calibration_fleet(tmp_path, monkeypatch, ids, *, free_mib=None):
+def calibration_fleet(tmp_path, monkeypatch, ids, *, free_mib=None, platform="musa"):
     import hashlib
     from pathlib import Path
 
@@ -289,15 +412,15 @@ def calibration_fleet(tmp_path, monkeypatch, ids, *, free_mib=None):
     server["connection"] = {"transport": "ssh", "target": {"host": "fixture.invalid", "port": 22,
                             "username": "fixture", "auth": "agent"}, "jumps": []}
     executor = catalog.assets.executor(node)
-    executor.update(enabled=True, server_revision=1, server_id=node, server_snapshot=server)
+    executor.update(enabled=True, server_revision=1, server_id=node, server_snapshot=server, platform=platform)
     executor["probe"].update(boot_id="00000000-0000-4000-8000-000000000001",
                              worker_sha256=hashlib.sha256(Path(fleet_worker.__file__).read_bytes()).hexdigest())
     model, image = models[0], images[0]
     manifest = configure_hybrid(model, image)
     stack = image["stack_recipe"]
-    stack.update(image_probe_profile="sglang_pd", python_path="/usr/bin/python3")
+    stack.update(image_probe_profile="sglang_pd", python_path="/usr/bin/python3", platform=platform)
     env = image["environment"]
-    env.update(python_path=stack["python_path"], probe_accelerator="musa")
+    env.update(python_path=stack["python_path"], probe_accelerator=platform)
     env.setdefault("packages", {}).update(torch="2.5.0", torch_musa="2.5.0", sglang="0.5.17")
     env["modules"].update(torch=True, torch_musa=True)
     env["cli_checks"].update(sglang_runtime_import=True, sglang_model_class_import=True)
@@ -315,7 +438,8 @@ def calibration_fleet(tmp_path, monkeypatch, ids, *, free_mib=None):
     observation = {k: v for k, v in observations[node].items()
                    if k not in {"id", "digest", "received_at", "server_revision", "policy_revision", "server_id"}}
     gpu = observation["gpus"][0]
-    observation["gpus"] = [{**gpu, "index": i, "uuid": f"musa-{i + 1:02x}:00.0", "name": "Fixture GPU",
+    observation["accelerator_platform"] = platform
+    observation["gpus"] = [{**gpu, "index": i, "platform": platform, "uuid": f"GPU-{i}" if platform == "cuda" else f"musa-{i + 1:02x}:00.0", "name": "Fixture GPU",
                             "free_mib": free_mib if free_mib is not None else (8400 if len(ids) > 1 else gpu["free_mib"])} for i in ids]
     monkeypatch.setattr(ResourceTransport, "observe", lambda self, server, **options: copy.deepcopy(observation))
     resources = domain.infra.resources

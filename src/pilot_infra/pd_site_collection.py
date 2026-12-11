@@ -6,7 +6,7 @@ from .pd_evidence import ready_component_identity
 from .pd_participants import prefill_state_requirements, reviewed_device_partitions
 from .pd_site_aux import FIELDS as SAMPLE
 from .pd_site_aux import received_buffer
-from .pd_site_content import valid_content
+from .pd_site_content import valid_content, valid_reuse
 from .store import digest
 
 
@@ -63,9 +63,12 @@ def check_prefill_diagnostic(task, node, value):
     flags = {"complete_direct_kv", "reviewed_state_slots_covered", "observed_sync_aux"}
     for i, row in enumerate(value["ranks"]):
         fields = flags | {"rank", "gpu_id", "aux_tcp_sends"}
-        if (type(row) is not dict or set(row) not in (fields, fields | {"transfer_source", "destination_location_sha256"},
-                                                       fields | {"transfer_blocker"})
+        proof = fields | {"transfer_source", "destination_location_sha256"}
+        if (type(row) is not dict or set(row) - {"chunk_count", "reused_prefix"} not in (fields, proof, fields | {"transfer_blocker"})
+                or bool({"chunk_count", "reused_prefix"} & row.keys()) and "transfer_source" not in row
                 or "transfer_source" in row and (not valid_content(row["transfer_source"]) or not _hash(row["destination_location_sha256"]))
+                or "reused_prefix" in row and not valid_reuse(row["reused_prefix"], row["transfer_source"])
+                or "chunk_count" in row and (type(row["chunk_count"]) is not int or not 2 <= row["chunk_count"] <= min(32, row["transfer_source"]["pages"]))
                 or "transfer_blocker" in row and row["transfer_blocker"] != "prefill_content_unverified"
                 or type(row["rank"]) is not int or row["rank"] != i or type(row["gpu_id"]) is not int
                 or row["gpu_id"] != node["gpu_ids"][i] or any(type(row[k]) is not bool for k in flags)
@@ -142,7 +145,8 @@ def check_decode_receipt(value):
     if (type(value) is not dict or set(value) not in (fields, fields | {"aux_tcp_writes"})
             or type(value["route"]) is not dict or set(value["route"]) != route
             or type(value["ranks"]) is not list or not 1 <= len(value["ranks"]) <= 8
-            or any(type(row) is not dict or set(row) not in (rank, rank | {"received_content", "received_location_sha256"})
+            or any(type(row) is not dict or set(row) - {"reused_prefix"} not in (rank, rank | {"received_content", "received_location_sha256"})
+                   or "reused_prefix" in row and not valid_reuse(row["reused_prefix"], row.get("received_content"))
                    or "received_content" in row and (not valid_content(row["received_content"])
                                                        or not _hash(row["received_location_sha256"])) for row in value["ranks"])):
         raise ValueError("Decode 观察的请求、设备或内容摘要字段无效")
@@ -187,6 +191,8 @@ def _rank_gap(src, dst, required):
         return "state_mismatch", "decode"
     if received != expected:
         return ("content_mismatch" if required else "kv_mismatch"), "decode"
+    if src.get("reused_prefix") != dst.get("reused_prefix"):
+        return "prefix_mismatch", "decode"
     return None
 
 
@@ -231,16 +237,31 @@ def transfer_verification(task, collection):
         reviewed = next(r for r in review["scope"]["nodes"] if r["role"] == "prefill")
         required = prefill_state_requirements(reviewed["pd_state_manifest"], reviewed, nodes["prefill"]["gpu_ids"])
         destinations = {r["rank"]: r for r in decode["ranks"]}
+        prefix = None
         for rank, src in enumerate(prefill["ranks"]):
             gap = _rank_gap(src, destinations[rank], required[rank])
             if gap:
                 return {**missing, "reason": gap[0], "role": gap[1], "rank": rank, "verified_ranks": rank}
+            reused = src.get("reused_prefix")
+            span = {key: value for key, value in reused.items() if key != "content"} if reused else {}
+            if reused and plan.get("pd_decode_radix_cache") is not True or rank and span != prefix:
+                return {**missing, "reason": "prefix_mismatch", "role": "decode", "rank": rank, "verified_ranks": rank}
+            prefix = span
         if auxiliary_tcp_result(task, prefill, decode)["status"] != "matched":
             return {**missing, "reason": "auxiliary_unconfirmed"}
         commitment = (task.get("evidence") or {}).get("site_collection_sha256")
         if commitment is not None and commitment != collection_digest(collection):
             return missing
-        return {"status": "verified", "verified_ranks": len(destinations)}
+        verified = {"status": "verified", "verified_ranks": len(destinations)}
+        if any("chunk_count" in row for row in prefill["ranks"]):
+            verified["chunks_per_rank"] = [row.get("chunk_count", 1) for row in prefill["ranks"]]
+        if prefix:
+            verified.update(reused_tokens=prefix["tokens"], reused_pages_per_rank=prefix["tokens"] // prefix["page_size"],
+                            transferred_pages_per_rank=[row["transfer_source"]["pages"] for row in prefill["ranks"]])
+        elif plan.get("pd_decode_radix_cache"):
+            verified.update(reused_tokens=0, reused_pages_per_rank=0,
+                            transferred_pages_per_rank=[row["transfer_source"]["pages"] for row in prefill["ranks"]])
+        return verified
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, StopIteration, RecursionError, OverflowError):
         return missing
 

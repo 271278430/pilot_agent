@@ -1,8 +1,11 @@
 import copy
 import importlib.util
 import json
+import subprocess
 import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 from types import SimpleNamespace
 
 import pytest
@@ -10,11 +13,63 @@ import pytest
 from pilot_infra.distributed_contracts import DistributedPlan
 from pilot_infra.distributed_recipes import render_commands
 from pilot_infra.distributed_service import DistributedService
-from pilot_infra.ray_node import checked_network, container_args
+from pilot_infra.ray_node import HEALTH, PROBE, checked_network, completion_receipt, container_args
 from pilot_infra.ray_site import RaySiteAdapter, source_digests
 from tests.test_distributed_planning import plan, preflight_fixture
 
 SITE = {"network_id": "b" * 25, "head_address": "10.40.0.3", "worker_address": "10.40.0.4"}
+
+
+@pytest.fixture
+def loopback_vllm():
+    calls, faults = [], []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            calls.append((self.path, None))
+            self.send_response(200 if self.path == "/health" else 404)
+            self.end_headers()
+
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            nonce = self.headers["X-Request-Id"]
+            calls.append((self.path, payload))
+            choice = {"text": "4", "index": 0, "finish_reason": "stop", "stop_reason": None}
+            body = {"id": "cmpl-" + nonce, "model": payload["model"], "object": "text_completion", "choices": [choice],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 1, "total_tokens": 13}}
+            metadata = {"request_id_header": nonce, "status": 200, "type": "application/json"}
+            for change in faults:
+                change(body, choice, metadata)
+            if metadata.get("disconnect"):
+                self.close_connection = True
+                return
+            wire = metadata.get("wire", json.dumps(body).encode())
+            self.send_response(metadata["status"])
+            self.send_header("Content-Type", metadata["type"])
+            if metadata["request_id_header"] is not None:
+                self.send_header("X-Request-Id", metadata["request_id_header"])
+            self.send_header("Content-Length", str(metadata.get("length", len(wire))))
+            self.end_headers()
+            self.wfile.write(wire[:65537])
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, kwargs={"poll_interval": .01})
+    thread.start()
+    try:
+        yield server.server_port, calls, faults
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
+def execute_probe(code, probe):
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", code, json.dumps(probe)], capture_output=True,
+                            check=True, text=True, timeout=12)
+    return json.loads(result.stdout)
 
 
 def test_network_registration_binds_isolation_members_and_container_addresses():
@@ -39,10 +94,12 @@ def test_network_registration_binds_isolation_members_and_container_addresses():
     assert argv[argv.index("--mount") + 1] == "type=bind,src=/models/bound,dst=/model,readonly"
 
 
-@pytest.mark.pilot_scenario
-def test_managed_ray_review_run_and_restore_through_normal_service(tmp_path, monkeypatch):
+@pytest.mark.pilot_scenario("cross_node")
+def test_managed_ray_review_run_and_restore_through_normal_service(tmp_path, monkeypatch, loopback_vllm):
     service, servers, observations, models, images = preflight_fixture(tmp_path, monkeypatch, simulated_state_inspector=False)
     raw = {**plan("vllm_ray"), "ray_site": dict(SITE), "ray_gpu_memory_utilization": 0.4, "max_concurrency": 4}
+    port, http_calls, _ = loopback_vllm
+    next(n for n in raw["nodes"] if n["role"] == "head")["ports"]["api"] = port
     commands = render_commands(raw)
     assert SITE["head_address"] in commands["head"] and SITE["worker_address"] in commands["worker"]
     assert commands["serve"][commands["serve"].index("--worker-cls") + 1] == "pilot_ray_worker.PilotWorker"
@@ -82,10 +139,11 @@ def test_managed_ray_review_run_and_restore_through_normal_service(tmp_path, mon
                     "event": "model_forward", "scheduled_tokens": 12, "pid": 512, "worker_id": "worker-" + key,
                     "ray_node_id": "ray-" + key, "placement_group_id": "f" * 18, "engine_request_id": "cmpl-" + cfg["binding"]["request_id"] + "-0"}
             return {"container_id": "c" * 64}
-        if action == "probe":
+        if action in {"probe", "health"}:
             probe = data["probe"]
-            return {"request_id": probe["request"], "engine_response_id": "cmpl-" + probe["request"], "status": 200, "model": probe["model"],
-                    "path": "/v1/completions", "output": "4", "prompt_tokens": 12, "completion_tokens": 1}
+            if action == "health":
+                return execute_probe(HEALTH, probe)
+            return completion_receipt(probe, execute_probe(PROBE, probe))
         if action == "collect":
             return [receipts[key]]
         assert action in {"fence", "settle"}
@@ -121,7 +179,7 @@ def test_managed_ray_review_run_and_restore_through_normal_service(tmp_path, mon
     images[1]["environment"]["modules"]["ray"] = True
     raw["title"] = "hidden-operator-name"
     task = service.create(raw)
-    for key in ("node-0:port:31002", "node-1:gpu:1", "ray-network:" + SITE["network_id"]):
+    for key in (f"node-0:port:{port}", "node-1:gpu:1", "ray-network:" + SITE["network_id"]):
         with service.store.db() as db:
             db.execute("INSERT INTO locks VALUES(?,?)", (key, "unrelated-owner"))
         reserved = advice()
@@ -138,10 +196,10 @@ def test_managed_ray_review_run_and_restore_through_normal_service(tmp_path, mon
     gpu["uuid"] = observations["node-0"]["gpus"][0]["uuid"]
     assert not ray_choices(advice()) and not service.preflight(raw)["ready_for_review"]
     gpu["uuid"] = uuid
-    servers["node-0"]["policy"]["network_ports"].remove(31002)
+    servers["node-0"]["policy"]["network_ports"].remove(port)
     denied = advice()
     assert not ray_choices(denied) and "inspect_ray_draft" in denied["blocking_checks"]
-    servers["node-0"]["policy"]["network_ports"].append(31002)
+    servers["node-0"]["policy"]["network_ports"].append(port)
     for filters in ({"context_length": 1024}, {"concurrency": 5}, {"server_ids": ["node-0"]}, {"pd_transport": "rdma"}):
         assert not ray_choices(advice(**filters))
     selected, = ray_choices(advice())
@@ -167,6 +225,28 @@ def test_managed_ray_review_run_and_restore_through_normal_service(tmp_path, mon
                            {"rank": i, "server_id": n["server_id"], "gpu_id": n["gpu_ids"][0], "bundle_index": i,
                             "scheduled_tokens": 12} for i, n in enumerate(raw["nodes"])]}
     assert sum(a == "launch" for _, a in events) == 2 and sum(a == "probe" for _, a in events) == 1
+    assert http_calls == [("/health", None), ("/v1/completions", {"model": raw["served_model_name"],
+        "prompt": "Answer with one digit. What is 2+2?", "request_id": running["acceptance_probe_id"],
+        "temperature": 0, "max_tokens": 8, "n": 1, "stream": False})]
+    original = running["evidence"]
+    for missing in ("completion_response", "output", "completion_tokens"):
+        evidence = copy.deepcopy(original)
+        evidence["http"].pop(missing)
+        assert not DistributedService.verified_evidence(running, evidence)
+    evidence = copy.deepcopy(original)
+    evidence["http"]["completion_response"]["body"]["choices"][0]["finish_reason"] = "length"
+    assert not DistributedService.verified_evidence(running, evidence)
+    from pilot_infra.store import digest
+
+    legacy = copy.deepcopy(running)
+    for node in legacy["review"]["scope"]["nodes"]:
+        node["ray_site_binding"].pop("completion_protocol")
+    old = legacy["evidence"]
+    old["http"].pop("completion_response")
+    old["review_digest"] = legacy["review"]["digest"] = digest(legacy["review"]["scope"])
+    for worker in old["ray"]["workers"]:
+        worker["review_digest"] = old["review_digest"]
+    assert DistributedService.verified_evidence(legacy, old)
     for change in ({"gpu_uuid": "wrong"}, {"placement_group_id": "a" * 18}, {"rank": 1}, {"engine_request_id": "wrong"}):
         evidence = copy.deepcopy(running["evidence"])
         evidence["ray"]["workers"][0].update(change)
@@ -177,6 +257,66 @@ def test_managed_ray_review_run_and_restore_through_normal_service(tmp_path, mon
     assert service.inspect_for_agent({"task_id": task["id"]})["ray_model_run"] == {**summary, "restored": True}
     assert events[-4:] == [("node-1", "fence"), ("node-0", "fence"), ("node-1", "settle"), ("node-0", "settle")]
     assert service.infra.dispatch("infra-distributed-recover", "", "owner", {"task_id": task["id"]}) == stopped
+
+
+@pytest.mark.parametrize("name,change", [
+    ("valid", None),
+    ("two_choices", lambda body, c, m: body["choices"].append(dict(c))),
+    ("index", lambda b, c, m: c.update(index=1)),
+    ("boolean_index", lambda b, c, m: c.update(index=False)),
+    ("length", lambda b, c, m: c.update(finish_reason="length")),
+    ("unfinished", lambda b, c, m: c.pop("finish_reason")),
+    ("abort", lambda b, c, m: c.update(finish_reason="abort")),
+    ("refusal", lambda b, c, m: c.update(refusal="refused")),
+    ("error", lambda b, c, m: b.update(error={"message": "failed"})),
+    ("answer", lambda b, c, m: c.update(text="wrong")),
+    ("model", lambda b, c, m: b.update(model="different")),
+    ("engine_id", lambda b, c, m: b.update(id="cmpl-other")),
+    ("header", lambda b, c, m: m.update(request_id_header="other")),
+    ("missing_header", lambda b, c, m: m.update(request_id_header=None)),
+    ("wrong_http_status", lambda b, c, m: m.update(status=503)),
+    ("tokens", lambda b, c, m: b["usage"].update(completion_tokens=9, total_tokens=21)),
+    ("type", lambda b, c, m: b["usage"].update(completion_tokens=True)),
+    ("total", lambda b, c, m: b["usage"].update(total_tokens=99)),
+    ("wrong_body_type", lambda b, c, m: m.update(type="text/event-stream")),
+    ("duplicate_keys", lambda b, c, m: m.update(wire=b'{"id":null,' + json.dumps(b).encode()[1:])),
+    ("truncated_http", lambda b, c, m: m.update(length=50000)),
+    ("oversized_http", lambda b, c, m: m.update(wire=b"x"*65537)),
+    ("disconnect", lambda b, c, m: m.update(disconnect=True))])
+def test_ray_probe_dispatch_records_on_node_and_never_regenerates_unknown_requests(tmp_path, monkeypatch, loopback_vllm, name, change):
+    from pilot_infra import fleet_worker, ray_node
+
+    if sys.platform == "win32":
+        monkeypatch.setitem(sys.modules, "fcntl", SimpleNamespace(LOCK_EX=1, flock=lambda *_: None))
+    port, calls, faults = loopback_vllm
+    if change:
+        faults.append(change)
+    scope = {"task_id": "1"*32, "run_id": "2"*32, "scope_digest": "3"*64}
+    probe = {"port": port, "model": "reviewed-model", "request": "4"*32}
+    data = {"action": "probe", "role": "head", "gpu_id": 0, "image_digest": "sha256:"+"c"*64,
+            "node_identity": "head", "site": SITE, "members": ["head","worker"], "scope": scope, "deadline": 2**32, "probe": probe}
+    container = {"Id": "b"*64, "State": {"Running": True}, "Image": data["image_digest"]}
+    journal = tmp_path / "ray-runs" / (scope["run_id"] + ".json")
+    fleet_worker.atomic(journal, {"scope": scope, "container_id": container["Id"], "expected_probe": probe})
+    fleet_worker.atomic(tmp_path / "locks/cuda-0.json", scope)
+    worker = SimpleNamespace(node_identity=lambda: "head", distributed_scope=lambda _, s: s, path_in=lambda root, p: root / p,
+                             inspect=lambda _: container, owned_container=lambda *_: True, distributed_fenced=lambda *_: False,
+                             atomic=fleet_worker.atomic, docker=lambda args, timeout: SimpleNamespace(stdout=json.dumps(
+                                 execute_probe(args[-2], json.loads(args[-1])))))
+    assert ray_node.dispatch(worker, tmp_path, {**data, "action": "health"}) == {"ready": True}
+    with pytest.raises(ValueError, match="original head"):
+        ray_node.dispatch(worker, tmp_path, {**data, "probe": {**probe, "model": "other"}})
+    if name == "valid":
+        receipt = ray_node.dispatch(worker, tmp_path, data)
+        assert receipt["output"] == "4" and ray_node.dispatch(worker, tmp_path, data) == receipt
+        assert json.loads(journal.read_bytes())["completion_receipt"] == receipt
+    else:
+        with pytest.raises((ValueError, subprocess.CalledProcessError)):
+            ray_node.dispatch(worker, tmp_path, data)
+        with pytest.raises(ValueError, match="already dispatched"):
+            ray_node.dispatch(worker, tmp_path, data)
+        assert "completion_receipt" not in json.loads(journal.read_bytes())
+    assert [path for path, _ in calls] == ["/health", "/v1/completions"]
 
 
 def test_ray_compiled_dag_records_only_completed_model_runner_forward(tmp_path, monkeypatch):

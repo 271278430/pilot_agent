@@ -11,11 +11,38 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from pilot_infra import pd_site_decode as decode
 from pilot_infra.pd_site_runtime import _inspect
+
+
+def test_capture_budget_matches_all_registered_sender_windows_without_weakening_the_per_sender_limit():
+    from pilot_infra.pd_site_capture import _SiteCapture
+
+    frozen = {"gpu_ids": list(range(8)), "route_pid": 50, "rank_pids": list(range(51, 59)), "engine_uid": 300}
+    slots = {"route": 50, **{f"rank-{i}": pid for i, pid in enumerate(frozen["rank_pids"])}}
+    packets = [{"pid": pid, "uid": 300, "sequence": i} for pid in slots.values() for i in range(1, 513)]
+    pending = iter(packets)
+
+    def packet():
+        try:
+            return next(pending)
+        except StopIteration:
+            raise BlockingIOError from None
+
+    capture = SimpleNamespace(frozen=frozen, _left=lambda: 1, _packet=packet, count=0, packets=[])
+    _SiteCapture._drain(capture)
+    assert len(capture.packets) == 4608
+    marks = {name: {"attempts": 512, "lost": False, "busy": False} for name in slots}
+    decode.verify_sender_watermarks(frozen, capture.packets, marks)
+    pending = iter([packets[0]])
+    with pytest.raises(ValueError, match="budget"):
+        _SiteCapture._drain(capture)
+    with pytest.raises(ValueError, match="sequence"):
+        decode.verify_sender_watermarks(frozen, packets[:512] + [{**packets[0], "sequence": 513}], marks)
 
 
 @pytest.fixture

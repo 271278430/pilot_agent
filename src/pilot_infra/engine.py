@@ -681,7 +681,8 @@ class SGLangEngine:
                     if row["ok"] and (row.get("input_tokens") != length or row.get("output_tokens") != workload["max_new_tokens"]):
                         row.update(ok=False, token_count_mismatch=True, error="Token counts differ from the frozen workload")
                     return row
-                warmup = [send(prepared(f"warmup-{n}")) for n in range(2)]
+                warmup_payloads = [prepared(f"warmup-{n}") for n in range(2)]
+                warmup = [send(payload) for payload in warmup_payloads]
                 payloads = [prepared(f"sample-{n}") for n in range(workload["requests_per_case"])]
                 begin = time.perf_counter()
                 executor = concurrent.futures.ThreadPoolExecutor(max_workers=concurrency)
@@ -713,6 +714,7 @@ class SGLangEngine:
                         "concurrency": concurrency,
                         "cache_mode": workload.get("cache_mode", "legacy_repeated"),
                         "input_payload_digests": [digest(p) for p in payloads],
+                        "warmup_payload_digests": [digest(p) for p in warmup_payloads],
                         "cached_input_tokens": [r.get("cached_input_tokens") for r in rows],
                         "warmup": warmup,
                         "rows": rows,

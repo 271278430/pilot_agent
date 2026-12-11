@@ -32,7 +32,7 @@ def node(platform="musa", server_id="node-a"):
 
 
 def settle(db, ordinal=1, ok=False, *, model=MODEL, server="node-a", asset="engine-a", platform="musa", detail=None, packages=None,
-           runtime=None):
+           runtime=None, toolkits=None):
     op = f"{ordinal:032x}"
     key = "sglang_model_class_import"
     environment = {
@@ -46,6 +46,8 @@ def settle(db, ordinal=1, ok=False, *, model=MODEL, server="node-a", asset="engi
     }
     if packages is not None:
         environment["runtime_packages_sha256"] = packages
+    if toolkits is not None:
+        environment["toolkits"] = toolkits
     if runtime is not None:
         environment["cli_checks"]["sglang_runtime_import"], environment["cli_diagnostics"]["sglang_runtime_import"] = runtime
     result = {"digest": IMAGE, "environment": environment}
@@ -64,6 +66,66 @@ def settle(db, ordinal=1, ok=False, *, model=MODEL, server="node-a", asset="engi
 
 def find(db, image, server=None):
     return lookup(db, model_digest=MODEL, images=[image] if image else [], servers=[server or node()])
+
+
+@pytest.mark.parametrize("version,guide", [("4.3.4", "4.3.x"), ("5.2.0", "5.2.0"), ("5.2.1", None), ("4.30.1", None)])
+def test_vendor_guides_bind_the_toolkit_to_each_current_image_independently(db, version, guide):
+    a = settle(db, toolkits={"musa_toolkit_package": version, "cuda_version_json": "12.4.1"})
+    b = settle(db, ordinal=2, server="node-b", asset="engine-b", platform="cuda", toolkits={"cuda_version_json": "12.4.1"})
+    servers = [{**node(), "observed_drivers": ["2.8.0"]}, {**node("cuda", "node-b"), "observed_drivers": ["550.90.07"]}]
+    def scopes():
+        return lookup(db, model_digest=None, images=[a,b], servers=servers)["version_scopes"]
+    first, second = scopes()
+    assert first["toolkit_version"] == version and first["toolkit_source"] == "musa_toolkit_package"
+    assert first.get("guide_version") == guide and first["drivers"] == ["2.8.0"] and first["engine_version"] == "0.5.17"
+    assert second["guide_url"] == "https://docs.nvidia.com/cuda/archive/12.4.1/" and second["drivers"] == ["550.90.07"]
+    servers[0]["last_node_check"]["node_identity"] = "e" * 64
+    first, retained = scopes()
+    assert "guide_url" not in first and "toolkit_version" not in first and retained == second
+
+
+def test_drivers_engines_and_other_vendor_evidence_cannot_supply_a_missing_toolkit_version(db):
+    image = settle(db, toolkits={"cuda_version_json": "12.4.1"})
+    image["environment"]["packages"]["sglang"] = "5.2.0"
+    result = find(db, image, {**node(), "observed_drivers": ["5.2.0"]})
+    scope, = result["version_scopes"]
+    assert "guide_url" not in scope and "toolkit_version" not in scope and "engine_version" not in scope
+    assert result["experience"][0]["reason"] == "environment_changed"
+    assert result["method"] == "controlled_baseline" and len(result["references"]) == 1
+
+
+def test_gpu_import_experience_needs_the_original_driver_while_image_docs_follow_the_image(db):
+    image = settle(db, ok=True, toolkits={"musa_toolkit_package":"4.3.2"})
+    image["environment"]["probe_accelerator"] = "musa"
+    db.execute("UPDATE fleet_operations SET data=json_set(data,'$.probe_gpu_id',0,'$.probe_driver','2.7.1',"
+               "'$.node.result.probe_gpu_id',0,'$.node.result.environment.probe_accelerator','musa','$.executor_snapshot.machine_identity',?)", ("b"*64,))
+    db.execute("UPDATE fleet_assets SET data=json_set(data,'$.prepared.probe_gpu_id',0,'$.prepared.environment.probe_accelerator','musa')")
+    for drivers, status in [({0:"2.7.1"}, "observed_success"), ({0:"2.8.0"}, "needs_revalidation"), ({}, "needs_revalidation")]:
+        result = find(db, image, {**node(), "gpu_drivers": drivers, "observed_machine":"b"*64})
+        assert result["experience"][0]["status"] == status and result["version_scopes"][0]["guide_version"] == "4.3.x"
+
+
+def test_image_toolkit_receipts_use_the_installed_products_only(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+
+    from pilot_infra.fleet_worker import TOOLKIT_PROBE
+
+    funcs = {}
+    exec(TOOLKIT_PROBE, funcs)
+    manifest = tmp_path / "version.json"
+    manifest.write_text(json.dumps({"cuda": {"name": "CUDA SDK", "version": "12.4.1"}, "cuda_nvcc": {"version": "12.4.131"}}))
+    proc = SimpleNamespace(returncode=0, stdout=b"installed 4.3.3-1")
+    def query(cmd, **kwargs):
+        assert cmd[-1] == "musa-toolkit" and kwargs["timeout"] == 2
+        return proc
+    monkeypatch.setattr(subprocess,"run",query)
+    assert funcs["image_toolkits"](manifest, sys.executable) == {"cuda_version_json":"12.4.1", "musa_toolkit_package":"4.3.3"}
+    manifest.write_text('{"cuda_nvcc":{"version":"12.4.1"}}')
+    for bad in (b"config-files 5.2.0", b"installed 5.2.0~rc1", b"installed private-value"):
+        proc.stdout = bad
+        assert funcs["image_toolkits"](manifest, sys.executable) == {}
 
 
 def test_completed_probe_records_are_read_only_bounded_and_cite_the_original_without_secrets(db):

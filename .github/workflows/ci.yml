@@ -32,7 +32,7 @@ jobs:
           COPY server.py /opt/server.py
           DOCKERFILE
           echo "PILOT_TEST_MCP_IMAGE=$(cat "$fixture/image-id")" >> "$GITHUB_ENV"
-      - run: .venv/bin/python scripts/full_project_check.py --report-dir reports/ci-full-project-check
+      - run: .venv/bin/python scripts/full_project_check.py --require-scenarios --report-dir reports/ci-full-project-check
       - uses: actions/upload-artifact@v4
         if: always()
         with:

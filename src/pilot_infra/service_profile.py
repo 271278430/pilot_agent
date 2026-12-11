@@ -14,8 +14,9 @@ import httpx
 from repopilot.storage import atomic_json
 
 from . import benchmark
-from .inference_http import stream_frame
-from .operator_trace import MAX_TRACE_BYTES, summarize_document
+from .inference_http import GenerationStream
+from .operator_trace import MAX_TRACE_BYTES, observed_operator_shapes, summarize_document
+from .software_templates import valid_bf16_shape
 from .store import deployment_assets, digest
 
 
@@ -23,7 +24,7 @@ class ProfileRecoveryRequired(RuntimeError):
     pass
 
 
-def trace_contents(path, module_paths=(), *, remote=False):
+def trace_contents(path, module_paths=(), *, remote=False, primary_inputs=False):
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= MAX_TRACE_BYTES:
         raise ValueError("Trace file is outside the admitted scope")
@@ -46,6 +47,22 @@ def trace_contents(path, module_paths=(), *, remote=False):
         raise ValueError("Trace exceeds the uncompressed size limit")
     doc = json.loads(data)
     summary = summarize_document(doc, 10)
+    linked = {}
+    if primary_inputs:
+        changed = False
+        for event in doc["traceEvents"]:
+            if not isinstance(event, dict) or event.get("cat") != "cpu_op" or not isinstance(event.get("args"), dict):
+                continue
+            dims, types = (event["args"].get(k) for k in ("Input Dims", "Input type"))
+            if not isinstance(dims, list) or not isinstance(types, list) or not (len(dims) == len(types) <= 16):
+                continue
+            for i in range(1, len(types)):
+                if dims[i] == [] and types[i] == "":
+                    types[i] = "untyped"
+                    changed = True
+        if changed:
+            kernels = {row["name"] for row in summary["top"] if row["category"] == "kernel"}
+            linked["service_input_shapes"] = observed_operator_shapes(doc["traceEvents"], kernels)
     observed = set()
     if module_paths:
         for event in doc["traceEvents"]:
@@ -55,10 +72,10 @@ def trace_contents(path, module_paths=(), *, remote=False):
             match = re.fullmatch(root + r"([^():\s]{1,240})(?:\(\d+\)|:\d+):?\s+(?:\[)?run(?:\])?", str(event.get("name", "")))
             if match and match[1] in module_paths:
                 observed.add(match[1])
-    return {"sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content), "summary": summary, "observed_run_modules": sorted(observed)}
+    return {"sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content), "summary": summary, "observed_run_modules": sorted(observed), **linked}
 
 
-def collect_traces(directory, module_paths=(), *, remote=False):
+def collect_traces(directory, module_paths=(), *, remote=False, primary_inputs=False):
     if directory.is_symlink() or not directory.is_dir():
         raise ValueError("Profile directory changed")
     files = []
@@ -70,13 +87,27 @@ def collect_traces(directory, module_paths=(), *, remote=False):
             raise ValueError("Profile exceeds the rank trace file limit")
     if not files:
         raise ValueError("Engine produced no trace files")
-    return [{"file": path.name, **trace_contents(path, module_paths, remote=remote)} for path in sorted(files)]
+    return [{"file": path.name, **trace_contents(path, module_paths, remote=remote, primary_inputs=primary_inputs)} for path in sorted(files)]
 
 
 def profiled_modules(candidate):
     source = candidate.get("engine_source") or {}
     recipe = source.get("profile") or {}
     return [recipe["module"]] if recipe.get("backend") == "sglang-node-module" else source.get("changed_files", [])
+
+
+def rms_primary_inputs(traces):
+    forward = {"aten::rms_norm", "aten::_fused_rms_norm", "aten.rms_norm.default", "aten._fused_rms_norm.default"}
+    dtypes = {"half": "torch.float16", "c10::half": "torch.float16", "float16": "torch.float16", "torch.float16": "torch.float16",
+              "bfloat16": "torch.bfloat16", "c10::bfloat16": "torch.bfloat16", "torch.bfloat16": "torch.bfloat16"}
+    for trace in traces:
+        summary = trace["summary"]
+        kernel = next((r["name"] for r in summary["top"] if r["category"] == "kernel"), None)
+        for hit in summary.get("operator_shapes", []):
+            if hit["kernel"] == kernel and hit["operator"] in forward:
+                dtype = dtypes.get(hit["input_dtypes"][0].lower())
+                if dtype:
+                    yield hit, dtype
 
 
 def public_trace_labels(traces):
@@ -257,10 +288,17 @@ def validated_operator(db, build_id, task, image):
     scope = build["execution_scope"]
     require(scope.get("server_id") == task["plan"]["machine_id"] and scope.get("gpu_ids") == task["plan"]["gpu_ids"]
             and scope.get("image_digest") == image, "operator_environment_mismatch")
+    proof = results[-1]["business_evidence"]
+    accuracy = {}
+    if build.get("validation_template") == "rmsnorm_bf16_cuda":
+        accuracy = {"reference_dtype": proof["reference_dtype"], "compute_capability": proof["compute_capability"],
+                    "max_scaled_error": max(case["max_scaled_error"] for r in results for case in r["business_evidence"]["cases"]),
+                    "tolerance": 1 / 128}
     return {"task_id": build_id, "candidate_id": frozen["candidate_id"], "source_sha256": frozen["files"]["kernel.py"],
             "numerical": "passed", "microbenchmark": "reproduced", "operations": [r["operation_id"] for r in results],
             "device": results[-1]["benchmark_environment"]["device"], "driver": results[-1]["benchmark_environment"]["driver"],
-            "benchmark_shape": results[-1]["business_evidence"]["benchmark_shape"], "benchmark_dtype": "torch.float16"}
+            "benchmark_shape": proof["benchmark_shape"], "benchmark_dtype": proof["benchmark_dtype"],
+            **({"bf16_accuracy": accuracy} if accuracy else {})}
 
 
 def review_profile(infra, db, task, job, build_id):
@@ -313,18 +351,19 @@ def review_profile(infra, db, task, job, build_id):
     workload = task["plan"]["workload"]
     length, tokens = workload["input_lengths"][0], workload["max_new_tokens"]
     if remote:
-        model = assets["model"]
+        model, image = assets["model"], assets["image"]
     else:
-        _, model, _ = deployment_assets(infra.assets.read(), task["plan"]["machine_id"], task["plan"]["model_asset"], task["plan"]["image_asset"])
+        _, model, image = deployment_assets(infra.assets.read(), task["plan"]["machine_id"], task["plan"]["model_asset"], task["plan"]["image_asset"])
     require(model and model["manifest_digest"] == candidate["model_manifest_digest"], "profile_model_changed")
     payload = benchmark.payload({"sampling_params": {"max_new_tokens": tokens, "temperature": 0, "ignore_eos": True}},
                                 length, workload, "service-profile", benchmark.model_vocabulary(model))
     sample = profile["sample"]
-    text, usage = "", {}
+    replay = GenerationStream(native=True)
     ids = set()
     for event in sample["events"]:
-        text, usage, _ = stream_frame(event, True, text, usage)
+        replay.accept(event)
         ids.add((event.get("meta_info") or {}).get("id"))
+    text, usage = replay.output, replay.usage
     require(profile["scope"] == "service_window" and profile["input_payload_sha256"] == digest(payload)
             and profile["input_length"] == sample["input_tokens"] == usage.get("prompt_tokens") == length
             and profile["output_tokens"] == sample["output_tokens"] == usage.get("completion_tokens") == tokens
@@ -337,8 +376,12 @@ def review_profile(infra, db, task, job, build_id):
                 for r in other), "profile_request_reused")
     source = candidate.get("engine_source") or {}
     directory = infra.store.path(tid, f"candidates/{candidate['id']}/container-state/profile-{job}")
-    traces = collect_traces(directory, profiled_modules(candidate), remote=remote)
+    traces = collect_traces(directory, profiled_modules(candidate), remote=remote, primary_inputs=True)
+    shapes = [trace.pop("service_input_shapes", None) for trace in traces]
     require(traces == profile["traces"], "profile_changed")
+    for trace, linked in zip(traces, shapes, strict=True):
+        if linked is not None:
+            trace["summary"]["operator_shapes"] = linked
     if remote:
         require(all(entry["file"] in (f"rank-{i:02}.json", f"rank-{i:02}.json.gz") for i, entry in enumerate(traces))
                 and sum(entry["bytes"] for entry in traces) <= MAX_TRACE_BYTES
@@ -347,6 +390,12 @@ def review_profile(infra, db, task, job, build_id):
     answer = {"task_id": tid, "job_id": job, "candidate_id": candidate["id"], "status": "verified_service_profile",
               "request_id": sample["client_request_id"], "engine_request_id": ids.pop(), "scope": "service_window", "traces": traces,
               "service_gain": "requires_paired_inference_runs"}
+    if image.get("platform") == "cuda" or (image.get("stack_recipe") or {}).get("platform") == "cuda":
+        shapes = {tuple(hit["input_shapes"][0]) for hit, dtype in rms_primary_inputs(traces)
+                  if dtype == "torch.bfloat16" and valid_bf16_shape(hit["input_shapes"][0])}
+        if shapes:
+            answer["suggested_operator_recipes"] = [{"template": "rmsnorm_bf16_cuda", "benchmark_shape": list(shape)}
+                                                    for shape in sorted(shapes)]
     if remote and source:
         from .remote_operator import verify_mount
 
