@@ -34,8 +34,8 @@ def test_registered_engine_emits_benchmark_origin_from_the_checked_command(tmp_p
 
 
 @pytest.mark.parametrize(("engines", "defect", "reason", "on_one_node"), [
-    pytest.param(("sglang", "sglang"), None, None, False, marks=pytest.mark.pilot_scenario("resource_selection")),
-    pytest.param(("vllm", "vllm"), None, None, False, marks=pytest.mark.pilot_scenario("resource_selection")),
+    pytest.param(("sglang", "sglang"), None, None, False, marks=pytest.mark.pilot_scenario("resource_selection", workflow="measured_placement_archive")),
+    pytest.param(("vllm", "vllm"), None, None, False, marks=pytest.mark.pilot_scenario("resource_selection", workflow="measured_placement_archive")),
     (("sglang", "vllm"), None, "engine_protocol_mismatch", False),
     (("sglang", "sglang"), "missing", "measurement_origin_missing", False),
     (("sglang", "sglang"), "client", "measurement_origin_mismatch", False),

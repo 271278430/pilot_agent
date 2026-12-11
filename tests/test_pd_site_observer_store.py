@@ -268,8 +268,9 @@ def test_unsafe_local_enrollment_permissions_are_rejected(site):
 def prelaunch(root, frozen, role):
     fields = ("scope", "acceptance_probe_id", "served_model_name", "lease_deadline", "boot_id", "site_netns", "baseline_sha256")
     before = {key: copy.deepcopy(frozen[key]) for key in fields}
-    if "native_elf_sha256" in frozen:
-        before["native_elf_sha256"] = frozen["native_elf_sha256"]
+    for key in ("native_elf_sha256", "rdma_sender_vf", "rdma_receiver_vf", "rdma_model", "head_slice_sources"):
+        if key in frozen:
+            before[key] = copy.deepcopy(frozen[key])
     before["scope"]["role"] = role
     if role == "prefill":
         before["router_port"] = frozen["router_port"]
@@ -284,7 +285,58 @@ def prelaunch(root, frozen, role):
                 "body": {"acceptance_probe_id": before["acceptance_probe_id"], "lease_deadline": before["lease_deadline"],
                          "served_model_name": before["served_model_name"], "node": {"role": role,
                              "server_id": before["scope"]["server_id"], "ports": {"router": frozen["router_port"]} if role == "prefill" else {}}}}
+    for key in ("rdma_model", "head_slice_sources"):
+        if key in before:
+            envelope["body"][key] = dict(before[key])
     return before, envelope
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_head_slice_baseline_binds_the_same_sources_on_both_sides(site, role):
+    from pilot_infra.pd_site_protocol import head_slice_sources
+
+    root, _, frozen, _, _ = site
+    frozen["head_slice_sources"] = head_slice_sources(role)
+    before, request = prelaunch(root, frozen, role)
+    scope = before["scope"]
+    store = open_store(root)
+    store.capture_baseline(scope["task_id"], scope["run_id"])
+    assert store.baseline(request) == {"state_sha256": before["baseline_sha256"]}
+    request["body"]["head_slice_sources"] = head_slice_sources("decode" if role == "prefill" else "prefill")
+    with pytest.raises(ValueError, match="original enrollment"):
+        store.baseline(request)
+    del request["body"]["head_slice_sources"]
+    with pytest.raises(ValueError, match="original enrollment"):
+        store.baseline(request)
+
+
+@pytest.mark.parametrize("defect", [None, "other_grant", "missing_grant", "wrong_elf", "no_device"])
+def test_managed_model_baseline_matches_original_grant_and_live_vf(site, defect):
+    root, _, frozen, _, _ = site
+    model = {"holder_profile_sha256": "4" * 64, "native_elf_sha256": "5" * 64, "sglang_package": "/opt/site/sglang"}
+    vf = {"namespace": {"name": "assigned", "boot_id": frozen["boot_id"], "device": 50, "inode": 102,
+                        "hcas": {"mlx0": {"pci": "0000:42:00.3", "port": 1}}},
+          "verbs": {"mlx0": {"name": "uverbs0", "major_minor": "231:48"}}}
+    frozen.update(rdma_model=model, native_elf_sha256="6" * 64 if defect == "wrong_elf" else model["native_elf_sha256"])
+    if defect != "no_device":
+        frozen["rdma_receiver_vf"] = vf
+    before, request = prelaunch(root, frozen, "decode")
+    scope = before["scope"]
+    store = open_store(root)
+    if defect in {"wrong_elf", "no_device"}:
+        with pytest.raises(ValueError):
+            store.capture_baseline(scope["task_id"], scope["run_id"])
+        return
+    store.capture_baseline(scope["task_id"], scope["run_id"])
+    if defect is None:
+        assert store.baseline(request) == {"state_sha256": before["baseline_sha256"]}
+        return
+    if defect == "missing_grant":
+        del request["body"]["rdma_model"]
+    else:
+        request["body"]["rdma_model"]["holder_profile_sha256"] = "9" * 64
+    with pytest.raises(ValueError, match="original enrollment"):
+        store.baseline(request)
 
 
 @pytest.mark.parametrize("role", ["prefill", "decode"])

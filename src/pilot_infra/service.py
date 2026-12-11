@@ -1695,7 +1695,7 @@ class InfraService:
 
                 query = CandidateLookup.model_validate(args)
                 if not query.task_id:
-                    raise ValueError("Select a reviewed PD standby draft")
+                    raise ValueError("Select a reviewed standby draft")
                 return serving_pd_standby.target(ServingControl(self), query, session_id)
             if action == "online-target":
                 from .distributed_contracts import DistributedInspect

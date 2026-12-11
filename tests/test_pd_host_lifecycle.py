@@ -307,6 +307,30 @@ def test_unequal_tp_archive_replays_request_binding_and_commits_without_inventin
     detail = read()
     assert detail["status"] == "unconfirmed" and detail["prefill_slice_calls"] == [{"rank": r["rank"], "calls": 2} for r in src]
     assert detail["missing_evidence"] == ["source_target_head_ranges", "completed_slice_bytes", "received_slice_content"]
+    for rank, endpoint in enumerate(dst):
+        content = endpoint["received_content"]
+        endpoint["received_location_sha256"] = str(rank+1) * 64
+        edge = {"target": rank, "target_tp": 2, "heads": 2, "head_start": rank, "head_end": rank+1,
+                "pages": content["pages"], "page_size": 1, "buffers": content["kv_buffers"],
+                "head_bytes": content["kv_bytes"] // (content["pages"] * content["kv_buffers"]),
+                "completed_bytes": content["kv_bytes"], "source_location_sha256": "4"*64,
+                "destination_location_sha256": endpoint["received_location_sha256"], "payload_sha256": content["payload_sha256"]}
+        src[0].setdefault("completed_slices", []).append(edge)
+    detail = read()
+    assert detail["missing_evidence"] == ["auxiliary_target_writes"]
+    assert [(e["prefill_rank"],e["decode_rank"],e["content_matched"]) for e in detail["completed_slices"]] == [(0,0,True),(0,1,True)]
+    src[0]["head_slice_calls"] = 3
+    assert read()["missing_evidence"] == ["unresolved_slice_attempts"]
+    src[0]["head_slice_calls"] = 2
+    for field, wrong in (("destination_location_sha256", "a"*64), ("payload_sha256","b"*64)):
+        edge = src[0]["completed_slices"][0]
+        previous = edge[field]
+        edge[field] = wrong
+        assert read()["missing_evidence"] == ["received_slice_content"]
+        edge[field] = previous
+    src[0]["completed_slices"][0]["completed_bytes"] += 1
+    assert read() == {"status": "unconfirmed", "reason": "observation_missing"}
+    src[0].pop("completed_slices")
     dst[-1]["bootstrap_room"] += 1
     assert read() == {"status": "unconfirmed", "reason": "decode_unconfirmed", "role": "decode"}
     dst[-1]["bootstrap_room"] -= 1
@@ -314,7 +338,107 @@ def test_unequal_tp_archive_replays_request_binding_and_commits_without_inventin
     assert read() == {"status": "unconfirmed", "reason": "observation_missing"}
 
 
-@pytest.mark.parametrize(("hybrid", "chunked", "cache"), [(False, False, None), (True, False, None),
+@pytest.mark.parametrize("prefill_width,decode_width,defect", [
+    *(pytest.param(p, d, None, marks=pytest.mark.pilot_scenario("cross_node", workflow="unequal_tp_restore"))
+      for p, d in ((1, 2), (1, 4), (1, 8), (2, 4), (2, 6), (3, 6), (4, 8))),
+    pytest.param(2, 4, "layout", marks=pytest.mark.pilot_scenario("cross_node")),
+    (2, 4, "width"), (2, 4, "aux"), (2, 4, "content"), (2, 4, "missing_edge"), (2, 4, "wrong_source"),
+    (2, 6, "missing_edge"), (4, 8, "wrong_target"),
+])
+def test_head_slices_use_the_owner_review_original_request_and_two_node_restoration(host_site, monkeypatch, prefill_width, decode_width, defect):
+    from pilot_infra.pd_site_adapter import archived_head_slice_sources, head_slice_scope
+    from pilot_infra.pd_site_prefill import TP2_TP4_SLICE_SOURCES
+    from pilot_infra.store import digest
+    from tests.test_pd_runtime_recipe import asymmetric_catalog
+
+    call, domain, runtime, _ = host_site
+    assets = domain.infra.assets.read()
+    models, images = assets["models"], assets["images"]
+    servers = {m["server_id"]: domain.registry.get(m["server_id"]) for m in models}
+    observations = {s: domain.infra.resources.latest(s) for s in servers}
+    catalog = (domain, servers, observations, models, images)
+    raw = plan(asymmetric_catalog(catalog, list(range(prefill_width)), list(range(decode_width)), heads=24, dtype="bfloat16"))
+    fanout = decode_width // prefill_width
+    heads_per_target = 24 // decode_width
+    expected_routes = [(target // fanout, target, target * heads_per_target, (target + 1) * heads_per_target)
+                       for target in range(decode_width)]
+    monkeypatch.setattr(AssetService, "projected", lambda self: (models, images))
+    checked = call("preflight", **raw)
+    assert checked["ready_for_review"], checked["issues"]
+    tid = call("create", **raw)["id"]
+    reviewed = call("review", task_id=tid)
+    assert reviewed["review_digest"], reviewed["preflight"]
+    scope = reviewed["task"]["review"]["scope"]
+    assert scope["head_slice_sources"] == head_slice_scope(checked["kv_shard_layout"])["head_slice_sources"]
+    runtime.content = False
+    def observe(action, reply):
+        if action != "collect":
+            return
+        extend_with_tcp_observations(runtime.task, reply, "matched")
+        role, result = reply["scope"]["role"], reply["result"]
+        layout = scope["kv_shard_layout"]
+        buffers, heads, unit = 2*layout["layer_end"], layout["kv_heads"], 2*layout["connector"]["head_dim"]
+        size = buffers * heads_per_target * unit
+        if role == "decode":
+            for rank in result["ranks"]:
+                index = rank["rank"]
+                rank.update(received_location_sha256=digest(["destination",index]), received_content={
+                    "pages":1, "kv_buffers":buffers, "segments":buffers, "state_buffers":0, "state_bytes":0,
+                    "kv_bytes":size, "layout_sha256":digest("other" if index == 0 and defect == "layout" else "bf16-layout"),
+                    "payload_sha256":digest(["payload", index+int(index==0 and defect=="content")])})
+            if defect == "aux":
+                result["aux_tcp_writes"][0]["payload_sha256"] = "0"*64
+            return
+        for row in result["diagnostic"]["ranks"]:
+            sends = row.pop("aux_tcp_sends")
+            row.update(aux_tcp_sends=[], complete_direct_kv=False, head_slice_calls=fanout, completed_slices=[])
+            for target in range(row["rank"] * fanout, (row["rank"] + 1) * fanout):
+                if defect == "missing_edge" and target == 0:
+                    continue
+                if defect == "wrong_target" and target in (0, fanout):
+                    target = fanout - target
+                row["completed_slices"].append({"target":target, "target_tp":decode_width, "heads":heads, "head_start":target*heads_per_target,
+                    "head_end":(target+1)*heads_per_target, "pages":1, "page_size":1, "buffers":buffers,
+                    "head_bytes":unit, "completed_bytes":size, "source_location_sha256":digest(["source",row["rank"]]),
+                    "destination_location_sha256":digest(["destination",target]), "payload_sha256":digest(["payload",target]),
+                    "target_layout_sha256":digest("bf16-layout"), "aux_sends":[{**s,"rank":target} for s in sends]})
+            if defect == "width":
+                row["completed_slices"][-1]["head_end"] += 1
+            if defect == "wrong_source":
+                row["completed_slices"][-1]["source_location_sha256"] = digest("different pages")
+    runtime.mutate = observe
+    result = call("start", task_id=tid, expected_digest=reviewed["review_digest"])
+    summary = call("inspect", task_id=tid, run_id=result["run_id"])["formal_run"]
+    assert summary["request_verified"] is (defect is None), summary
+    if not defect:
+        assert (summary["prefill_ranks"], summary["decode_ranks"]) == (prefill_width, decode_width)
+        verification = summary["transfer_verification"]
+        assert [(r["prefill_rank"], r["decode_rank"], r["head_start"], r["head_end"])
+                for r in verification["completed_slices"]] == expected_routes
+        assert verification["target_layout_matched_ranks"] == verification["auxiliary_matched_ranks"] == list(range(decode_width))
+        legacy = {**scope["head_slice_sources"], "prefill": TP2_TP4_SLICE_SOURCES}
+        assert archived_head_slice_sources(scope["kv_shard_layout"], legacy) is ((prefill_width, decode_width) == (2, 4))
+        assert not archived_head_slice_sources(scope["kv_shard_layout"], {**legacy, "decode": {}})
+        assert summary["auxiliary_tcp"]["status"] == "matched"
+        changed = copy.deepcopy(result)
+        changed["site_collection"]["decode"]["receipt"]["ranks"][0]["received_content"]["layout_sha256"] = "a"*64
+        assert not DistributedService.verified_evidence(changed, result["evidence"])
+    else:
+        assert result["status"] == "failed" and result["restored"] and lock_count(domain) == 0
+    closed = call("stop", task_id=tid)
+    reopened = call("inspect", task_id=tid, run_id=result["run_id"])["formal_run"]
+    assert reopened["request_verified"] is (defect is None) and reopened["restored_roles"] == {"prefill":True,"decode":True}
+    assert closed["restored"] and lock_count(domain) == 0
+    for action in ("fence", "settle", "restoration"):
+        assert {(req["scope"]["role"], req["scope"]["run_id"]) for _, event, req in runtime.calls if event == action} == {
+            ("prefill", result["run_id"]), ("decode", result["run_id"])}
+    for _, action, request in runtime.calls:
+        if action in {"admit", "launch"}:
+            role = request["scope"]["role"]
+            assert request["body"]["head_slice_sources"] == scope["head_slice_sources"][role]
+
+
+@pytest.mark.parametrize(("hybrid", "chunked", "cache"), [pytest.param(False, False, None, marks=pytest.mark.pilot_scenario("cross_node", workflow="pd_request_restore")), (True, False, None),
                          (False, True, None), (True, True, None), (False, False, "hit"), (False, False, "miss"),
                          (False, False, "mismatch"), (True, False, "unsupported")])
 @pytest.mark.pilot_scenario("cross_node")
@@ -486,6 +610,99 @@ def test_owner_exports_both_rdma_qualification_profiles_without_a_deployment_gra
     with pytest.raises(ValueError):
         call("review", task_id=tid)
     assert "review" not in call("view", task_id=tid) and lock_count(data) == 0
+
+
+@pytest.mark.pilot_scenario("cross_node")
+@pytest.mark.parametrize("defect", [pytest.param(None, marks=pytest.mark.pilot_scenario("cross_node", workflow="managed_rdma_restore")),
+                                    "lost_approval", "holder_changed", "different_init", "wrong_elf", "missing_aux"])
+def test_owner_runs_a_reviewed_rdma_model_and_rechecks_the_archived_request(host_site, defect):
+    from pilot_infra.pd_rdma_targets import _pilot_rdma_coverage
+    from pilot_infra.rdma_topology import sender_vf_profile
+    from tests.test_distributed_planning import plan as rdma_plan
+    from tests.test_pd_rdma_candidate import add_queue_path, target_call
+
+    call, data, runtime, path = host_site
+    topology = rdma_plan()
+    nodes = json.loads(path.read_text())["nodes"]
+    models, vfs = {}, {}
+    for index, node in enumerate(topology["nodes"]):
+        role, sid = node["role"], node["server_id"]
+        namespace = {"boot_id": "10000000-0000-0000-0000-000000000001", "name": "assigned", "device": 4,
+                     "inode": 102 + index, "hcas": {"mlx5_0": {"pci": "0000:42:00.3", "port": 1}}}
+        nodes[sid]["rdma_namespace"] = namespace
+        vfs[role] = sender_vf_profile({"namespace": namespace, "verbs": {"mlx5_0": {"name": "uverbs0", "major_minor": "231:48"}}})
+        models[role] = {"holder_profile_sha256": str(index + 2) * 64, "native_elf_sha256": str(index + 4) * 64,
+                        "sglang_package": "/opt/site/sglang"}
+    write_config(path.parent.parent, nodes)
+    approved = False
+
+    def observe(action, reply):
+        result, role = reply["result"], reply["scope"]["role"]
+        model = models[role]
+        if action == "inventory":
+            result["rdma_model"] = dict(model)
+        elif action == "admit":
+            assert runtime.calls[-1][2]["body"]["rdma_model"] == model
+            result["asset_digests"] = approved
+        elif action == "launch":
+            result["managed_engine"] = {"container_id": "e" * 64, "runtime_sha256": "8" * 64,
+                                        "holder_profile_sha256": model["holder_profile_sha256"]}
+        elif action == "readiness":
+            result["engine"]["init_runtime_sha256"] = ("0" if defect == "different_init" and role == "decode" else "8") * 64
+        elif action == "collect" and role == "prefill":
+            source = result["diagnostic"]
+            source.update(sender_vf=vfs[role], model_elf_sha256=model["native_elf_sha256"])
+            room = source["route"]["bootstrap_room"]
+            for row in source["ranks"]:
+                records = add_queue_path(target_call("a" * 64, row["transfer_source"]["kv_bytes"], room=room, rank=row["rank"]))
+                index = next(i for i, event in enumerate(records) if event[0] == "doorbell")
+                records[index][4] = 0
+                records.insert(index, ["peer_route", 1, 6, "7" * 64, "8" * 64, 21])
+                row["rdma_calls"] = [records]
+        elif action == "collect":
+            result.update(receiver_vf=vfs[role], model_elf_sha256="0" * 64 if defect == "wrong_elf" else model["native_elf_sha256"])
+            if defect == "missing_aux":
+                result.pop("aux_tcp_writes")
+            for row in result["ranks"]:
+                row["receiver_mr"] = {**_pilot_rdma_coverage([("a" * 64, 256, row["received_content"]["kv_bytes"])]),
+                                      "generation_sha256": "c" * 64}
+                row["receiver_queues"] = {"path": vfs[role]["path"], "peers": [["8" * 64, "7" * 64, 17]]}
+
+    runtime.mutate = observe
+    tid = call("create", **topology)["id"]
+    pending = call("review", task_id=tid)
+    exported = pending["site_enrollment"]
+    assert pending["review_digest"] is None and exported["purpose"] == "rdma_model_deployment"
+    assert exported["model_launch_authorized"] is False and exported["requires_site_approval"]
+    assert {n["role"]: n["recipe"]["rdma_model"] for n in exported["nodes"]} == models
+    approved = True
+    reviewed = call("review", task_id=tid)
+    assert reviewed["task"]["review"]["scope"]["rdma_models"] == models
+    if defect in {"lost_approval", "holder_changed"}:
+        if defect == "lost_approval":
+            approved = False
+        else:
+            models["decode"]["holder_profile_sha256"] = "9" * 64
+        with pytest.raises(ValueError):
+            call("start", task_id=tid, expected_digest=reviewed["review_digest"])
+        assert not lock_count(data) and not any(action == "launch" for _, action, _ in runtime.calls)
+        return
+    task = call("start", task_id=tid, expected_digest=reviewed["review_digest"])
+    if defect is None:
+        assert task["status"] == "running", task.get("site_collection")
+        assert call("stop", task_id=tid)["restored"]
+        for field in ("holder_profile_sha256", "container_id", "runtime_sha256"):
+            changed = copy.deepcopy(task)
+            changed["rdma_launches"]["decode"][field] = "0" * 64
+            assert not DistributedService.verified_evidence(changed, changed["evidence"])
+    else:
+        assert task["status"] == "failed" and task["restored"]
+        assert sum(action == "probe" for _, action, _ in runtime.calls) == int(defect != "different_init")
+    summary = call("inspect", task_id=tid, run_id=task["run_id"])["formal_run"]
+    assert summary["request_verified"] is (defect is None)
+    assert all(summary["restored_roles"].values()) and not lock_count(data)
+    if defect is None:
+        assert summary["transfer_verification"]["transport"] == "rdma" and summary["transfer_verification"]["paired_queue_ranks"] == [0]
 
 
 def test_owner_can_enroll_exact_profiles_before_admission_and_ready_reviews_expire(host_site):
@@ -990,7 +1207,7 @@ def test_online_pd_maintenance_reclaims_expired_lease_without_extending_it(onlin
 
 
 @pytest.mark.parametrize("pd_origin", [False, True], ids=["ordinary-to-pd", "pd-to-ordinary"])
-@pytest.mark.pilot_scenario("online_optimization")
+@pytest.mark.pilot_scenario("online_optimization", workflow="ordinary_pd_rollout")
 def test_shared_model_rollout_between_ordinary_and_pd_serving(online_pd, tmp_path, monkeypatch, pd_origin):
     from pilot_infra.service import InfraService
     from tests.test_serving_control import route_ids, serving_lifecycle

@@ -5,10 +5,11 @@ import re
 from .pd_evidence import ready_component_identity
 from .pd_participants import prefill_state_requirements, reviewed_device_partitions
 from .pd_rdma_events import check_records, sender_writes
-from .pd_rdma_targets import valid_receiver
+from .pd_rdma_targets import valid_queues, valid_receiver
 from .pd_site_aux import FIELDS as SAMPLE
 from .pd_site_aux import received_buffer
 from .pd_site_content import valid_content, valid_reuse
+from .pd_site_prefill import valid_head_transfer
 from .store import digest
 
 
@@ -18,6 +19,43 @@ def _hash(value):
 
 def _rid(value):
     return type(value) is str and 0 < len(value) <= 128 and bool(value.strip())
+
+
+def _valid_vf(vf):
+    path = vf.get("path") if type(vf) is dict else None
+    return (type(vf) is dict and set(vf) == {"hca", "namespace_sha256", "path"} and _hash(vf["namespace_sha256"])
+            and type(vf["hca"]) is str and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}", vf["hca"])
+            and type(path) is dict and set(path) == {"port", "major_minor", "netns"} and type(path["port"]) is int and 1 <= path["port"] <= 255
+            and type(path["major_minor"]) is str and re.fullmatch(r"[1-9][0-9]{0,6}:(?:0|[1-9][0-9]{0,6})", path["major_minor"])
+            and type(path["netns"]) is list and len(path["netns"]) == 2 and all(type(n) is int and 0 < n < 2**64 for n in path["netns"]))
+
+
+def _vf_matches(vf, node, enrolled, observed):
+    return (vf["namespace_sha256"] == enrolled and {vf["hca"]} == set(node.get("rdma_devices") or [node.get("rdma_device")])
+            and vf["path"] == observed)
+
+
+def _managed_rdma_request(task, collection, receipts):
+    from .pd_site_adapter import reviewed_rdma_models
+
+    review = task["review"]["scope"]
+    models = reviewed_rdma_models(task["plan"], review["nodes"])
+    launches = task.get("rdma_launches")
+    if (not models or models != review.get("rdma_models") or type(launches) is not dict
+            or set(launches) != set(models) or task.get("execution_backend") != "pd_site_v1"
+            or collection.get("managed_launch_sha256") != digest(launches)):
+        return False
+    for node in task["plan"]["nodes"]:
+        role = node["role"]
+        ready = task["site_readiness"][node["server_id"]]["engine"]
+        identity = ready_component_identity(task, node, "engine")
+        start = launches[role]
+        if (type(start) is not dict or set(start) != {"container_id", "runtime_sha256", "holder_profile_sha256"}
+                or not _hash(start["runtime_sha256"]) or start["runtime_sha256"] != ready.get("init_runtime_sha256")
+                or start["container_id"] != identity["container_id"] or start["holder_profile_sha256"] != models[role]["holder_profile_sha256"]
+                or receipts[role].get("model_elf_sha256") != models[role]["native_elf_sha256"]):
+            return False
+    return True
 
 
 def valid_buffer(row):
@@ -47,12 +85,15 @@ def check_prefill_diagnostic(task, node, value):
     scope = {"run_id": task["run_id"], "task_id": task["id"], "review_digest": task["review"]["digest"],
              "plan_digest": task["plan_digest"], **{k: reviewed[k] for k in (
                  "node_identity", "model_digest", "image_digest", "executor_epoch", "role", "server_id")}}
-    if (type(value) is not dict or set(value) - {"model_elf_sha256"} != fields or type(value["schema"]) is not int or value["schema"] != 1
+    if (type(value) is not dict or set(value) - {"model_elf_sha256", "sender_vf"} != fields or type(value["schema"]) is not int or value["schema"] != 1
             or "model_elf_sha256" in value and (value.get("status") != "observed" or not _hash(value["model_elf_sha256"])
                                                 or task["plan"].get("pd_transport", "rdma") != "rdma")
             or value["scope"] != scope or value["request_id"] != task["acceptance_probe_id"]
             or type(value["producer_tail_verified"]) is not bool or not _hash(value["diagnostic_sha256"])):
         raise ValueError("Prefill 诊断未绑定原运行、请求或归档摘要")
+    if "sender_vf" in value:
+        if "model_elf_sha256" not in value or not _valid_vf(value["sender_vf"]):
+            raise ValueError("Prefill 的 VF 观察未绑定获批库或原始设备")
     if value["status"] == "unconfirmed":
         if value["route"] is not None or value["engine_request_id"] is not None or value["ranks"] != []:
             raise ValueError("未确认的 Prefill 诊断含有未验证的请求证据")
@@ -68,7 +109,13 @@ def check_prefill_diagnostic(task, node, value):
     for i, row in enumerate(value["ranks"]):
         fields = flags | {"rank", "gpu_id", "aux_tcp_sends"}
         proof = fields | {"transfer_source", "destination_location_sha256"}
-        if (type(row) is not dict or set(row) - {"chunk_count", "reused_prefix", "rdma_calls", "head_slice_calls"} not in (fields, proof, fields | {"transfer_blocker"})
+        if (type(row) is not dict or set(row) - {"chunk_count", "reused_prefix", "rdma_calls", "head_slice_calls", "completed_slices"} not in (fields, proof, fields | {"transfer_blocker"})
+                or "completed_slices" in row and (type(row.get("head_slice_calls")) is not int or type(row["completed_slices"]) is not list
+                    or not 1 <= len(row["completed_slices"]) <= min(8, row["head_slice_calls"])
+                    or any(not valid_head_transfer(edge, i, len(value["ranks"])) for edge in row["completed_slices"])
+                    or any("aux_sends" in edge and not _valid_samples(edge["aux_sends"], edge["target"], route["bootstrap_room"])
+                           for edge in row["completed_slices"])
+                    or len({edge["target"] for edge in row["completed_slices"]}) != len(row["completed_slices"]))
                 or "head_slice_calls" in row and (task["plan"].get("pd_transport") != "ssh_tcp" or
                     value["producer_tail_verified"] is not True or row["complete_direct_kv"] is not False or "transfer_source" in row or
                     type(row["head_slice_calls"]) is not int or not 1 <= row["head_slice_calls"] <= 8192)
@@ -126,10 +173,18 @@ def _decode_correlation(task, prefill, decode, *, unequal=False):
 def auxiliary_tcp_result(task, prefill, decode):
     if not prefill or prefill.get("status") != "observed" or not decode or "aux_tcp_writes" not in decode:
         return {"status": "unconfirmed", "reason": "observation_missing"}
-    reason = _decode_correlation(task, prefill, decode)
+    unequal = len(prefill["ranks"]) != len(decode.get("ranks", []))
+    reason = _decode_correlation(task, prefill, decode, unequal=unequal)
     if reason:
         return {"status": "unconfirmed", "reason": reason}
     writes = decode["aux_tcp_writes"]
+    if unequal:
+        evidence = _unequal_result(prefill, decode)
+        matched = evidence.get("auxiliary_matched_ranks")
+        if not matched:
+            return {"status": "unconfirmed", "reason": "write_inventory"}
+        return {"status": "matched", "ranks": len(matched), "buffers": len(writes),
+                "payload_bytes": sum(s["payload_bytes"] for s in writes), "samples_sha256": digest(writes)}
     if (type(writes) is not list or not 0 < len(writes) <= 512 or any(type(s) is not dict or type(s.get("rank")) is not int
             or s["rank"] not in range(len(prefill["ranks"])) for s in writes)):
         return {"status": "unconfirmed", "reason": "write_inventory"}
@@ -152,12 +207,14 @@ def check_decode_receipt(value):
     route = scope | {"role", "path", "marker_source", "observed_marker", "bootstrap_room"}
     rank = scope | {"rank", "gpu_id", "request_id", "engine_request_id", "bootstrap_room",
                     "status", "metadata_valid", "fake", "aborted", "transfer_kind"}
-    if (type(value) is not dict or set(value) - {"aux_tcp_writes", "model_elf_sha256"} != fields
+    if (type(value) is not dict or set(value) - {"aux_tcp_writes", "model_elf_sha256", "receiver_vf"} != fields
             or "model_elf_sha256" in value and not _hash(value["model_elf_sha256"])
+            or "receiver_vf" in value and ("model_elf_sha256" not in value or not _valid_vf(value["receiver_vf"]))
             or type(value["route"]) is not dict or set(value["route"]) != route
             or type(value["ranks"]) is not list or not 1 <= len(value["ranks"]) <= 8
-            or any(type(row) is not dict or set(row) - {"reused_prefix", "receiver_mr"} not in (rank, rank | {"received_content", "received_location_sha256"})
+            or any(type(row) is not dict or set(row) - {"reused_prefix", "receiver_mr", "receiver_queues"} not in (rank, rank | {"received_content", "received_location_sha256"})
                    or "receiver_mr" in row and not valid_receiver(row["receiver_mr"], row.get("received_content"))
+                   or "receiver_queues" in row and ("receiver_mr" not in row or not valid_queues(row["receiver_queues"]))
                    or "reused_prefix" in row and not valid_reuse(row["reused_prefix"], row.get("received_content"))
                    or "received_content" in row and (not valid_content(row["received_content"])
                                                        or not _hash(row["received_location_sha256"])) for row in value["ranks"])):
@@ -206,6 +263,71 @@ def _rank_gap(src, dst, required):
     if src.get("reused_prefix") != dst.get("reused_prefix"):
         return "prefix_mismatch", "decode"
     return None
+
+
+def _unequal_result(prefill, decode, layout=None):
+    calls = [{"rank": r["rank"], "calls": r["head_slice_calls"]} for r in prefill["ranks"] if "head_slice_calls" in r]
+    receivers = {r["rank"]: r for r in decode["ranks"]}
+    p, d = len(prefill["ranks"]), len(receivers)
+    gaps = ["prefill_slice_call"] if len(calls) != p else []
+    result = {"status": "unconfirmed", "reason": "unequal_head_slices_unconfirmed", "prefill_slice_calls": calls,
+              "decode_committed_ranks": sorted(receivers)}
+    observed, covered, aux_targets, projected = [], set(), set(), set()
+    geometry = set()
+    writes = decode.get("aux_tcp_writes", [])
+    if any(len({e["source_location_sha256"] for e in row.get("completed_slices", [])}) > 1 for row in prefill["ranks"]):
+        gaps.append("source_location_mismatch")
+    for row in prefill["ranks"]:
+        for edge in row.get("completed_slices", []):
+            if edge["target_tp"] != d:
+                return {**result, "missing_evidence": ["target_rank_mismatch"]}
+            dst = receivers[edge["target"]]
+            content = dst.get("received_content")
+            geometry.add(tuple(edge[k] for k in ("heads", "pages", "page_size", "buffers", "head_bytes")))
+            located = (isinstance(content, dict) and not content["state_buffers"] and not dst.get("reused_prefix")
+                       and edge["destination_location_sha256"] == dst["received_location_sha256"]
+                       and (content["pages"], content["kv_buffers"], content["kv_bytes"]) ==
+                       (edge["pages"], edge["buffers"], edge["pages"] * edge["page_size"] * edge["buffers"] * edge["head_bytes"] * (edge["heads"] // d)))
+            matched = located and edge.get("payload_sha256") == content["payload_sha256"]
+            if matched and edge.get("target_layout_sha256") == content["layout_sha256"]:
+                projected.add(edge["target"])
+            auxiliary = edge.get("aux_sends")
+            if auxiliary and auxiliary == [s for s in writes if s["rank"] == edge["target"]]:
+                aux_targets.add(edge["target"])
+            observed.append({"prefill_rank": row["rank"], "decode_rank": edge["target"], "head_start": edge["head_start"],
+                             "head_end": edge["head_end"], "completed_bytes": edge["completed_bytes"],
+                             "destination_matched": located, "content_matched": matched})
+            covered.add((row["rank"], edge["target"]))
+    if observed:
+        result["completed_slices"] = observed
+        if any(len(row.get("completed_slices", [])) != row.get("head_slice_calls", 0) for row in prefill["ranks"]):
+            gaps.append("unresolved_slice_attempts")
+    required = {(i,j) for i in range(p) for j in range(d) if i * d < (j+1) * p and j * p < (i+1) * d}
+    if len(geometry) != 1 or covered != required:
+        gaps.extend(["source_target_head_ranges", "completed_slice_bytes"])
+    if not observed or covered != required or len(geometry) != 1 or not all(edge["content_matched"] for edge in observed):
+        gaps.append("received_slice_content")
+    elif not gaps:
+        if aux_targets != set(receivers) or any(w["rank"] not in receivers for w in writes):
+            gaps.append("auxiliary_target_writes")
+        else:
+            result["auxiliary_matched_ranks"] = sorted(aux_targets)
+            if projected != set(receivers):
+                gaps.append("target_tensor_layout")
+            elif layout is None:
+                gaps.append("reviewed_head_layout")
+            else:
+                heads, _, page, buffers, size = next(iter(geometry))
+                required = [(r["prefill_ranks"], r["decode_rank"], r["head_start"], r["head_end"]) for r in layout["routes"]]
+                actual = [([e["prefill_rank"]], e["decode_rank"], e["head_start"], e["head_end"]) for e in observed]
+                if ((heads, page, buffers, size) != (layout["kv_heads"], 1, 2 * layout["layer_end"], 2 * layout["connector"]["head_dim"])
+                        or sorted(required) != sorted(actual)):
+                    gaps.append("reviewed_head_layout")
+                else:
+                    result.pop("reason")
+                    return {**result, "status": "verified", "prefill_ranks": p, "verified_ranks": d,
+                            "target_layout_matched_ranks": sorted(projected)}
+    return {**result, "missing_evidence": gaps}
 
 
 def transfer_verification(task, collection):
@@ -262,11 +384,20 @@ def transfer_verification(task, collection):
         if unequal:
             if commitment is not None and commitment != collection_digest(collection):
                 return missing
-            calls = [{"rank": r["rank"], "calls": r["head_slice_calls"]} for r in prefill["ranks"] if "head_slice_calls" in r]
-            gaps = (["prefill_slice_call"] if len(calls) != len(prefill["ranks"]) else [])
-            return {**missing, "reason": "unequal_head_slices_unconfirmed", "prefill_slice_calls": calls,
-                    "decode_committed_ranks": sorted(r["rank"] for r in decode["ranks"]),
-                    "missing_evidence": gaps + ["source_target_head_ranges", "completed_slice_bytes", "received_slice_content"]}
+            from .pd_capacity import head_slice_eligible
+            from .pd_site_adapter import archived_head_slice_sources
+
+            scope = review["scope"]
+            layout = scope.get("kv_shard_layout")
+            if layout is not None:
+                reviewed = {r["role"]: r for r in scope["nodes"]}
+                required = prefill_state_requirements(reviewed["prefill"]["pd_state_manifest"], reviewed["prefill"], nodes["prefill"]["gpu_ids"])
+                if (not head_slice_eligible(plan, layout) or any(required.values())
+                        or not archived_head_slice_sources(layout, scope.get("head_slice_sources"))
+                        or any(not r.get("pd_site_binding") or r["image_digest"] != layout["image_digest"]
+                               or r["model_digest"] != layout["model_manifest_sha256"] for r in reviewed.values())):
+                    layout = None
+            return _unequal_result(prefill, decode, layout)
         reviewed = next(r for r in review["scope"]["nodes"] if r["role"] == "prefill")
         required = prefill_state_requirements(reviewed["pd_state_manifest"], reviewed, nodes["prefill"]["gpu_ids"])
         destinations = {r["rank"]: r for r in decode["ranks"]}
@@ -275,6 +406,13 @@ def transfer_verification(task, collection):
         receiver_ranks = []
         target_ranks = []
         bound_ranks = []
+        sender_vf_ranks = []
+        receiver_vf_ranks, paired_ranks = [], []
+        destination = next(r for r in review["scope"]["nodes"] if r["role"] == "decode")
+        receiver_vf = decode.get("receiver_vf")
+        receiver_ns = (destination.get("pd_site_binding") or {}).get("rdma_namespace_sha256")
+        sender_vf = prefill.get("sender_vf")
+        enrolled_ns = (reviewed.get("pd_site_binding") or {}).get("rdma_namespace_sha256")
         for rank, src in enumerate(prefill["ranks"]):
             gap = _rank_gap(src, destinations[rank], required[rank])
             if gap:
@@ -291,6 +429,10 @@ def transfer_verification(task, collection):
                     return {**missing, "reason": "rdma_sender_unconfirmed", "role": "prefill", "rank": rank}
                 if any(observed[key] != src["transfer_source"][key] for key in ("kv_bytes", "state_bytes")):
                     return {**missing, "reason": "rdma_sender_mismatch", "role": "prefill", "rank": rank}
+                if sender_vf and enrolled_ns and observed.get("sender_path"):
+                    if not _vf_matches(sender_vf, nodes["prefill"], enrolled_ns, observed["sender_path"]):
+                        return {**missing, "reason": "rdma_sender_vf_mismatch", "role": "prefill", "rank": rank}
+                    sender_vf_ranks.append(rank)
                 receiver = destinations[rank].get("receiver_mr")
                 if receiver:
                     receiver_ranks.append(rank)
@@ -300,9 +442,26 @@ def transfer_verification(task, collection):
                     if observed["kv_target"] != {k: receiver[k] for k in ("coverage_sha256", "bytes")}:
                         return {**missing, "reason": "rdma_target_mismatch", "role": "decode", "rank": rank}
                     bound_ranks.append(rank)
+                queues = destinations[rank].get("receiver_queues")
+                if queues and receiver_vf and receiver_ns:
+                    if not _vf_matches(receiver_vf, nodes["decode"], receiver_ns, queues["path"]):
+                        return {**missing, "reason": "rdma_receiver_vf_mismatch", "role": "decode", "rank": rank}
+                    receiver_vf_ranks.append(rank)
+                    if rank in sender_vf_ranks and rank in bound_ranks and observed.get("sender_peers") and not required[rank]:
+                        peers = {(remote, local) for local, remote, generation in queues["peers"]}
+                        if any(tuple(pair) not in peers for pair in observed["sender_peers"]):
+                            return {**missing, "reason": "rdma_peer_mismatch", "role": "decode", "rank": rank}
+                        paired_ranks.append(rank)
                 writes.append(observed)
         if native:
             loaded = [role for role, receipt in (("prefill", prefill), ("decode", decode)) if "model_elf_sha256" in receipt]
+            managed = _managed_rdma_request(task, collection, {"prefill": prefill, "decode": decode})
+            aux = auxiliary_tcp_result(task, prefill, decode)["status"] == "matched"
+            if (managed and aux and paired_ranks == list(range(len(destinations)))
+                    and all(not row["state_bytes"] and not row["aux_bytes"] for row in writes)):
+                return {"status": "verified", "verified_ranks": len(destinations), "transport": "rdma",
+                        "paired_queue_ranks": paired_ranks, "sender_work_requests": sum(row["work_requests"] for row in writes),
+                        "sender_kv_bytes": sum(row["kv_bytes"] for row in writes)}
             return {**missing, "reason": "rdma_request_evidence_missing", "application_content_ranks": len(writes),
                     "sender_work_requests": sum(row["work_requests"] for row in writes),
                     "sender_kv_bytes": sum(row["kv_bytes"] for row in writes),
@@ -310,8 +469,13 @@ def transfer_verification(task, collection):
                     **({"receiver_mr_ranks": receiver_ranks} if receiver_ranks else {}),
                     **({"sender_kv_target_ranks": target_ranks} if target_ranks else {}),
                     **({"matched_receiver_mr_ranks": bound_ranks} if bound_ranks else {}),
+                    **({"sender_vf_ranks": sender_vf_ranks} if sender_vf_ranks else {}),
+                    **({"receiver_vf_ranks": receiver_vf_ranks} if receiver_vf_ranks else {}),
+                    **({"paired_queue_ranks": paired_ranks} if paired_ranks else {}),
                     **({"model_elf_roles": loaded} if loaded else {}),
-                    "missing_evidence": ([] if len(loaded) == 2 else ["loaded_native_elf"]) + ["queue_vf_identity"]
+                    "missing_evidence": ([] if len(loaded) == 2 else ["loaded_native_elf"])
+                    + (["queue_vf_identity"] if len(paired_ranks) != len(writes) else
+                       ([] if managed else ["managed_rdma_model_runtime"]) + ([] if aux else ["auxiliary_buffers"]))
                     + (["remote_write_range"] if len(target_ranks) != len(writes) else [])
                     + (["receiver_mr_generation"] if len(receiver_ranks) != len(writes) else [])
                     + (["state_write_target"] if any(row["state_bytes"] for row in writes) else [])
@@ -335,5 +499,7 @@ def transfer_verification(task, collection):
 
 
 def collection_digest(collection):
-    return digest({key: collection[key] for key in ("run_id", "review_digest", "request_id", "http", "router_identity",
-                                                     "prefill", "decode")})
+    fields = ("run_id", "review_digest", "request_id", "http", "router_identity", "prefill", "decode")
+    if "managed_launch_sha256" in collection:
+        fields += ("managed_launch_sha256",)
+    return digest({key: collection[key] for key in fields})

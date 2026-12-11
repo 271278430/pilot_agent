@@ -81,6 +81,28 @@ def test_inventory_returns_only_the_bound_local_inspection(site, role):
         service.handle({**request, "body": {**request["body"], "result": row["result"]}})
 
 
+@pytest.mark.parametrize("defect", [None, "wrong_transport", "different_inputs", "bad_package", "missing_pin"])
+def test_observer_reads_managed_model_material_from_its_local_inventory(site, defect):
+    root, http, _, _, _ = site
+    request, sample, path = install_inventory(root, http, "decode")
+    model = {"holder_profile_sha256": "4" * 64, "native_elf_sha256": "5" * 64, "sglang_package": "/opt/site/sglang"}
+    sample["result"]["rdma_model"] = model
+    request["body"]["transport"] = "ssh_tcp" if defect == "wrong_transport" else "rdma"
+    sample["inputs_sha256"] = observation_digest(request["body"])
+    if defect == "different_inputs":
+        request["body"]["rdma_model"] = {**model, "holder_profile_sha256": "9" * 64}
+    elif defect == "missing_pin":
+        del model["native_elf_sha256"]
+    elif defect == "bad_package":
+        model["sglang_package"] = "/model/site/sglang"
+    publish(path, sample)
+    if defect is None:
+        assert observer(root).handle(request)["rdma_model"] == model
+    else:
+        with pytest.raises(ValueError):
+            observer(root).handle(request)
+
+
 @pytest.mark.parametrize("case", ["boot", "expired", "foreign_scope", "changed_inputs", "wrong_image",
                                   "rank_twice", "physical_order", "group_overlap", "unreviewed_field", "empty_node"])
 def test_inventory_rejects_mismatches(site, case):
@@ -260,7 +282,7 @@ def test_restoration_uses_original_before_and_independently_sampled_after(site, 
 
 @pytest.mark.parametrize("case", ["ok", "published", "private_path", "tail_drop", "interrupted", "close_window", "source_drift",
                                   "bad_claim", "corrupted_result", "no_commit", "lost", "wrong_generation",
-                                  "content", "old_content_pin", "model_elf", "elf_changed"])
+                                  "content", "old_content_pin", "model_elf", "elf_changed", "receiver_vf", "rx_changed"])
 def test_decode_baseline_reserves_channel_and_ready_arms_original_capture(site, capture, monkeypatch, case):
     root, _, _, _, _ = site
     collect, binding, window, _ = capture
@@ -272,10 +294,25 @@ def test_decode_baseline_reserves_channel_and_ready_arms_original_capture(site, 
     service = observer(root)
     frozen = {**binding, "site_netns": [2, 5], "boot_id": BOOT, "served_model_name": "fixture",
               "baseline_sha256": hashlib.sha256(BASELINE).hexdigest()}
-    if case in ("model_elf", "elf_changed"):
+    with_vf = case in {"receiver_vf", "rx_changed"}
+    if with_vf:
+        from pilot_infra.rdma_topology import sender_vf_profile
+
+        profile = {"namespace": {"name": "vf-test", "boot_id": BOOT, "device": 4, "inode": 200,
+                                 "hcas": {"mlx0": {"pci": "0000:42:00.3", "port": 1}}},
+                   "verbs": {"mlx0": {"name": "uverbs0", "major_minor": "231:48"}}}
+        original = sender_vf_profile(profile)
+        frozen["rdma_receiver_vf"] = profile
+        node = {k: scope[k] for k in ("server_id", "role", "model_digest", "image_digest", "node_identity", "executor_epoch")}
+        review = {"plan_digest": scope["plan_digest"], "nodes": [{**node, "pd_site_binding": {"rdma_namespace_sha256": original["namespace_sha256"]}}]}
+        for own_scope in (scope, collect["scope"], window["scope"]):
+            own_scope["review_digest"] = hashlib.sha256(json.dumps(review, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        snapshots = iter([original, original if case == "receiver_vf" else {}])
+        monkeypatch.setattr(pd_site_capture, "observe_sender_vf", lambda _: next(snapshots))
+    if case in ("model_elf", "elf_changed") or with_vf:
         frozen["native_elf_sha256"] = "7" * 64
-        binding["loaded_sources"] = pd_site_observer.DECODE_RDMA
-        observations = iter(["7" * 64, ("7" if case == "model_elf" else "8") * 64])
+        binding["loaded_sources"] = pd_site_observer.RDMA_PAIR_SOURCES if with_vf else pd_site_observer.DECODE_RDMA
+        observations = iter(["7" * 64, ("8" if case == "elf_changed" else "7") * 64])
         monkeypatch.setattr(pd_site_capture, "observe_model_elf", lambda _: next(observations))
     (root / "captures").mkdir(mode=0o700)
     config = {"writer_gid": None}
@@ -313,6 +350,8 @@ def test_decode_baseline_reserves_channel_and_ready_arms_original_capture(site, 
                   "netns": binding["engine_netns"], "gpu_ids": binding["gpu_ids"], "health_status": 200,
                   "model_digest": scope["model_digest"], "image_digest": scope["image_digest"],
                   "capture": {k: copy.deepcopy(binding[k]) for k in capture_fields}}
+        if with_vf:
+            engine["capture"]["review_scope"] = review
         path = root / "enrollments" / (scope["run_id"] + ".readiness.json")
         if case == "source_drift":
             engine["capture"]["loaded_sources"] = {}
@@ -364,6 +403,9 @@ def test_decode_baseline_reserves_channel_and_ready_arms_original_capture(site, 
             result = service.handle(collect)
             if case in ("model_elf", "elf_changed"):
                 assert result.get("model_elf_sha256") == ("7" * 64 if case == "model_elf" else None)
+            if with_vf:
+                assert result["model_elf_sha256"] == "7" * 64 and result["aux_tcp_writes"] == []
+                assert result.get("receiver_vf") == (original if case == "receiver_vf" else None)
             assert result["route"]["observed_marker"] == binding["acceptance_probe_id"]
             assert [rank["gpu_id"] for rank in result["ranks"]] == [7, 5]
             if case in ("content", "old_content_pin"):
@@ -396,7 +438,7 @@ def test_decode_baseline_reserves_channel_and_ready_arms_original_capture(site, 
                 row = json.loads(path.read_text())
                 row["source_sha256"] = LEGACY_CANDIDATE
                 publish(path, row)
-            if case in {"ok", "published", "content", "model_elf", "elf_changed"}:
+            if case in {"ok", "published", "content", "model_elf", "elf_changed"} or with_vf:
                 assert reopened.handle(collect) == result
                 with pytest.raises(ValueError):
                     reopened.handle({**collect, "body": {**collect["body"], "request_id": "a" * 32}})
@@ -450,16 +492,33 @@ def test_published_files_match_docker_checks_and_only_original_names_are_reclaim
             reserve()
 
 
-@pytest.mark.parametrize("case", ["matched", "gap", "rid", "second_route", "missing", "foreign_sender", "wrong_review"])
+@pytest.mark.parametrize("case", ["matched", "gap", "rid", "second_route", "missing", "foreign_sender", "wrong_review", "wrong_slice_sources",
+                                  "sender_vf", "vf_changed", "vf_wrong_review", "vf_without_prelaunch"])
 def test_prefill_rpc_records_actual_route_and_rank_diagnostics_without_claiming_delivery(site, prefill_frames, monkeypatch, case):
     root, http, frozen, _, http_calls = site
     rank_binding, window, _ = prefill_frames
     scope, marker = frozen["scope"], frozen["acceptance_probe_id"]
+    if case == "wrong_slice_sources":
+        frozen["head_slice_sources"] = pd_site_prefill.SLICE_SOURCES
     pins = {k: scope[k] for k in ("image_digest", "model_digest", "node_identity")}
     manifest = {**pins, "schema_version": 1, "inspection_complete": True, "ranks": [
         {"rank": i, "gpu_id": gpu, "required_types": ["mamba"]} for i, gpu in enumerate(rank_binding["gpu_ids"])]}
     review = {"plan_digest": scope["plan_digest"], "nodes": [{**pins, "role": "prefill", "server_id": scope["server_id"],
               "executor_epoch": scope["executor_epoch"], "pd_state_manifest": manifest}]}
+    with_vf = case in {"sender_vf", "vf_changed", "vf_wrong_review", "vf_without_prelaunch"}
+    if with_vf:
+        from pilot_infra.rdma_topology import sender_vf_profile
+        from tests.test_pd_rdma_candidate import add_queue_path, native_call
+
+        profile = {"namespace": {"name": "vf-test", "boot_id": BOOT, "device": 4, "inode": 102,
+                                "hcas": {"mlx0": {"pci": "0000:42:00.3", "port": 1}}},
+                   "verbs": {"mlx0": {"name": "uverbs0", "major_minor": "231:48"}}}
+        frozen.update(native_elf_sha256="f" * 64, rdma_sender_vf=profile)
+        original_vf = sender_vf_profile(profile)
+        review["nodes"][0]["pd_site_binding"] = {"rdma_namespace_sha256": "0" * 64 if case == "vf_wrong_review" else original_vf["namespace_sha256"]}
+        snapshots = iter([original_vf, {} if case == "vf_changed" else original_vf])
+        monkeypatch.setattr(pd_site_capture, "observe_model_elf", lambda binding: "f" * 64)
+        monkeypatch.setattr(pd_site_capture, "observe_sender_vf", lambda binding: next(snapshots))
     scope["review_digest"] = hashlib.sha256(json.dumps(review, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     http["scope"] = dict(scope)
     if case == "wrong_review":
@@ -483,6 +542,11 @@ def test_prefill_rpc_records_actual_route_and_rank_diagnostics_without_claiming_
     monkeypatch.setattr(pd_site_capture, "_bind", bind)
     monkeypatch.setattr(pd_site_capture, "read_engine_packet", lambda r: json.loads(r.recv(4096)))
     try:
+        if case == "vf_without_prelaunch":
+            install(root, frozen)
+            with pytest.raises(ValueError, match="prelaunch"):
+                service.store.register_from_site(scope["task_id"], scope["run_id"])
+            return
         before = record_before(service, root, frozen)
         install(root, frozen)
         service.store.register_from_site(scope["task_id"], scope["run_id"])
@@ -490,14 +554,15 @@ def test_prefill_rpc_records_actual_route_and_rank_diagnostics_without_claiming_
         engine = {**published, "watch": watch, "netns": [4, 102], "identity": identity,
                   "gpu_ids": rank_binding["gpu_ids"], "model_digest": scope["model_digest"],
                   "capture": {"route_pid": role_pid, "rank_pids": pids, "engine_uid": uid, "parallel": {"tp": 2, "dp": 1, "pp": 1},
-                              "loaded_sources": pd_site_prefill.PREFILL_CANDIDATE, "review_scope": review}}
+                              "loaded_sources": pd_site_prefill.RDMA_SOURCES if with_vf else pd_site_prefill.PREFILL_CANDIDATE, "review_scope": review}}
         route = {**published, "watch": frozen["router_watch"], "netns": frozen["router_netns"],
                  "identity": frozen["router_identity"], "port": frozen["router_port"]}
         publish(root / "enrollments" / (scope["run_id"] + ".readiness.json"), measurement(scope, components={"engine": engine, "router": route}))
         poll = {**before, "action": "readiness", "body": {}}
-        if case == "wrong_review":
-            with pytest.raises(ValueError, match="review"):
+        if case in ("wrong_review", "vf_wrong_review", "wrong_slice_sources"):
+            with pytest.raises(ValueError, match="review|sender VF|head-slice sources"):
                 service.handle(poll)
+            assert not http_calls
             return
         assert service.handle(poll)["engine"]["state"] == "ready"
         recording = service._captures[scope["run_id"]]
@@ -518,7 +583,21 @@ def test_prefill_rpc_records_actual_route_and_rank_diagnostics_without_claiming_
             facts = next(p["event"] for p in window["packets"] if p["pid"] == pid)
             packets.append({"pid": pid, "uid": uid, "event": {**facts, "seq": 1, "kind": "request_binding",
                            "rid": "foreign" if case == "rid" and i else "observed-rid", "fake": False}})
-        packets.extend(window["packets"])
+        if with_vf:
+            for rank, pid in enumerate(pids):
+                frames = []
+                for packet in (p for p in window["packets"] if p["pid"] == pid):
+                    event = {**packet["event"]}
+                    if event["kind"] == "batch_return":
+                        event["block_count"] = 1
+                        call = 1 + int(event["final"])
+                        native = add_queue_path(native_call(event["submitted_bytes"], room=71, rank=rank, call=call, chain=6+call))
+                        for part, segment in enumerate([native[:8], native[8:]]):
+                            frames.append({**event, "kind": "native_writes", "call": call, "part": part, "parts": 2, "rows": segment})
+                    frames.append(event)
+                packets.extend({"pid": pid, "uid": uid, "event": {**event, "seq": i}} for i, event in enumerate(frames, 2))
+        else:
+            packets.extend(window["packets"])
         if case == "gap":
             del packets[-2]
         if case == "second_route":
@@ -537,8 +616,12 @@ def test_prefill_rpc_records_actual_route_and_rank_diagnostics_without_claiming_
         assert archived["formal_acceptance"] is False
         assert first["diagnostic"]["diagnostic_sha256"] == observation_digest(archived)
         assert first["diagnostic"]["status"] == archived["status"]
-        assert archived["producer_tail_verified"] is (case in ("matched", "rid", "second_route"))
-        if case == "matched":
+        assert archived["producer_tail_verified"] is (case in ("matched", "rid", "second_route", "sender_vf", "vf_changed"))
+        if case in ("matched", "sender_vf", "vf_changed"):
+            if with_vf:
+                assert first["diagnostic"].get("sender_vf") == (original_vf if case == "sender_vf" else None)
+                assert first["diagnostic"]["model_elf_sha256"] == "f" * 64
+                assert all(len(item["rdma_calls"]) == 2 for item in first["diagnostic"]["ranks"])
             assert archived["status"] == "observed" and archived["engine_request_id"] == "observed-rid"
             assert archived["packet_count"] == len(packets) and archived["diagnostic"]["bootstrap_room"] == 71
             assert all(r["complete_direct_kv"] for r in archived["diagnostic"]["rank_diagnostics"])

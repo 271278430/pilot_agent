@@ -4,11 +4,13 @@ import math
 import re
 
 from .distributed_preparation import runtime_preparation
+from .pd_site_protocol import head_slice_fanout
 from .resource_assessment import gpu_occupancy_known, manifest_weight_bytes, model_requirements
 from .store import digest
 
 UNEQUAL_TP_BLOCKER = "非等宽 TP 需要站点逐请求核验各层 KV 头的发送 rank、接收内容与 Decode 提交。"
 UNEQUAL_TP_CROSSING = "该 TP 组合需要跨 rank 拆头，原版 Mooncake 切片覆盖了错误的头范围。请改选分片边界可对齐的宽度。"
+MERGED_AUX_BLOCKER = "TP4 → TP2 的两个 Prefill rank 会写同一 Decode 辅助槽。固定版本的 TCP 辅助消息缺少发送 rank，逐请求验收无法区分两端写入。请按可用资源重选等宽 TP。"
 
 
 def frozen_fractions(receipt, task_id, plan_digest):
@@ -45,7 +47,13 @@ def role_capacity_inputs(plan, node):
 
 def sglang_attention_layout(plan, node, model, image):
     """Static head partition rules of the native SGLang 0.5.17 model classes."""
-    if plan.mode != "sglang_pd" or (plan.pd_parallel and not plan.pd_runtime) or not model or not image:
+    if plan.mode != "sglang_pd" or plan.pd_parallel and not plan.pd_runtime:
+        return None
+    return _attention_layout(model, image, len(node.gpu_ids), role_capacity_inputs(plan, node)["attention_tp_size"])
+
+
+def _attention_layout(model, image, width, attention_tp):
+    if not model or not image:
         return None
     environment = image.get("environment") or {}
     packages = environment.get("packages") if isinstance(environment, dict) else None
@@ -61,9 +69,9 @@ def sglang_attention_layout(plan, node, model, image):
     # implementations below select get_parallel().attn_tp_size instead.
     hybrid = {"Qwen3NextForCausalLM", "Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"}
     if architecture in {"LlamaForCausalLM", "Qwen2ForCausalLM"}:
-        group = len(node.gpu_ids)
+        group = width
     elif architecture in hybrid | {"Qwen3ForCausalLM", "Qwen3MoeForCausalLM"}:
-        group = role_capacity_inputs(plan, node)["attention_tp_size"]
+        group = attention_tp
     else:
         return None
     if architecture in {"Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"}:
@@ -103,6 +111,35 @@ def _head_ranges(width, heads):
     return [(rank // replicas * size, (rank // replicas + 1) * size) for rank in range(width)]
 
 
+def head_slice_eligible(plan, layout):
+    from .pd_site_prefill import ORIGINAL_SHA256
+
+    if type(plan) is not dict or type(layout) is not dict:
+        return False
+    try:
+        roles = {n["role"]: {"server_id": n["server_id"], "gpu_ids": n["gpu_ids"]} for n in plan["nodes"]}
+        p, d = (roles[r]["gpu_ids"] for r in ("prefill", "decode"))
+        heads, dim = layout["kv_heads"], layout["connector"]["head_dim"]
+        fanout = head_slice_fanout(plan)
+        if not fanout or type(heads) is not int or not len(d) <= heads <= 65536 or heads % len(d):
+            return False
+        width = heads // len(d)
+        routes = [{"head_start": j * width, "head_end": (j + 1) * width, "prefill_ranks": [j // fanout], "decode_rank": j}
+                  for j in range(len(d))]
+        return (p == sorted(set(p)) and d == sorted(set(d))
+                and layout["status"] == "planned" and roles == layout["roles"] and layout["layer_start"] == 0
+                and type(layout["layer_end"]) is int and 1 <= layout["layer_end"] <= 2048
+                and layout["architecture"] in {"LlamaForCausalLM", "Qwen2ForCausalLM", "Qwen3ForCausalLM", "Qwen3MoeForCausalLM"}
+                and layout["sglang_version"] == "0.5.17" and layout["connector"]["connector_sha256"] == ORIGINAL_SHA256
+                and layout["connector"]["method"] == "send_kvcache_slice" and layout["routes"] == routes
+                and all(re.fullmatch("[a-f0-9]{64}", str(layout[k])) for k in ("model_manifest_sha256", "environment_sha256"))
+                and re.fullmatch("sha256:[a-f0-9]{64}", str(layout["image_digest"])) is not None
+                and type(dim) is int and 1 <= dim <= 65536 and layout["connector"]["status"] == "aligned"
+                and layout["connector"].get("declared_dtype") == "bfloat16" and layout["connector"]["declared_element_bytes"] == 2)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
 def connector_head_slices(heads, roles, routes, config):
     from .pd_site_prefill import ORIGINAL_SHA256
 
@@ -118,6 +155,8 @@ def connector_head_slices(heads, roles, routes, config):
     declared = [config[k] for k in ("torch_dtype", "dtype") if k in config]
     scalar_bytes = 2 if declared and all(v == declared[0] and v in ("bfloat16", "float16") for v in declared) else None
     result.update(head_dim=dimension, declared_element_bytes=scalar_bytes)
+    if scalar_bytes and declared[0] == "bfloat16":
+        result["declared_dtype"] = "bfloat16"
     a, b = max(1, heads // p), max(1, heads // d)
     samples = []
     for route in routes:
@@ -144,17 +183,27 @@ def pd_kv_shard_layout(plan, models, images):
     if plan.pd_parallel and (not plan.pd_runtime or plan.pd_parallel.dp_size != 1 or plan.pd_parallel.ep_size != 1
             or plan.pd_runtime.nextn or plan.pd_runtime.trust_remote_code):
         return {**result, "reason": "unsupported_parallel_recipe"}
-    roles, configs, manifests, image_pins = {}, [], set(), set()
+    roles, assets = {}, {}
     for node in plan.nodes:
         model = next((m for m in models if m.get("server_id") == node.server_id and m["id"] == node.model_asset), None)
         image = next((i for i in images if i.get("server_id") == node.server_id and i["id"] == node.image_asset), None)
+        roles[node.role] = {"server_id": node.server_id, "gpu_ids": node.gpu_ids}
+        assets[node.role] = (model, image, role_capacity_inputs(plan, node)["attention_tp_size"])
+    return asset_kv_shard_layout(plan.context_length, plan.pd_transport, roles, assets)
+
+
+def asset_kv_shard_layout(context_length, transport, roles, assets):
+    result = {"schema_version": 1, "basis": "static", "status": "unavailable"}
+    configs, manifests, image_pins = [], set(), set()
+    for role, (model, image, attention_tp) in assets.items():
+        width = len(roles[role]["gpu_ids"])
         manifest = (model or {}).get("manifest")
         if (not isinstance(manifest, dict) or not isinstance(manifest.get("config"), dict)
                 or manifest_weight_bytes(manifest) is None or model.get("manifest_digest") != manifest["digest"]
                 or not image
                 or image.get("backend") != "docker" or not re.fullmatch("sha256:[0-9a-f]{64}", str(image.get("digest")))):
             return {**result, "reason": "verify_assets"}
-        layout = sglang_attention_layout(plan, node, model, image)
+        layout = _attention_layout(model, image, width, attention_tp)
         if not layout:
             return {**result, "reason": "verify_model_class"}
         if layout["architecture"] not in {"LlamaForCausalLM", "Qwen2ForCausalLM", "Qwen3ForCausalLM", "Qwen3MoeForCausalLM"}:
@@ -162,7 +211,7 @@ def pd_kv_shard_layout(plan, models, images):
         config = model["manifest"]["config"]
         layers, heads = config.get("num_hidden_layers"), config.get("num_key_value_heads")
         quantization = config.get("quantization_config") or {}
-        if (not model_requirements(model, plan.context_length, 1)["known"]
+        if (not model_requirements(model, context_length, 1)["known"]
                 or not all(type(n) is int and 1 <= n <= 65536 for n in (layers, heads, config.get("num_attention_heads")))
                 or "layer_types" in config and config["layer_types"] != ["full_attention"] * layers
                 or config.get("sliding_window") is not None and config.get("use_sliding_window") is not False
@@ -170,9 +219,8 @@ def pd_kv_shard_layout(plan, models, images):
                                                "attention_chunk_size", "num_nextn_predict_layers"))
                 or not isinstance(quantization, dict) or quantization.get("kv_cache_scheme")):
             return {**result, "reason": "verify_full_kv_geometry"}
-        if layout["issues"] or layout["attention_tp_size"] != len(node.gpu_ids):
+        if layout["issues"] or layout["attention_tp_size"] != width:
             return {**result, "reason": "incompatible_head_shards"}
-        roles[node.role] = {"server_id": node.server_id, "gpu_ids": node.gpu_ids}
         configs.append(config)
         manifests.add(model["manifest_digest"])
         image_pins.add((image["digest"], digest(image["environment"])))
@@ -192,11 +240,19 @@ def pd_kv_shard_layout(plan, models, images):
                 routes.append({"head_start": max(left, start), "head_end": min(right, end),
                                "prefill_ranks": ranks, "decode_rank": target})
     image_digest, environment_digest = image_pins.pop()
+    connector = connector_head_slices(heads, roles, routes, config)
+    if (transport == "ssh_tcp" and connector["status"] == "aligned"
+            and (len(roles["prefill"]["gpu_ids"]), len(roles["decode"]["gpu_ids"])) == (4, 2)):
+        connector["request_blocker"] = "shared_aux_slot_without_sender"
     return {**result, "status": "planned", "roles": roles, "model_manifest_sha256": manifests.pop(),
             "image_digest": image_digest, "environment_sha256": environment_digest,
             "architecture": config["architectures"][0], "sglang_version": "0.5.17",
             "layer_start": 0, "layer_end": config["num_hidden_layers"], "kv_heads": heads, "routes": routes,
-            "connector": connector_head_slices(heads, roles, routes, config)}
+            "connector": connector}
+
+
+def shard_transfer_blocker(layout):
+    return MERGED_AUX_BLOCKER if (layout or {}).get("connector", {}).get("request_blocker") == "shared_aux_slot_without_sender" else UNEQUAL_TP_BLOCKER
 
 
 def _device_budget(observation, gpu_ids, fraction):

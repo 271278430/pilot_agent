@@ -5,12 +5,13 @@ import os
 import re
 import stat
 import subprocess
+import time
 from itertools import islice
 from pathlib import Path
 
 from .pd_site_docker import HEX32, HEX64, _docker, _inspect, _match, _private, _read, _restricted
-from .pd_site_runtime import observe_runtime
-from .rdma_topology import validate_pins
+from .pd_site_runtime import observe_runtime, runtime_watch
+from .rdma_topology import sender_vf_profile, validate_verbs
 
 
 def approved_profile(state, task_id, plan_digest):
@@ -27,18 +28,7 @@ def approved_profile(state, task_id, plan_digest):
             or not _match(profile["image_digest"], "sha256:" + HEX64)
             or not _match(profile["started_at"], r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z")):
         raise ValueError("Invalid original holder enrollment")
-    ns = profile["namespace"]
-    validate_pins(ns)
-    if type(profile["verbs"]) is not dict or set(ns["hcas"]) != set(profile["verbs"]):
-        raise ValueError("Character devices must match the allocated HCAs")
-    names, numbers = set(), set()
-    for verb in profile["verbs"].values():
-        if (type(verb) is not dict or set(verb) != {"name", "major_minor"} or not _match(verb["name"], r"uverbs[0-9]{1,4}")
-                or not _match(verb["major_minor"], r"(?:0|[1-9][0-9]{0,6}):(?:0|[1-9][0-9]{0,6})")
-                or verb["name"] in names or verb["major_minor"] in numbers):
-            raise ValueError("Invalid approved VF character device")
-        names.add(verb["name"])
-        numbers.add(verb["major_minor"])
+    validate_verbs(profile["namespace"], profile["verbs"])
     return profile
 
 
@@ -126,11 +116,38 @@ def verify_devices(profile, sys_class, device_root):
             raise ValueError("Original HCA character device differs")
 
 
-def single_container(docker, profile, ns, *, created_member=None):
+def observe_sender_vf(binding):
+    role = binding["scope"]["role"]
+    profile = binding["rdma_receiver_vf" if role == "decode" else "rdma_sender_vf"]
+    expected = sender_vf_profile(profile)
+    ns, identity = binding["engine_netns"], binding["engine_identity"]
+    deadline = time.monotonic() + min(8, binding["lease_deadline"] - time.time())
+    ranks = binding["rank_pids"]
+    if (role not in {"prefill", "decode"} or not _match(binding.get("native_elf_sha256"), HEX64) or expected["path"]["netns"] != ns
+            or type(ranks) is not list or not 1 <= len(ranks) <= 8 or any(type(pid) is not int or pid < 1 for pid in ranks)
+            or len(set(ranks)) != len(ranks) or binding["route_pid"] in ranks or set(binding["engine_watch"]["role_pids"]) != {binding["route_pid"], *ranks}):
+        raise ValueError("Model namespace differs from its registered VF")
+    with runtime_watch(binding["engine_watch"], ns) as current:
+        if time.monotonic() >= deadline or current() != identity or namespace_generation(profile["namespace"]) != ns:
+            raise ValueError("Original model process or VF is unavailable")
+        for pid in ranks:
+            if time.monotonic() >= deadline:
+                raise ValueError("Model device inspection timed out")
+            verify_sysfs(pid)
+            verify_devices(profile, Path(f"/proc/{pid}/root/sys/class"), Path("/dev/infiniband"))
+        if (current() != identity or namespace_generation(profile["namespace"]) != ns
+                or time.monotonic() >= deadline or time.time() >= binding["lease_deadline"]):
+            raise ValueError("Model process or VF changed during inspection")
+    return expected
+
+
+def single_container(docker, profile, ns, *, created_member=None, model_members=None):
+    members = model_members or {}
     ids = docker(["container", "ls", "-aq", "--no-trunc"]).splitlines()
     if (not 1 <= len(ids) <= 256 or len(set(ids)) != len(ids) or any(not _match(value, HEX64) for value in ids)
             or profile["container_id"] not in ids or created_member is not None
-            and (created_member == profile["container_id"] or created_member not in ids)):
+            and (members or created_member == profile["container_id"] or created_member not in ids)
+            or len(members) > 2 or profile["container_id"] in members or not set(members) <= set(ids)):
         raise ValueError("Incomplete Docker namespace inventory")
     seen = []
     holder_name = _inspect(docker, "container", profile["container_id"])["Name"].lstrip("/")
@@ -149,6 +166,18 @@ def single_container(docker, profile, ns, *, created_member=None):
                 if running or pid != 0 or mode != "container:" + profile["container_id"]:
                     raise ValueError("Qualification container differs from its pre-start binding")
                 continue
+            if container in members:
+                member = members[container]
+                if mode != "container:" + profile["container_id"]:
+                    raise ValueError("Model component left the registered holder")
+                if member is None:
+                    if running or pid != 0:
+                        raise ValueError("Model component already started")
+                elif (not running or (pid, started) != (member["pid"], member["started_at"])
+                      or observe_runtime({"init_pid": pid, "role_pids": [pid]}, ns)
+                      != {"container_id": container, "runtime_sha256": member["runtime_sha256"]}):
+                    raise ValueError("Model component process generation differs")
+                continue
             if mode.startswith("container:"):
                 target = mode.partition(":")[2].lstrip("/")
                 if target == holder_name or (_match(target, r"[a-f0-9]{1,64}") and profile["container_id"].startswith(target)):
@@ -163,7 +192,7 @@ def single_container(docker, profile, ns, *, created_member=None):
     return sorted(seen)
 
 
-def check_holder(state, task_id, plan_digest, *, docker=_docker, created_member=None):
+def check_holder(state, task_id, plan_digest, *, docker=_docker, created_member=None, model_members=None):
     steps = ("site_profile", "docker_daemon", "named_namespace", "holder_generation", "docker_namespace_consumers", "vf_character_devices", "generation_rechecked")
     result = {"checks": dict.fromkeys(steps, False), "scope": "registered_docker_holder",
               "consumer_scope": "registered_docker_daemon", "ready_for_execution": False,
@@ -184,6 +213,8 @@ def check_holder(state, task_id, plan_digest, *, docker=_docker, created_member=
         ns = mark(steps[2], namespace_generation, profile["namespace"])
         pid, generation = mark(steps[3], holder_generation, docker, profile, ns)
         def inventory():
+            if model_members is not None:
+                return single_container(docker, profile, ns, model_members=model_members)
             return single_container(docker, profile, ns, created_member=created_member) if created_member else single_container(docker, profile, ns)
         others = mark(steps[4], inventory)
         sys_class = Path(f"/proc/{pid}/root/sys/class")

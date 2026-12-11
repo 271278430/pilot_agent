@@ -408,7 +408,7 @@ def test_unversioned_online_run_retains_its_original_review_history_and_can_reti
 
 
 
-@pytest.mark.pilot_scenario("cross_node")
+@pytest.mark.pilot_scenario("cross_node", workflow="pd_online_retirement")
 def test_owner_attaches_generates_reopens_and_retires_the_original_two_nodes(online_site, tmp_path):
     s = online_site
     def owner(action, **values):

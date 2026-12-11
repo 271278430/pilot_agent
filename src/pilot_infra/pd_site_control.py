@@ -16,7 +16,14 @@ from pathlib import Path
 
 from .pd_site_lane import _check_output, binding, validate_step
 from .pd_site_probe import validate_probe_scope
-from .pd_site_protocol import ADMISSION, CONTROL, PROTOCOL, SITE_TIMEOUTS
+from .pd_site_protocol import (
+    ADMISSION,
+    CONTROL,
+    PROTOCOL,
+    SITE_TIMEOUTS,
+    head_slice_sources,
+    rdma_model_material,
+)
 
 
 def _json(value):
@@ -52,6 +59,15 @@ def _approval(scope):
 def _recipe(scope, body):
     required = {"node", "peers", "model_path", "served_model_name", "transport", "duration_seconds",
                 "pd_parallel", "pd_runtime", "material"}
+    if "rdma_model" in body:
+        if body.get("transport") != "rdma":
+            raise ValueError("RDMA model material requires the reviewed transport")
+        rdma_model_material(body["rdma_model"])
+        required.add("rdma_model")
+    if "head_slice_sources" in body:
+        if body.get("transport") != "ssh_tcp" or body["head_slice_sources"] != head_slice_sources(scope["role"]):
+            raise ValueError("Head-slice capture requires the original role's approved SSH/TCP sources")
+        required.add("head_slice_sources")
     if "image_python_path" in body:
         from .fleet_worker import validate_image_python_path
 
@@ -78,6 +94,14 @@ def _authorize(backend, scope, recipe):
     if type(checks) is not dict or set(checks) != ADMISSION or any(type(v) is not bool for v in checks.values()):
         raise ValueError("Incomplete local site admission")
     return checks
+
+
+def _managed_engine(value, recipe):
+    if (type(value) is not dict or set(value) != {"container_id", "runtime_sha256", "holder_profile_sha256"}
+            or any(not isinstance(v, str) or not re.fullmatch("[a-f0-9]{64}", v) for v in value.values())
+            or value["holder_profile_sha256"] != recipe["rdma_model"]["holder_profile_sha256"]):
+        raise ValueError("The original RDMA model engine has no verified process identity")
+    return value
 
 
 class PDSiteControl:
@@ -275,6 +299,10 @@ class PDSiteControl:
         if run:
             if (run["phase"] == "submitted" and run["lease"] == lease and run["baseline"] == baseline
                     and run["boot"] == self.boot and run["mono_deadline"] > self.monotonic()):
+                if "rdma_model" in recipe:
+                    with self._db() as db:
+                        row = db.execute("SELECT engine FROM rdma_submissions WHERE run_id=?", (scope["run_id"],)).fetchone()
+                    receipt["managed_engine"] = _managed_engine(json.loads(row["engine"]) if row else None, recipe)
                 return receipt
             raise ValueError("Original run has an outstanding, fenced or different launch")
         if not all(_authorize(self.backend, _approval(scope), recipe).values()):
@@ -287,9 +315,15 @@ class PDSiteControl:
                        (scope["run_id"], scope["task_id"], _json(scope), baseline, lease, self.boot, mono_deadline))
             self._event(db, scope["run_id"], "launch_intent")
         self._live(min(until, lease))
-        if self.backend.launch(scope, recipe, baseline, lease) is not True:
+        result = self.backend.launch(scope, recipe, baseline, lease)
+        if "rdma_model" in recipe:
+            receipt["managed_engine"] = _managed_engine(result, recipe)
+        elif result is not True:
             raise ValueError("Original launch has no confirmed submission")
         with self._db(write=True) as db:
+            if "managed_engine" in receipt:
+                db.execute("CREATE TABLE IF NOT EXISTS rdma_submissions (run_id TEXT PRIMARY KEY, engine TEXT NOT NULL)")
+                db.execute("INSERT INTO rdma_submissions VALUES(?,?)", (scope["run_id"], _json(receipt["managed_engine"])))
             db.execute("UPDATE runs SET phase='submitted',acknowledged=1 WHERE run_id=?", (scope["run_id"],))
             self._event(db, scope["run_id"], "submitted")
         self._live(min(until, lease))

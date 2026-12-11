@@ -25,6 +25,18 @@ OPERANDS = {
 
 
 def _event(raw):
+    if type(raw) is list and raw and raw[0] == "peer_route":
+        if (len(raw) != 6 or any(type(n) is not int or not 0 < n < 2**64 for n in (raw[1], raw[2], raw[5]))
+                or raw[3] == raw[4] or any(type(tag) is not str or len(tag) != 64 or any(c not in "0123456789abcdef" for c in tag) for tag in raw[3:5])):
+            raise ValueError("Invalid native peer route")
+        return "peer_route", dict(zip(("call", "chain", "local", "peer", "generation"), raw[1:], strict=True))
+    if type(raw) is list and raw and raw[0] == "queue_path":
+        fields = ("call", "chain", "qp", "peer_qp", "context_fd", "port", "major", "minor", "ns_dev", "ns_ino")
+        widths = (64, 64, 24, 24, 31, 8, 32, 32, 64, 64)
+        if (len(raw) != 11 or any(type(n) is not int or not 0 <= n < 1 << bits for n, bits in zip(raw[1:], widths, strict=True))
+                or any(not raw[i] for i in (1, 2, 3, 4, 6, 7, 9, 10))):
+            raise ValueError("Invalid sampled native queue path")
+        return "queue_path", dict(zip(fields, raw[1:], strict=True))
     if type(raw) is list and raw and raw[0] == "target":
         if (len(raw) != 6 or any(type(n) is not int or not 0 < n < 2**64 for n in raw[1:3])
                 or type(raw[3]) is not int or not 0 <= raw[3] < 1024 or type(raw[4]) is not str
@@ -58,7 +70,7 @@ def _call(records, room, rank, calls, chains, queues):
     by_kind = defaultdict(list)
     for seq, raw in enumerate(records[1:-1]):
         kind, row = _event(raw)
-        if kind not in {"batch", "entry", "work", "target", "doorbell", "completion"} or row.get("call", begin["call"]) != begin["call"]:
+        if kind not in {"batch", "entry", "work", "target", "queue_path", "peer_route", "doorbell", "completion"} or row.get("call", begin["call"]) != begin["call"]:
             raise ValueError("Retried or ambiguous native transfer call")
         by_kind[kind].append(row)
         row["seq"] = seq
@@ -135,7 +147,23 @@ def _call(records, room, rank, calls, chains, queues):
                 or row["start"] + work[key]["bytes"] > 1 << 24):
             raise ValueError("Wire target differs from its posted and completed WR")
         targets[key] = (row["tag"], row["start"], work[key]["bytes"])
-    return begin["component"], sum(r["bytes"] for r in entries.values()), len(work), list(targets.values()) if targets.keys() == work.keys() else []
+    paths = {}
+    for row in by_kind["queue_path"]:
+        chain = row["chain"]
+        if (chain in paths or chain not in posts or not max(work[chain, i]["seq"] for i in positions[chain]) < row["seq"] < posts[chain]["seq"]
+                or any(row[k] != posts[chain][k] for k in ("qp", "peer_qp", "port", "context_fd"))):
+            raise ValueError("Observed queue path differs from its original post")
+        paths[chain] = (row["major"], row["minor"], row["port"], row["ns_dev"], row["ns_ino"])
+    routes = {}
+    path_order = {row["chain"]: row["seq"] for row in by_kind["queue_path"]}
+    for row in by_kind["peer_route"]:
+        chain = row["chain"]
+        if chain not in paths or chain in routes or not path_order[chain] < row["seq"] < posts[chain]["seq"]:
+            raise ValueError("Peer route does not identify an original observed queue")
+        routes[chain] = row["local"], row["peer"], row["generation"]
+    return (begin["component"], sum(r["bytes"] for r in entries.values()), len(work),
+            list(targets.values()) if targets.keys() == work.keys() else [], set(paths.values()) if paths.keys() == posts.keys() else set(),
+            set(routes.values()) if routes.keys() == posts.keys() else set())
 
 
 def sender_writes(records, room, rank):
@@ -146,8 +174,13 @@ def sender_writes(records, room, rank):
     result = {"kv_bytes": 0, "state_bytes": 0, "aux_bytes": 0, "work_requests": 0}
     targets = []
     complete = True
+    paths, all_paths, routes, all_routes = set(), True, set(), True
     for call in records:
-        component, size, work, intervals = _call(call, room, rank, calls, chains, queues)
+        component, size, work, intervals, observed_paths, peers = _call(call, room, rank, calls, chains, queues)
+        all_routes = all_routes and bool(peers)
+        routes.update(peers)
+        all_paths = all_paths and bool(observed_paths)
+        paths.update(observed_paths)
         if component == 0:
             complete = complete and bool(intervals)
             targets.extend(intervals)
@@ -157,6 +190,13 @@ def sender_writes(records, room, rank):
         raise ValueError("No request-scoped native KV writes")
     if complete:
         result["kv_target"] = _pilot_rdma_coverage(targets)
+    if all_paths and len(paths) == 1:
+        major, minor, port, dev, ino = paths.pop()
+        result["sender_path"] = {"major_minor": f"{major}:{minor}", "port": port, "netns": [dev, ino]}
+        if (all_routes and 1 <= len(routes) <= 8
+                and len({tag for local, peer, _ in routes for tag in (local, peer)}) == 2 * len(routes)
+                and len({generation for _, _, generation in routes}) == 1):
+            result["sender_peers"] = sorted([local, peer] for local, peer, _ in routes)
     return result
 
 

@@ -65,7 +65,7 @@ def export_site_candidates(source_root, output):
 
     pins = {**prefill.PREFILL_ORIGINAL, **decode.ORIGINAL}
     originals = {name: _original(root, name, pin) for name, pin in pins.items()}
-    candidates = {"prefill": prefill.build_site_prefill_sources({name: originals[name] for name in prefill.PREFILL_ORIGINAL}),
+    candidates = {"prefill": prefill.build_slice_sources({name: originals[name] for name in prefill.PREFILL_ORIGINAL}),
                   "decode": decode.build_site_decode_sources({name: originals[name] for name in decode.ORIGINAL})}
     candidates["decode"][pd_site_aux.CONNECTOR] = pd_site_aux.build_receiver(originals[pd_site_aux.CONNECTOR])
     entries, files = {}, {}
@@ -125,7 +125,7 @@ def export_site_runtime(output):
                "pd_site_capture", "pd_site_decode", "pd_site_content", "pd_site_prefill", "pd_site_prefill_capture",
                "pd_participants", "pd_site_aux", "pd_site_bundle", "pd_site_overlay", "pd_site_packages",
                "pd_site_lane", "pd_lanes", "pd_relay", "pd_site_rdma_holder", "pd_site_rdma_runtime", "pd_rdma_events", "pd_rdma_targets",
-               "pd_site_model_elf", "rdma_topology", "fleet_worker")
+               "pd_site_model_elf", "pd_site_rdma_model", "rdma_topology", "fleet_worker")
     package = Path(__file__).resolve().parent
     entries = {"__main__.py": b"from pilot_infra.pd_site_server import main\nmain()\n"}
     for name in modules:

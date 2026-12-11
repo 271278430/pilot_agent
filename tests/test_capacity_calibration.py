@@ -113,8 +113,9 @@ def measured_calibration_node(monkeypatch):
 def allocator_checkpoints(req, result, tmp_path):
     from pilot_infra import fleet_worker
 
-    assert req["calibration_schema"] == 4
-    assert json.loads(fleet_worker.node_engine_command({**req, "action": "calibrate"}, result["node_operation_id"], None)[-1])[-1] == "cuda_native_allocator"
+    profile = req.get("allocator_profile")
+    assert req["calibration_schema"] == (5 if profile else 4)
+    assert json.loads(fleet_worker.node_engine_command({**req, "action": "calibrate"}, result["node_operation_id"], None)[-1])[-1] == (profile or "cuda_native_allocator")
     traces = eligible_calibration_traces(req, result)
     ranks, trace = traces["rank_evidence"], traces["memory_trace"]
     origin = 7_000_000_000
@@ -144,19 +145,54 @@ def allocator_checkpoints(req, result, tmp_path):
         program.update(Path=lambda _: phase_file, sealed_reading=capture,
                        os=SimpleNamespace(readlink=lambda _: trace["time_namespace"]),
                        time=SimpleNamespace(monotonic_ns=lambda: origin + trace["windows_ns"][phase_file.read_text()][1] + 10000))
-        program["allocator_checkpoints"](marker, SimpleNamespace(memory_stats=snapshot), SimpleNamespace(wait=select_phase), [])
+        program["allocator_checkpoints"](marker, SimpleNamespace(memory_stats=snapshot), SimpleNamespace(wait=select_phase), [], profile)
     for marker in reversed(ranks["markers"]):
         capture_rank(marker)
     return {**traces, "allocator_evidence": {"clock_origin_ns": origin, "generated_residency": ranks["samples"]["warmed"],
                                               "checkpoints": checkpoints}}
 
+@pytest.mark.parametrize("defect", [None, "cuda_alias", "tensor_device", "torch_version", "backend", "source", "uninitialized"])
+def test_musa_allocator_requires_the_pinned_native_module_and_a_local_model_parameter(tmp_path, monkeypatch, defect):
+    import importlib.metadata
+    import sys
 
-def test_cuda_allocator_readings_from_scoped_scheduler_reach_host_and_history(tmp_path, monkeypatch):
+    from pilot_infra import fleet_worker
+
+    versions = {"sglang":"0.5.17", "torch_musa":"2.13.0.post1", "torch":"2.13.0"}
+    profile = fleet_worker.musa_allocator_profile(versions)
+    assert profile and not fleet_worker.musa_allocator_profile({**versions, "torch_musa":"2.9.0.post1"})
+    library = tmp_path / "memory.py"
+    library.write_bytes(b"x"*43427)
+    fixture_hash = hashlib.sha256(library.read_bytes()).hexdigest()
+    memory = SimpleNamespace(__file__=str(library), get_allocator_backend=lambda:"async" if defect=="backend" else "native")
+    musa = SimpleNamespace(current_device=lambda:0, is_initialized=lambda:defect!="uninitialized", __version__=versions["torch_musa"])
+    torch = SimpleNamespace(musa=musa, __version__=versions["torch"], _C=SimpleNamespace(_get_privateuse1_backend_name=lambda:"musa"),
+                            get_device_module=lambda name:object() if defect=="cuda_alias" else musa)
+    model = SimpleNamespace(parameters=lambda:iter([SimpleNamespace(device=SimpleNamespace(type="musa", index=int(defect=="tensor_device")))]))
+    scheduler = SimpleNamespace(tp_worker=SimpleNamespace(model_runner=SimpleNamespace(model=model)))
+    monkeypatch.setitem(sys.modules, "torch_musa", musa)
+    monkeypatch.setitem(sys.modules, "torch_musa.core", SimpleNamespace(memory=memory))
+    monkeypatch.setattr(importlib.metadata, "version", lambda name:"2.12.0" if defect=="torch_version" and name=="torch" else versions[name])
+    monkeypatch.setattr(importlib.metadata, "distribution", lambda _:SimpleNamespace(locate_file=lambda _:library))
+    program = {"__name__":"calibration"}
+    exec(fleet_worker.CALIBRATION_RUNNER, program)
+    option = {**profile, "memory_sha256":fixture_hash if defect!="source" else profile["memory_sha256"]}
+    assert program["allocator_module"](option, torch, "musa", scheduler, 0) == ((memory, option) if defect is None else None)
+    assert program["allocator_module"](option, torch, "cuda", scheduler, 0) is None
+
+
+
+@pytest.mark.parametrize("platform", ["cuda", "musa"])
+def test_allocator_readings_from_scoped_scheduler_reach_host_and_history(tmp_path, monkeypatch, platform):
     from copy import deepcopy
 
     from pilot_infra.calibration_evidence import trace_observations
 
-    domain, *_ = test_deployment_advice.calibration_fleet(tmp_path, monkeypatch, [1, 3], platform="cuda")
+    domain, _, _, _, image, _ = test_deployment_advice.calibration_fleet(tmp_path, monkeypatch, [1, 3], platform=platform)
+    if platform == "musa":
+        with domain.registry.db() as db:
+            db.execute("UPDATE fleet_assets SET data=json_set(data,'$.prepared.environment.packages.torch','2.13.0',"
+                       "'$.prepared.environment.packages.torch_musa','2.13.0.post1') WHERE id=?", (image["id"],))
     query = {"model_asset": "model-0", "server_ids": ["node-0"], "context_length": 512, "concurrency": 1}
     template = test_deployment_advice.calibration_template(domain, **query)
     task = test_deployment_advice.activate_review_template(domain, "cuda-calibration", template)
@@ -165,7 +201,10 @@ def test_cuda_allocator_readings_from_scoped_scheduler_reach_host_and_history(tm
     result = worker.run(domain.root, job)
     assert result.get("passed") and result["cleanup_confirmed"], result
     public = result["observations"]["rank_allocator_high_water"]
-    assert public["source"] == "torch_cuda_native_allocator" and public["scope"] == "process_since_init_or_last_reset"
+    assert public["source"] == f"torch_{platform}_native_allocator" and public["scope"] == "process_since_init_or_last_reset"
+    profile = public.get("allocator")
+    if platform == "musa":
+        assert profile["torch_musa"] == "2.13.0.post1"
     assert [r["gpu_id"] for r in public["ranks"]] == [1, 3]
     assert [r["checkpoints"]["generated"]["reserved_peak_bytes"] for r in public["ranks"]] == [400, 401]
     assert "phase_memory_peaks" in result["missing_measurements"] and not result["capacity_verified"]
@@ -177,7 +216,7 @@ def test_cuda_allocator_readings_from_scoped_scheduler_reach_host_and_history(tm
     archived = json.loads(path.read_text())
     raw = archived["measurement_evidence"]
     def verify(material):
-        return trace_observations(material, result, raw["memory_trace"]["gpu_uuids"], "cuda", [32768, 32768])
+        return trace_observations(material, result, raw["memory_trace"]["gpu_uuids"], platform, [32768, 32768], profile)
     assert verify({**raw, "allocator_evidence": None})["rank_allocator_high_water"] is None
     assert "rank_allocator_high_water" not in verify({k: v for k, v in raw.items() if k != "allocator_evidence"})
     for defect in ("wrong_pid", "missing_rank", "wrong_host_pid", "clock", "modified_stats", "seals", "duplicate_inode", "out_of_memory"):

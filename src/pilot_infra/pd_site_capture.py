@@ -18,6 +18,7 @@ from pathlib import Path
 
 from .pd_site_decode import CANDIDATE, DECODE_PINS, collect_site_decode, read_engine_packet
 from .pd_site_model_elf import observe_model_elf
+from .pd_site_rdma_holder import observe_sender_vf
 from .pd_site_runtime import observe_runtime
 
 MAX_PACKETS = 9 * 512
@@ -229,6 +230,7 @@ class _SiteCapture:
             try:
                 self.frozen = copy.deepcopy(frozen)
                 self.start_elf = self._model_elf()
+                self.start_vf = self._sender_vf() if self.start_elf else None
                 self.count = 0
                 self._drain(earlier=True)
                 if (not isinstance(frozen.get("gpu_ids"), list) or not 1 <= len(frozen["gpu_ids"]) <= 8
@@ -248,6 +250,14 @@ class _SiteCapture:
         if "native_elf_sha256" in self.frozen:
             try:
                 return observe_model_elf(self.frozen)
+            except (OSError, ValueError):
+                return None
+        return None
+
+    def _sender_vf(self):
+        if "rdma_sender_vf" in self.frozen or "rdma_receiver_vf" in self.frozen:
+            try:
+                return observe_sender_vf(self.frozen)
             except (OSError, ValueError):
                 return None
         return None
@@ -282,6 +292,8 @@ class _SiteCapture:
                   "complete": True, "packets": self.packets, "watermarks": marks}
         if self.start_elf and self._model_elf() == self.start_elf:
             result["model_elf_sha256"] = self.start_elf
+            if self.start_vf and self._sender_vf() == self.start_vf:
+                result["receiver_vf" if self.role == "decode" else "sender_vf"] = self.start_vf
         return result
 
     def close(self):

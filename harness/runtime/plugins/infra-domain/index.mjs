@@ -83,7 +83,7 @@ export function apply(ctx) {
       }
       if(serving&&!read){
         const run=()=>bridge('serving-authorized',id,{action,input:args,allowed_tasks:scope.map(row=>row.task_id)},signal)
-        return action==='reconcile'&&scope.some(row=>row.pd_standby)?ctx.pilotHostSettings.withDistributedStart(run):run()
+        return action==='reconcile'&&scope.some(row=>row.pd_standby||row.ray_standby)?ctx.pilotHostSettings.withDistributedStart(run):run()
       }
       return bridge(endpoint,id,args,signal)
     }
@@ -108,7 +108,7 @@ export function apply(ctx) {
       const [candidate,members]=await Promise.all([
         bridge('serving-scope','',{action:'view',input:{task_id:args.task_id}},signal),
         bridge('serving-scope','',{action:'view',input:{service_id:args.service_id}},signal)])
-      if(candidate?.length!==1||candidate[0]?.kind!=='distributed_pd'||candidate[0].task_id!==args.task_id||!members?.length)
+      if(candidate?.length!==1||!distributedTask(candidate[0])||candidate[0].task_id!==args.task_id||!members?.length)
         throw new Error('Select the owning Pilot task Session')
       const sessions=new Set([...candidate,...members].map(row=>row.session_id))
       if(id&&(sessions.size!==1||!sessions.has(id)))throw new Error('Select the owning Pilot task Session')

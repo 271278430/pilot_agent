@@ -4,11 +4,11 @@ import json
 
 from .distributed_contracts import DistributedPlan
 from .fleet_worker import parallel_args, parallel_environment
-from .pd_site_protocol import AUX_TCP_ENV
+from .pd_site_protocol import AUX_TCP_ENV, head_slice_fanout
 
 PD_SITE_CHECKS = {
     "review_musa_tcp_site": "核验两端 MUSA SSH/TCP 站点、独立观察服务和本次授权。",
-    "verify_rdma_site_backend": "RDMA 配方可预检，正式运行需要另行适配并验收 RDMA 站点后端。",
+    "verify_rdma_site_backend": "核对两端已登记的 VF、受管模型运行库和逐请求采集能力。",
     "verify_pd_platform_backend": "为这组设备核验支持所选传输的 PD 站点后端。",
     "select_pd_transport": "选择与两端设备及接入方式匹配的 PD 传输。",
 }
@@ -205,6 +205,10 @@ def review_material(raw, *, commands=None, environment=None, site=False):
     if site and raw["mode"] == "sglang_pd":
         base = material["environment"]
         material["environment"] = {**base, **{role: {**base.get(role, {}), AUX_TCP_ENV: "1"} for role in ("prefill", "decode")}}
+        if head_slice_fanout(raw):
+            commands = material["commands"]
+            material["commands"] = {**commands, **{role: [*commands[role], "--page-size", "1", "--dtype", "bfloat16"]
+                                                   for role in ("prefill", "decode")}}
     if raw.get("ray_site"):
         from .ray_site import source_digests
 

@@ -23,7 +23,11 @@ def run_dir(tmp_path: Path):
 
 def pytest_collection_modifyitems(items):
     for item in items:
-        scenario = item.get_closest_marker("pilot_scenario")
-        if scenario:
-            group, = scenario.args
+        markers = list(item.iter_markers("pilot_scenario"))
+        if markers:
+            group, = {mark.args[0] for mark in markers}
             item.user_properties.append(("pilot_scenario", group))
+            workflows = {mark.kwargs["workflow"] for mark in markers if "workflow" in mark.kwargs}
+            if workflows:
+                workflow, = workflows
+                item.user_properties.append(("pilot_workflow", workflow))

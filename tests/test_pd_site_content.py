@@ -15,14 +15,15 @@ class Buffer:
     layout = "strided"
     dtype = "torch.uint8"
 
-    def __init__(self, shape, address, rank, data=None, offset=0):
+    def __init__(self, shape, address, rank, data=None, offset=0, *, dtype="torch.uint8", element_bytes=1):
         self.shape, self.address, self.offset = tuple(shape), address, offset
-        self.ndim, self.nbytes = len(shape), math.prod(shape)
+        self.dtype, self.element_bytes = dtype, element_bytes
+        self.ndim, self.nbytes = len(shape), math.prod(shape) * element_bytes
         self.device = NS(type="musa", index=rank)
         self.data = bytearray(self.nbytes) if data is None else data
 
     def __getitem__(self, key):
-        stride = math.prod(self.shape[1:])
+        stride = math.prod(self.shape[1:]) * self.element_bytes
         if isinstance(key, slice):
             start, stop, step = key.indices(self.shape[0])
             assert step == 1
@@ -30,7 +31,8 @@ class Buffer:
         else:
             assert 0 <= key < self.shape[0]
             start, shape = key, self.shape[1:]
-        return Buffer(shape, self.address, self.device.index, self.data, self.offset + start * stride)
+        return Buffer(shape, self.address, self.device.index, self.data, self.offset + start * stride,
+                      dtype=self.dtype, element_bytes=self.element_bytes)
 
     def is_contiguous(self):
         return True
@@ -42,7 +44,7 @@ class Buffer:
         return self
 
     def view(self, dtype):
-        assert dtype == self.dtype
+        assert dtype == "torch.uint8"
         return self
 
     def cpu(self):

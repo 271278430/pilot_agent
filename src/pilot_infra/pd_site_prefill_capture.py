@@ -13,9 +13,12 @@ from .pd_site_prefill import (
     PREFILL_CANDIDATE,
     RDMA_SOURCES,
     SINGLE_CHUNK_SOURCES,
+    SLICE_SOURCES,
+    TP2_TP4_SLICE_SOURCES,
     _sequence_contiguous,
     inspect_site_prefill,
 )
+from .rdma_topology import sender_vf_profile
 
 
 def _observed_request(frozen, packets):
@@ -68,7 +71,7 @@ class SitePrefillCapture(_SiteCapture):
 
     def arm(self, frozen):
         with self.lock:
-            if self.frozen is not None or frozen.get("loaded_sources") not in (PREFILL_CANDIDATE, RDMA_SOURCES):
+            if self.frozen is not None or frozen.get("loaded_sources") not in (PREFILL_CANDIDATE, SLICE_SOURCES, RDMA_SOURCES):
                 raise ValueError("Original Prefill source generation is unavailable")
             self.sources = dict(frozen["loaded_sources"])
             super().arm(frozen)
@@ -106,6 +109,10 @@ class SitePrefillCapture(_SiteCapture):
                             or not isinstance(window["model_elf_sha256"], str) or not re.fullmatch("[0-9a-f]{64}", window["model_elf_sha256"])):
                         raise ValueError("Prefill process evidence differs from the prelaunch library pin")
                     private["model_elf_sha256"] = window["model_elf_sha256"]
+                    if "sender_vf" in window:
+                        if window["sender_vf"] != sender_vf_profile(self.frozen.get("rdma_sender_vf")):
+                            raise ValueError("Sender VF differs from its original enrollment")
+                        private["sender_vf"] = window["sender_vf"]
             except (ValueError, TimeoutError, KeyError, TypeError, OSError):
                 private["status"] = "unconfirmed"
             finally:
@@ -130,19 +137,22 @@ def diagnostic_receipt(record):
     fields = ("rank", "gpu_id", "complete_direct_kv", "reviewed_state_slots_covered", "observed_sync_aux", "aux_tcp_sends")
     rows = [{k: row[k] for k in fields} for row in diagnostic.get("rank_diagnostics", [])]
     pins = record.get("source_sha256")
-    if pins in (PREFILL_CANDIDATE, RDMA_SOURCES, FULL_TRANSFER_SOURCES, SINGLE_CHUNK_SOURCES) and record.get("producer_tail_verified") is True:
+    sliced = pins in (SLICE_SOURCES, TP2_TP4_SLICE_SOURCES)
+    if (sliced or pins in (PREFILL_CANDIDATE, RDMA_SOURCES, FULL_TRANSFER_SOURCES, SINGLE_CHUNK_SOURCES)) and record.get("producer_tail_verified") is True:
         for item, row in zip(rows, diagnostic.get("rank_diagnostics", []), strict=True):
             if (pins == SINGLE_CHUNK_SOURCES and ("chunk_count" in row or len(row.get("chunks", [])) > 1)
-                    or pins not in (PREFILL_CANDIDATE, RDMA_SOURCES) and "reused_prefix" in row):
+                    or not sliced and pins not in (PREFILL_CANDIDATE, RDMA_SOURCES) and "reused_prefix" in row):
                 item["transfer_blocker"] = "prefill_content_unverified"
             else:
                 item.update({k: row[k] for k in ("transfer_source", "destination_location_sha256", "transfer_blocker", "chunk_count", "reused_prefix") if k in row})
             if pins == RDMA_SOURCES:
                 item["rdma_calls"] = row["rdma_calls"]
-            elif pins == PREFILL_CANDIDATE and record.get("status") == "observed":
+            elif (sliced or pins == PREFILL_CANDIDATE) and record.get("status") == "observed":
                 calls = sum(chunk.get("events", []).count("slice") for chunk in row.get("chunks", []))
                 if 0 < calls <= 8192:
                     item["head_slice_calls"] = calls
+                    if sliced and row.get("completed_slices"):
+                        item["completed_slices"] = row["completed_slices"]
     return {"engine_identity": record["engine_identity"], "diagnostic": {
         "schema": 1, "scope": record["scope"], "status": record["status"], "request_id": record["request_id"],
         "producer_tail_verified": record["producer_tail_verified"], "diagnostic_sha256": diagnostic_digest(record),
@@ -150,4 +160,6 @@ def diagnostic_receipt(record):
                    "bootstrap_room": diagnostic["bootstrap_room"]} if diagnostic else None),
         "engine_request_id": record.get("engine_request_id"), "ranks": rows,
         **({"model_elf_sha256": record["model_elf_sha256"]} if pins == RDMA_SOURCES and record.get("status") == "observed"
-           and "model_elf_sha256" in record else {})}}
+           and "model_elf_sha256" in record else {}),
+        **({"sender_vf": record["sender_vf"]} if pins == RDMA_SOURCES and record.get("status") == "observed"
+           and "model_elf_sha256" in record and "sender_vf" in record else {})}}

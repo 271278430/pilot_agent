@@ -1,5 +1,7 @@
 import ast
 import copy
+import ctypes
+import errno
 import hashlib
 import inspect
 import io
@@ -54,6 +56,45 @@ def inspection(enrolled):
         return json.dumps([row])
 
     return docker, row, others, commands
+
+
+@pytest.mark.parametrize("fault", ["none", "changed_vf", "changed_pid", "expired", "foreign_rank", "host_namespace", "extra_vf", "reassigned_namespace"])
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_model_sender_snapshot_requires_original_rank_namespaces_and_assigned_device(enrolled, monkeypatch, fault, role):
+    profile = {k: enrolled[k] for k in ("namespace", "verbs")}
+    ns, identity = [4, 19876], {"container_id": "a" * 64, "runtime_sha256": "b" * 64}
+    vf_key = "rdma_sender_vf" if role == "prefill" else "rdma_receiver_vf"
+    binding = {"scope": {"role": role}, "native_elf_sha256": "7" * 64, vf_key: profile,
+               "rank_pids": [33, 34], "route_pid": 32, "engine_netns": ns, "engine_identity": identity,
+               "engine_watch": {"init_pid": 31, "role_pids": [32, 33, 34]}, "lease_deadline": time.time() + 30}
+    seen = []
+    monkeypatch.setattr(holder, "verify_sysfs", seen.append)
+    ids = iter([identity, {} if fault == "changed_pid" else identity])
+    monkeypatch.setattr(holder, "runtime_watch", lambda watch, netns: nullcontext(lambda: next(ids)))
+    namespaces = iter([ns, [4, 1111] if fault == "reassigned_namespace" else ns])
+    monkeypatch.setattr(holder, "namespace_generation", lambda pins: next(namespaces))
+    def inspect(reg, path, devices):
+        assert reg == profile and path.as_posix() == f"/proc/{seen[-1]}/root/sys/class" and devices.as_posix() == "/dev/infiniband"
+        if fault == "changed_vf" and len(seen) == 2:
+            raise ValueError("VF generation changed")
+    monkeypatch.setattr(holder, "verify_devices", inspect)
+    if fault == "expired":
+        binding["lease_deadline"] -= 35
+    elif fault == "foreign_rank":
+        binding["rank_pids"] = [34]
+    elif fault == "host_namespace":
+        binding["engine_netns"] = [5, 331]
+    elif fault == "extra_vf":
+        profile["namespace"]["hcas"]["mlx1"] = {"pci": "0000:42:00.4", "port": 1}
+        profile["verbs"]["mlx1"] = {"name": "uverbs3", "major_minor": "231:49"}
+    if fault == "none":
+        result = holder.observe_sender_vf(binding)
+        assert result == {"namespace_sha256": hashlib.sha256(json.dumps(profile["namespace"], sort_keys=True).encode()).hexdigest(),
+                          "hca": "mlx0", "path": {"netns": ns, "major_minor": "231:48", "port": 1}}
+        assert seen == [33, 34]
+    else:
+        with pytest.raises(ValueError):
+            holder.observe_sender_vf(binding)
 
 
 @pytest.mark.pilot_scenario("cross_node")
@@ -242,6 +283,11 @@ def qualification_site(tmp_path, enrolled, inspection, monkeypatch):
                        "vf_count": len(original["verbs"])}
             if capture := controls.get("capture", original.get("required_capture")):
                 receipt["capture_abi_exercised"] = capture
+            if original.get("required_capture") == qualification.PEER_CAPTURE_ABI:
+                if "fd_failure" in controls:
+                    receipt = {"challenge": controls.get("challenge", original["challenge"]), "queue_fd_failure": controls["fd_failure"]}
+                elif "fd_method" in controls:
+                    receipt["queue_fd_identity_method"] = controls["fd_method"]
             return json.dumps(receipt)
         return daemon(args)
     backend.docker = docker
@@ -300,6 +346,73 @@ def test_capture_qualification_binds_the_approved_abi_and_preserves_original(qua
     assert json.loads(create[-1])["required_capture"] == qualification.CAPTURE_ABI
     assert result["restored"] and not result["request_transport_verified"] and not result["observed_model_process"]
     assert set(daemon.rows) == {vf["container_id"]} and len(daemon.removed) == 1
+
+
+@pytest.mark.parametrize("case", ["fcntl", "kcmp", "denied", "different", "bad_challenge", "invalid", "no_method"])
+def test_peer_qualification_preserves_the_fd_result_and_restores_the_original_holder(qualification_site, case):
+    backend, scope, vf, grant, folders, daemon, saved, controls = qualification_site
+    grant["required_capture"] = qualification.PEER_CAPTURE_ABI
+    (folders["rdma-runtime-approved"] / (scope[0] + ".json")).write_text(json.dumps(grant))
+    if case in {"fcntl", "kcmp"}:
+        controls["fd_method"] = "F_DUPFD_QUERY" if case == "fcntl" else "KCMP_FILE"
+    elif case in {"denied", "bad_challenge"}:
+        controls["fd_failure"] = {"fcntl": "EINVAL", "kcmp": "EPERM"}
+        if case == "bad_challenge":
+            controls["challenge"] = "f" * 32
+    elif case in {"different", "invalid"}:
+        controls["fd_failure"] = {"fcntl": "DIFFERENT" if case == "different" else "private/path"}
+    if case in {"bad_challenge", "invalid", "no_method"}:
+        with pytest.raises(ValueError):
+            qualification.qualify(backend, *scope)
+        result = qualification.qualify(backend, *scope, recover=True)
+        assert "queue_fd_failure" not in result and not result["library_observed"]
+    else:
+        result = qualification.qualify(backend, *scope)
+        assert result == qualification.qualify(backend, *scope, recover=True)
+        if "fd_method" in controls:
+            assert result["queue_fd_identity_method"] == controls["fd_method"] and result["capture_abi_exercised"] == qualification.PEER_CAPTURE_ABI
+        else:
+            assert result["queue_fd_failure"] == controls["fd_failure"] and result["reason"] == "queue_fd_identity_unavailable"
+            assert not result["library_observed"] and "capture_abi_exercised" not in result
+    create, = [a for a in saved if a[:2] == ["container", "create"]]
+    assert json.loads(create[-1])["qualification"] is True and "--cap-add" not in create
+    assert result["restored"] and not result["observed_model_process"] and not result["request_transport_verified"]
+    assert daemon.removed == daemon.started and set(daemon.rows) == {vf["container_id"]}
+
+
+@pytest.mark.parametrize("case", ["fcntl", "kcmp", "blocked", "old_kernel", "different", "kcmp_different", "fd_limit", "other_arch"])
+def test_guest_fd_comparison_uses_only_the_original_descriptor_and_the_same_process(case):
+    code = ast.parse(qualification.GUEST)
+    helper, = [f for f in code.body if isinstance(f, ast.FunctionDef) and f.name == "queue_fd_identity"]
+    closed, calls = [], []
+    def fcntl(fd, op, arg):
+        assert fd == 5
+        if op == 11:
+            assert arg == 3
+            if case == "fd_limit":
+                raise OSError(errno.EMFILE, "limit")
+            return 6
+        assert (op, arg) == (1027, 6)
+        if case == "fcntl":
+            return 1
+        if case == "different":
+            return 0
+        raise OSError(errno.EINVAL, "unavailable")
+    def syscall(number, pid, other, operation, left, right):
+        calls.append((number, pid, other, operation, left.value, right.value))
+        return 0 if case == "kcmp" else 1 if case == "kcmp_different" else -1
+    guest = {"fcntl": SimpleNamespace(fcntl=fcntl, F_DUPFD_CLOEXEC=11), "errno": errno,
+             "os": SimpleNamespace(close=closed.append, uname=lambda: SimpleNamespace(machine="arm64" if case == "other_arch" else "x86_64"), getpid=lambda: 91),
+             "ctypes": SimpleNamespace(CDLL=lambda *args, **kwargs: SimpleNamespace(syscall=syscall), c_long=ctypes.c_long,
+                                       c_ulong=ctypes.c_ulong, get_errno=lambda: errno.ENOSYS if case == "old_kernel" else errno.EPERM)}
+    exec(compile(ast.Module([helper], type_ignores=[]), "<rdma-model-guest>", "exec"), guest)
+    expected = {"fcntl": "F_DUPFD_QUERY", "kcmp": "KCMP_FILE", "different": {"fcntl": "DIFFERENT"},
+                "fd_limit": {"duplicate": "EMFILE"}, "blocked": {"fcntl": "EINVAL", "kcmp": "EPERM"},
+                "old_kernel": {"fcntl": "EINVAL", "kcmp": "ENOSYS"}, "kcmp_different": {"fcntl": "EINVAL", "kcmp": "DIFFERENT"},
+                "other_arch": {"fcntl": "EINVAL", "kcmp": "UNSUPPORTED_ARCH"}}
+    assert guest["queue_fd_identity"](5) == expected[case]
+    assert closed == ([] if case == "fd_limit" else [6])
+    assert calls == ([(312, 91, 91, 0, 5, 6)] if case in {"kcmp", "kcmp_different", "blocked", "old_kernel"} else [])
 
 
 @pytest.mark.parametrize("fault", ["none", "old_sender", "missing_end", "wrong_scope", "wrong_call", "unsigned_end",

@@ -21,7 +21,8 @@ from .pd_site_probe import (
     probe_site_http,
     validate_probe_scope,
 )
-from .pd_site_protocol import SITE_TIMEOUTS
+from .pd_site_protocol import SITE_TIMEOUTS, head_slice_sources, rdma_model_material
+from .rdma_topology import sender_vf_profile
 
 
 def _json(value):
@@ -64,11 +65,31 @@ def _baseline_fields(role):
 
 
 def _pinned_fields(frozen, fields):
+    if "head_slice_sources" in frozen:
+        if ("native_elf_sha256" in frozen or frozen["head_slice_sources"] != head_slice_sources(frozen["scope"]["role"])):
+            raise ValueError("Head-slice sources differ from the approved role")
+        fields = fields | {"head_slice_sources"}
     if "native_elf_sha256" in frozen:
         value = frozen["native_elf_sha256"]
         if not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value):
             raise ValueError("Invalid prelaunch Mooncake ELF digest")
-        return fields | {"native_elf_sha256"}
+        fields = fields | {"native_elf_sha256"}
+    pins = {"rdma_sender_vf", "rdma_receiver_vf"} & frozen.keys()
+    if pins:
+        key = "rdma_sender_vf" if frozen["scope"]["role"] == "prefill" else "rdma_receiver_vf"
+        if pins != {key}:
+            raise ValueError("VF pin belongs to the other model role")
+        profile = frozen[key]
+        device = sender_vf_profile(profile)
+        if ("native_elf_sha256" not in frozen
+                or profile["namespace"]["boot_id"] != frozen["boot_id"] or device["path"]["netns"] == frozen["site_netns"]):
+            raise ValueError("VF requires the original boot, library and isolated namespace")
+        fields = fields | {key}
+    if "rdma_model" in frozen:
+        model = rdma_model_material(frozen["rdma_model"])
+        if not pins or model["native_elf_sha256"] != frozen["native_elf_sha256"]:
+            raise ValueError("Managed model baseline requires its original transport library and VF")
+        fields = fields | {"rdma_model"}
     return fields
 
 
@@ -233,6 +254,12 @@ class PDObserverStore:
                 or type(lease) not in (float, int) or not math.isfinite(lease) or not now < lease <= now + 14400):
             raise ValueError("Invalid independent baseline sampling request")
         binding = {"scope": scope, "acceptance_probe_id": marker, "served_model_name": model, "lease_deadline": lease}
+        if "head_slice_sources" in body:
+            if body["head_slice_sources"] != head_slice_sources(scope["role"]):
+                raise ValueError("Invalid role sources in the head-slice baseline request")
+            binding["head_slice_sources"] = body["head_slice_sources"]
+        if "rdma_model" in body:
+            binding["rdma_model"] = rdma_model_material(body["rdma_model"])
         if scope["role"] == "prefill":
             port = node["ports"].get("router") if isinstance(node.get("ports"), dict) else None
             if type(port) is not int or not 1024 <= port <= 65535:
@@ -296,6 +323,10 @@ class PDObserverStore:
                     or (scope["role"] == "prefill" and (not isinstance(node.get("ports"), dict)
                         or type(node["ports"].get("router")) is not int or node["ports"]["router"] != original["router_port"]))):
                 raise ValueError("Baseline request differs from original local enrollment")
+            if ("rdma_model" in body or "rdma_model" in original) and body.get("rdma_model") != original.get("rdma_model"):
+                raise ValueError("Managed model baseline differs from the requested original enrollment")
+            if body.get("head_slice_sources") != original.get("head_slice_sources"):
+                raise ValueError("Head-slice baseline differs from the requested original enrollment")
             _verified_baseline(row["baseline"], original["baseline_sha256"])
             return {"state_sha256": original["baseline_sha256"]}
 
@@ -349,7 +380,7 @@ class PDObserverStore:
                     raise ValueError("Observer run already fenced or bound to another enrollment")
             else:
                 # Older standalone HTTP observers can still enroll. They have no prelaunch receipt.
-                if (directory / (run_id + ".before.json")).exists():
+                if {"rdma_sender_vf", "head_slice_sources"} & frozen.keys() or (directory / (run_id + ".before.json")).exists():
                     raise ValueError("Capture the trusted prelaunch baseline before enrolling the router")
                 baseline = _read(directory / (run_id + ".baseline"), 2 * 1024 * 1024)
                 _verified_baseline(baseline, frozen["baseline_sha256"])

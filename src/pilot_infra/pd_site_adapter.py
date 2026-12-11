@@ -14,6 +14,7 @@ from .distributed_recovery import node_restoration
 from .fleet_transport import FleetTransport
 from .node_authority import require_operation
 from .node_source import node_source
+from .pd_capacity import head_slice_eligible
 from .pd_online_client import PDOnlineClient
 from .pd_participants import prefill_state_requirements
 from .pd_site_check import ssh_route_status
@@ -29,6 +30,9 @@ from .pd_site_protocol import (
     check_peer_uid,
     checked_socket_directory,
     checked_socket_path,
+    head_slice_sources,
+    rdma_model_layout,
+    rdma_model_material,
     site_socket_path,
 )
 from .pd_site_registration import checked_nodes as _site_nodes
@@ -57,6 +61,35 @@ def load_pd_site_adapter(root, **kwargs):
     if not _site_nodes(root):
         return None
     return PDSiteAdapter(root, **kwargs)
+
+
+def head_slice_scope(layout):
+    return {"kv_shard_layout": layout, "head_slice_sources": {role: dict(head_slice_sources(role)) for role in ("prefill", "decode")}}
+
+
+def archived_head_slice_sources(layout, sources):
+    from .pd_site_prefill import TP2_TP4_SLICE_SOURCES
+
+    current = head_slice_scope(layout)["head_slice_sources"]
+    if sources == current:
+        return True
+    roles = layout["roles"]
+    return ((len(roles["prefill"]["gpu_ids"]), len(roles["decode"]["gpu_ids"])) == (2, 4)
+            and sources == {**current, "prefill": TP2_TP4_SLICE_SOURCES})
+
+
+def reviewed_rdma_models(plan, rows):
+    if plan.get("pd_transport") != "rdma" or len(rows) != 2:
+        return {}
+    if (not rdma_model_layout(plan) or {r["role"] for r in rows} != {"prefill", "decode"}
+            or any(r.get("platform") != "musa" or not _sha((r.get("pd_site_binding") or {}).get("rdma_namespace_sha256"))
+                   or "rdma_model" not in r or "runtime_packages" in r for r in rows)):
+        return {}
+    source = next(r for r in rows if r["role"] == "prefill")
+    devices = next(n["gpu_ids"] for n in plan["nodes"] if n["role"] == "prefill")
+    if any(prefill_state_requirements(source["pd_state_manifest"], source, devices).values()):
+        return {}
+    return {r["role"]: rdma_model_material(r["rdma_model"]) for r in rows}
 
 
 def _exchange_frame(client, uid, request, deadline):
@@ -164,8 +197,10 @@ class PDSiteAdapter(PDOnlineClient):
             binding = row["pd_site_binding"]
             if pins.get(row["server_id"]) != {key: binding[key] for key in ("control_uid", "observer_uid")}:
                 raise ValueError("站点登记已变化，请重新读取")
+            if "rdma_namespace_sha256" in binding and digest(_site_nodes(self.root, rdma=True).get(row["server_id"])) != binding["rdma_namespace_sha256"]:
+                raise ValueError("RDMA 站点登记已变化，请重新审阅")
 
-    def _binding(self, node, row, *, cleanup=False):
+    def _binding(self, node, row, *, cleanup=False, rdma=False):
         from .fleet_contracts import require_shared_backend
 
         server_id = node["server_id"]
@@ -194,7 +229,12 @@ class PDSiteAdapter(PDOnlineClient):
         route = {"server_id": server_id, "connection": server["connection"], "epoch": epoch,
                  **{k: executor.get(k) for k in ("root", "asset_root", "owner_namespace", "machine_identity",
                                                   "node_identity", "storage_devices")}}
-        return server, {"protocol": PROTOCOL, "route_digest": digest(route), **pins}
+        binding = {"protocol": PROTOCOL, "route_digest": digest(route), **pins}
+        if rdma:
+            registered = _site_nodes(self.root, rdma=True).get(server_id)
+            if registered and set(registered["hcas"]) == set(node.get("rdma_devices") or [node.get("rdma_device")]):
+                binding["rdma_namespace_sha256"] = digest(registered)
+        return server, binding
 
     def _exchange(self, server, binding, action, scope, body, *, lease=None):
         if action not in CONTROL | OBSERVER:
@@ -257,10 +297,13 @@ class PDSiteAdapter(PDOnlineClient):
     def inspect_node(self, plan, node, report):
         if plan["mode"] != "sglang_pd" or node not in plan["nodes"]:
             raise ValueError("站点协议只支持已审阅的 SGLang PD 节点")
-        server, binding = self._binding(node, report)
+        server, binding = self._binding(node, report, rdma=plan.get("pd_transport", "rdma") == "rdma")
         result = self._exchange(server, binding, "inventory", self._scope(digest(plan), node, report),
                                 self._inputs(plan, node, report))
         expected = {"pd_state_manifest"} if node["role"] == "prefill" else set()
+        if plan.get("pd_transport") == "rdma" and "rdma_model" in result:
+            rdma_model_material(result["rdma_model"])
+            expected.add("rdma_model")
         if plan.get("pd_parallel") is not None:
             expected.add("pd_device_partition")
         if set(result) != expected or any(type(value) is not dict for value in result.values()):
@@ -268,14 +311,30 @@ class PDSiteAdapter(PDOnlineClient):
         return {"pd_site_binding": binding, **result}
 
     def _node_recipe(self, task, node, row):
-        recipe = review_material(task["plan"], site=True)
+        plan = task["plan"]
+        recipe = review_material(plan, site=True)
         scope = task["review"]["scope"]
-        if scope.get("auxiliary_transport") != "tcp" or digest(recipe) != scope["commands_digest"]:
+        if (scope.get("auxiliary_transport") != "tcp" or digest(recipe) != scope["commands_digest"]
+                or digest(scope) != task["review"]["digest"] or digest(plan) != scope["plan_digest"]):
             raise ValueError("PD 执行配方已变化，请重新审阅")
+        slice_recipe = {}
+        if plan.get("pd_transport") == "ssh_tcp" and (len({len(n["gpu_ids"]) for n in plan["nodes"]}) > 1
+                                                      or "head_slice_sources" in scope or "kv_shard_layout" in scope):
+
+            layout = scope.get("kv_shard_layout")
+            if (not head_slice_eligible(plan, layout)
+                    or scope.get("head_slice_sources") != head_slice_scope(layout)["head_slice_sources"]):
+                raise ValueError("头切片布局或观察包已变化，请重新审阅")
+            slice_recipe["head_slice_sources"] = dict(scope["head_slice_sources"][node["role"]])
         roles = {"prefill", "router"} if node["role"] == "prefill" else {"decode"}
         material = {section: {k: v for k, v in values.items() if k in roles}
                     for section, values in recipe.items()}
-        return {**self._inputs(task["plan"], node, row), "material": material,
+        if "rdma_models" in scope:
+            models = reviewed_rdma_models(plan, scope["nodes"])
+            if not models or models != scope["rdma_models"]:
+                raise ValueError("受管 RDMA 模型制品或站点登记已变化，请重新审阅")
+            slice_recipe["rdma_model"] = models[node["role"]]
+        return {**self._inputs(plan, node, row), "material": material, **slice_recipe,
                 **({"image_python_path": row["image_python_path"]} if row.get("image_python_path") else {}),
                 **({"runtime_packages": row["runtime_packages"]} if "runtime_packages" in row else {})}
 
@@ -289,6 +348,11 @@ class PDSiteAdapter(PDOnlineClient):
             profiles.append({"schema": 1, "task_id": task["id"], "review_digest": review["digest"],
                              **self._scope(task["plan_digest"], node, row), "plan": task["plan"],
                              "model_path": row["model_path"], "recipe": self._node_recipe(task, node, row)})
+        if "rdma_models" in review["scope"]:
+            purpose = "rdma_model_deployment"
+            return {"review_digest": review["digest"], "purpose": purpose, "requires_site_approval": True,
+                    "model_launch_authorized": False,
+                    "nodes": [{**p, "purpose": purpose, "rdma_model": p["recipe"]["rdma_model"]} for p in profiles]}
         return {"review_digest": review["digest"], "nodes": profiles}
 
     def _call(self, task, node, action, body=None, *, with_recipe=False, call_deadline=None):
@@ -303,7 +367,11 @@ class PDSiteAdapter(PDOnlineClient):
             raise ValueError("PD 站点操作缺少唯一的节点审阅")
         row = rows[0]
         cleanup = action in {"fence", "settle", "close_observation", "restoration", "serving_cancel"}
-        server, binding = self._binding(node, row, cleanup=cleanup)
+        original = row.get("pd_site_binding") or {}
+        rdma = "rdma_namespace_sha256" in original
+        server, binding = self._binding(node, row, cleanup=cleanup, rdma=rdma and not cleanup)
+        if cleanup and rdma:
+            binding["rdma_namespace_sha256"] = original["rdma_namespace_sha256"]
         if row.get("pd_site_binding") != binding:
             raise ValueError("PD 站点绑定已变化，无法核验原节点")
         if action.startswith("serving_") and not cleanup and server.get("policy_revision") != row.get("policy_revision"):
@@ -326,7 +394,10 @@ class PDSiteAdapter(PDOnlineClient):
                 if action == "serving_begin":
                     lease = min(lease, body["deadline"])
         if with_recipe:
-            body = {**self._node_recipe(task, node, row), **(body or {})}
+            recipe = self._node_recipe(task, node, row)
+            if recipe.keys() & (body or {}).keys():
+                raise ValueError("请求与已审阅的节点配方冲突")
+            body = {**recipe, **(body or {})}
         if call_deadline is not None:
             lease = min(lease, call_deadline) if lease is not None else call_deadline
         return self._exchange(server, binding, action, identity, body or {}, lease=lease)
@@ -334,11 +405,17 @@ class PDSiteAdapter(PDOnlineClient):
     def preflight(self, task, checked):
         if checked.get("ready_for_review") is not True or checked["nodes"] != task["review"]["scope"]["nodes"]:
             raise ValueError("PD 站点准入需要与审阅一致的预检")
-        if task["plan"].get("pd_transport", "rdma") != "ssh_tcp":
-            raise UnsupportedSiteObservation("当前站点执行器仅支持 SSH/TCP。RDMA 需要已核验的容器接入与逐请求传输采集。")
+        if task["plan"].get("pd_transport", "rdma") == "rdma":
+            models = reviewed_rdma_models(task["plan"], checked["nodes"])
+            if not models or models != task["review"]["scope"].get("rdma_models"):
+                raise UnsupportedSiteObservation("RDMA 模型部署需要两端登记单 VF、固定模型运行库及等宽纯 KV 配方。")
         nodes = {n["role"]: n for n in task["plan"]["nodes"]}
-        if (len(nodes["prefill"]["gpu_ids"]) != len(nodes["decode"]["gpu_ids"])
-                or (task["plan"].get("pd_parallel") or {}).get("dp_size", 1) != 1):
+        unequal = len(nodes["prefill"]["gpu_ids"]) != len(nodes["decode"]["gpu_ids"])
+        scope = task["review"]["scope"]
+        if ((task["plan"].get("pd_parallel") or {}).get("dp_size", 1) != 1 or unequal and
+                (not head_slice_eligible(task["plan"], scope.get("kv_shard_layout"))
+                 or checked.get("kv_shard_layout") != scope["kv_shard_layout"]
+                 or head_slice_scope(scope["kv_shard_layout"])["head_slice_sources"] != scope.get("head_slice_sources"))):
             raise UnsupportedSiteObservation("当前 PD 逐请求采集器支持同宽 TP 和一个 DP 组。请选择可核验的布局。")
         if task["plan"].get("pd_online_serving") and any(row.get("platform") != "musa" for row in checked["nodes"]):
             raise UnsupportedSiteObservation("当前在线 PD 站点适配器需要两组已登记的 MUSA 设备。")
@@ -346,6 +423,8 @@ class PDSiteAdapter(PDOnlineClient):
             raise UnsupportedSiteObservation("请新建在线 PD 草稿并审阅生成协议后再启动。")
         row = next(r for r in checked["nodes"] if r["role"] == "prefill")
         requirements = prefill_state_requirements(row["pd_state_manifest"], row, nodes["prefill"]["gpu_ids"])
+        if unequal and any(requirements.values()):
+            raise UnsupportedSiteObservation("不等宽 TP 的站点采集需要两台节点使用同一原生纯 KV 模型")
         if task["plan"].get("pd_decode_radix_cache") and any(requirements.values()):
             raise UnsupportedSiteObservation("Decode 设备前缀缓存需要逐卡核验为纯 K/V 的模型")
         if any(types - {"mamba"} for types in requirements.values()):
@@ -389,8 +468,17 @@ class PDSiteAdapter(PDOnlineClient):
         result = self._call(task, node, "launch",
                             {"baseline_sha256": baseline, "lease_deadline": task["deadline"]},
                             with_recipe=True)
-        if result != {"submitted": True, "baseline_sha256": baseline} or result["submitted"] is not True:
+        fields = {"submitted", "baseline_sha256"}
+        model = task["review"]["scope"].get("rdma_models", {}).get(node["role"])
+        if model:
+            fields.add("managed_engine")
+            engine = result.get("managed_engine")
+            if (type(engine) is not dict or set(engine) != {"container_id", "runtime_sha256", "holder_profile_sha256"}
+                    or not all(_sha(v) for v in engine.values()) or engine["holder_profile_sha256"] != model["holder_profile_sha256"]):
+                raise ValueError("RDMA 受管容器与本次启动审批不匹配")
+        if set(result) != fields or result["baseline_sha256"] != baseline or result["submitted"] is not True:
             raise ValueError("PD 站点未确认原运行提交")
+        return result.get("managed_engine")
 
     def _readiness(self, task, node):
         components = self._call(task, node, "readiness")
@@ -412,6 +500,12 @@ class PDSiteAdapter(PDOnlineClient):
                     raise ValueError("PD 冷启动观测的容器或镜像身份不匹配")
                 if name == "engine":
                     fields.update({"model_digest", "gpu_ids"})
+                    if task["review"]["scope"].get("rdma_models"):
+                        fields.add("init_runtime_sha256")
+                        launch = (task.get("rdma_launches") or {}).get(node["role"]) or {}
+                        if (not _sha(launch.get("runtime_sha256")) or observation.get("init_runtime_sha256") != launch["runtime_sha256"]
+                                or observation["container_id"] != launch.get("container_id")):
+                            raise ValueError("RDMA 模型容器的进程代次与控制端启动回执不符")
                     devices = observation.get("gpu_ids")
                     if (observation.get("model_digest") != row["model_digest"] or type(devices) is not list
                             or any(type(device) is not int for device in devices) or devices != node["gpu_ids"]):
@@ -473,7 +567,7 @@ class PDSiteAdapter(PDOnlineClient):
             transfer_verification,
         )
 
-        evidence = PDEvidenceAccumulator(task)
+        evidence = PDEvidenceAccumulator(task, site_head_slices=head_slice_eligible(task["plan"], task["review"]["scope"].get("kv_shard_layout")))
         nodes = {node["role"]: node for node in task["plan"]["nodes"]}
         probe_id = task["acceptance_probe_id"]
         protocol = task["plan"].get("pd_online_protocol")
@@ -522,7 +616,7 @@ class PDSiteAdapter(PDOnlineClient):
                     fields = {"route", "ranks", "engine_identity"}
                     optional = {"aux_tcp_writes"} if role == "decode" else set()
                     if role == "decode" and task["plan"].get("pd_transport", "rdma") == "rdma":
-                        optional.add("model_elf_sha256")
+                        optional.update({"model_elf_sha256", "receiver_vf"})
                     if (set(observed) - optional != fields or not isinstance(observed["route"], dict)
                             or observed["route"].get("role") != role or not isinstance(observed["ranks"], list)
                             or not 1 <= len(observed["ranks"]) <= len(node["gpu_ids"])):
@@ -551,6 +645,8 @@ class PDSiteAdapter(PDOnlineClient):
             saved["auxiliary_tcp"] = auxiliary_tcp_result(task, diagnostic, destination)
         if (task["plan"].get("pd_transport", "rdma") == "rdma" and diagnostic is not None
                 and any("rdma_calls" in row for row in diagnostic["ranks"])):
+            if task["review"]["scope"].get("rdma_models") and task.get("rdma_launches"):
+                saved["managed_launch_sha256"] = digest(task["rdma_launches"])
             saved["native_capture_sha256"] = collection_digest(saved)
         decision = transfer_verification(task, saved)
         saved["transfer_verification"] = decision

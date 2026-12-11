@@ -15,11 +15,19 @@ import secrets
 import stat
 import subprocess
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path, PurePosixPath
 
 from . import fleet_worker as worker
-from .pd_site_protocol import ADMISSION, AUX_TCP_ENV, AdmissionIssue
+from .pd_site_protocol import (
+    ADMISSION,
+    AUX_TCP_ENV,
+    AdmissionIssue,
+    head_slice_fanout,
+    head_slice_sources,
+    rdma_model_layout,
+    rdma_model_material,
+)
 
 HEX32 = r"[0-9a-f]{32}"
 HEX64 = r"[0-9a-f]{64}"
@@ -133,15 +141,20 @@ def _verify_node(state, expected):
         raise ValueError("Original physical node identity differs")
 
 
-def freeze_recipe(raw, role, model_path, *, image_python_path=None, runtime_packages=None):
+def freeze_recipe(raw, role, model_path, *, image_python_path=None, runtime_packages=None, rdma_model=None):
     """Owner-side export. The enrolled Linux service does not import Host dependencies."""
     from .distributed_contracts import DistributedPlan
     from .distributed_recipes import review_material
 
     plan = DistributedPlan.model_validate(raw).model_dump()
     _local_path(model_path)
-    if role not in {"prefill", "decode"} or plan["mode"] != "sglang_pd" or plan["pd_transport"] != "ssh_tcp":
-        raise ValueError("This site backend supports SGLang PD with the SSH/TCP relay")
+    if rdma_model is not None:
+        if not rdma_model_layout(plan) or runtime_packages is not None:
+            raise ValueError("RDMA model approval requires the supported fixed image and single-VF recipe")
+        rdma_model_material(rdma_model)
+    if (role not in {"prefill", "decode"} or plan["mode"] != "sglang_pd"
+            or (plan["pd_transport"] != "ssh_tcp") != (rdma_model is not None)):
+        raise ValueError("This site backend requires the SSH/TCP relay or an approved RDMA model recipe")
     node, = (n for n in plan["nodes"] if n["role"] == role)
     material = review_material(plan, site=True)
     if material.get("files"):
@@ -154,6 +167,12 @@ def freeze_recipe(raw, role, model_path, *, image_python_path=None, runtime_pack
               "pd_parallel": plan["pd_parallel"], "pd_runtime": plan["pd_runtime"],
               "material": {section: {k: v for k, v in table.items() if k in roles}
                            for section, table in material.items()}}
+    if rdma_model is not None:
+        recipe["rdma_model"] = rdma_model
+    if plan["pd_transport"] == "ssh_tcp" and len({len(n["gpu_ids"]) for n in plan["nodes"]}) > 1:
+        if not head_slice_fanout(plan):
+            raise ValueError("Unequal TP requires a single source for every Decode rank")
+        recipe["head_slice_sources"] = dict(head_slice_sources(role))
     if image_python_path is not None:
         recipe["image_python_path"] = worker.validate_image_python_path(image_python_path)
     if runtime_packages is not None:
@@ -267,8 +286,10 @@ def _channel(cap, scope):
 
 def _flags(node, component, scope, profile, record, bindings, recipe, overlay=None, packages=None):
     name = _name(scope, component)
+    rdma = record.get("rdma")
+    holder_id = rdma["holder_id"] if rdma else profile["relay_container_id"]
     args = ["container", "create", "--name", name, "--pull", "never", "--rm", "--read-only",
-            "--runtime", "runc", "--network", "container:" + profile["relay_container_id"], "--ipc", "private",
+            "--runtime", "runc", "--network", "container:" + holder_id, "--ipc", "private",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "65534:65534",
             "--log-driver", "none", "--no-healthcheck", "--entrypoint", "python3", "--pids-limit", str(profile["pid_limit"])]
     for key, value in _labels(scope, component, record["claim"]).items():
@@ -286,6 +307,12 @@ def _flags(node, component, scope, profile, record, bindings, recipe, overlay=No
     argv = recipe["material"]["commands"][component]
     if component != "router":
         args += ["--mount", f"type=bind,src={profile['model_path']},dst=/model,readonly,bind-propagation=rprivate,bind-recursive=readonly"]
+        if rdma:
+            from . import pd_site_overlay, pd_site_rdma_model
+
+            args += ["--ulimit", f"memlock={memory}:{memory}"]
+            env.update(PYTHONPYCACHEPREFIX=pd_site_overlay.CACHE_PREFIX, PYTHONDONTWRITEBYTECODE="1")
+            argv = pd_site_rdma_model.guard(profile, record, argv)
         if overlay:
             from . import pd_site_overlay
 
@@ -333,6 +360,11 @@ def _sandbox(row, flags, image):
         return value
 
     cfg, host = row["Config"], row["HostConfig"]
+    if values("--ulimit"):
+        limit = int(one("--memory"))
+        effective = [entry for entry in host.get("Ulimits") or () if entry.get("Name") == "memlock"]
+        if one("--ulimit") != f"memlock={limit}:{limit}" or effective != [{"Name": "memlock", "Hard": limit, "Soft": limit}]:
+            raise ValueError("RDMA model locked-memory quota differs from the approved engine memory")
     expected_mounts = {}
     for value in values("--mount"):
         fields = dict(item.partition("=")[::2] for item in value.split(","))
@@ -523,6 +555,8 @@ class PDSiteDocker:
         path = self._relay_path(task_id)
         with _relay_lock(path.with_suffix(".lock")), ExitStack() as locks:
             profile, scope = self._admin_scope(task_id)
+            if profile["recipe"]["transport"] != "ssh_tcp":
+                raise ValueError("A relay is only available for the reviewed SSH/TCP recipe")
             locks.enter_context(_node_lock(_local_path(profile["executor_root"]), scope["executor_epoch"]))
             self._daemon(profile["daemon_id"])
             record = _read(path) if path.exists() else None
@@ -613,6 +647,7 @@ class PDSiteDocker:
             raise AdmissionIssue("profile_missing") from None
         _verify_node(self.state, scope["node_identity"])
         plan, expected = profile["plan"], profile["recipe"]
+        formal = "rdma_model" in expected
         if "runtime_packages" in expected:
             from .pd_site_packages import validate_material
 
@@ -622,16 +657,21 @@ class PDSiteDocker:
         if "image_python_path" in expected and not worker.validate_image_python_path(expected["image_python_path"]):
             raise ValueError("Invalid enrolled image Python path")
         node, = [n for n in plan["nodes"] if n["role"] == scope["role"] and n["server_id"] == scope["server_id"]]
-        if (profile.get("schema") != 1 or profile.get("purpose", "model_deployment") != "model_deployment"
+        if "head_slice_sources" in expected or len({len(n["gpu_ids"]) for n in plan["nodes"]}) > 1:
+            if (not head_slice_fanout(plan) or expected.get("head_slice_sources") != head_slice_sources(scope["role"])
+                    or "candidates" not in profile or profile.get("capture") is None):
+                raise AdmissionIssue("image_sources", "Unequal TP requires enrolled role candidates and the observer channel")
+        if (profile.get("schema") != 1 or formal != ("rdma_model" in profile)
+                or profile.get("purpose", "model_deployment") != ("rdma_model_deployment" if formal else "model_deployment")
                 or scope["role"] not in {"prefill", "decode"}
-                or plan["mode"] != "sglang_pd" or plan["pd_transport"] != "ssh_tcp"
+                or plan["mode"] != "sglang_pd" or plan["pd_transport"] != ("rdma" if formal else "ssh_tcp")
                 or worker.digest(plan) != scope["plan_digest"] or not _same(expected, recipe)
                 or not _same(expected["node"], node) or expected["model_path"] != profile["model_path"]
                 or any(profile.get(k) != scope[k] for k in ("task_id", "executor_epoch", "model_digest", "image_digest",
                                                              "node_identity", "server_id", "role", "review_digest", "plan_digest"))
                 or node["gpu_ids"] != sorted(node["gpu_ids"])
                 or type(profile["pid_limit"]) is not int or not 2 <= profile["pid_limit"] <= 65536):
-            raise ValueError("PD plan differs from this site's approved MUSA SSH/TCP task")
+            raise ValueError("PD plan differs from this site's approved MUSA task")
         if profile.get("capture") is not None:
             cap = profile["capture"]
             if (not isinstance(cap, dict) or set(cap) != {"root", "observer_uid", "writer_gid"}
@@ -644,7 +684,7 @@ class PDSiteDocker:
             if (not isinstance(candidates, dict) or set(candidates) != {"archive_sha256"}
                     or not _match(candidates.get("archive_sha256"), HEX64)):
                 raise ValueError("Invalid candidate archive registration")
-        if "candidates" in profile or "runtime_packages" in expected:
+        if formal or "candidates" in profile or "runtime_packages" in expected:
             if os.name == "posix" and approval_directory.st_uid != 0:
                 raise ValueError("Source enrollment requires the administrator-owned approval directory")
             if not _same(profile, _read(directory / (scope["task_id"] + ".json"), root_owned=True)):
@@ -652,7 +692,8 @@ class PDSiteDocker:
         roles = {node["role"], "router"} if node["role"] == "prefill" else {"decode"}
         material = expected["material"]
         if (set(material) != {"commands", "environment"} or set(material["commands"]) != roles
-                or set(material["environment"]) != roles or expected["transport"] != "ssh_tcp"
+                or set(material["environment"]) not in (roles, {node["role"]} if formal else roles)
+                or expected["transport"] != plan["pd_transport"]
                 or any(argv[:3] != ["python3", "-m", "sglang_router.launch_router" if role == "router"
                                     else "sglang.launch_server"] for role, argv in material["commands"].items())):
             raise ValueError("Invalid enrolled PD command material")
@@ -662,7 +703,16 @@ class PDSiteDocker:
         if not isinstance(expected, str) or not expected or self.docker(["info", "--format", "{{.ID}}"]) != expected:
             raise ValueError("Original Docker daemon identity differs")
 
+    def _holder_lock(self, profile, node, lease):
+        if "rdma_model" not in profile["recipe"]:
+            return nullcontext()
+        from . import pd_site_rdma_model as rdma
+
+        vf = rdma.enrollment(self.state, profile, node, lease)
+        return rdma.lock(self.state, vf["container_id"])
+
     def _admit(self, scope, profile, node, lease):
+        from . import pd_site_rdma_model as rdma
         from .pd_site_lane import active
         from .pd_site_packages import verified_cache
 
@@ -673,15 +723,30 @@ class PDSiteDocker:
             raise ValueError("The original CPU carrier probe still holds its loopback port")
         self._daemon(profile["daemon_id"])
         carrier = self.state / "relay-claims" / (scope["task_id"] + ".json")
+        formal = "rdma_model" in profile["recipe"]
         if carrier.exists():
+            if formal:
+                raise ValueError("The RDMA model task already owns an SSH/TCP carrier")
             original = _read(carrier)
             if (original["phase"] != "running" or original["id"] != profile["relay_container_id"]
                     or any(original.get(k) != v for k, v in scope.items() if k != "run_id")):
                 raise ValueError("The task's original relay is not available for a new launch")
-        _holder(self.docker, profile, scope, lease)
+        vf = None
+        baseline = None
+        if formal:
+            vf = rdma.enrollment(self.state, profile, node, lease)
+            pin = profile["rdma_model"]["holder_profile_sha256"]
+            baseline = {"holder_id": vf["container_id"], "holder_profile_sha256": pin,
+                        "runtime_sha256": rdma.observe(self, scope, pin),
+                        "namespace": [vf["namespace"]["device"], vf["namespace"]["inode"]],
+                        "verbs": {v["name"]: v["major_minor"] for v in vf["verbs"].values()}}
+        else:
+            _holder(self.docker, profile, scope, lease)
         image = _inspect(self.docker, "image", profile["image_digest"])
         if image.get("Os") != "linux" or not isinstance(image.get("Config"), dict) or image["Config"].get("Volumes"):
             raise ValueError("Reviewed Linux image must not create implicit Docker volumes")
+        if formal and image.get("Architecture") != "amd64":
+            raise ValueError("The pinned Mooncake model library requires Linux x86_64")
         overlay = None
         packages = verified_cache(profile, scope)
         if "candidates" in profile:
@@ -691,22 +756,27 @@ class PDSiteDocker:
             if not report["compatible"]:
                 failed = [name for name, item in report["files"].items() if item["status"] != "matched"]
                 raise AdmissionIssue("image_sources", "Cached SGLang image incompatible with the reviewed candidates: " + ", ".join(failed))
+        if "head_slice_sources" in profile["recipe"] and (not overlay or overlay["pins"] != profile["recipe"]["head_slice_sources"]):
+            raise AdmissionIssue("image_sources", "Installed role candidates differ from the reviewed head-slice capture")
         path = _local_path(profile["model_path"])
         if path.resolve(strict=True) != path or _tree_digest(path) != profile["model_tree_digest"]:
             raise AdmissionIssue("model_changed", "Model tree differs from its locally verified manifest")
         ids = node["gpu_ids"]
         bindings = worker.musa_device_bindings(ids, profile["device_templates"], profile["shared_devices"])
+        if formal:
+            bindings = rdma.bind_devices(bindings, vf)
         free, busy = worker.musa_capacity()
         root = _local_path(profile["executor_root"])
         for gpu in ids:
             if gpu in busy or free.get(gpu, 0) <= 0 or worker.path_in(root, f"locks/musa-{gpu}.json").exists():
                 raise AdmissionIssue("gpu_unavailable", "Approved physical GPU is unavailable or reserved")
-        return bindings, image["Config"], overlay, packages
+        return bindings, image["Config"], overlay, packages, baseline
 
     def admit(self, scope, recipe):
         profile, node, _ = self._approval(scope, recipe)
-        with _node_lock(_local_path(profile["executor_root"]), scope["executor_epoch"]):
-            self._admit(scope, profile, node, time.time() + recipe["duration_seconds"])
+        lease = time.time() + recipe["duration_seconds"]
+        with _node_lock(_local_path(profile["executor_root"]), scope["executor_epoch"]), self._holder_lock(profile, node, lease):
+            self._admit(scope, profile, node, lease)
         return dict.fromkeys(ADMISSION, True)
 
     def _journal(self, scope):
@@ -722,19 +792,23 @@ class PDSiteDocker:
         return path, record
 
     def launch(self, scope, recipe, baseline_sha256, lease_deadline):
+        from . import pd_site_rdma_model as rdma
+
         profile, node, trusted = self._approval(scope, recipe)
         root = _local_path(profile["executor_root"])
-        with _node_lock(root, scope["executor_epoch"]):
+        with _node_lock(root, scope["executor_epoch"]), self._holder_lock(profile, node, lease_deadline):
             path, existing = self._journal(scope)
             if existing or not _match(baseline_sha256, HEX64):
                 raise ValueError("Original PD Docker run already claimed or missing baseline")
             now = time.time()
             if not _lease_window(lease_deadline, now, now + trusted["duration_seconds"]):
                 raise ValueError("PD run lease is expired or exceeds admission")
-            bindings, image, overlay, packages = self._admit(scope, profile, node, lease_deadline)
+            bindings, image, overlay, packages, vf = self._admit(scope, profile, node, lease_deadline)
             record = {"scope": scope, "baseline": baseline_sha256, "deadline": lease_deadline,
                       "root": str(root), "daemon": profile["daemon_id"], "gpus": node["gpu_ids"],
                       "claim": secrets.token_hex(16), "components": {}, "releasing": [], "fenced": False}
+            if vf:
+                record["rdma"] = vf
             worker.atomic(path, record)
             for gpu in node["gpu_ids"]:
                 worker.atomic(worker.path_in(root, f"locks/musa-{gpu}.json"), self._lock_row(record))
@@ -751,13 +825,29 @@ class PDSiteDocker:
                 part.update(id=ident, phase="created")
                 worker.atomic(path, record)
                 _sandbox(self._owned(record, component, ident), flags, image)
+                if vf:
+                    current, _, _ = self._approval(scope, recipe)
+                    if current != profile:
+                        raise ValueError("The RDMA model approval changed before start")
+                    rdma.enrollment(self.state, profile, node, lease_deadline)
+                    rdma.recheck(self, record)
                 if time.time() >= lease_deadline:
                     raise TimeoutError("PD Docker lease expired before starting container")
                 part["phase"] = "starting"
                 worker.atomic(path, record)
                 self.docker(["container", "start", ident])
                 part["phase"] = "started"
+                if vf:
+                    part["generation"] = rdma.generation(self, record, component, vf["namespace"])
                 worker.atomic(path, record)
+                if vf:
+                    rdma.recheck(self, record)
+            if vf:
+                if time.time() >= lease_deadline:
+                    raise TimeoutError("RDMA model lease expired before acknowledging the original engine")
+                engine = record["components"][scope["role"]]
+                return {"container_id": engine["id"], "runtime_sha256": engine["generation"]["runtime_sha256"],
+                        "holder_profile_sha256": vf["holder_profile_sha256"]}
             return True
 
     @staticmethod
@@ -831,6 +921,8 @@ class PDSiteDocker:
         return True
 
     def settle(self, scope):
+        from . import pd_site_rdma_model as rdma
+
         path, record = self._journal(scope)
         if not record or not record["fenced"]:
             raise ValueError("Fence the original Docker run before settlement")
@@ -838,10 +930,13 @@ class PDSiteDocker:
             return False
         _verify_node(self.state, scope["node_identity"])
         root = _local_path(record["root"])
-        with _node_lock(root, scope["executor_epoch"]):
+        vf = record.get("rdma")
+        with _node_lock(root, scope["executor_epoch"]), (rdma.lock(self.state, vf["holder_id"]) if vf else nullcontext()):
             self._daemon(record["daemon"])
             for component in reversed(list(record["components"])):
                 self._remove(path, record, component)
+            if vf and rdma.observe(self, scope, vf["holder_profile_sha256"]) != vf["runtime_sha256"]:
+                raise ValueError("The registered RDMA model holder did not return to its original generation")
             for gpu in record["gpus"]:
                 lock = worker.path_in(root, f"locks/musa-{gpu}.json")
                 if lock.exists():
@@ -880,6 +975,7 @@ def main(argv=None, *, owner=True):
         freeze.add_argument("--model-path", required=True)
         freeze.add_argument("--image-python-path", help="Fixed image directories from the verified stack")
         freeze.add_argument("--runtime-packages", type=Path, help="Reviewed offline package selection JSON for this image")
+        freeze.add_argument("--rdma-model", type=Path, help="Reviewed holder, native library and SGLang package JSON")
     params = parser.parse_args(argv)
     if params.action == "attest-node":
         result = attest_node()
@@ -893,8 +989,9 @@ def main(argv=None, *, owner=True):
         result = fingerprint_model(params.model_path, params.max_bytes)
     else:
         material = json.loads(params.runtime_packages.read_text(encoding="utf-8")) if params.runtime_packages else None
+        rdma_model = json.loads(params.rdma_model.read_text(encoding="utf-8")) if params.rdma_model else None
         result = freeze_recipe(json.loads(params.plan.read_text(encoding="utf-8")), params.role, params.model_path,
-                               image_python_path=params.image_python_path, runtime_packages=material)
+                               image_python_path=params.image_python_path, runtime_packages=material, rdma_model=rdma_model)
     print(json.dumps(result, allow_nan=False))
 
 

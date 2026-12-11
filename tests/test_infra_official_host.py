@@ -113,7 +113,7 @@ def record_browser_pd_runs(root, monkeypatch):
     [(False, False), (True, False), ("both", False), (False, True), (False, "workbench"),
      pytest.param(False, "distributed", marks=pytest.mark.pilot_scenario("cross_node")),
      pytest.param(False, "current-service", marks=pytest.mark.pilot_scenario("online_optimization")),
-     pytest.param(False, "calibration", marks=pytest.mark.pilot_scenario("resource_selection"))],
+     pytest.param(False, "calibration", marks=pytest.mark.pilot_scenario("resource_selection", workflow="browser_calibration_delivery"))],
 )
 def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_repair, chat_plan, monkeypatch):
     if chat_plan in ("current-service", "calibration") and not os.environ.get("PILOT_TEST_PLAYWRIGHT"):

@@ -116,6 +116,10 @@ class Daemon:
                               "PidsLimit": int(one("--pids-limit")), "NanoCpus": round(float(one("--cpus")) * 1e9),
                               "Memory": int(one("--memory")), "MemorySwap": int(one("--memory-swap")),
                               "ShmSize": int(one("--shm-size")), "Tmpfs": dict(v.split(":", 1) for v in values("--tmpfs"))}}
+        for ulimit in values("--ulimit"):
+            key, bounds = ulimit.split("=")
+            soft, hard = map(int, bounds.split(":"))
+            row["HostConfig"].setdefault("Ulimits", []).append({"Name": key, "Soft": soft, "Hard": hard})
         self.modify(row)
         self.rows[ident] = row
         if self.fail == "after-create":
@@ -503,8 +507,12 @@ def candidate_fixture(tmp_path, monkeypatch, role):
     f.profile.update(candidates={"archive_sha256": "e"*64}, relay_image_digest=f.scope["image_digest"])
     site.worker.atomic(f.approved, f.profile)
     f.docker.rows[f.docker.holder]["Image"] = f.scope["image_digest"]
-    monkeypatch.setattr(bundle, "verified_sources", lambda _state, sha, selected: {
-        name: "/installed/" + sha + "/" + selected + "/" + name for name in bundle.selected_sources(selected)})
+    def sources(_state, sha, selected, *, with_pins):
+        assert with_pins
+        pins = bundle.selected_sources(selected)
+        return ({name: "/installed/" + sha + "/" + selected + "/" + name for name in pins},
+                {name: pair[1] for name, pair in pins.items()})
+    monkeypatch.setattr(bundle, "verified_sources", sources)
     # The test models local administrator approval on non-root developer machines.
     original = site._read
     monkeypatch.setattr(site, "_read", lambda p, *, root_owned=False: original(p, root_owned=root_owned and p != f.approved))
@@ -527,6 +535,222 @@ def candidate_fixture(tmp_path, monkeypatch, role):
         return f.docker(args)
     f.backend.docker = daemon
     return f
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_unequal_tp_requires_the_reviewed_slice_sources_at_admission_and_launch(tmp_path, monkeypatch, role):
+    from pilot_infra import pd_site_control, pd_site_overlay
+
+    f = candidate_fixture(tmp_path, monkeypatch, role)
+    raw = copy.deepcopy(f.profile["plan"])
+    for node in raw["nodes"]:
+        node["gpu_ids"] = list(range(2 if node["role"] == "prefill" else 4))
+    package = site.freeze_recipe(raw, role, "/srv/model")
+    f.profile.update(package)
+    f.scope["plan_digest"] = package["plan_digest"]
+    f.recipe = package["recipe"]
+    f.profile["capture"] = {"root": "/published", "observer_uid": 5001, "writer_gid": 5002}
+    f.docker.rows[f.docker.holder]["Config"]["Labels"]["pilot.pd.plan"] = package["plan_digest"]
+    site.worker.atomic(f.approved, f.profile)
+    monkeypatch.setattr(site.worker, "musa_capacity", lambda: (dict.fromkeys(range(4), 10000), set()))
+    assert f.recipe["head_slice_sources"] == pd_site_control.head_slice_sources(role)
+    assert pd_site_control._recipe(f.scope, f.recipe)
+    assert all(f.backend.admit(f.scope, f.recipe).values())
+    prepare = pd_site_overlay.prepare
+    def changed(*args):
+        report, overlay = prepare(*args)
+        name = next(iter(overlay["pins"]))
+        overlay["pins"][name] = "0" * 64
+        return report, overlay
+    monkeypatch.setattr(pd_site_overlay, "prepare", changed)
+    with pytest.raises(site.AdmissionIssue, match="head-slice"):
+        launch(f)
+    assert not f.docker.started
+    with pytest.raises(ValueError, match="Head-slice"):
+        pd_site_control._recipe(f.scope, {**f.recipe, "head_slice_sources": {}})
+    del f.recipe["head_slice_sources"]
+    site.worker.atomic(f.approved, f.profile)
+    with pytest.raises(site.AdmissionIssue, match="Unequal TP"):
+        f.backend.admit(f.scope, f.recipe)
+
+
+def rdma_model_fixture(tmp_path, monkeypatch, role="prefill"):
+    from pilot_infra import pd_site_rdma_holder as holder
+    from pilot_infra import pd_site_rdma_model as model
+    from pilot_infra.distributed_contracts import DistributedPlan
+
+    f = fixture(tmp_path, monkeypatch, role)
+    raw = plan()
+    raw["pd_transport"] = "rdma"
+    digest = site.worker.digest(DistributedPlan.model_validate(raw).model_dump())
+    namespace = {"boot_id": "10000000-0000-0000-0000-000000000001", "name": "tenant-vf", "device": 4, "inode": 19876,
+                 "hcas": {"mlx5_0": {"pci": "0000:42:00.3", "port": 1}}}
+    vf = {"task_id": f.scope["task_id"], "role": role, "plan_digest": digest, "container_id": f.docker.holder,
+          "image_digest": f.profile["relay_image_digest"], "started_at": "2025-07-12T10:00:22Z", "daemon_id": f.docker.id,
+          "namespace": namespace, "verbs": {"mlx5_0": {"name": "uverbs2", "major_minor": "231:48"}}}
+    material = {"holder_profile_sha256": site.worker.digest(vf), "native_elf_sha256": "b" * 64,
+                "sglang_package": "/opt/fixed/sglang"}
+    package = site.freeze_recipe(raw, role, "/srv/model", rdma_model=material)
+    f.profile.update(package, purpose="rdma_model_deployment", expires_at=int(time.time()) + 7200,
+                     capture={"root": "/published", "observer_uid": 5001, "writer_gid": 5002},
+                     rdma_model=copy.deepcopy(material))
+    for key in ("relay_image_digest", "relay_container_id", "relay_command_digest"):
+        del f.profile[key]
+    f.vf = vf
+    f.recipe = package["recipe"]
+    f.scope["plan_digest"] = digest
+    site.worker.atomic(f.approved, f.profile)
+    read = site._read
+    monkeypatch.setattr(site, "_read", lambda p, *, root_owned=False: read(p, root_owned=root_owned and p != f.approved))
+    private = site._private
+    monkeypatch.setattr(site, "_private", lambda p, *, directory=False: SimpleNamespace(st_uid=0)
+                        if p == f.approved.parent else private(p, directory=directory))
+    monkeypatch.setattr(site, "_channel", lambda *_: Path("/published/channel"))
+    monkeypatch.setattr(site, "_relay_lock", lambda path: nullcontext())
+    monkeypatch.setattr(holder, "approved_profile", lambda state, task, plan: vf)
+    monkeypatch.setattr(holder, "namespace_generation", lambda value: [value["device"], value["inode"]])
+    monkeypatch.setattr(holder, "verify_sysfs", lambda pid: None)
+    monkeypatch.setattr(holder, "verify_devices", lambda *_: None)
+    monkeypatch.setattr(model, "bind_devices", lambda bindings, vf: {**bindings, "devices": [*bindings["devices"], "/dev/infiniband/uverbs2"]})
+    row = f.docker.rows[f.docker.holder]
+    row["State"].update(Pid=701, Status="running", StartedAt=vf["started_at"])
+    row["HostConfig"]["Runtime"] = "runc"
+    def runtime(watch, ns):
+        assert ns == [4, 19876] and watch["role_pids"] == [watch["init_pid"]]
+        ident, = [key for key, row in f.docker.rows.items() if row["State"].get("Pid") == watch["init_pid"]]
+        return {"container_id": ident, "runtime_sha256": site.worker.digest([ident, watch])}
+    monkeypatch.setattr(holder, "observe_runtime", runtime)
+    def docker(args):
+        if args[:3] == ["container", "inspect", "--format"]:
+            rows = [f.docker.rows[k] for k in args[4:]]
+            return "\n".join(json.dumps([r["Id"], r["State"]["Running"], r["State"].get("Pid", 0),
+                                        r["State"].get("StartedAt", ""), r["HostConfig"]["NetworkMode"]]) for r in rows)
+        value = f.docker(args)
+        if args[:2] == ["image", "inspect"]:
+            return json.dumps([{**json.loads(value)[0], "Architecture": "amd64"}])
+        if args[:2] == ["container", "start"]:
+            f.docker.rows[value]["State"].update(Pid=702 + len(f.docker.started), Status="running", StartedAt="2025-07-12T11:00:00Z")
+        return value
+    f.backend.docker = docker
+    f.control = PDSiteControl(f.state, f.backend, initialize=True)
+    def call(action):
+        body = f.recipe if action == "admit" else {
+            **f.recipe, "baseline_sha256": "a"*64, "lease_deadline": f.deadline} if action == "launch" else {}
+        scope = {k: v for k, v in f.scope.items() if k != "run_id" or action != "admit"}
+        return f.control.handle({"protocol": PROTOCOL, "action": action, "scope": scope, "body": body,
+                                 "nonce": "a"*32, "expires_at": time.time()+60})
+    f.call = call
+    return f
+
+
+@pytest.mark.pilot_scenario("cross_node")
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_formal_rdma_model_starts_scoped_components_and_recovers_original_holder(tmp_path, monkeypatch, role):
+    from pilot_infra import pd_site_overlay as overlay
+    from pilot_infra import pd_site_rdma_model as model
+
+    f = rdma_model_fixture(tmp_path, monkeypatch, role)
+    assert all(f.call("admit").values())
+    receipt = f.call("launch")
+    assert receipt == f.call("launch") and receipt["submitted"] and receipt["baseline_sha256"] == "a"*64
+    for ident in f.docker.started:
+        row = f.docker.rows[ident]
+        assert row["HostConfig"]["NetworkMode"] == "container:" + f.vf["container_id"]
+        if row["Config"]["Labels"]["pilot.pd.component"] == "router":
+            assert not row["HostConfig"]["Devices"] and not row["HostConfig"]["Mounts"] and overlay.INSPECT not in row["Config"]["Cmd"]
+            continue
+        pid = row["State"]["Pid"]
+        assert receipt["managed_engine"] == {"container_id": ident, "holder_profile_sha256": f.recipe["rdma_model"]["holder_profile_sha256"],
+            "runtime_sha256": site.worker.digest([ident, {"init_pid": pid, "role_pids": [pid]}])}
+        assert {d["PathOnHost"] for d in row["HostConfig"]["Devices"]} == {"/dev/infiniband/uverbs2", f"/dev/musa{f.recipe['node']['gpu_ids'][0]}"}
+        assert row["HostConfig"]["Ulimits"] == [{"Name": "memlock", "Hard": row["HostConfig"]["Memory"], "Soft": row["HostConfig"]["Memory"]}]
+        argv = row["Config"]["Cmd"]
+        assert json.loads(argv[argv.index(overlay.INSPECT) + 1]) == model.role_sources(role)
+        guest = next(i for i, a in enumerate(argv) if "verify_mapping(path, handle, before)" in a)
+        assert json.loads(argv[guest + 1])["elf_sha256"] == f.recipe["rdma_model"]["native_elf_sha256"]
+    assert len(f.docker.started) == (2 if role == "prefill" else 1)
+    assert f.call("fence")["fenced"] and f.call("settle")["restored"] and f.call("settle")["restored"]
+    assert set(f.docker.rows) == {f.docker.holder} and not list((f.root / "locks").glob("*.json"))
+
+
+@pytest.mark.parametrize("fault", ["qualification", "expired", "foreign_holder", "changed_elf", "cache_shadow", "grant_missing", "vf_change", "foreign_consumer"])
+def test_formal_rdma_denies_changed_or_incomplete_grants_before_creation(tmp_path, monkeypatch, fault):
+    f = rdma_model_fixture(tmp_path, monkeypatch)
+    if fault == "qualification":
+        f.profile["purpose"] = "rdma_runtime_qualification"
+    elif fault == "expired":
+        f.profile["expires_at"] = int(time.time()) - 1
+    elif fault == "foreign_holder":
+        f.vf["container_id"] = "e"*64
+    elif fault == "changed_elf":
+        f.profile["rdma_model"]["native_elf_sha256"] = "e"*64
+    elif fault == "cache_shadow":
+        f.profile["candidates"] = {"archive_sha256": "a"*64}
+    elif fault == "grant_missing":
+        del f.profile["purpose"]
+    elif fault == "vf_change":
+        f.vf["verbs"]["mlx5_0"]["major_minor"] = "231:20"
+    else:
+        ident = "d"*64
+        f.docker.rows[ident] = {"Id": ident, "State": {"Running": False}, "HostConfig": {"NetworkMode": "container:" + f.docker.holder[:12]}}
+    site.worker.atomic(f.approved, f.profile)
+    with pytest.raises(ValueError):
+        f.call("admit")
+    assert not f.docker.started and not f.docker.removed and not list((f.root/"locks").glob("*.json"))
+
+
+def test_rdma_lost_start_and_changed_holder_leave_restoration_pending_until_identity_returns(tmp_path, monkeypatch):
+    f = rdma_model_fixture(tmp_path, monkeypatch)
+    assert all(f.call("admit").values())
+    f.docker.fail = "after-start"
+    with pytest.raises(ValueError, match="Lost start"):
+        f.call("launch")
+    with pytest.raises(ValueError, match="outstanding"):
+        f.call("launch")
+    assert f.call("fence")["fenced"] and len(f.docker.started) == len(f.docker.removed) == 1
+    row = f.docker.rows[f.docker.holder]
+    row["State"]["StartedAt"] = "2025-07-12T12:00:00Z"
+    with pytest.raises(ValueError, match="holder"):
+        f.call("settle")
+    assert list((f.root / "locks").glob("*.json"))
+    row["State"]["StartedAt"] = f.vf["started_at"]
+    assert f.call("settle")["restored"] and f.call("settle")["restored"]
+    assert set(f.docker.rows) == {f.docker.holder} and not list((f.root / "locks").glob("*.json"))
+
+
+def test_reopened_control_recovers_the_original_rdma_model_after_lease_expiry(tmp_path, monkeypatch):
+    f = rdma_model_fixture(tmp_path, monkeypatch, "decode")
+    assert all(f.call("admit").values())
+    receipt = f.call("launch")
+    f.control = PDSiteControl(f.state, f.backend)
+    assert f.call("launch") == receipt
+    f.control.clock = lambda: f.deadline + 1
+    assert f.control.sweep_expired() == {"checked": 1, "settled": 1, "pending": 0}
+    assert f.control.sweep_expired() == {"checked": 0, "settled": 0, "pending": 0}
+    assert set(f.docker.rows) == {f.docker.holder} and not list((f.root / "locks").glob("*.json"))
+
+
+@pytest.mark.parametrize("mode,gid,number,ok,groups", [
+    (0o666, 0, "231:48", True, [37]), (0o660, 81, "231:48", True, [37, 81]),
+    (0o660, 0, "231:48", False, []), (0o640, 81, "231:48", False, []), (0o666, 0, "231:51", False, []),
+])
+def test_rdma_model_maps_one_unprivileged_character_device(monkeypatch, mode, gid, number, ok, groups):
+    import stat
+
+    from pilot_infra import pd_site_rdma_model as model
+
+    monkeypatch.setattr(Path, "lstat", lambda path: SimpleNamespace(st_mode=stat.S_IFCHR | mode, st_gid=gid, st_rdev=1))
+    monkeypatch.setattr(model.os, "major", lambda n: 231, raising=False)
+    monkeypatch.setattr(model.os, "minor", lambda n: 48, raising=False)
+    bindings = {"devices": ["/dev/musa0"], "groups": [37], "visible_ids": ["0"]}
+    vf = {"verbs": {"mlx5_0": {"name": "uverbs4", "major_minor": number}}}
+    if ok:
+        value = model.bind_devices(bindings, vf)
+        assert value["groups"] == groups and Path(value["devices"][-1]).as_posix() == "/dev/infiniband/uverbs4"
+        assert len(value["devices"]) == 2 and bindings["devices"] == ["/dev/musa0"]
+    else:
+        with pytest.raises(ValueError):
+            model.bind_devices(bindings, vf)
 
 
 def test_registered_image_search_path_reaches_the_carrier_engine_and_router(tmp_path, monkeypatch):
@@ -629,7 +853,7 @@ def test_incompatible_image_or_unapproved_candidate_fails_before_gpu_or_create(t
         f.report = {"package": None, "files": {n: ["package_missing", None] for n in f.originals}}
         assert f.backend.check_candidates(f.scope["task_id"])["status"] == "package_missing"
     if defect in {"permissions", "installed_hash"}:
-        def reject(*_):
+        def reject(*_, **kwargs):
             raise (PermissionError("permission") if defect == "permissions" else ValueError("installed SHA-256 differs"))
         monkeypatch.setattr(bundle, "verified_sources", reject)
     site.worker.atomic(f.approved, f.profile)

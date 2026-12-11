@@ -42,10 +42,12 @@ from .pd_capacity import (
     UNEQUAL_TP_BLOCKER,
     UNEQUAL_TP_CROSSING,
     frozen_fractions,
+    head_slice_eligible,
     pd_capacity_advice,
     pd_kv_shard_layout,
     role_capacity_inputs,
     sglang_attention_layout,
+    shard_transfer_blocker,
 )
 from .pd_participants import reviewed_device_partitions
 from .pd_site_probe import ONLINE_PROTOCOL
@@ -275,9 +277,12 @@ class DistributedService:
         if shards:
             if shards.get("connector", {}).get("status") == "incompatible":
                 issues.append(UNEQUAL_TP_CROSSING)
-            issues.append(UNEQUAL_TP_BLOCKER)
+            if not head_slice_eligible(plan.model_dump(), shards):
+                issues.append(shard_transfer_blocker(shards))
         pd_commands = (render_commands(plan.model_dump()) if plan.mode == "sglang_pd"
                        and (plan.pd_parallel is None or plan.pd_runtime is not None) else None)
+        if pd_commands and head_slice_eligible(plan.model_dump(), shards):
+            pd_commands = review_material(plan.model_dump(), commands=pd_commands, site=True)["commands"]
         if plan.pd_parallel is not None and plan.pd_runtime is None:
             issues.append("PD并行配置仅记录部分需求；运行配方与逐请求参与设备验收尚未实现")
         for node in plan.nodes:
@@ -732,9 +737,10 @@ class DistributedService:
             if "auxiliary_tcp" in collection:
                 summary["auxiliary_tcp"] = collection["auxiliary_tcp"]
         if accepted:
-            ranks = summary["transfer_verification"]["verified_ranks"]
+            proof = summary["transfer_verification"]
+            ranks = proof["verified_ranks"]
             summary.update(request_id=task["acceptance_probe_id"], evidence_sha256=digest(evidence),
-                           prefill_ranks=ranks, decode_ranks=ranks)
+                           prefill_ranks=proof.get("prefill_ranks", ranks), decode_ranks=ranks)
             if "generation_protocol" in evidence["http"]:
                 summary["generation_protocol"] = evidence["http"]["generation_protocol"]
         return summary
@@ -872,7 +878,7 @@ class DistributedService:
             "ready_for_execution": False,
             "formal_execution_blocker": ("需要审阅独占 Ray 网络和 CUDA 卡。" if plan.ray_site else
                                          "Ray 模型推理需要选用已登记的 CUDA Ray 站点。" if plan.mode != "sglang_pd"
-                                          else UNEQUAL_TP_BLOCKER if shards else self.execution_blocker),
+                                          else shard_transfer_blocker(shards) if shards and not head_slice_eligible(task["plan"], shards) else self.execution_blocker),
             "limitations": ["准备检查使用已登记资产和整机观测；模型标签是当前登记名称。",
                             "试跑回执用于诊断；正式部署还需受管启动和独立请求验收。"],
         }
@@ -994,10 +1000,16 @@ class DistributedService:
 
     @staticmethod
     def _scope(task, checked):
+        from .pd_site_adapter import head_slice_scope, reviewed_rdma_models
+
         site = task["plan"]["mode"] == "sglang_pd" and any("pd_site_binding" in n for n in checked["nodes"])
+        models = reviewed_rdma_models(task["plan"], checked["nodes"]) if site else {}
         return {"plan_digest": task["plan_digest"], "nodes": checked["nodes"],
                 "commands_digest": digest(current_review_material(task["plan"], site=site)),
-                **({"auxiliary_transport": "tcp"} if site else {})}
+                **({"auxiliary_transport": "tcp"} if site else {}),
+                **({"rdma_models": models} if models else {}),
+                **(head_slice_scope(checked["kv_shard_layout"]) if site and all(n.get("pd_site_binding") for n in checked["nodes"])
+                   and head_slice_eligible(task["plan"], checked.get("kv_shard_layout")) else {})}
 
     def _inspect_site(self, task, checked):
         """Add independent observations only after local preflight, outside the DB transaction."""
@@ -1021,6 +1033,8 @@ class DistributedService:
             if task["plan"].get("pd_parallel") is not None:
                 fields.add("pd_device_partition")
             facts = inspect(task["plan"], node, row)
+            if isinstance(facts, dict) and "rdma_model" in facts and task["plan"].get("pd_transport") == "rdma":
+                fields.add("rdma_model")
             if (not isinstance(facts, dict) or set(facts) != fields
                     or not isinstance(facts["pd_site_binding"], dict) or not facts["pd_site_binding"]):
                 raise ValueError("站点独立观测缺少审阅所需的身份或清单")
@@ -1052,6 +1066,8 @@ class DistributedService:
             return {"task": task, "preflight": checked, "review_digest": None}
         checked = self._inspect_site(task, checked)
         scope = self._scope(task, checked)
+        if checked.get("kv_shard_layout") and "kv_shard_layout" not in scope:
+            return {"task": task, "preflight": {**checked, "ready_for_execution": False, "execution_blockers": [UNEQUAL_TP_BLOCKER]}, "review_digest": None}
         review_digest = digest(scope)
         review = {"digest": review_digest, "scope": scope, "created_at": self.clock()}
         enrollment = None
@@ -1247,8 +1263,11 @@ class DistributedService:
         if set(identities) != {node["server_id"] for node in nodes} or len(set(identities.values())) != len(nodes):
             return False
         if task["plan"]["mode"] == "sglang_pd":
-            if (task["plan"].get("pd_transport", "rdma") != "ssh_tcp"
-                    or len(nodes[0]["gpu_ids"]) != len(nodes[1]["gpu_ids"])):
+            unequal = len(nodes[0]["gpu_ids"]) != len(nodes[1]["gpu_ids"])
+            site_run = task.get("execution_backend") == "pd_site_v1" or any("pd_site_binding" in node for node in reviewed_nodes)
+            if (task["plan"].get("pd_transport", "rdma") != "ssh_tcp" and
+                    (task["plan"].get("pd_transport") != "rdma" or not site_run or not scope.get("rdma_models")) or unequal and
+                    (not site_run or not head_slice_eligible(task["plan"], scope.get("kv_shard_layout")))):
                 return False
             requirements = DistributedService.reviewed_pd_state_requirements(task)
             if requirements is None:
@@ -1256,7 +1275,7 @@ class DistributedService:
             if http.get("path") != "/v1/chat/completions":
                 return False
             by_role = {node["role"]: node for node in nodes}
-            if task.get("execution_backend") == "pd_site_v1" or any("pd_site_binding" in node for node in reviewed_nodes):
+            if site_run:
                 from .pd_evidence import ready_component_identity
                 from .pd_site_collection import collection_digest, transfer_verification
                 from .pd_site_probe import verified_probe_reply
@@ -1427,7 +1446,7 @@ class DistributedService:
 
     def start(self, task_id, expected_digest, *, standby_service=None):
         if service := self.ray_service(self.get(task_id)):
-            return service.start(task_id, expected_digest)
+            return service.start(task_id, expected_digest, standby_service=standby_service)
         if self.adapter is None:
             raise ValueError(self.execution_blocker)
         if not callable(getattr(self.adapter, "fence_and_stop", None)):
@@ -1446,6 +1465,9 @@ class DistributedService:
         local_nodes_digest = digest(local_check["nodes"])
         checked = self._inspect_site(task, local_check)
         current_scope = self._scope(task, checked)
+        if (task["plan"]["mode"] == "sglang_pd" and len({len(n["gpu_ids"]) for n in task["plan"]["nodes"]}) > 1
+                and not head_slice_eligible(task["plan"], current_scope.get("kv_shard_layout"))):
+            raise ValueError(shard_transfer_blocker(local_check.get("kv_shard_layout")))
         if not checked["ready_for_review"] or digest(current_scope) != expected_digest:
             raise ValueError("节点观测、授权或资产变化；请重新审阅")
         if task["plan"]["mode"] == "sglang_pd" and self.reviewed_pd_state_requirements(task) is None:
@@ -1474,6 +1496,7 @@ class DistributedService:
             # External observations are already authenticated and compared above.
             # Under the lock compare every local input again without contacting a node.
             if (not locked_check["ready_for_review"] or digest(locked_check["nodes"]) != local_nodes_digest
+                    or "kv_shard_layout" in current_scope and locked_check.get("kv_shard_layout") != current_scope["kv_shard_layout"]
                     or digest(material) != current_scope["commands_digest"]):
                 raise ValueError("节点观测、授权或资产变化；请重新审阅")
             cold = None
@@ -1482,7 +1505,7 @@ class DistributedService:
 
                 cold = serving_pd_standby.claim(db, current, standby_service, self.clock())
             elif self.store.online_member(db, task_id):
-                raise ValueError("An enrolled PD standby must start through its serving service")
+                raise ValueError("An enrolled standby must start through its serving service")
             for key in self.resources(current):
                 holder = db.execute("SELECT task_id FROM locks WHERE resource=?", (key,)).fetchone()
                 if holder:
@@ -1516,6 +1539,10 @@ class DistributedService:
                 current["started_nodes"].append(node["server_id"])
                 self._save(current, expected="starting")
                 launched = self.adapter.launch(current, node)
+                if current.get("execution_backend") == "pd_site_v1" and current_scope.get("rdma_models"):
+                    if not isinstance(launched, dict):
+                        raise ValueError("RDMA 受管容器与本次启动审批不匹配")
+                    current.setdefault("rdma_launches", {})[node["role"]] = launched
                 if current.get("execution_backend") == "vllm_ray_cuda_v1":
                     if not isinstance(launched, dict) or not re.fullmatch("[0-9a-f]{64}", str(launched.get("container_id"))):
                         raise ValueError("Ray 启动没有返回本次容器身份")
@@ -1598,7 +1625,7 @@ class DistributedService:
                 from .serving_pd_standby import selected
 
                 if not selected(db, task):
-                    raise ValueError("PD standby activation was withdrawn")
+                    raise ValueError("Standby activation was withdrawn")
             db.execute("UPDATE pd_tasks SET data=? WHERE id=?", (json.dumps(task), task["id"]))
 
     def _stop(self, task, failed=False, recovering=False, serving_member=None):

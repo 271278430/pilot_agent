@@ -237,7 +237,8 @@ def test_service_hotspot_workbench_artifact_and_rollback(tmp_path, bf16_shape, d
         assert domain.dispatch("advance", ref, owner=True)["status"] == "restored"
 
 
-@pytest.mark.parametrize("defect", [None, "wrong_abi", "unlinked_kernel", "early_kernel", "zero_kernel", "ambiguous_kernel", "regression"])
+@pytest.mark.parametrize("defect", [None, "wrong_abi", pytest.param("unlinked_kernel", marks=pytest.mark.pilot_scenario(
+    "online_optimization", workflow="operator_fallback")), "early_kernel", "zero_kernel", "ambiguous_kernel", "regression"])
 @pytest.mark.pilot_scenario("online_optimization")
 def test_swiglu_service_opt_in_from_profile_to_confirmed_candidate_or_original(tmp_path, defect):
     shape = [64, 2048]

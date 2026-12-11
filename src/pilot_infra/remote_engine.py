@@ -13,7 +13,12 @@ from pathlib import Path
 
 from .asset_service import AssetService
 from .engine import SGLangEngine, VLLMEngine
-from .fleet_worker import checked_page_size, layout_observer_available, node_engine_command
+from .fleet_worker import (
+    checked_page_size,
+    layout_observer_available,
+    musa_allocator_profile,
+    node_engine_command,
+)
 from .resource_registry import ResourceRegistry
 from .store import digest
 
@@ -246,8 +251,9 @@ class RemoteEngine(SGLangEngine):
         previous = self.call("lookup", {"operation_id": operation})
         if previous:
             request.update({k: previous["request"][k] for k in ("deadline", "boot_id") if k in previous["request"]})
-            if action == "calibrate" and request.get("calibration_schema") == 4 and previous["request"].get("calibration_schema") == 3:
+            if action == "calibrate" and request.get("calibration_schema") in {4, 5} and previous["request"].get("calibration_schema") == 3:
                 request["calibration_schema"] = 3
+                request.pop("allocator_profile", None)
             if not same_node_request(previous, request):
                 raise ValueError("Original remote operation has different effects")
         if action == "launch":
@@ -327,6 +333,8 @@ class RemoteEngine(SGLangEngine):
             versions = (self.image.get("environment") or {}).get("packages") or {}
             inspect_allocator = self.image.get("stack_recipe", {}).get("platform") == "cuda" and versions.get("sglang") == "0.5.17"
             request.update(gpu_total_mib=gpu_total_mib, calibration_schema=4 if inspect_allocator else 3)
+            if self.image.get("stack_recipe", {}).get("platform") == "musa" and (profile := musa_allocator_profile(versions)):
+                request.update(calibration_schema=5, allocator_profile=profile)
         return self.operation("calibrate", cancelled, request)
 
     def verify_identity(self, ready=True):

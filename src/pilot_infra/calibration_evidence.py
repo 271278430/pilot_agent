@@ -10,6 +10,7 @@ from .fleet_worker import (
     calibration_memory_windows,
     calibration_rank_mapping,
     calibration_workload,
+    musa_allocator_profile,
     rank_allocator_high_water,
     rank_state_pool,
 )
@@ -252,7 +253,7 @@ def calibration_scope(executor, probe, *, recovering=False):
     return scope
 
 
-def trace_observations(raw, receipt, gpu_uuids, platform, total_mib):
+def trace_observations(raw, receipt, gpu_uuids, platform, total_mib, allocator=None):
     if total_mib is not None and (not isinstance(total_mib, list) or len(total_mib) != len(receipt["gpu_ids"])
                                   or any(type(n) not in (int, float) or not 0 < n <= 2**32 for n in total_mib)):
         raise ValueError("Invalid reviewed device memory totals")
@@ -283,10 +284,10 @@ def trace_observations(raw, receipt, gpu_uuids, platform, total_mib):
     if "pool_evidence" in raw:
         observations["rank_state_pool"] = rank_state_pool(raw["pool_evidence"], ranks, rank_evidence, gpu_uuids, total_mib)
     if "allocator_evidence" in raw:
-        if platform != "cuda":
-            raise ValueError("CUDA allocator collection requires a CUDA calibration")
+        if not ((platform == "cuda" and allocator is None) or (platform == "musa" and allocator and allocator == musa_allocator_profile(allocator))):
+            raise ValueError("Allocator collection requires the matching calibration platform and library")
         observations["rank_allocator_high_water"] = rank_allocator_high_water(raw["allocator_evidence"], rank_evidence,
-                                                                             ids, gpu_uuids, total_mib, trace)
+                                                                             ids, gpu_uuids, total_mib, trace, allocator)
     return observations
 
 
@@ -323,11 +324,13 @@ def checked_calibration(row, binding):
     raw = {key: value[key] for key in ("rank_evidence", "memory_trace", "pool_evidence", "allocator_evidence") if key in value}
     totals = request.get("gpu_total_mib")
     if ("gpu_total_mib" in request and (not raw or totals is None)
-            or ("allocator_evidence" in raw) != (request.get("calibration_schema") == 4)
+            or ("allocator_evidence" in raw) != (request.get("calibration_schema") in {4, 5})
+            or ("allocator_profile" in request) != (request.get("calibration_schema") == 5)
+            or request.get("calibration_schema") == 5 and request.get("recipe", {}).get("platform") != "musa"
             or "calibration_schema" in request and
-            (type(request["calibration_schema"]) is not int or request["calibration_schema"] not in {3, 4} or "pool_evidence" not in raw or totals is None)):
+            (type(request["calibration_schema"]) is not int or request["calibration_schema"] not in {3, 4, 5} or "pool_evidence" not in raw or totals is None)):
         raise ValueError("Incomplete calibration trace envelope or reviewed device memory totals")
-    traces = trace_observations(raw, value, request.get("gpu_uuids"), request.get("recipe", {}).get("platform"), totals)
+    traces = trace_observations(raw, value, request.get("gpu_uuids"), request.get("recipe", {}).get("platform"), totals, request.get("allocator_profile"))
     observations = {**readings, "state_pool_log": allocation, **traces}
     missing = calibration_measurements(observations, request["gpu_ids"], expected["workload"], totals)
     result = {**expected, "container_id": value["container_id"], "passed": True, "capacity_verified": False, "cleanup_confirmed": True,

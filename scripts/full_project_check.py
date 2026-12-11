@@ -22,6 +22,12 @@ CATALOG = ROOT / "tests" / "FULL_TEST_CATALOG.md"
 NODE_PATTERNS = ("*.test.mjs", "*.test.js", "*.test.cjs")
 SOURCE_SUFFIXES = {".py", ".mjs", ".js", ".cjs"}
 SUPPLEMENTAL_SUITES = ("agent_checks", "model_tests")
+SCENARIO_WORKFLOWS = {
+    "resource_selection": ("browser_calibration_delivery", "measured_placement_archive", "fleet_pd_adoption"),
+    "cross_node": ("pd_request_restore", "unequal_tp_restore", "managed_rdma_restore", "pd_online_retirement", "ray_worker_restore"),
+    "online_optimization": ("tuning_canary_rollback", "ordinary_pd_rollout", "operator_fallback", "pd_cold_standby",
+                            "ray_cold_standby", "ray_failed_admission", "three_topology_archive", "retired_lifecycle_cost"),
+}
 
 
 def discover(test_root: Path) -> dict[str, list[Path]]:
@@ -175,7 +181,9 @@ def node_counts(log: Path) -> dict | None:
 
 def scenario_summary(report: Path) -> dict:
     counts = dict.fromkeys(("tests", "passed", "failures", "errors", "skipped"), 0)
-    group_counts = {name: counts.copy() for name in ("resource_selection", "cross_node", "online_optimization")}
+    group_counts = {name: counts.copy() for name in SCENARIO_WORKFLOWS}
+    workflows = {group: {flow: set() for flow in flows} for group, flows in SCENARIO_WORKFLOWS.items()}
+    invalid = []
     xml = report / "pytest.xml"
     if xml.is_file():
         for case in ET.parse(xml).iter("testcase"):
@@ -186,13 +194,25 @@ def scenario_summary(report: Path) -> dict:
             status = next((key for tag, key in (("error", "errors"), ("failure", "failures"), ("skipped", "skipped"))
                            if case.find(tag) is not None), "passed")
             counts[status] += 1
-            group = group_counts.get(markers[0].get("value")) if len(markers) == 1 else None
+            group_name = markers[0].get("value") if len(markers) == 1 else None
+            group = group_counts.get(group_name)
             if group is not None:
                 group["tests"] += 1
                 group[status] += 1
+            exits = case.findall("./properties/property[@name='pilot_workflow']")
+            if exits:
+                source = case.get("classname", "") + "::" + case.get("name", "").partition("[")[0]
+                flow = exits[0].get("value") if len(exits) == 1 else None
+                if group_name not in workflows or flow not in workflows[group_name] or not all(source.split("::")):
+                    invalid.append(source)
+                elif status == "passed":
+                    workflows[group_name][flow].add(source)
     groups = {name: group["tests"] for name, group in group_counts.items()}
+    covered = {g: {f: sorted(cases) for f, cases in flows.items()} for g, flows in workflows.items()}
+    missing = [f"{g}.{f}" for g, flows in covered.items() for f, cases in flows.items() if not cases]
     return {"groups": groups, "group_counts": group_counts, "counts": counts, "scope": "local_host_browser_and_simulated_accelerators",
-            "passed": all(groups.values()) and sum(groups.values()) == counts["tests"] == counts["passed"]}
+            "workflow_sources": covered, "missing_workflows": missing, "invalid_workflow_cases": sorted(set(invalid)),
+            "passed": not (missing or invalid) and sum(groups.values()) == counts["tests"] == counts["passed"]}
 
 
 def source_revision(root: Path, report: Path | None = None) -> dict | None:
@@ -272,6 +292,8 @@ def scenario_run(report: Path) -> int:
         print("Scenario acceptance is incomplete. See the reported skip reasons and docs/DEVELOPMENT.md.")
     if not all(scenarios["groups"].values()):
         print("Missing scenario groups:", ", ".join(group for group, selected in scenarios["groups"].items() if not selected))
+    if scenarios["missing_workflows"]:
+        print("Missing scenario workflows:", ", ".join(scenarios["missing_workflows"]))
     return 0 if result["passed"] else 1
 
 
@@ -358,7 +380,7 @@ def full_run(report: Path, require_scenarios=False) -> int:
     if require_scenarios and incomplete:
         print("Incomplete test suite results:", ", ".join(incomplete))
     if require_scenarios and not state["scenarios"]["passed"]:
-        print("Required product scenarios are incomplete. See the scenario groups and counts in summary.json.")
+        print("Required product scenarios are incomplete. See missing_workflows, workflow_sources and group_counts in summary.json.")
     (report / "summary.json").write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"\nOverall: {'passed' if state['passed'] else 'failed'}", flush=True)
     return 0 if state["passed"] else 1

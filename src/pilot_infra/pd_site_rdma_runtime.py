@@ -15,14 +15,40 @@ from . import pd_site_rdma_holder as holder
 
 COMPONENT = "rdma-qualification"
 CAPTURE_ABI = "receiver_targets_v1"
-GUEST = """import hashlib, importlib, importlib.machinery, importlib.util, inspect, json, os, stat, sys
+PEER_CAPTURE_ABI = "receiver_peer_queues_v1"
+VERIFY_RUNTIME = """import ctypes, errno, fcntl, hashlib, importlib, importlib.machinery, importlib.util, inspect, json, os, stat, sys
 from pathlib import Path
 p = json.loads(sys.argv[1])
 def require(value):
     if not value:
         raise SystemExit(2)
 
-def exercise_capture(module, challenge):
+def queue_fd_identity(fd):
+    try:
+        held = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3)
+    except OSError as exc:
+        return {"duplicate": errno.errorcode.get(exc.errno, "UNKNOWN")}
+    try:
+        try:
+            same = fcntl.fcntl(fd, getattr(fcntl, "F_DUPFD_QUERY", 1027), held)
+            if same == 1:
+                return "F_DUPFD_QUERY"
+            return {"fcntl": "DIFFERENT" if same == 0 else "UNEXPECTED"}
+        except OSError as exc:
+            failure = {"fcntl": errno.errorcode.get(exc.errno, "UNKNOWN")}
+        if os.uname().machine != "x86_64":
+            return {**failure, "kcmp": "UNSUPPORTED_ARCH"}
+        pid = os.getpid()
+        syscall = ctypes.CDLL(None, use_errno=True).syscall
+        syscall.restype = ctypes.c_long
+        result = syscall(312, pid, pid, 0, ctypes.c_ulong(fd), ctypes.c_ulong(held))
+        if result == 0:
+            return "KCMP_FILE"
+        return {**failure, "kcmp": "DIFFERENT" if result > 0 else errno.errorcode.get(ctypes.get_errno(), "UNKNOWN")}
+    finally:
+        os.close(held)
+
+def exercise_capture(module, challenge, *, peer_queues=False):
     room = int(challenge[:16], 16) or 1
     rank = int(challenge[16:18], 16) % 8
     module.pilot_rdma_begin(room, rank, 0)
@@ -37,7 +63,12 @@ def exercise_capture(module, challenge):
     query = getattr(engine, "pilot_receiver_regions", None)
     require(type(engine) is owner and getattr(query, "__self__", None) is engine
             and inspect.isbuiltin(getattr(query, "__func__", query)))
-    regions = query(room, rank, [])
+    if peer_queues:
+        queues = []
+        regions = query(room, rank, [], queues)
+        require(not queues)
+    else:
+        regions = query(room, rank, [])
     require(type(regions) is list and not regions)
 
 def verify_mapping(path, handle, before):
@@ -61,10 +92,19 @@ ns = Path("/proc/self/ns/net").stat()
 require([ns.st_dev, ns.st_ino] == p["namespace"] and sys.version_info[:2] == (3, 10))
 devices = Path("/dev/infiniband")
 require({name.name for name in devices.iterdir()} == set(p["verbs"]))
+fd_method = None
 for name, number in p["verbs"].items():
     with os.fdopen(os.open(devices / name, os.O_RDWR | os.O_NOFOLLOW), "rb", buffering=0) as device:
         node = os.fstat(device.fileno())
         require(stat.S_ISCHR(node.st_mode) and str(os.major(node.st_rdev)) + ":" + str(os.minor(node.st_rdev)) == number)
+        if p.get("required_capture") == "receiver_peer_queues_v1":
+            require(len(p["verbs"]) == 1)
+            fd_method = queue_fd_identity(device.fileno())
+            if type(fd_method) is dict:
+                if p.get("qualification") is True:
+                    print(json.dumps({"challenge": p["challenge"], "queue_fd_failure": fd_method}), flush=True)
+                    raise SystemExit(0)
+                raise SystemExit("Model VF file-description check failed: " + json.dumps(fd_method))
 name = "mooncake.engine"
 spec = importlib.util.find_spec(name)
 require(spec is not None and type(spec.loader) is importlib.machinery.ExtensionFileLoader)
@@ -87,12 +127,14 @@ with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
             for key in ("pilot_rdma_begin", "pilot_rdma_end")))
     receipt = {"challenge":p["challenge"], "elf_sha256":p["elf_sha256"], "vf_count":len(p["verbs"])}
     if "required_capture" in p:
-        require(p["required_capture"] == "receiver_targets_v1")
-        exercise_capture(module, p["challenge"])
+        require(p["required_capture"] in {"receiver_targets_v1", "receiver_peer_queues_v1"})
+        exercise_capture(module, p["challenge"], peer_queues=p["required_capture"] == "receiver_peer_queues_v1")
         receipt["capture_abi_exercised"] = p["required_capture"]
+        if fd_method:
+            receipt["queue_fd_identity_method"] = fd_method
     verify_mapping(path, handle, before)
-print(json.dumps(receipt), flush=True)
 """
+GUEST = VERIFY_RUNTIME + "print(json.dumps(receipt), flush=True)\n"
 
 
 def _enrollment(state, task_id, plan_digest, run_id):
@@ -107,7 +149,7 @@ def _enrollment(state, task_id, plan_digest, run_id):
     fields = {"task_id", "plan_digest", "run_id", "review_digest", "role", "holder_profile_sha256", "image_digest",
               "elf_sha256", "expires_at"}
     if (type(grant) is not dict or set(grant) not in (fields, fields | {"required_capture"})
-            or "required_capture" in grant and grant["required_capture"] != CAPTURE_ABI
+            or "required_capture" in grant and grant["required_capture"] not in (CAPTURE_ABI, PEER_CAPTURE_ABI)
             or grant["task_id"] != task_id or grant["run_id"] != run_id
             or grant["plan_digest"] != plan_digest or grant["role"] not in {"prefill", "decode"}
             or not all(site._match(grant[k], site.HEX64) for k in ("review_digest", "holder_profile_sha256", "elf_sha256"))
@@ -123,6 +165,7 @@ def _enrollment(state, task_id, plan_digest, run_id):
     node, = [row for row in task["plan"]["nodes"] if row["server_id"] == task["server_id"] and row["role"] == grant["role"]]
     devices = node.get("rdma_devices") or [node.get("rdma_device")]
     if (vf["role"] != grant["role"] or set(devices) != set(vf["namespace"]["hcas"])
+            or grant.get("required_capture") == PEER_CAPTURE_ABI and len(devices) != 1
             or task.get("daemon_id") != vf["daemon_id"] or node["limits"]["cpu_cores"] < .5
             or node["limits"]["memory_gib"] < 1 or node["limits"]["disk_gib"] < .125
             or hashlib.sha256(json.dumps(vf, sort_keys=True, allow_nan=False).encode()).hexdigest() != grant["holder_profile_sha256"]):
@@ -159,6 +202,8 @@ def _flags(record, vf):
               "elf_sha256": scope["elf_sha256"], "challenge": record["claim"]}
     if "required_capture" in scope:
         params["required_capture"] = scope["required_capture"]
+        if scope["required_capture"] == PEER_CAPTURE_ABI:
+            params["qualification"] = True
     return [*options, scope["image_digest"], "-I", "-S", "-B", "-c", worker.LEASE_SUPERVISOR, str(record["deadline"]),
             "python3", "-I", "-B", "-c", GUEST, json.dumps(params, sort_keys=True)]
 
@@ -179,8 +224,13 @@ def _receipt(record):
               "observed_model_process": False, "request_transport_verified": False}
     if record["observed"]:
         result["vf_count"] = record["vf_count"]
-        if record["scope"].get("required_capture") == record.get("capture_abi_exercised") == CAPTURE_ABI:
-            result["capture_abi_exercised"] = CAPTURE_ABI
+        capture = record.get("capture_abi_exercised")
+        if capture in (CAPTURE_ABI, PEER_CAPTURE_ABI) and record["scope"].get("required_capture") == capture:
+            result["capture_abi_exercised"] = capture
+            if capture == PEER_CAPTURE_ABI:
+                result["queue_fd_identity_method"] = record["queue_fd_identity_method"]
+    elif "queue_fd_failure" in record:
+        result.update(status="unconfirmed", reason="queue_fd_identity_unavailable", queue_fd_failure=record["queue_fd_failure"])
     return result
 
 
@@ -243,11 +293,23 @@ def qualify(backend, task_id, plan_digest, run_id, *, recover=False):
             expected = {"challenge": record["claim"], "elf_sha256": scope["elf_sha256"], "vf_count": len(vf["verbs"])}
             if "required_capture" in scope:
                 expected["capture_abi_exercised"] = scope["required_capture"]
-            if not site._same(output, expected) or time.time() >= record["deadline"]:
+            if type(output) is not dict or time.time() >= record["deadline"] or output.get("challenge") != record["claim"]:
                 raise ValueError("The isolated process did not confirm the approved library, VF and requested capture ABI")
-            record.update(observed=True, vf_count=len(vf["verbs"]))
-            if "capture_abi_exercised" in expected:
-                record["capture_abi_exercised"] = expected["capture_abi_exercised"]
+            if scope.get("required_capture") == PEER_CAPTURE_ABI and set(output) == {"challenge", "queue_fd_failure"}:
+                failure = output["queue_fd_failure"]
+                if (type(failure) is not dict or set(failure) not in ({"duplicate"}, {"fcntl"}, {"fcntl", "kcmp"})
+                        or any(not site._match(value, r"(?:E[A-Z0-9]{1,20}|DIFFERENT|UNEXPECTED|UNKNOWN|UNSUPPORTED_ARCH)") for value in failure.values())):
+                    raise ValueError("Invalid device file-description diagnostic")
+                record["queue_fd_failure"] = failure
+            else:
+                if scope.get("required_capture") == PEER_CAPTURE_ABI:
+                    method = output.get("queue_fd_identity_method")
+                    if method not in ("F_DUPFD_QUERY", "KCMP_FILE"):
+                        raise ValueError("Missing original VF file-description observation")
+                    expected["queue_fd_identity_method"] = method
+                if not site._same(output, expected):
+                    raise ValueError("The isolated process did not confirm the approved library, VF and requested capture ABI")
+                record.update(observed=True, **{k: v for k, v in expected.items() if k in ("vf_count", "capture_abi_exercised", "queue_fd_identity_method")})
             worker.atomic(path, record, private=True)
         finally:
             _restore(backend, path, record)
@@ -259,7 +321,8 @@ def main(argv, *, recover=False):
         "Use the approved RDMA task in docker-approved, the VF holder in rdma-approved, and a root-owned "
         "rdma-runtime-approved/TASK_ID.json with task_id, plan_digest, run_id, review_digest, role, "
         "holder_profile_sha256, image_digest, elf_sha256 and expires_at (within five minutes). "
-        "Set required_capture to receiver_targets_v1 to exercise the native recorder and the empty receiver query."))
+        "Set required_capture to receiver_targets_v1 for memory registration or receiver_peer_queues_v1 for a single "
+        "VF with an observable original file description and the paired-queue query."))
     parser.add_argument("--state-dir", required=True, type=Path)
     parser.add_argument("--task-id", required=True)
     parser.add_argument("--plan-digest", required=True)

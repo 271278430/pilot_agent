@@ -3,7 +3,7 @@ import time
 from typing import Annotated
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 
 from . import serving_pd, serving_pd_standby
 from .serving_replicas import ServingReplicas, distributed_target, input_protocol
@@ -76,7 +76,8 @@ class CandidatePin(Contract):
 class Scale(Change):
     task_ids: list[TaskID] = Field(min_length=1, max_length=32)
     standby_task_ids: list[TaskID] = Field(default_factory=list, max_length=32)
-    standby_pd_reviews: dict[TaskID, Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]] = Field(default_factory=dict, max_length=32)
+    standby_pd_reviews: dict[TaskID, Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]] = Field(
+        default_factory=dict, max_length=32, validation_alias=AliasChoices("standby_reviews", "standby_pd_reviews"))
     expected_candidate: CandidatePin | None = None
 
     @model_validator(mode="after")
@@ -85,7 +86,7 @@ class Scale(Change):
         if len(task_ids) != len(set(task_ids)):
             raise ValueError("Replica tasks must be distinct")
         if not self.standby_pd_reviews.keys() <= set(self.standby_task_ids):
-            raise ValueError("PD standby approval must identify one of the selected cold tasks")
+            raise ValueError("Standby approval must identify one of the selected cold tasks")
         return self
 
 
@@ -191,7 +192,7 @@ class ServingControl:
                 cold = db.execute("SELECT 1 FROM serving_members WHERE task_id=? AND phase='cold' "
                                   "AND json_type(snapshot,'$.standby_review_revision')='integer'", (task_id,)).fetchone()
                 return {"kind": "distributed_pd" if row[1] == "sglang_pd" else "distributed_ray", "task_id": task_id, "session_id": row[0],
-                        **({"pd_standby": True} if cold else {})}
+                        **({("pd_standby" if row[1] == "sglang_pd" else "ray_standby"): True} if cold else {})}
         return {"task_id": task_id, "session_id": self.infra.store.get(task_id)["state"].get("session_id")}
 
     def ordinary_targets(self, args, *, verify):
@@ -507,7 +508,7 @@ class ServingControl:
                 if tid in request.standby_pd_reviews:
                     if tid in existing:
                         if json.loads(existing[tid]["snapshot"]).get("standby_pin") != request.standby_pd_reviews[tid]:
-                            raise ValueError("The approval differs from the existing PD standby")
+                            raise ValueError("The approval differs from the existing standby")
                     else:
                         query = CandidateLookup(service_id=sid, task_id=tid, expected_revision=request.expected_revision)
                         target = serving_pd_standby.target(self, query, None)
@@ -515,7 +516,7 @@ class ServingControl:
                         cold = serving_pd_standby.freeze(distributed.get(tid), distributed.clock())
                         pin = serving_pd_standby.approval_pin(sid, request.expected_revision, cold)
                         if target["standby_pin"] != pin or pin != request.standby_pd_reviews[tid]:
-                            raise ValueError("The PD standby review changed")
+                            raise ValueError("The standby review changed")
                         newcomers[tid] = {**cold, "standby_pin": pin}
                 elif tid not in existing:
                     newcomers[tid] = self.replicas.freeze(tid, allow_cold=True)

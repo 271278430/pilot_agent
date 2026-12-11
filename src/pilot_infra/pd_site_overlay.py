@@ -104,20 +104,19 @@ def inspect_originals(docker, holder, role, image_python_path=None):
 
 
 def prepare(docker, state, scope, profile):
-    from .pd_site_bundle import selected_sources, verified_sources
+    from .pd_site_bundle import verified_sources
 
     if profile["relay_image_digest"] != scope["image_digest"]:
         raise ValueError("Candidate inspection requires the same pinned engine and carrier image")
     role = scope["role"]
     archive = profile["candidates"]["archive_sha256"]
-    sources = verified_sources(state, archive, role)
+    sources, candidates = verified_sources(state, archive, role, with_pins=True)
     package, files = inspect_originals(docker, profile["relay_container_id"], role, profile["recipe"].get("image_python_path"))
     compatible = all(f["status"] == "matched" for f in files.values())
     report = {"archive_sha256": archive, "compatible": compatible, "files": files, "formal_acceptance": False,
               "status": "matched" if compatible else "package_missing" if package is None else "incompatible_sources"}
     if not compatible:
         return report, None
-    candidates = {name: pin[1] for name, pin in selected_sources(role).items()}
     if set(sources) != set(candidates):
         raise ValueError("Incomplete installed role candidate set")
     mounts = []

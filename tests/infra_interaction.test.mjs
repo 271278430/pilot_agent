@@ -211,21 +211,29 @@ test('only the global Owner can list ordinary PD rollout candidates and both nat
  assert.deepEqual(remote,['infra-serving-candidates','infra-serving-target'])
 })
 
-test('PD standby review inspects both owning sessions and guards only a cold reconcile against settings changes',async()=>{
+for(const backend of ['pd','ray'])test(backend+' standby requires both owning sessions and the Host start guard for cold reconcile',async()=>{
  const names=['task-owner','service-owner'],classes=new Map(),calls=[],guard=[]
  const agents=Object.fromEntries(names.map(id=>[id,{id,status:'idle',session:{header:{}}}]))
  const tid='a'.repeat(32),base='b'.repeat(32),group={service_id:'elastic',expected_revision:2,task_id:tid}
- let spareSession=names[0],hasCold=true
+ let spareSession=names[0],hasCold=true,allowStart=false
  const rpc=rpcFixture(async(operation,id,role,args)=>{
   if(operation==='infra-serving-scope'){
-   const row={kind:'distributed_pd',task_id:tid,session_id:spareSession,...(hasCold?{pd_standby:true}:{})}
+   const row={kind:'distributed_'+backend,task_id:tid,session_id:spareSession,...(hasCold?{[backend+'_standby']:true}:{})}
    return args.input.task_id?[row]:[{kind:'distributed_pd',task_id:base,session_id:names[1]},...(args.action==='reconcile'?[row]:[])]
+  }
+  if(operation==='infra-serving-authorized'){
+   assert.equal(args.action,'reconcile');assert.equal(role,'owner')
+   assert.deepEqual(Array.from(args.allowed_tasks).sort(),[tid,base].sort())
+   assert.equal(guard.at(-1)==='start',hasCold)
   }
   calls.push([operation,id,role]);return {}
  },{sessionController:{resolveAgent:async id=>({agent:agents[id]})},agents:{get:id=>agents[id]},subagents:{listChildren:async()=>[]},
     agentPresets:{composedPreset:()=>'infra-lead'},permissionPresets:{current:()=> 'review'},
     sandboxPolicy:{resolve:({session})=>({mode:classes.get(session)??'workspace-write'})},
-    pilotHostSettings:{withDistributedStart:async run=>{guard.push('start');try{return await run()}finally{guard.push('end')}}}})
+    pilotHostSettings:{withDistributedStart:async run=>{guard.push('start');try{
+     if(!allowStart)throw new Error('Host start unavailable')
+     return await run()
+    }finally{guard.push('end')}}}})
  assert.equal((await rpc('distributed-standby-target','',group,'agent')).ok,false)
  assert.equal((await rpc('distributed-standby-target',spareSession,group)).ok,false)
  for(const agent of Object.values(agents)){
@@ -238,10 +246,16 @@ test('PD standby review inspects both owning sessions and guards only a cold rec
  assert.equal((await rpc('distributed-standby-target','',group)).ok,true)
  spareSession=names[1]
  assert.equal((await rpc('distributed-standby-target',spareSession,group)).ok,true)
+ assert.equal((await rpc('serving-reconcile','',{service_id:group.service_id},'agent')).ok,false)
+ assert.deepEqual(guard,[])
+ assert.equal((await rpc('serving-reconcile','',{service_id:group.service_id})).ok,false)
+ assert.equal(calls.filter(([op])=>op==='infra-serving-authorized').length,0)
+ allowStart=true
  assert.equal((await rpc('serving-reconcile','',{service_id:group.service_id})).ok,true)
  hasCold=false
  assert.equal((await rpc('serving-reconcile','',{service_id:group.service_id})).ok,true)
- assert.deepEqual(guard,['start','end'])
+ assert.deepEqual(guard,['start','end','start','end'])
+ assert.equal(calls.filter(([op])=>op==='infra-serving-authorized').length,2)
 })
 
 test('Owner retirement can withdraw a PD cold start while its reconciliation is still waiting',async()=>{

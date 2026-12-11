@@ -165,6 +165,58 @@ def test_same_host_single_vs_pd_real_serving_calls_replay_and_archive(pair):
     assert comp.call("compare-get", key)["reason"] == "timing_unavailable"
 
 
+@pytest.mark.pilot_scenario("online_optimization", workflow="retired_lifecycle_cost")
+def test_retired_dedicated_services_replay_cost_for_the_same_fixed_load(pair):
+    from pilot_infra.worker import run
+
+    comp, args, _, _, _, _, _ = pair
+    args = {**args, "lifecycle_skew_seconds": 120}
+    key = {"comparison_id": args["comparison_id"]}
+    allowed = comp.scope("compare", args)
+    def owner(action, data):
+        return comp.control.infra.dispatch("serving-authorized", "", "owner", {"action": action, "input": data, "allowed_tasks": allowed})
+    prepared = owner("compare", args)
+    assert prepared["lifecycle_allocation"]["reason"] == "fixed_load_unverified"
+    with pytest.raises(ValueError, match="different inputs"):
+        owner("compare", {**args, "lifecycle_skew_seconds": 10})
+    for step in range(6):
+        measured = owner("compare-step", {**key, "step": step})
+    assert measured["lifecycle_allocation"]["reason"] == "retirement_unconfirmed"
+    for side, pin in measured["services"].items():
+        sid = pin["service_id"]
+        comp.control.call("retire", {"service_id": sid, "expected_revision": pin["revision"], "request_id": "cost-retirement"})
+        current = comp.control.call("reconcile", {"service_id": sid})
+        if side == "single":
+            run(comp.store.root, current["members"][0]["job_id"], comp.control.infra.engine_factory, lambda *_: {})
+            current = comp.control.call("reconcile", {"service_id": sid})
+        assert current["lifecycle"] == "retired"
+    original = owner("compare-get", key)
+    cost = original["lifecycle_allocation"]
+    assert cost["reason"] is None and set(cost["sides"]) == {"single", "pd"}, cost
+    for side, values in cost["sides"].items():
+        ledger = original["summary"][side]["task_allocation"]
+        assert values["gpu_seconds"] == ledger["gpu_seconds"] > 0
+        assert sum(released - acquired for acquired, released in values["reservation_windows"]) == values["gpu_seconds"]
+        assert values["correct_timed_replies"] == 2 and ledger["online_requests"]["quality_passed"] == 3
+        assert values["gpu_seconds_per_correct_reply"] == values["gpu_seconds"] / 2
+    mutations = [
+        ("UPDATE gpu_reservations SET acquired=acquired-200 WHERE task_id=?", "exposure_mismatch"),
+        ("INSERT INTO gpu_reservations SELECT 'foreign',resource,acquired,released FROM gpu_reservations WHERE task_id=?", "shared_deployment"),
+        ("UPDATE gpu_reservations SET released=NULL WHERE task_id=?", "reservation_unverified"),
+        ("UPDATE serving_changes SET detail='{}' WHERE action='retired' AND service_id=(SELECT service_id FROM serving_members WHERE task_id=?)", "retirement_unconfirmed"),
+        ("INSERT INTO serving_requests(service_id,request_id,fingerprint,status,created,deadline,pid,task_id,ended) "
+         "VALUES('single','foreign','x','failed',1,2,1,?,2)", "other_lifetime_work"),
+    ]
+    for sql, reason in mutations:
+        with comp.store.db() as db:
+            db.execute("BEGIN")
+            db.execute(sql, (measured["services"]["single"]["task_id"],))
+            changed = comp.report(db, comp.find(db, key["comparison_id"]))
+            assert changed["lifecycle_allocation"] == {"scope": "dedicated_pilot_task_reservations", "reason": reason, "sides": {}}
+            db.rollback()
+    assert ServingComparison(comp.control).call("compare-get", key, allowed) == original
+
+
 def test_changed_comparison_inputs_or_definition_never_dispatch(pair):
     comp, args, _, _, _, single, pd = pair
     key = {"comparison_id": args["comparison_id"]}
@@ -190,7 +242,7 @@ def test_changed_comparison_inputs_or_definition_never_dispatch(pair):
     assert not single and not any(op == "serving_begin" for op, _, _ in pd)
 
 
-@pytest.mark.pilot_scenario("online_optimization")
+@pytest.mark.pilot_scenario("online_optimization", workflow="three_topology_archive")
 def test_three_approved_chat_topologies_share_host_timing_and_original_rank_receipts(distributed_preflight, pair, tmp_path, monkeypatch):
     from tests.test_ray_site import loopback_endpoint, managed_ray_site
 

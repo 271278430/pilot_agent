@@ -60,7 +60,12 @@ python3 -I -S -B "$SITE_RUNTIME" check-rdma-holder --state-dir "$CONTROL_STATE" 
 
 该命令先核对原容器与命名空间，并检查同一 Docker daemon 上其他容器对该命名空间的使用，再核对每张 VF 的字符设备。最后重读原代次。输出列出首个缺项，全部通过时附容器运行身份及登记摘要。该检查只读，可在同一任务中重复执行。[站点容器核查](../src/pilot_infra/pd_site_rdma_holder.py)
 
-站点诊断通过后，正式 RDMA 执行仍需站点控制服务就该代次和本次租约限定容器可访问的设备与连接。请求级验收还需将固定 Mooncake/verbs 实现发出的传输操作、队列对、完成记录和字节区间关联到同一模型请求，对上对端实际写入内容及 Decode 提交。端口计数器由共享流量累计；其增量只能作为链路观测。
+正式 RDMA 模型运行使用两台 MUSA 节点、每台一个已分配的 VF、等宽 TP 和仅含 KV 的模型。两端站点分别完成以下登记。
+
+1. 在观察端本次计划的 `inventory/PLAN_DIGEST-ROLE.json` 结果中加入 `rdma_model`。其 `holder_profile_sha256` 取本站持有者核验返回的配方摘要，`native_elf_sha256` 取固定传输库的内容摘要，`sglang_package` 填写批准镜像内的绝对包路径。
+2. Owner 重新审阅。在两端准入前可分别下载 `purpose=rdma_model_deployment` 配方。管理员核对模型和镜像、捕获通道、设备和限额，设置本站 `expires_at` 为 Unix 秒时间戳。控制端只在批准期限覆盖任务租约时接受模型启动。此前资格容器的审批仅用于资格实验。
+3. 启动前的观察登记沿用相同 `rdma_model` 和 `native_elf_sha256`。Prefill 另填 `rdma_sender_vf`，Decode 填 `rdma_receiver_vf`，均含本站命名空间和按 HCA 登记的 verbs 设备。运行时两端观察登记引用同一份 Host 审阅范围。控制端与观察端分别核对模型容器的初始进程代次，随后逐 rank 核对实际传输库、请求页、收发队列及 Decode 提交。
+4. 在原任务停止、恢复并核对双方回执。站点控制只回收本次模型组件，并复核原命名空间持有者。两端未结算时，主机保留资源锁。[受管模型](../src/pilot_infra/pd_site_rdma_model.py) · [站点生命周期](../tests/test_pd_host_lifecycle.py)
 
 ### 安装控制与观察服务
 
@@ -153,7 +158,7 @@ pilot-harness business --root . distributed probe-site-lane --task-id TASK_ID
 
 关闭通知使用原运行身份和空请求体。观察端收回本次捕获窗口后持久记录 `observation_closed` 事件。重复通知保留首次关闭时间。现场采集器在此事件之后采集恢复样本，标记为更早时间的样本会被拒收。若观察服务暂时离线，Host 已先尝试回收两端容器，任务保留待核查状态。通信恢复后重试 `recover`，不会再次发送生成探针。更新现有站点时，先在空闲窗口将两台节点的观察服务升级为支持 `close_observation` 的版本，再更新 Host。旧观察服务无法响应新通知时，Host 将保留资源锁并等待同一运行的独立复核。[关闭与恢复回归](../tests/test_pd_host_lifecycle.py)
 
-Host 分配运行编号、探针编号和租约后，现场采集器通过 `pending-baselines` 读取本次待采样范围。启动前独立采集现场，将原件存为 `enrollments/RUN_ID.baseline`，把原范围、探针编号、模型、租约、系统启动标识、站点网络命名空间及原件摘要存入同目录的 `RUN_ID.before.json`，Prefill 另含路由端口。观察账户调用 `capture-baseline --task-id TASK_ID --run-id RUN_ID` 后，等待中的 Host 请求才能取得原摘要。路由就绪后用 `RUN_ID.json` 补入实际容器、进程与网络命名空间，再调用 `register`。用 `python3 -I -S -B "$SITE_RUNTIME" observer-store --state-dir "$OBSERVER_STATE"` 加以上子命令。[站点登记示例](../tests/test_pd_site_observer_store.py)
+Host 分配运行编号、探针编号和租约后，现场采集器通过 `pending-baselines` 读取本次待采样范围。启动前独立采集现场，将原件存为 `enrollments/RUN_ID.baseline`，把原范围、探针编号、模型、租约、系统启动标识、站点网络命名空间及原件摘要存入同目录的 `RUN_ID.before.json`，Prefill 另含路由端口。不等宽 SSH/TCP 配方的两个角色各自保存 Host 请求内的 `head_slice_sources`。观察服务会在启动采集时比对角色进程实际加载的源码，读回封存记录时再次比对。观察账户调用 `capture-baseline --task-id TASK_ID --run-id RUN_ID` 后，等待中的 Host 请求才能取得原摘要。路由就绪后用 `RUN_ID.json` 补入实际容器、进程与网络命名空间，再调用 `register`。用 `python3 -I -S -B "$SITE_RUNTIME" observer-store --state-dir "$OBSERVER_STATE"` 加以上子命令。[站点登记示例](../tests/test_pd_site_observer_store.py)
 
 两个观察端分别在 `prefill-channel.json` 和 `decode-channel.json` 登记 `writer_gid` 及独立绝对路径 `channel_root`。容器将通道目录只读挂到 `/run/pilot-pd-evidence`，路由和八个 rank 各有单独可写的 16 字节计数文件。实际使用的每个生产者须与登记的 PID、UID 匹配。封存时逐个核对发送次数、连续序号、丢包和忙碌标记。两台 S5000 的普通账户 CPU 实验均拒绝了尾包投递失败、尾包投至其他套接字，以及同一 rank 的两个线程争用发送槽。[Linux 现场回归](../tests/pd_prefill_cpu_scenario.py)
 

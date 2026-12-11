@@ -14,7 +14,7 @@ from .deployment_comparison import (
     runtime_conditions,
     sha,
 )
-from .fleet_worker import cuda_driver_binding, pid_budget, pid_limit_matches
+from .fleet_worker import cuda_driver_binding, musa_allocator_profile, pid_budget, pid_limit_matches
 from .node_authority import allowed_operations
 from .resource_assessment import calibration_conditions, calibration_devices
 from .service import DEFAULT_ADAPTER
@@ -315,7 +315,9 @@ def _calibration_result(service, db, target, observation, executor, owner, sessi
         observations = result["observations"]
         totals = [d[-1] for d in devices]
         verified = trace_observations(result.get("measurement_evidence", {}), result, [d[1] for d in devices],
-                                      assets["image"]["stack_recipe"]["platform"], totals)
+                                      assets["image"]["stack_recipe"]["platform"], totals,
+                                      musa_allocator_profile((assets["image"].get("environment") or {}).get("packages"))
+                                      if assets["image"]["stack_recipe"]["platform"] == "musa" else None)
         recorded = {k: observations[k] for k in ("rank_device_mapping", "phase_memory_samples", "rank_state_pool", "rank_allocator_high_water") if k in observations}
         if digest(verified) != digest(recorded):
             return

@@ -1,5 +1,7 @@
 """Compare an explicit mapping to local driver topology, never to peer reachability."""
 
+import hashlib
+import json
 import re
 
 PCI = r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]"
@@ -19,6 +21,34 @@ def validate_pins(pins):
                 or type(value["port"]) is not int or not 1 <= value["port"] <= 255 or value["pci"] in addresses):
             raise ValueError("Invalid RDMA VF registration")
         addresses.add(value["pci"])
+
+
+def validate_verbs(namespace, verbs):
+    validate_pins(namespace)
+    if type(verbs) is not dict or set(verbs) != set(namespace["hcas"]):
+        raise ValueError("Character devices must match the allocated HCAs")
+    names, numbers = set(), set()
+    for row in verbs.values():
+        if (type(row) is not dict or set(row) != {"name", "major_minor"}
+                or not isinstance(row["name"], str) or not re.fullmatch(r"uverbs[0-9]{1,4}", row["name"])
+                or not isinstance(row["major_minor"], str) or not re.fullmatch(r"(?:0|[1-9][0-9]{0,6}):(?:0|[1-9][0-9]{0,6})", row["major_minor"])
+                or row["name"] in names or row["major_minor"] in numbers):
+            raise ValueError("Invalid approved VF character device")
+        names.add(row["name"])
+        numbers.add(row["major_minor"])
+
+
+def sender_vf_profile(profile):
+    if type(profile) is not dict or set(profile) != {"namespace", "verbs"}:
+        raise ValueError("Expected the original model VF enrollment")
+    ns, verbs = profile["namespace"], profile["verbs"]
+    validate_verbs(ns, verbs)
+    if len(verbs) != 1:
+        raise ValueError("Model queue capture requires one assigned VF")
+    hca, = verbs
+    checksum = hashlib.sha256(json.dumps(ns, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    return {"hca": hca, "namespace_sha256": checksum, "path": {"port": ns["hcas"][hca]["port"],
+            "netns": [ns["device"], ns["inode"]], "major_minor": verbs[hca]["major_minor"]}}
 
 
 def mapped_paths(topology, gpu_ids, devices, active_devices):

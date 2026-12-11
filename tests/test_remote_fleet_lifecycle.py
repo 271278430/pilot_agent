@@ -1028,7 +1028,8 @@ def test_calibration_program_checks_exact_token_batch_and_shuts_down(monkeypatch
     assert closed == [True]
 
 
-@pytest.mark.parametrize("mode", ["success", "ranked", "allocator", "allocator_missing", "port", "volume", "compressed_log", "expired", "replacement", "cancel_during_sample", "timed_out"])
+@pytest.mark.parametrize("mode", ["success", "ranked", "allocator", "allocator_missing", "musa_allocator", "musa_source_changed",
+                                  "port", "volume", "compressed_log", "expired", "replacement", "cancel_during_sample", "timed_out"])
 def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp_path, monkeypatch, mode):
     task, obj, record, _ = contract(tmp_path, monkeypatch)
     op, container = record["labels"]["pilot.infra.launch"], "a" * 64
@@ -1038,10 +1039,17 @@ def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp
            "model_manifest_digest": record["model_manifest"], "image_digest": record["image"], "serving": serving},
            "deadline": time.time() + 60, "workload": shape, "gpu_ids": record["gpu_ids"], "gpu_uuids": ["GPU-7"], "min_free_mib": 4096,
            "boot_id": "boot", "machine_identity": "machine", "recipe": {"platform": "cuda"}, "gpu_total_mib": [20000], "calibration_schema": 3}
-    collect_allocator = mode in {"allocator", "allocator_missing"}
+    musa = mode in {"musa_allocator", "musa_source_changed"}
+    collect_allocator = musa or mode in {"allocator", "allocator_missing"}
     ranked = collect_allocator or mode == "ranked"
     if collect_allocator:
         req["calibration_schema"] = 4
+    if musa:
+        req.update(calibration_schema=5, gpu_uuids=["musa-06:00.0"], recipe={"platform":"musa"},
+                   allocator_profile=worker.musa_allocator_profile({"sglang":"0.5.17", "torch":"2.13.0", "torch_musa":"2.13.0.post1"}))
+        record.update(platform="musa", devices=["/dev/mtgpu.7","/dev/mtgpu_ctl"], environment={"MUSA_VISIBLE_DEVICES":"0","HF_HUB_OFFLINE":"1"})
+        obj["HostConfig"].update(DeviceRequests=[], Devices=[{"PathOnHost":p, "PathInContainer":p, "CgroupPermissions":"rw"} for p in record["devices"]])
+        obj["Config"]["Env"] = [k+"="+v for k,v in record["environment"].items()]
     space = worker.calibration_space({"disk_gib": 0.2, "memory_gib": 1})
     assert space["shm"] * 2 + 2 * 1024**2 <= 0.2 * 1024**3
     record.update(container_id=container, network=None, kind="capacity_calibration", space=space)
@@ -1085,6 +1093,8 @@ def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp
 
     monkeypatch.setattr(worker, "docker", docker)
     monkeypatch.setattr(worker, "command", lambda cmd, **_: SimpleNamespace(stdout="" if "compute-apps" in cmd[1] else "7, GPU-7, 20000"))
+    if musa:
+        monkeypatch.setattr(worker, "command", lambda cmd, **_: SimpleNamespace(stdout="7 S5000 | 06:00.0 | 0% 0MiB(20000MiB)\nProcesses:\nNo running processes found"))
     def sample(*args):
         phase = worker.CALIBRATION_PHASES[len(phases)]
         sampled.append(phase)
@@ -1094,7 +1104,7 @@ def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp
     if ranked:
         monkeypatch.setattr(worker, "calibration_pool_sample", lambda *args: pool_phase_sample(calibration_pool_evidence(rank_evidence), sampled[-1]))
     if collect_allocator:
-        trace = {"source": "nvidia-smi", "operation_id": op, "container_id": container, "gpu_ids": req["gpu_ids"],
+        trace = {"source": "mthreads-gmi" if musa else "nvidia-smi", "operation_id": op, "container_id": container, "gpu_ids": req["gpu_ids"],
                  "gpu_uuids": req["gpu_uuids"], "time_namespace": "time:[12]", "interval_ms": 500, "samples": [],
                  "elapsed_ns": 9_000_000, "windows_ns": {p: [1_000_000 * (3*i+1), 1_000_000 * (3*i+2)] for i, p in enumerate(worker.CALIBRATION_PHASES)}}
         origin = 11_000_000_000
@@ -1109,6 +1119,10 @@ def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp
             reading = {**rank_evidence["markers"][0], "phase": phase, "time_namespace": trace["time_namespace"],
                        "clock_ns": origin + trace["windows_ns"][phase][1] + 1, "stats": {
                        "allocated_bytes.all.current": 8, "reserved_bytes.all.current": 12, "allocated_bytes.all.peak": 15, "reserved_bytes.all.peak": 24}}
+            if musa:
+                reading["allocator"] = dict(req["allocator_profile"])
+                if mode == "musa_source_changed" and phase == "generated":
+                    reading["allocator"]["memory_sha256"] = "1"*64
             content = json.dumps(reading, sort_keys=True, separators=(",", ":")).encode()
             pid = residency["processes"][0]["host_pid"]
             return {pid: (reading, {"host_pid": pid, "dev": 2, "ino": len(sampled), "seals": 15,
@@ -1137,10 +1151,11 @@ def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp
     if collect_allocator:
         assert sampled == list(worker.CALIBRATION_PHASES)
         summary = verified["observations"]["rank_allocator_high_water"]
-        assert ("rank_allocator_high_water" in verified["missing_measurements"]) == (mode == "allocator_missing")
+        assert ("rank_allocator_high_water" in verified["missing_measurements"]) == (mode in {"allocator_missing", "musa_source_changed"})
         assert "phase_memory_peaks" in verified["missing_measurements"]
-        if mode == "allocator":
+        if mode in {"allocator", "musa_allocator"}:
             assert summary["ranks"][0]["checkpoints"]["warmed"]["reserved_peak_bytes"] == 24
+            assert summary["source"] == f'torch_{record["platform"]}_native_allocator'
         else:
             assert summary is None
         return
@@ -1387,6 +1402,24 @@ def test_remote_calibration_records_intent_before_dispatch_and_cancels_original_
     assert cancelled == [submission["operation_id"]] == [binding["operation_id"]]
     assert binding["request_sha256"] == worker.digest(submission["request"])
     assert submission["request"]["action"] == "calibrate" and submission["request"]["min_free_mib"] == 4000
+    for platform, old_schema in (("musa", 3), ("cuda", 3), ("cuda", 4)):
+        engine.image["stack_recipe"] = {"platform":platform}
+        engine.image["environment"] = {"packages":{"sglang":"0.5.17", "torch":"2.13.0", "torch_musa":"2.13.0.post1"}}
+        device_uuid = "musa-06:00.0" if platform == "musa" else "GPU-7"
+        old = {**submission["request"], "gpu_uuids":[device_uuid], "gpu_total_mib":[20000], "image":engine.image,
+               "recipe":engine.image["stack_recipe"], "calibration_schema":old_schema}
+        previous = {"operation_id":submission["operation_id"], "request":old, "request_digest":worker.digest(old), "status":"cancelled"}
+        def lookup(action, value, previous=previous):
+            if action == "lookup":
+                effects.append((action, value))
+                return previous
+            return call(action, value)
+        engine.call = lookup
+        effects.clear()
+        with pytest.raises(ValueError, match="original cancelled"):
+            engine.calibrate(lambda:True, gpu_uuids=[device_uuid], min_free_mib=4000, gpu_total_mib=[20000])
+        assert [action for action, _ in effects] == ["probe","lookup","bind","status"]
+        assert effects[2][1]["request_sha256"] == previous["request_digest"]
 
 
 @pytest.mark.parametrize(

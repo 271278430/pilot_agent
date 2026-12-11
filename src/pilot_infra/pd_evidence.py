@@ -30,7 +30,7 @@ def ready_component_identity(task, node, component):
 class PDEvidenceAccumulator:
     """Correlate one probe's out-of-order route and per-device observations."""
 
-    def __init__(self, task):
+    def __init__(self, task, *, site_head_slices=False):
         self.task = copy.deepcopy(task)
         if task.get("plan", {}).get("mode") != "sglang_pd":
             raise ValueError("PD evidence requires a PD task")
@@ -40,7 +40,10 @@ class PDEvidenceAccumulator:
         if len(nodes) != 2 or {node.get("role") for node in nodes} != {"prefill", "decode"}:
             raise ValueError("Invalid PD topology")
         if len(nodes[0]["gpu_ids"]) != len(nodes[1]["gpu_ids"]):
-            raise ValueError("Unequal TP requires per-request KV head observations across both roles")
+            from .pd_capacity import head_slice_eligible
+
+            if not site_head_slices or not head_slice_eligible(task["plan"], (task.get("review") or {}).get("scope", {}).get("kv_shard_layout")):
+                raise ValueError("Unequal TP requires per-request KV head observations across both roles")
         self.nodes = {node["role"]: node for node in nodes}
         self.http = None
         self.routes = {}

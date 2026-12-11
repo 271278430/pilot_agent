@@ -312,11 +312,11 @@ def test_pd_capacity_unsupported_state_layout_and_partial_recipe_stay_unknown():
     assert pd_capacity_advice(partial, partial.nodes[0], model, None)["next_checks"] == ["complete_runtime_recipe"]
 
 
-def make_plan_catalog(tmp_path, monkeypatch):
+def make_plan_catalog(tmp_path, monkeypatch, *, transport="local"):
     from tests.test_distributed_planning import preflight_fixture
     from tests.test_fleet_assets import recipe
 
-    service, servers, obs, models, images = preflight_fixture(tmp_path, monkeypatch, simulated_state_inspector=False)
+    service, servers, obs, models, images = preflight_fixture(tmp_path, monkeypatch, simulated_state_inspector=False, transport=transport)
     service.registry.catalog = lambda: list(servers.values())
     for observation in obs.values():
         observation["identity"]["architecture"] = "x86_64"
@@ -337,7 +337,12 @@ def plan_catalog(tmp_path, monkeypatch):
     return make_plan_catalog(tmp_path, monkeypatch)
 
 
-def asymmetric_catalog(catalog, prefill, decode, heads=8):
+@pytest.fixture
+def ssh_plan_catalog(tmp_path, monkeypatch):
+    return make_plan_catalog(tmp_path, monkeypatch, transport="ssh")
+
+
+def asymmetric_catalog(catalog, prefill, decode, heads=8, *, dtype=None, weight_bytes=1024**3, architecture="Qwen3ForCausalLM"):
     from tests.test_distributed_planning import plan as distributed_plan
 
     _, servers, observations, models, images = catalog
@@ -350,15 +355,85 @@ def asymmetric_catalog(catalog, prefill, decode, heads=8):
         observations[host]["gpus"] = [{**gpu, "index": i, "uuid": f"gpu-{i}"} for i in devices]
         manifest = model["manifest"]
         config = manifest["config"]
-        config.update(model_type="qwen3", architectures=["Qwen3ForCausalLM"], num_attention_heads=24, num_key_value_heads=heads, head_dim=16)
+        config.update(model_type="qwen3", architectures=[architecture], num_attention_heads=24, num_key_value_heads=heads, head_dim=16)
+        if dtype is not None:
+            config["dtype"] = dtype
         files = [{"path": path, "bytes": size, "sha256": value} for path, size, value in (
-            ("config.json", 128, digest(config)), ("tokenizer.json", 256, "1" * 64), ("model.safetensors", 1024**3, "2" * 64))]
+            ("config.json", 128, digest(config)), ("tokenizer.json", 256, "1" * 64), ("model.safetensors", weight_bytes, "2" * 64))]
         manifest.update(files=files, bytes=sum(row["bytes"] for row in files), digest=digest(files))
         model["manifest_digest"] = manifest["digest"]
         image["environment"].update(packages={"sglang": "0.5.17"}, probe_model={
             "architectures": config["architectures"], "manifest_digest": manifest["digest"]})
+        image["environment"]["cli_diagnostics"]["sglang_server_help"]["available_flags"].extend(["--page-size", "--dtype"])
         image["stack_recipe"]["model_types"] = ["qwen3"]
     return plan
+
+
+def test_shared_auxiliary_slots_block_reverse_execution_and_reselect_available_equal_width_devices(plan_catalog):
+    from pilot_infra.pd_capacity import MERGED_AUX_BLOCKER
+    from tests.test_distributed_planning import tcp_plan
+
+    service, servers, observations, models, _ = plan_catalog
+    args = tcp_plan(asymmetric_catalog(plan_catalog, [0, 1, 2, 3], [0, 1]))
+    for server in servers.values():
+        server["connection"]["transport"] = "ssh"
+    checked = service.preflight(args)
+    assert checked["kv_shard_layout"]["connector"]["request_blocker"] == "shared_aux_slot_without_sender"
+    assert MERGED_AUX_BLOCKER in checked["issues"] and not checked["ready_for_review"]
+    task = service.create(args)
+    assert service.review(task["id"])["review_digest"] is None
+    assert service.inspect_for_agent({"task_id":task["id"]})["formal_execution_blocker"] == MERGED_AUX_BLOCKER
+    query = {"model_asset":models[0]["id"], "pd_transport":"ssh_tcp", "context_length":512}
+    advice = service.readiness(query, owner=True)
+    assert all("shared_aux_slot_without_sender" in role["next_checks"] for role in advice["candidates"][0]["roles"])
+    proposal = advice["asset_proposal"]
+    assert proposal and len({len(r["gpu_ids"]) for r in proposal["roles"]}) == 1 and proposal["context_length"] == 512
+    for node in proposal["roles"]:
+        assert set(node["gpu_ids"]) <= set(servers[node["server_id"]]["policy"]["approvable_gpu_ids"])
+    observations["node-1"]["gpu_processes"] = [{"gpu_uuid":g["uuid"]} for g in observations["node-1"]["gpus"]]
+    unavailable = service.readiness(query, owner=True)
+    assert unavailable["asset_proposal"] is None and "no_available_devices" in unavailable["next_checks"]
+    assert service.get(task["id"])["plan"]["nodes"] == task["plan"]["nodes"]
+
+
+@pytest.mark.parametrize("case", ["approved", "unapproved_device", "busy_device", "missing_flag", "unordered",
+                                  "reverse", "crossing", "replicated", "float16", "unknown_dtype"])
+def test_tcp_head_slice_preflight_binds_the_discovered_model_and_selected_physical_devices(ssh_plan_catalog, case):
+    from pilot_infra.pd_capacity import head_slice_eligible
+    from tests.test_distributed_planning import tcp_plan
+
+    service, servers, observations, _, images = ssh_plan_catalog
+    prefill, decode = [4, 7], [0, 1, 3, 4, 6, 7]
+    if case == "reverse":
+        prefill, decode = decode, prefill
+    elif case == "crossing":
+        decode = [1, 4, 7]
+    elif case == "unordered":
+        decode = [1, 0, 3, 4, 6, 7]
+    dtype = {"float16": "float16", "unknown_dtype": None}.get(case, "bfloat16")
+    topology = asymmetric_catalog(ssh_plan_catalog, prefill, decode, heads=2 if case == "replicated" else 24, dtype=dtype)
+    raw = DistributedPlan.model_validate(tcp_plan(topology)).model_dump()
+    if case == "unapproved_device":
+        servers["node-1"]["policy"]["approvable_gpu_ids"] = decode[:-1]
+    elif case == "busy_device":
+        observations["node-1"]["gpu_processes"] = [{"gpu_uuid": "gpu-7"}]
+    elif case == "missing_flag":
+        for image in images:
+            image["environment"]["cli_diagnostics"]["sglang_server_help"]["available_flags"].remove("--dtype")
+    checked = service.preflight(raw)
+    assert checked["ready_for_review"] is (case == "approved"), checked["issues"]
+    eligible = case in ("approved", "unapproved_device", "busy_device", "missing_flag")
+    layout = checked["kv_shard_layout"]
+    assert head_slice_eligible(raw, layout) is eligible
+    assert not checked["ready_for_execution"]
+    if case == "approved":
+        assert layout["roles"] == {"prefill": {"server_id": "node-0", "gpu_ids": prefill},
+                                   "decode": {"server_id": "node-1", "gpu_ids": decode}}
+        commands = review_material(raw, site=True)["commands"]
+        for role, devices in (("prefill", prefill), ("decode", decode)):
+            assert [flag(commands[role], name) for name in ("--tp-size", "--page-size", "--dtype")] == [
+                str(len(devices)), "1", "bfloat16"]
+        assert "--page-size" not in commands["router"] and "--dtype" not in commands["router"]
 
 
 @pytest.mark.parametrize("prefill,decode,heads,routes", [
@@ -893,6 +968,57 @@ def test_asset_pair_estimate_requires_matching_images_fresh_devices_and_host_res
     stopped = service.readiness(args)
     assert stopped["asset_proposal"] is None and "refresh_observation" in stopped["next_checks"]
     assert stopped["nodes"][0]["idle_authorized_gpu_ids"] is None
+
+
+@pytest.mark.parametrize("case", [
+    pytest.param("adopt", marks=pytest.mark.pilot_scenario("resource_selection", workflow="fleet_pd_adoption")),
+    "equal_fits", "unsupported_model", "--dtype", "--page-size", "rdma",
+])
+def test_resource_derived_pd_pair_balances_one_large_and_two_small_devices(ssh_plan_catalog, case):
+    from tests.test_deployment_advice import pair_adoption
+
+    service, _, observations, models, images = ssh_plan_catalog
+    architecture = "Qwen3ForSequenceClassification" if case == "unsupported_model" else "Qwen3ForCausalLM"
+    asymmetric_catalog(ssh_plan_catalog, [3], [1, 5], dtype="bfloat16", weight_bytes=14 * 1024**3, architecture=architecture)
+    for gpu in observations["node-1"]["gpus"]:
+        gpu.update(name="small", free_mib=12288, total_mib=12288)
+    if case == "equal_fits":
+        observations["node-1"]["gpus"][0].update(name="large", free_mib=30000, total_mib=32768)
+    if case in ("--dtype", "--page-size"):
+        for image in images:
+            image["environment"]["cli_diagnostics"]["sglang_server_help"]["available_flags"].remove(case)
+    observations["node-0"]["gpus"][0]["name"] = "large"
+    for obs in observations.values():
+        obs["digest"] = digest({k: v for k, v in obs.items() if k != "digest"})
+    query = {"model_asset": models[0]["id"], "context_length": 512, "concurrency": 3,
+             "pd_transport": "rdma" if case == "rdma" else "ssh_tcp"}
+    result = service.readiness(query, owner=True)
+    assert not result["candidates"] and not service.list() and not result["ready_for_execution"]
+    proposal = result["asset_proposal"]
+    if case in ("unsupported_model", "--dtype", "--page-size", "rdma"):
+        assert proposal is None, proposal
+        return
+    if case == "equal_fits":
+        assert proposal["tensor_ranks_per_node"] == 1 and [r["gpu_ids"] for r in proposal["roles"]] == [[3], [1]]
+        return
+    assert proposal and proposal["basis"] == "registered_asset_estimate" and proposal["proposed_transport"] == "ssh_tcp"
+    assert proposal["tensor_ranks_by_role"] == {"prefill": 1, "decode": 2} and "tensor_ranks_per_node" not in proposal
+    assert [(r["role"], r["server_id"], r["gpu_ids"]) for r in proposal["roles"]] == [
+        ("prefill", "node-0", [3]), ("decode", "node-1", [1, 5])]
+    request = pair_adoption(service, **query)
+    assert request["expected_digest"] == proposal["adoption_sha256"]
+    peer = observations["node-1"]
+    peer["gpu_processes"] = [{"gpu_uuid": peer["gpus"][1]["uuid"]}]
+    with pytest.raises(ValueError):
+        service.adopt(request)
+    assert not service.list()
+    peer["gpu_processes"] = []
+    saved = service.adopt(request)
+    assert saved["status"] == "draft" and saved["adoption"]["sha256"] == proposal["adoption_sha256"]
+    assert saved["kv_shard_layout"]["roles"] == {"prefill": {"server_id": "node-0", "gpu_ids": [3]},
+                                               "decode": {"server_id": "node-1", "gpu_ids": [1, 5]}}
+    assert service.preflight(saved["plan"])["ready_for_review"] and service.adopt(request)["id"] == saved["id"]
+    assert len(service.list()) == 1
 
 
 def test_larger_model_gets_a_shared_fraction_that_survives_plan_review_and_command_freeze(plan_catalog):

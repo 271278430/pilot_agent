@@ -24,6 +24,12 @@ from scripts.full_project_check import (
 from scripts.pytest_scratch import _remove_run, allocate_pytest_scratch, configure_scratch
 
 
+def scenario_case(group, workflow=None, outcome="", variant=""):
+    entry = f'<property name="pilot_workflow" value="{workflow}"/>' if workflow is not None else ""
+    return (f'<testcase classname="tests.acceptance" name="test_{workflow or "support"}{variant}"><properties>'
+            f'<property name="pilot_scenario" value="{group}"/>{entry}</properties>{outcome}</testcase>')
+
+
 @pytest.mark.parametrize(("exit_code", "export"), [(0, False), (1, False), (0, True)])
 def test_only_successful_default_validation_outputs_are_disposable(tmp_path, exit_code, export):
     created = []
@@ -237,9 +243,9 @@ def test_full_run_keeps_supplemental_pytest_roots_separate(tmp_path, monkeypatch
         if stage.endswith("node"):
             (report / (stage + ".log")).write_text("# tests 1\n# pass 1\n# fail 0\n# skipped 0\n")
         if junit := next((value.split("=", 1)[1] for value in command if value.startswith("--junitxml=")), None):
-            cases = "".join(f'<testcase><properties><property name="pilot_scenario" value="{name}"/></properties></testcase>'
-                            for name in ("resource_selection", "cross_node", "online_optimization"))
-            Path(junit).write_text(f'<testsuite tests="3">{cases}</testsuite>')
+            cases = [scenario_case(group, workflow) for group, workflows in full_project_check.SCENARIO_WORKFLOWS.items()
+                     for workflow in workflows]
+            Path(junit).write_text(f'<testsuite tests="{len(cases)}">{"".join(cases)}</testsuite>')
         return {"stage": stage, "exit_code": 0}
     monkeypatch.setattr(full_project_check, "run_command", run)
     report = tmp_path / "report"
@@ -314,14 +320,14 @@ def test_report_identifies_clean_and_modified_checkouts_without_listing_private_
     (9, 0, 1, False, False), (9, 0, 0, True, True),
 ])
 def test_product_scenarios_require_the_selected_workflows_to_finish(tmp_path, monkeypatch, total, skipped, code, complete, changed):
+    monkeypatch.setattr(full_project_check, "SCENARIO_WORKFLOWS", {g: ("primary",) for g in full_project_check.SCENARIO_WORKFLOWS})
     start = {"commit": "a" * 40, "clean": False, "worktree_sha256": "a" * 64}
     revisions = iter([start, {**start, "worktree_sha256": "e" * 64} if changed else start])
     monkeypatch.setattr(full_project_check, "source_revision", lambda *_: next(revisions))
     def run(stage, command, report):
         assert stage == "scenarios" and command[command.index("-m", 5) + 1] == "pilot_scenario"
         groups = ("resource_selection", "cross_node", "online_optimization")
-        cases = "".join('<testcase><properties><property name="pilot_scenario" value="' + groups[i % 3]
-                        + '"/></properties></testcase>' for i in range(total))
+        cases = "".join(scenario_case(groups[i % 3], "primary", variant=f"[{i}]") for i in range(total))
         (report / "pytest.xml").write_text(f'<testsuite tests="{total}" skipped="{skipped}">{cases}</testsuite>', encoding="utf-8")
         return {"stage": stage, "exit_code": code}
 
@@ -345,10 +351,9 @@ def test_node_summary_parses_tap_and_spec_reporters(tmp_path, prefix):
     ("resource_selection", "<error/>", False), ("resource_selection", "<failure/>", False),
     ("misspelled", "", False),
 ])
-def test_full_suite_checks_product_scenarios_without_repeating_their_workloads(tmp_path, group, outcome, passed):
-    def case(name, result):
-        return f'<testcase><properties><property name="pilot_scenario" value="{name}"/></properties>{result}</testcase>'
-    cases = case(group, outcome) + case("cross_node", "") + case("online_optimization", "")
+def test_full_suite_checks_product_scenarios_without_repeating_their_workloads(tmp_path, monkeypatch, group, outcome, passed):
+    monkeypatch.setattr(full_project_check, "SCENARIO_WORKFLOWS", {g: ("primary",) for g in full_project_check.SCENARIO_WORKFLOWS})
+    cases = scenario_case(group, "primary", outcome) + scenario_case("cross_node", "primary") + scenario_case("online_optimization", "primary")
     (tmp_path / "pytest.xml").write_text(f"<testsuite>{cases}<testcase><skipped/></testcase></testsuite>")
     summary = full_project_check.scenario_summary(tmp_path)
     assert summary["counts"]["tests"] == 3 and summary["passed"] is passed
@@ -356,6 +361,27 @@ def test_full_suite_checks_product_scenarios_without_repeating_their_workloads(t
     assert summary["group_counts"]["online_optimization"]["passed"] == 1
     assert summary["group_counts"]["resource_selection"]["passed"] == int(passed)
     assert summary["group_counts"]["resource_selection"]["skipped"] == int(outcome == "<skipped/>")
+
+
+@pytest.mark.parametrize("fault", ["none", "missing", "unmarked", "wrong_group", "unknown", "skipped", "duplicate"])
+def test_all_groups_must_cover_their_distinct_plan_workflows(tmp_path, fault):
+    required = full_project_check.SCENARIO_WORKFLOWS
+    selected = "browser_calibration_delivery"
+    cases = [scenario_case(g, w) for g, workflows in required.items() for w in workflows if w != selected]
+    cases += [scenario_case("resource_selection", "measured_placement_archive", variant=f"[{n}]") for n in range(5)]
+    if fault != "missing":
+        case = scenario_case("cross_node" if fault == "wrong_group" else "resource_selection",
+                             None if fault == "unmarked" else "renamed" if fault == "unknown" else selected,
+                             "<skipped/>" if fault == "skipped" else "")
+        if fault == "duplicate":
+            case = case.replace("</properties>", f'<property name="pilot_workflow" value="{selected}"/></properties>')
+        cases.append(case)
+    (tmp_path / "pytest.xml").write_text("<testsuite>" + "".join(cases) + "</testsuite>")
+    summary = full_project_check.scenario_summary(tmp_path)
+    assert all(summary["groups"].values()) and summary["passed"] == (fault == "none")
+    assert summary["missing_workflows"] == ([] if fault == "none" else ["resource_selection." + selected])
+    assert bool(summary["invalid_workflow_cases"]) == (fault in {"wrong_group", "unknown", "duplicate"})
+    assert summary["workflow_sources"]["resource_selection"]["measured_placement_archive"] == ["tests.acceptance::test_measured_placement_archive"]
 
 
 @pytest.mark.parametrize(("counts", "complete"), [

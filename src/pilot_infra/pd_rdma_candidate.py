@@ -11,7 +11,9 @@ import stat
 import struct
 import tarfile
 
+from . import pd_rdma_peer_candidate as peer
 from . import pd_rdma_targets as targets
+from . import pd_site_aux as aux
 from . import pd_site_decode as decode
 from . import pd_site_prefill as prefill
 from .native_build_sources import SOURCES
@@ -25,6 +27,7 @@ SPLIT, POST, POLL = (RDMA + name + ".cpp" for name in ("rdma_transport", "rdma_e
 CONTEXT = RDMA + "rdma_context.cpp"
 CONTEXT_HEADER = "mooncake-transfer-engine/include/transport/rdma_transport/rdma_context.h"
 PINS = {
+    **peer.PINS,
     TRANSPORT: "978d949e60be88b02ba37db6837c61eee6833ad6d9a218334eb61dc5c0552daf",
     PYBIND: "e7d258c55bbc90227090b57d313c2dc4b19e54bfb9cb1c5dfe1f00da1daef536",
     SPLIT: "95e2cbc81b6cec156180eb43efc3bc71be937fab3dfafb0399ce48f03517a1b7",
@@ -272,9 +275,69 @@ void pilot_record(uint64_t id, const char* event, const uint64_t* args, size_t c
     post = _one(originals[POST], '#include "transport/rdma_transport/rdma_endpoint.h"', """#include "transport/rdma_transport/rdma_endpoint.h"
 #include <sys/sdt.h>
 #include <atomic>
+#include <cerrno>
+#include <fcntl.h>
+#include <linux/kcmp.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/sysmacros.h>
+#include <unistd.h>
 
 namespace {
 std::atomic<uint64_t> pilot_next_chain{1};
+
+struct PilotQueuePath {
+    int original = -1;
+    int held = -1;
+    uint64_t major_id = 0, minor_id = 0, ns_dev = 0, ns_ino = 0;
+
+    bool sample(ibv_qp *qp, ibv_context *ctx, ibv_pd *pd, ibv_cq *cq, void *endpoint,
+                uint32_t local, uint32_t peer, uint8_t port) {
+        if (!qp || !ctx || !pd || !cq || !port || !peer || !local || qp->qp_num != local || qp->qp_context != endpoint ||
+            qp->context != ctx || qp->pd != pd || pd->context != ctx || cq->context != ctx ||
+            qp->send_cq != cq || qp->recv_cq != cq || qp->qp_type != IBV_QPT_RC ||
+            ctx->cmd_fd < 0 || ctx->cmd_fd == ctx->async_fd) return false;
+        bool first = held < 0;
+        if (first) {
+            original = ctx->cmd_fd;
+            held = fcntl(original, F_DUPFD_CLOEXEC, 3);
+        }
+        if (held < 0 || original != ctx->cmd_fd) return false;
+#ifdef F_DUPFD_QUERY
+        constexpr int dupfd_query = F_DUPFD_QUERY;
+#else
+        constexpr int dupfd_query = 1027;
+#endif
+        int same = fcntl(original, dupfd_query, held);
+        if (same == 0 || (same != 1 && syscall(SYS_kcmp, getpid(), getpid(), KCMP_FILE, original, held) != 0)) return false;
+        struct stat device{}, ns{};
+        if (fstat(held, &device) || !S_ISCHR(device.st_mode) ||
+            stat("/proc/thread-self/ns/net", &ns) || !ns.st_dev || !ns.st_ino) return false;
+        ibv_device_attr caps{};
+        ibv_qp_attr attr{};
+        ibv_qp_init_attr init{};
+        const int mask = IBV_QP_STATE | IBV_QP_DEST_QPN | IBV_QP_PORT | IBV_QP_AV;
+        if (ibv_query_device(ctx, &caps) || (caps.device_cap_flags & IBV_DEVICE_AUTO_PATH_MIG) ||
+            ibv_query_qp(qp, &attr, mask, &init) || attr.qp_state != IBV_QPS_RTS ||
+            attr.dest_qp_num != peer || attr.port_num != port || attr.ah_attr.port_num != port ||
+            init.qp_type != IBV_QPT_RC || init.send_cq != cq || init.recv_cq != cq) return false;
+        if (!first) return major_id == major(device.st_rdev) && minor_id == minor(device.st_rdev) &&
+                           ns_dev == ns.st_dev && ns_ino == ns.st_ino;
+        major_id = major(device.st_rdev);
+        minor_id = minor(device.st_rdev);
+        ns_dev = ns.st_dev;
+        ns_ino = ns.st_ino;
+        return true;
+    }
+
+    ~PilotQueuePath() {
+        if (held >= 0) {
+            const int saved = errno;
+            close(held);
+            errno = saved;
+        }
+    }
+};
 }""")
     stamp = "        const int64_t post_ts = getCurrentTimeInNano();"
     post = _one(post, stamp, stamp + """
@@ -300,8 +363,25 @@ std::atomic<uint64_t> pilot_next_chain{1};
                     mooncake::pilot_emit(trace.pilot_sink, trace.pilot_call, "target", trace.pilot_call,
                                          pilot_chain, i, wr.wr.rdma.remote_addr, wr.wr.rdma.rkey);
             }""")
+    ring = "        int rc = ibv_post_send(qp_list_[qp_index], wr_list.data(), &bad_wr);"
+    post = _one(post, ring, """        PilotQueuePath pilot_path;
+        auto pilot_sample = [&] {
+            const int saved = errno;
+            bool ok = pilot_path.sample(qp_list_[qp_index], context_.context(), context_.pd(), cq_, this,
+                                        pilot_qp, pilot_peer_qp, context_.portNum());
+            errno = saved;
+            return ok;
+        };
+        const bool pilot_before = pilot_chain_sink && pilot_owner && pilot_sample();
+""" + ring + """
+        const bool pilot_after = !rc && pilot_before && pilot_sample();
+""")
     anchor = "        if (use_fifo && posted > 0) {"
     output[POST] = _one(post, anchor, """        if (pilot_observed) {
+            if (pilot_after)
+                mooncake::pilot_emit(pilot_chain_sink, pilot_owner, "queue_path", pilot_owner, pilot_chain,
+                                     pilot_qp, pilot_peer_qp, pilot_path.original, context_.portNum(),
+                                     pilot_path.major_id, pilot_path.minor_id, pilot_path.ns_dev, pilot_path.ns_ino);
             STAP_PROBE9(pilot_rdma, doorbell, pilot_chain, pilot_qp, pilot_peer_qp, qp_generation_,
                         qp_list_[qp_index]->context->cmd_fd, context_.portNum(), wr_count, posted, rc);
         }
@@ -328,6 +408,7 @@ std::atomic<uint64_t> pilot_next_chain{1};
     return slice->rdma.retry_cnt < slice->rdma.max_retry_cnt;""")
     for name in (PYBIND, POST, POLL):
         output[name] = _record_fixed_events(output[name])
+    peer.instrument(output, _one, context=CONTEXT, header=CONTEXT_HEADER, post=POST, pybind=PYBIND)
     return output
 
 
@@ -409,9 +490,18 @@ def decode_candidate(originals):
         event = '{**event, "kind": "receive_' + phase + '"'
         source = _one(source, event, event.replace("**event,", "**event, **_pilot_decode_mrs(queue, pages, prefix_len, slot, event),"))
     source += "\n\n" + inspect.getsource(targets._pilot_rdma_coverage) + "\n\n" + inspect.getsource(targets._pilot_decode_mrs)
+    source += "\n\n" + inspect.getsource(targets._pilot_queue_inventory)
+    source += "\n\n" + inspect.getsource(targets._pilot_pack_queues)
+    source = _one(source, "        if len(raw) > 2048:", '''        if len(raw) > 2048 and "receiver_queues" in event:
+            event = {**event, "receiver_queues": _pilot_pack_queues(event["receiver_queues"])}
+            raw = json.dumps({"sequence": sequence, "event": event}, separators=(",", ":"), allow_nan=False).encode()
+        if len(raw) > 2048 and "receiver_queues" in event:
+            event = {k: v for k, v in event.items() if k != "receiver_queues"}
+            raw = json.dumps({"sequence": sequence, "event": event}, separators=(",", ":"), allow_nan=False).encode()
+        if len(raw) > 2048:''')
     compile(source, decode.DECODE, "exec")
     output[decode.DECODE] = source
-    if {name: hashlib.sha256(src.encode()).hexdigest() for name, src in output.items()} != decode.RDMA_SOURCES:
+    if any(hashlib.sha256(src.encode()).hexdigest() != decode.RDMA_PAIR_SOURCES[name] for name, src in output.items()):
         raise ValueError("RDMA Decode connector differs from its enrolled source pin")
     return output
 
@@ -431,9 +521,13 @@ def export_candidate(archive, source_root, output):
     candidate, overlay = native_candidate(native), prefill_candidate(originals)
     entries = {"mooncake.patch": _patch(native, candidate), "sglang-prefill.patch": _patch(originals, overlay)}
     receiver = {}
+    decode_originals = {}
     if os.path.lexists(root / decode.DECODE):
         decode_originals = {name: _original(root, name, pin) for name, pin in decode.ORIGINAL.items()}
         receiver = decode_candidate(decode_originals)
+        connector = aux.CONNECTOR
+        decode_originals[connector] = originals[connector]
+        receiver[connector] = aux.build_receiver(originals[connector])
         entries["sglang-decode.patch"] = _patch(decode_originals, receiver)
     def sha(raw):
         return hashlib.sha256(raw).hexdigest()
@@ -443,8 +537,9 @@ def export_candidate(archive, source_root, output):
         "source_commit": SOURCES[0]["commit"], "source_archive_sha256": SOURCES[0]["sha256"],
         "native_sources": {name: {"original": PINS[name], "candidate": sha(raw.encode())} for name, raw in candidate.items()},
         "sglang_sources": {name: {"original": prefill.PREFILL_ORIGINAL[name], "candidate": sha(raw.encode())}
-                          for name, raw in overlay.items()}, "decode_sources": {name: {"original": decode.ORIGINAL[name], "candidate": sha(raw.encode())}
-                          for name, raw in receiver.items()}, "files": {name: sha(raw) for name, raw in entries.items()},
+                          for name, raw in overlay.items()}, "decode_sources": {name: {"original": sha(decode_originals[name].encode()), "candidate": sha(raw.encode())}
+                          for name, raw in receiver.items()}, "decode_required_originals": {aux.CODEC: aux.ORIGINAL_CODEC} if receiver else {},
+        "files": {name: sha(raw) for name, raw in entries.items()},
         "native_build": {"platform": "Linux x86_64", "accelerator": "MUSA 4", "python": "CPython 3.10",
                          "patch": "git apply mooncake.patch", "required_header": "sys/sdt.h",
                          "flags": ["-DWITH_TE=ON", "-DUSE_MUSA=ON", "-DUSE_TENT=OFF", "-DBUILD_SHARED_LIBS=OFF"],
@@ -456,6 +551,8 @@ def export_candidate(archive, source_root, output):
                    "retry": "Retries and repeated submissions must not count as additional successful payload."},
         "evidence_scope": "native_source_candidate" if receiver else "sender_native_source", "verified_elf": False, "observed_model_process": False,
         "application_capture": {"channel": "enrolled role rank sockets", "max_events_per_call": 1024,
+                                "sender_queue_path": "Each successful captured post can bracket one RC/RTS QP, its original command file description, primary port and worker namespace on devices without automatic path migration.",
+                                "peer_scope": "One classic endpoint, up to eight global RC queue pairs and one VF per role. The first connection must be established exactly once or the original queues must span the request. Queue tags bind each GID and QPN to this room and rank.",
                                 "max_active_calls_per_process": 16, "receiver_mr_observed": False,
                                 "receiver_scope": "one classic RDMA context, ordinary KV, at most 256 advertised segments" if receiver else None},
         "receiver_registration_verified": False,

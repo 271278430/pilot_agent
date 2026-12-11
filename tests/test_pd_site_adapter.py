@@ -188,6 +188,44 @@ def test_original_review_without_tcp_auxiliary_can_still_fence_its_run(site):
     assert [action for _, action, _ in transport.calls] == ["inventory", "inventory", "fence", "fence"]
 
 
+def test_unequal_role_recipe_preserves_the_reviewed_observer_pins_on_export_and_dispatch(site):
+    from pilot_infra.pd_capacity import connector_head_slices
+    from pilot_infra.pd_site_adapter import head_slice_scope
+    from pilot_infra.pd_site_decode import AUX_SOURCES
+    from pilot_infra.pd_site_prefill import SLICE_SOURCES
+
+    adapter, task, transport, _ = site
+    plan, scope = task["plan"], task["review"]["scope"]
+    for node in plan["nodes"]:
+        node["gpu_ids"] = [1, 5] if node["role"] == "prefill" else [0, 2, 4, 6]
+    roles = {n["role"]: {"gpu_ids": n["gpu_ids"], "server_id": n["server_id"]} for n in plan["nodes"]}
+    routes = [{"head_start": 2*r, "head_end": 2*r+2, "prefill_ranks": [r//2], "decode_rank": r} for r in range(4)]
+    layout = {"status": "planned", "layer_start": 0, "layer_end": 2, "kv_heads": 8, "roles": roles, "routes": routes,
+              "architecture": "Qwen3ForCausalLM", "sglang_version": "0.5.17", "environment_sha256": "9"*64,
+              "model_manifest_sha256": scope["nodes"][0]["model_digest"], "image_digest": scope["nodes"][0]["image_digest"],
+              "connector": connector_head_slices(8, roles, routes, {"head_dim": 16, "dtype": "bfloat16"})}
+    scope.update(**head_slice_scope(layout), plan_digest=digest(plan), commands_digest=digest(review_material(plan, site=True)))
+    task.update(plan_digest=digest(plan))
+    task["review"]["digest"] = digest(scope)
+    profiles = adapter.site_enrollment(task)["nodes"]
+    for node, profile in zip(plan["nodes"], profiles, strict=True):
+        expected = SLICE_SOURCES if node["role"] == "prefill" else AUX_SOURCES
+        assert profile["recipe"]["head_slice_sources"] == expected
+        adapter._call(task, node, "admit", with_recipe=True)
+        assert transport.calls[-1][2]["body"]["head_slice_sources"] == expected
+        with pytest.raises(ValueError, match="配方冲突"):
+            adapter._call(task, node, "admit", {"head_slice_sources": {}}, with_recipe=True)
+    pins = scope.pop("head_slice_sources")
+    for corrupted in (None, {"decode": pins["prefill"], "prefill": pins["decode"]}):
+        if corrupted is not None:
+            scope["head_slice_sources"] = corrupted
+        task["review"]["digest"] = digest(scope)
+        with pytest.raises(ValueError, match="重新审阅"):
+            adapter.site_enrollment(task)
+        for node in plan["nodes"]:
+            assert adapter.fence(task, node)["fenced"]
+
+
 def test_host_relay_sends_only_reviewed_prelaunch_probe_to_control(site):
     adapter, task, transport, servers = site
     task.update(status="draft", run_id=None)
@@ -307,6 +345,109 @@ def test_rdma_checked_destination_survives_formal_collection_and_archive(site, d
     task.update(execution_backend="pd_site_v1", site_collection=original, evidence={"site_collection_sha256": collection_digest(original)})
     original["transfer_verification"] = {"status": "verified"}
     assert DistributedService._read_record(json.dumps(task))["site_collection"]["transfer_verification"] == decision
+
+
+@pytest.mark.pilot_scenario("cross_node")
+@pytest.mark.parametrize("defect", ["none", "wrong_device", "changed_namespace", "old_review", "missing_path", "changed_registration",
+                                     "paired", "wrong_peer", "wrong_rx_vf", "missing_peer", "unfrozen_receiver"])
+def test_registered_sender_queue_survives_request_and_archive_without_promoting_peer(site, defect):
+    from pilot_infra.distributed_service import DistributedService
+    from pilot_infra.pd_site_collection import collection_digest
+    from pilot_infra.rdma_topology import sender_vf_profile
+    from tests.test_pd_rdma_candidate import add_queue_path, native_call
+
+    adapter, task, transport, _ = site
+    ns = {"boot_id": "10000000-0000-0000-0000-000000000001", "name": "assigned", "device": 4, "inode": 102,
+          "hcas": {"mlx0": {"pci": "0000:42:00.3", "port": 1}}}
+    vf = sender_vf_profile({"namespace": ns, "verbs": {"mlx0": {"name": "uverbs0", "major_minor": "231:48"}}})
+    paired = defect in {"paired", "wrong_peer", "wrong_rx_vf", "missing_peer", "unfrozen_receiver"}
+    receiver_ns = {**ns, "inode": 104, "hcas": {"mlx1": {"pci": "0000:42:00.5", "port": 2}}}
+    rx = sender_vf_profile({"namespace": receiver_ns, "verbs": {"mlx1": {"name": "uverbs3", "major_minor": "231:52"}}})
+    plan, scope = task["plan"], task["review"]["scope"]
+    plan["pd_transport"] = "rdma"
+    registration = {n["server_id"]: {"control_uid": 101, "observer_uid": 102} for n in plan["nodes"]}
+    node = next(n for n in plan["nodes"] if n["role"] == "prefill")
+    node["rdma_device"] = "mlx0"
+    row = next(r for r in scope["nodes"] if r["role"] == "prefill")
+    if paired:
+        decode_node = next(n for n in plan["nodes"] if n["role"] == "decode")
+        decode_node["rdma_device"] = "mlx1"
+        if defect != "unfrozen_receiver":
+            registration[decode_node["server_id"]]["rdma_namespace"] = receiver_ns
+    if defect != "old_review":
+        registration[node["server_id"]]["rdma_namespace"] = ns
+        write_config(adapter.root, registration)
+    row.update(adapter.inspect_node(plan, node, row))
+    if paired:
+        receiver_row = next(r for r in scope["nodes"] if r["role"] == "decode")
+        receiver_row.update(adapter.inspect_node(plan, decode_node, receiver_row))
+    assert row["pd_site_binding"].get("rdma_namespace_sha256") == (None if defect == "old_review" else digest(ns))
+    task["plan_digest"] = scope["plan_digest"] = digest(plan)
+    task["review"]["digest"] = digest(scope)
+    task["site_readiness"] = adapter.wait_ready(task, lambda: True)
+    if defect == "changed_registration":
+        ns["inode"] += 1
+        write_config(adapter.root, registration)
+        with pytest.raises(ValueError, match="登记"):
+            adapter.confirm_pins(scope["nodes"])
+        with pytest.raises(ValueError, match="绑定"):
+            adapter.wait_ready(task, lambda: True)
+        assert adapter.fence(task, node)["fenced"]
+        return
+
+    def publish(action, reply):
+        from pilot_infra.pd_rdma_targets import _pilot_rdma_coverage
+        from tests.test_pd_rdma_candidate import target_call
+
+        if action != "collect":
+            return
+        if reply["scope"]["role"] == "decode":
+            if paired:
+                report = reply["result"]
+                report.update(model_elf_sha256="3" * 64, receiver_vf=rx)
+                for item in report["ranks"]:
+                    item["receiver_mr"] = {**_pilot_rdma_coverage([("a" * 64, 256, item["received_content"]["kv_bytes"])]), "generation_sha256": "4" * 64}
+                    item["receiver_queues"] = {"path": {**rx["path"], "port": 1 if defect == "wrong_rx_vf" else 2},
+                                               "peers": [["8" * 64, ("9" if defect == "wrong_peer" else "7") * 64, 17]]}
+            return
+        source = reply["result"]["diagnostic"]
+        source.update(model_elf_sha256="f" * 64, sender_vf=vf)
+        if defect == "changed_namespace":
+            vf["namespace_sha256"] = "0" * 64
+        for original in source["ranks"]:
+            native = native_call(original["transfer_source"]["kv_bytes"], room=source["route"]["bootstrap_room"], rank=original["rank"])
+            original["rdma_calls"] = [native if defect == "missing_path" else add_queue_path(native, minor=47 if defect == "wrong_device" else 48)]
+            if paired:
+                rows = add_queue_path(target_call("a" * 64, original["transfer_source"]["kv_bytes"], room=source["route"]["bootstrap_room"], rank=original["rank"]))
+                doorbell = next(i for i,r in enumerate(rows) if r[0] == "doorbell")
+                rows[doorbell][4] = 0
+                if defect != "missing_peer":
+                    rows.insert(doorbell, ["peer_route", 1, 6, "7" * 64, "8" * 64, 21])
+                original["rdma_calls"] = [rows]
+    transport.mutate = publish
+    saved = []
+    outcome = adapter.verify_and_record(task, lambda item: saved.append(copy.deepcopy(item)))
+    assert not outcome["passed"]
+    receipt = saved[-1]
+    result = receipt["transfer_verification"]
+    assert result["status"] == "unconfirmed"
+    if defect in {"changed_namespace", "wrong_device"}:
+        assert result == {"status": "unconfirmed", "reason": "rdma_sender_vf_mismatch", "role": "prefill", "rank": 0}
+    elif paired:
+        if defect in {"wrong_peer", "wrong_rx_vf"}:
+            assert result["reason"] == ("rdma_peer_mismatch" if defect == "wrong_peer" else "rdma_receiver_vf_mismatch")
+        else:
+            assert result.get("paired_queue_ranks") == ([0] if defect == "paired" else None)
+            assert result.get("receiver_vf_ranks") == (None if defect == "unfrozen_receiver" else [0])
+            assert ("queue_vf_identity" in result["missing_evidence"]) == (defect != "paired")
+            if defect == "paired":
+                assert result["missing_evidence"] == ["managed_rdma_model_runtime"]
+    else:
+        assert result.get("sender_vf_ranks") == ([0] if defect == "none" else None)
+        assert "queue_vf_identity" in result["missing_evidence"]
+    task.update(execution_backend="pd_site_v1", site_collection=receipt, evidence={"site_collection_sha256": collection_digest(receipt)})
+    receipt["transfer_verification"] = {"status": "verified"}
+    assert DistributedService._read_record(json.dumps(task))["site_collection"]["transfer_verification"] == result
 
 
 @pytest.mark.pilot_scenario("cross_node")

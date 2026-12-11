@@ -14,11 +14,18 @@ import threading
 from pathlib import Path
 
 from .pd_participants import device_partition, prefill_state_requirements
-from .pd_rdma_targets import valid_receiver
+from .pd_rdma_targets import valid_queues, valid_receiver
 from .pd_site_capture import MAX_PACKETS, SiteDecodeCapture
 from .pd_site_content import valid_content, valid_reuse
-from .pd_site_decode import AUX_PINS, AUX_SOURCES, CANDIDATE, CONTENT_PINS, DECODE_PINS
-from .pd_site_decode import RDMA_SOURCES as DECODE_RDMA
+from .pd_site_decode import (
+    AUX_PINS,
+    AUX_SOURCES,
+    CANDIDATE,
+    CONTENT_PINS,
+    DECODE_PINS,
+    RDMA_PAIR_SOURCES,
+    RDMA_PINS,
+)
 from .pd_site_model_elf import observe_model_elf
 from .pd_site_observer_store import PDObserverStore, _private, _read, _site_scope
 from .pd_site_prefill import (
@@ -28,11 +35,17 @@ from .pd_site_prefill import (
     PREFILL_CANDIDATE,
     RDMA_SOURCES,
     SINGLE_CHUNK_SOURCES,
+    SLICE_SOURCES,
+    TP2_TP4_SLICE_SOURCES,
 )
 from .pd_site_prefill_capture import SitePrefillCapture, diagnostic_receipt
 from .pd_site_probe import ONLINE_PROTOCOL, _reject_number, _unique
+from .pd_site_protocol import rdma_model_material
 from .pd_site_runtime import observe_runtime
 from .pd_site_serving import PDOnlineRequests
+from .rdma_topology import sender_vf_profile
+
+DECODE_RDMA = RDMA_PINS[0]
 
 
 def observation_digest(value):
@@ -88,10 +101,16 @@ def _check_inventory(result, scope, body):
     fields = {"pd_state_manifest"} if scope["role"] == "prefill" else set()
     if parallel is not None:
         fields.add("pd_device_partition")
-    if (type(result) is not dict or set(result) != fields or node.get("role") != scope["role"]
+    model = type(result) is dict and "rdma_model" in result
+    if (type(result) is not dict or set(result) != fields | ({"rdma_model"} if model else set()) or node.get("role") != scope["role"]
             or node.get("server_id") != scope["server_id"] or not _gpu_ids(gpus)):
         raise ValueError("Incomplete independent PD inventory")
-    for manifest in result.values():
+    if model:
+        if body.get("transport") != "rdma":
+            raise ValueError("RDMA inventory belongs to a different transport")
+        rdma_model_material(result["rdma_model"])
+    for field in fields:
+        manifest = result[field]
         if (type(manifest) is not dict or type(manifest.get("schema_version")) is not int
                 or manifest["schema_version"] != 1 or manifest.get("inspection_complete") is not True
                 or any(manifest.get(k) != scope[k] for k in ("image_digest", "model_digest", "node_identity"))):
@@ -157,6 +176,9 @@ class PDSiteObserver:
             raise ValueError("PD observer needs its active original prelaunch enrollment")
         return record
 
+    def _capture_required(self, role, frozen):
+        return role == "decode" or "head_slice_sources" in frozen or "rdma_model" in frozen or (self.root / "prefill-channel.json").exists()
+
     def _reserve(self, scope, frozen):
         with self._lock:
             for key in list(self._captures):
@@ -216,7 +238,13 @@ class PDSiteObserver:
                     if info.get("model_digest") != scope["model_digest"] or not _gpu_ids(info.get("gpu_ids")):
                         raise ValueError("Missing observed model or physical GPU mapping")
                     report.update(model_digest=scope["model_digest"], gpu_ids=info["gpu_ids"])
-                    if arm and (scope["role"] == "decode" or (self.root / "prefill-channel.json").exists()):
+                    if "rdma_model" in frozen:
+                        pid = info["watch"]["init_pid"]
+                        init = observe_runtime({"init_pid": pid, "role_pids": [pid]}, info["netns"])
+                        if init["container_id"] != identity["container_id"] or observe_runtime(info["watch"], info["netns"]) != identity:
+                            raise ValueError("Managed RDMA model changed during readiness")
+                        report["init_runtime_sha256"] = init["runtime_sha256"]
+                    if arm and self._capture_required(scope["role"], frozen):
                         self._arm_engine(scope, frozen, info)
             result[name] = report
         return result
@@ -225,26 +253,33 @@ class PDSiteObserver:
         source = info.get("capture")
         fields = {"route_pid", "rank_pids", "engine_uid", "parallel", "loaded_sources"}
         prefill = scope["role"] == "prefill"
-        allowed = (fields, fields | {"review_scope"}) if prefill else (fields,)
-        pins = (PREFILL_CANDIDATE, RDMA_SOURCES) if prefill else DECODE_PINS
+        allowed = (fields, fields | {"review_scope"}) if prefill or "rdma_receiver_vf" in frozen else (fields,)
+        pins = (PREFILL_CANDIDATE, SLICE_SOURCES, RDMA_SOURCES) if prefill else DECODE_PINS
         if type(source) is not dict or set(source) not in allowed or source["loaded_sources"] not in pins:
             raise ValueError("Missing observed engine processes and loaded source identities")
+        if "head_slice_sources" in frozen and source["loaded_sources"] != frozen["head_slice_sources"]:
+            raise ValueError("Observed head-slice sources differ from the original enrollment")
         binding = {**{k: source[k] for k in fields}, "scope": scope, "acceptance_probe_id": frozen["acceptance_probe_id"],
                    "lease_deadline": frozen["lease_deadline"], "gpu_ids": info["gpu_ids"],
                    "engine_watch": info["watch"], "engine_netns": info["netns"], "engine_identity": info["identity"]}
         if prefill:
             binding["loaded_connector_sha256"] = source["loaded_sources"][CONNECTOR]
-            if "review_scope" in source:
-                review = source["review_scope"]
-                encoded = json.dumps(review, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
-                if (type(review) is not dict or hashlib.sha256(encoded).hexdigest() != scope["review_digest"]
-                        or review.get("plan_digest") != scope["plan_digest"] or type(review.get("nodes")) is not list):
-                    raise ValueError("Prefill producer map differs from the original Host review")
-                rows = [r for r in review["nodes"] if type(r) is dict and r.get("role") == "prefill"
-                        and all(r.get(k) == scope[k] for k in ("server_id", "node_identity", "executor_epoch",
-                                                               "model_digest", "image_digest"))]
-                if len(rows) != 1:
-                    raise ValueError("No matching Prefill model-state review")
+        reviewed_namespace = None
+        if "review_scope" in source:
+            review = source["review_scope"]
+            encoded = json.dumps(review, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
+            if (type(review) is not dict or hashlib.sha256(encoded).hexdigest() != scope["review_digest"]
+                    or review.get("plan_digest") != scope["plan_digest"] or type(review.get("nodes")) is not list):
+                raise ValueError("Model producer map differs from the original Host review")
+            rows = [r for r in review["nodes"] if type(r) is dict and r.get("role") == scope["role"]
+                    and all(r.get(k) == scope[k] for k in ("server_id", "node_identity", "executor_epoch", "model_digest", "image_digest"))]
+            if len(rows) != 1:
+                raise ValueError("No matching model-state review")
+            reviewed_namespace = (rows[0].get("pd_site_binding") or {}).get("rdma_namespace_sha256")
+            if "rdma_model" in frozen and ((review.get("rdma_models") or {}).get(scope["role"]) != frozen["rdma_model"]
+                                           or rows[0].get("rdma_model") != frozen["rdma_model"]):
+                raise ValueError("Managed model capture differs from its original approval")
+            if prefill:
                 manifest = rows[0].get("pd_state_manifest")
                 prefill_state_requirements(manifest, scope, info["gpu_ids"])
                 binding["pd_state_manifest"] = manifest
@@ -257,9 +292,18 @@ class PDSiteObserver:
                 or source["parallel"] != {"tp": len(pids), "dp": 1, "pp": 1}):
             raise ValueError("Incomplete or unsupported PD producer map")
         if "native_elf_sha256" in frozen:
-            if source["loaded_sources"] != (RDMA_SOURCES if prefill else DECODE_RDMA):
+            if source["loaded_sources"] not in ((RDMA_SOURCES,) if prefill else RDMA_PINS):
                 raise ValueError("Native library enrollment requires the RDMA sources")
             binding["native_elf_sha256"] = frozen["native_elf_sha256"]
+        vf_key = "rdma_sender_vf" if prefill else "rdma_receiver_vf"
+        if vf_key in frozen:
+            profile = frozen[vf_key]
+            vf = sender_vf_profile(profile)
+            if ("native_elf_sha256" not in binding or reviewed_namespace != vf["namespace_sha256"]
+                    or not prefill and source["loaded_sources"] != RDMA_PAIR_SOURCES
+                    or vf["path"]["netns"] != binding["engine_netns"]):
+                raise ValueError("Model VF namespace or Host review differs")
+            binding[vf_key] = profile
         return binding
 
     def _arm_engine(self, scope, frozen, info):
@@ -326,8 +370,11 @@ class PDSiteObserver:
         if (type(summary) is not dict or type(result) is not dict
                 or summary.get("scope") != scope or summary.get("request_id") != marker
                 or summary.get("source_sha256") not in DECODE_PINS
-                or "model_elf_sha256" in result and (summary["source_sha256"] != DECODE_RDMA
+                or "head_slice_sources" in frozen and summary.get("source_sha256") != frozen["head_slice_sources"]
+                or "model_elf_sha256" in result and (summary["source_sha256"] not in RDMA_PINS
                     or not _sha(result["model_elf_sha256"]) or result["model_elf_sha256"] != frozen.get("native_elf_sha256"))
+                or "receiver_vf" in result and (summary["source_sha256"] != RDMA_PAIR_SOURCES or "model_elf_sha256" not in result
+                    or result["receiver_vf"] != sender_vf_profile(frozen.get("rdma_receiver_vf")))
                 or ("aux_tcp_writes" in result) != (summary["source_sha256"] in AUX_PINS)
                 or not _sha(summary.get("packets_sha256"))
                 or summary.get("result_sha256") != observation_digest(result)
@@ -337,9 +384,11 @@ class PDSiteObserver:
         if (type(ranks) is not list or len(ranks) != len(gpus)
                 or any(type(row) is not dict or row.get("rank") != i or row.get("gpu_id") != gpu
                        or ("received_content" in row) != ("received_location_sha256" in row)
-                       or "receiver_mr" in row and (summary["source_sha256"] != DECODE_RDMA
+                       or "receiver_mr" in row and (summary["source_sha256"] not in RDMA_PINS
                             or not valid_receiver(row["receiver_mr"], row.get("received_content")))
-                       or "reused_prefix" in row and (summary["source_sha256"] not in (CANDIDATE, AUX_SOURCES, DECODE_RDMA)
+                       or "receiver_queues" in row and (summary["source_sha256"] != RDMA_PAIR_SOURCES
+                            or "receiver_mr" not in row or not valid_queues(row["receiver_queues"]))
+                       or "reused_prefix" in row and (summary["source_sha256"] not in (CANDIDATE, AUX_SOURCES, *RDMA_PINS)
                             or not valid_reuse(row["reused_prefix"], row.get("received_content")))
                        or "received_content" in row and (summary["source_sha256"] not in CONTENT_PINS
                             or not valid_content(row["received_content"]) or not _sha(row["received_location_sha256"]))
@@ -367,7 +416,10 @@ class PDSiteObserver:
                 or record.get("status") not in ("observed", "unconfirmed")
                 or "model_elf_sha256" in record and (record.get("source_sha256") != RDMA_SOURCES
                     or not _sha(record["model_elf_sha256"]) or record["model_elf_sha256"] != frozen.get("native_elf_sha256"))
-                or record.get("source_sha256") not in (PREFILL_CANDIDATE, RDMA_SOURCES, FULL_TRANSFER_SOURCES, SINGLE_CHUNK_SOURCES, PRE_CONTENT_SOURCES)
+                or "sender_vf" in record and ("rdma_sender_vf" not in frozen or "model_elf_sha256" not in record
+                    or record["sender_vf"] != sender_vf_profile(frozen["rdma_sender_vf"]))
+                or record.get("source_sha256") not in (PREFILL_CANDIDATE, SLICE_SOURCES, TP2_TP4_SLICE_SOURCES, RDMA_SOURCES, FULL_TRANSFER_SOURCES, SINGLE_CHUNK_SOURCES, PRE_CONTENT_SOURCES)
+                or "head_slice_sources" in frozen and record.get("source_sha256") != frozen["head_slice_sources"]
                 or type(seal) is not dict or not _gpu_ids(seal.get("gpu_ids")) or seal["gpu_ids"] != gpus
                 or seal.get("diagnostic_sha256") != observation_digest(record)):
             raise ValueError("Sealed Prefill diagnostic differs from its original capture")
@@ -452,7 +504,7 @@ class PDSiteObserver:
             result = self.store.baseline(request, await_sample=self.await_baseline)
             with self._lock:
                 frozen = self._record(scope)["enrollment"]
-                if scope["role"] == "decode" or (self.root / "prefill-channel.json").exists():
+                if self._capture_required(scope["role"], frozen):
                     self._reserve(scope, frozen)
                 return result
         if action == "readiness" and not body:

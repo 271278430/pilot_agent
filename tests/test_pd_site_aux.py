@@ -61,9 +61,10 @@ def exercise_receiver(connector, codec):
 
 
 @pytest.mark.parametrize("defect", ["valid", "unknown_codec", "legacy", "foreign_pid", "bool_length", "foreign_room", "payload_leak"])
-def test_only_confirmed_rank_writes_from_loaded_codec_are_returned(capture, defect):
+@pytest.mark.parametrize("pins", [decode.AUX_SOURCES, decode.RDMA_PAIR_SOURCES], ids=["tcp", "rdma"])
+def test_only_confirmed_rank_writes_from_loaded_codec_are_returned(capture, defect, pins):
     _, frozen, window, collect = capture
-    frozen["loaded_sources"] = dict(decode.AUX_SOURCES)
+    frozen["loaded_sources"] = dict(pins)
     data = b"local synthetic auxiliary bytes"
     event = {"kind": "aux_tcp_written", "room": 12, "rank": 0, "buffer_index": 0, "aux_index": 3,
              "buffer_count": 1, "payload_bytes": len(data), "payload_sha256": hashlib.sha256(data).hexdigest()}

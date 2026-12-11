@@ -32,6 +32,10 @@ PREFILL_CANDIDATE = {CHAT: "5ccced292852d01a9e86ab4649650bb583cdf2170ddb20252382
                      SCHEDULER: "49e1f0ffac180c278917bc28eb7fd481eaec0e88fa71dceac814a3e2d284ead3",
                      CONNECTOR: CANDIDATE_SHA256}
 RDMA_SOURCES = {**PREFILL_CANDIDATE, CONNECTOR: "e49252e9b3b40c57bd39b57206eaf72dc21ab2902b8c9d1335ee026b5ec7e768"}
+TP2_TP4_SLICE_SOURCES = {**PREFILL_CANDIDATE, CONNECTOR: "f6d365b4cbc6129e8967112ce4657965a158a6353c26653c461363346eed19fe",
+                 SCHEDULER: "b436a533fa3041fa854ad7ede1bdf3bd352bb7b35bc027f35d79a7460d77f7a6"}
+SLICE_SOURCES = {**PREFILL_CANDIDATE, CONNECTOR: "195871fa9630f4d4101f7289e3b977ac9f4ab517a68c7e8255336591576f55c4",
+                 SCHEDULER: "3c16307ec25b45c75531929caad2cc26dbab5821796912b397c118b55719af0f"}
 FULL_TRANSFER_SOURCES = {**PREFILL_CANDIDATE, SCHEDULER: "ec34c27fadc546a4efe5c09f4122537be00bb05386f8ef134d31e28d1c7364f1"}
 SINGLE_CHUNK_SOURCES = {**PREFILL_CANDIDATE, SCHEDULER: "23039da8c386fa56b56b41ea4804de8320c4494eff53a07a179a98813a2e5b37",
                         CONNECTOR: "a3e58ae70758f423d74ceb8c39400a7326ee20a0439239703868946cf4931bdf"}
@@ -557,6 +561,226 @@ def build_site_prefill_sources(originals):
     return result
 
 
+def _pilot_slice_trace(manager, chunk, peer, session, src_pages, dst_pages, ptrs, dst_rank, dst_tp, dst_size, dst_layers):
+    try:
+        import hashlib
+        import json
+        import operator
+        import os
+        from threading import Lock
+
+        args = manager.kv_args
+        gate = _pilot_site_pages.get((os.getpid(), "rank-" + str(manager.attn_tp_rank)))
+        if gate is None or gate[0][0] != 1 or not chunk.is_last_chunk or chunk.index_slice.start != 0:
+            return
+        p, d, rank = manager.attn_tp_size, dst_tp, manager.attn_tp_rank
+        heads, page = args.total_kv_head_num, args.page_size
+        registered = None
+        if p < d:
+            registration = manager.decode_kv_args_table[session]
+            if (peer.mooncake_session_id != session or manager.transfer_infos[chunk.room].get(session) is not peer
+                    or (registration.mooncake_session_id, registration.endpoint, registration.dst_port) != (session, peer.endpoint, peer.dst_port)
+                    or (registration.dst_tp_rank, registration.dst_attn_tp_size, registration.dst_kv_item_len) != (dst_rank, d, dst_size)
+                    or list(registration.dst_kv_ptrs) != list(ptrs) or list(registration.dst_kv_layer_ids) != list(dst_layers or [])):
+                return
+            registered = (session, peer, registration)
+        if (peer.is_dummy or peer.room != chunk.room or not 1 <= rank + 1 <= p <= 8 or not 0 <= dst_rank < d <= 8
+                or d == p or manager.pp_size != 1 or args.engine_rank != rank or args.state_types or args.num_draft_entries
+                or not 1 <= heads <= 65536 or heads % p or heads % d or max(p,d) % min(p,d)
+                or not 1 <= page <= 65536 or not 1 <= len(src_pages) == len(dst_pages) <= 2048
+                or len(src_pages) * page > 65536 or chunk.index_slice.stop != len(src_pages)
+                or chunk.index_slice.step not in (None, 1)):
+            return
+        first, target = (list(map(operator.index, seq)) for seq in (src_pages, dst_pages))
+        if (first != list(chunk.prefill_kv_indices) or target != list(peer.dst_kv_indices)
+                or min(first + target) < 0 or len(set(first)) != len(first) or len(set(target)) != len(target)):
+            return
+        source, dest = (list(map(operator.index, seq)) for seq in (args.kv_data_ptrs, ptrs))
+        sizes = list(map(operator.index, args.kv_item_lens))
+        n = len(sizes)
+        if (not 2 <= n == len(source) == len(dest) <= 4096 // len(first) or n % 2 or len(set(sizes)) != 1
+                or len(set(source)) != n or len(set(dest)) != n or min(source + dest) <= 0
+                or list(getattr(args, "kv_layer_ids", []) or []) != list(dst_layers or [])
+                or sizes[0] <= 0 or sizes[0] * len(first) * n > 64 * 1024**2):
+            return
+        a, b = heads // p, heads // d
+        start, end = max(rank * a, dst_rank * b), min((rank + 1) * a, (dst_rank + 1) * b)
+        size, rem = divmod(sizes[0], page * a)
+        if end <= start or rem or size <= 0 or dst_size != page * b * size:
+            return
+        def location(pages, bases, lengths):
+            data = [pages, None, bases, lengths, [], []]
+            return hashlib.sha256(json.dumps(data, separators=(",", ":")).encode()).hexdigest()
+        info = {"target": dst_rank, "target_tp": d, "heads": heads, "head_start": start, "head_end": end,
+                "pages": len(first), "page_size": page, "buffers": n, "head_bytes": size,
+                "source_location_sha256": location(first, source, sizes),
+                "destination_location_sha256": location(target, dest, [dst_size] * n)}
+        return (info, dict(zip(source, dest, strict=True)), first, target, a, b, rank, registered, {}, Lock())
+    except Exception:
+        return
+
+
+def _pilot_slice_layer(trace, sp, dp, sources, targets, lengths, status):
+    if trace is None:
+        return
+    info, pairs, first, target, a, b, rank, _, seen, lock = trace
+    try:
+        unit, page = info["head_bytes"], info["page_size"]
+        begin, end = info["head_start"], info["head_end"]
+        src_offset = (begin - a * rank) * unit
+        dst_offset = (begin - b * info["target"]) * unit
+        length = (end - begin) * unit
+        valid = (type(status) is int and status == 0 and pairs.get(sp) == dp
+                 and len(sources) == len(targets) == len(lengths) == len(first) * page
+                 and all(sources[i] == sp + (first[i // page] * page + i % page) * a * unit + src_offset
+                         and targets[i] == dp + (target[i // page] * page + i % page) * b * unit + dst_offset
+                         and lengths[i] == length for i in range(len(lengths))))
+        with lock:
+            seen[sp] = sum(lengths) if valid and sp not in seen else 0
+    except Exception:
+        with lock:
+            seen[sp] = 0
+
+
+def _pilot_slice_done(manager, chunk, trace):
+    if trace is None:
+        return
+    try:
+        info, pairs, _, _, _, _, _, registered, seen, lock = trace
+        if registered:
+            session, peer, registration = registered
+            if (manager.transfer_infos[chunk.room].get(session) is not peer or manager.decode_kv_args_table.get(session) is not registration
+                    or list(registration.dst_kv_ptrs) != list(pairs.values())):
+                return
+        with lock:
+            if seen.keys() == pairs.keys() and all(seen.values()):
+                _pilot_worker_event(manager, chunk, "slice_complete", transfer={**info, "completed_bytes": sum(seen.values())})
+    except Exception:
+        return
+
+
+def _pilot_aux_target(manager, req):
+    try:
+        session = req.mooncake_session_id
+        peer = manager.decode_kv_args_table[session]
+        if (not req.is_dummy and manager.transfer_infos[req.room].get(session) is req
+                and (peer.mooncake_session_id, peer.endpoint, peer.dst_port) == (session, req.endpoint, req.dst_port)
+                and manager.attn_tp_size < peer.dst_attn_tp_size <= 8 and 0 <= peer.dst_tp_rank < peer.dst_attn_tp_size):
+            return {"target_rank": peer.dst_tp_rank, "target_tp": peer.dst_attn_tp_size}
+    except Exception:
+        pass
+    return {}
+
+
+def _pilot_slice_payloads(manager, pool, req, args, pages, layers):
+    try:
+        import hashlib
+        import json
+
+        import torch
+
+        if (args.state_types or args.num_draft_entries or pool is not getattr(pool, "full_kv_pool", pool)
+                or not 1 <= len(pages) <= 2048 or any(type(i) is not int or i < 0 for i in pages)):
+            return {}
+        rank, p, heads = manager.attn_tp_rank, manager.attn_tp_size, args.total_kv_head_num
+        buffers = [*pool.k_buffer, *pool.v_buffer]
+        if (not 1 <= p < 8 or not 0 <= rank < p or not 1 <= heads <= 65536 or heads % p
+                or len(buffers) != 2 * layers or len(buffers) * len(pages) > 4096):
+            return {}
+        local = heads // p
+        registrations = {}
+        sizes = set()
+        active = manager.transfer_infos[req.bootstrap_room]
+        if not 1 <= len(active) <= 8:
+            return {}
+        for session, peer in active.items():
+            entry = manager.decode_kv_args_table[session]
+            if (peer.is_dummy or peer.room != req.bootstrap_room or peer.required_dst_info_num != len(active)
+                    or peer.mooncake_session_id != session or (entry.mooncake_session_id, entry.endpoint, entry.dst_port) != (session, peer.endpoint, peer.dst_port)
+                    or type(entry.dst_tp_rank) is not int or entry.dst_tp_rank in registrations or type(entry.dst_attn_tp_size) is not int):
+                return {}
+            registrations[entry.dst_tp_rank] = entry
+            sizes.add(entry.dst_attn_tp_size)
+        if len(sizes) != 1:
+            return {}
+        d, = sizes
+        if not p < d <= 8 or heads % d or d % p or len(active) != d // p:
+            return {}
+        peers = range(rank * (d // p), (rank + 1) * (d // p))
+        if set(registrations) != set(peers):
+            return {}
+        digests = {str(v): hashlib.sha256() for v in peers}
+        layout = []
+        item = args.kv_item_lens[0]
+        layout_matches = (args.page_size == 1 and len(args.kv_item_lens) == len(buffers)
+                          and all(size == item for size in args.kv_item_lens)
+                          and all(entry.dst_kv_item_len * (d // p) == item and len(entry.dst_kv_ptrs) == len(buffers)
+                                  and list(entry.dst_kv_layer_ids) == list(args.kv_layer_ids or []) for entry in registrations.values()))
+        for i, tensor in enumerate(buffers):
+            if (tensor.ndim != 3 or tensor.shape[1] != local or tensor.data_ptr() != args.kv_data_ptrs[i]
+                    or not tensor.is_contiguous() or tensor[0].nbytes * args.page_size != args.kv_item_lens[i]):
+                return {}
+            if layout_matches and str(tensor.dtype) == "torch.bfloat16" and int(tensor.shape[2]) * local * 2 == item:
+                layer_id = args.kv_layer_ids[i] if args.kv_layer_ids else None
+                layout.append(["k" if i < layers else "v", i % layers, layer_id, "torch.bfloat16",
+                               [heads // d, int(tensor.shape[2])], 1, len(pages), args.kv_item_lens[i] // (d // p)])
+            for index in pages:
+                block = tensor[index * args.page_size:(index + 1) * args.page_size].detach().view(torch.uint8).cpu().numpy()
+                if block.nbytes != args.kv_item_lens[i] or block.nbytes % (args.page_size * local):
+                    return {}
+                raw = memoryview(block).cast("B")
+                stride = block.nbytes // args.page_size
+                size = stride // (d // p)
+                for dst in peers:
+                    start = (dst % (d // p)) * size
+                    part = hashlib.sha256()
+                    for token in range(args.page_size):
+                        begin = token * stride + start
+                        part.update(raw[begin:begin + size])
+                    digests[str(dst)].update(part.digest())
+        details = {}
+        if len(layout) == len(buffers) and len({tuple(row[4]) for row in layout}) == 1:
+            data = json.dumps(layout, separators=(",", ":"), allow_nan=False).encode()
+            details["target_layout_sha256"] = hashlib.sha256(data).hexdigest()
+        return {"target_tp": d, "payloads": {k: h.hexdigest() for k, h in digests.items()}, **details}
+    except Exception:
+        return {}
+
+
+def build_slice_sources(originals):
+    result = build_site_prefill_sources(originals)
+    def replace(source, before, after):
+        if source.count(before) != 1:
+            raise ValueError("Unsupported SGLang head-sliced transfer")
+        return source.replace(before, after)
+    connector = result[CONNECTOR]
+    anchor = '                                target_rank_registration_info.dst_kv_layer_ids,\n                            )\n                        if ret != 0:'
+    connector = replace(connector, anchor, anchor.replace('                            )', '                                pilot_scope=(kv_chunk, req),\n                            )'))
+    start = connector.index("    def send_kvcache_slice(")
+    end = connector.index("\n    def ", start + 5)
+    original = connector[start:end]
+    method = replace(original, "        dst_layer_ids: Optional[List[int]] = None,\n", "        dst_layer_ids: Optional[List[int]] = None,\n        pilot_scope=None,\n")
+    anchor = "        futures = []\n"
+    method = replace(method, anchor, "        trace = (_pilot_slice_trace(self, *pilot_scope, mooncake_session_id, prefill_kv_indices, dst_kv_indices, dst_kv_ptrs,\n"
+                     "                                    dst_tp_rank, dst_attn_tp_size, dst_kv_item_len, dst_layer_ids) if pilot_scope else None)\n" + anchor)
+    anchor = "            return self.engine.batch_transfer_sync(\n                mooncake_session_id, src_addr_list, dst_addr_list, length_list\n            )"
+    method = replace(method, anchor, anchor.replace("return self", "status = self") + "\n            _pilot_slice_layer(trace, src_layer_ptr, dst_layer_ptr, src_addr_list, dst_addr_list, length_list, status)\n            return status")
+    anchor = "\n        return 0\n"
+    method = replace(method, anchor, "\n        if trace is not None:\n            _pilot_slice_done(self, pilot_scope[0], trace)\n        return 0\n")
+    connector = connector[:start] + method + connector[end:]
+    anchor = "aux_index=req.dst_aux_index, payload_bytes=len(data), payload_sha256=hashlib.sha256(data).hexdigest())"
+    connector = replace(connector, anchor, anchor[:-1] + ", **_pilot_aux_target(manager, req))")
+    result[CONNECTOR] = connector + "\n\n" + "\n\n".join(inspect.getsource(fn) for fn in (_pilot_slice_trace, _pilot_slice_layer, _pilot_slice_done, _pilot_aux_target))
+    anchor = 'rid=req.rid, summary=summary, location_sha256=location, **ranges)'
+    result[SCHEDULER] = replace(result[SCHEDULER], anchor, 'rid=req.rid, summary=summary, location_sha256=location, **ranges,\n'
+                                '                                     **({"head_slices": slices} if not cached and not boundaries and (slices := _pilot_slice_payloads(manager, queue.token_to_kv_pool, req, args, pages, scheduler.model_config.num_hidden_layers)) else {}))') + "\n\n" + inspect.getsource(_pilot_slice_payloads)
+    for name in (CONNECTOR, SCHEDULER):
+        compile(result[name], name, "exec")
+    if {k: hashlib.sha256(v.encode()).hexdigest() for k, v in result.items()} != SLICE_SOURCES:
+        raise ValueError("SGLang head-slice observation differs from its reviewed sources")
+    return result
+
+
 def _sequence_contiguous(events):
     seq = sorted(e["seq"] for e in events)
     continuous = bool(seq) and all(right == left + 1 for left, right in zip(seq[:-1], seq[1:], strict=True))
@@ -724,7 +948,7 @@ def _chunks(events, room):
                 if type(event["registered_kv_mapping"]) is not bool:
                     raise ValueError("Invalid KV mapping observation")
                 row["registered_kv_mapping"] = event["registered_kv_mapping"]
-        elif kind not in {"dead_peer", "room_failed", "queue_failed", "no_peer", "unregistered_peer",
+        elif kind not in {"dead_peer", "room_failed", "queue_failed", "no_peer", "unregistered_peer", "slice_complete",
                           "short_destination", "custom_pool", "staging", "slice", "direct_exception"}:
             raise ValueError("Unrecognized Prefill connector event")
     return list(chunks.values())
@@ -786,6 +1010,80 @@ def _transfer_source(events, room, row, required):
     return proof
 
 
+def valid_head_transfer(item, rank, p):
+    fields = {"target", "target_tp", "heads", "head_start", "head_end", "pages", "page_size", "buffers", "head_bytes",
+              "completed_bytes", "source_location_sha256", "destination_location_sha256"}
+    if (type(item) is not dict or set(item) - {"payload_sha256", "target_layout_sha256", "aux_sends"} != fields or not 1 <= p <= 8 or not 0 <= rank < p
+            or any(type(v) is not str or not re.fullmatch("[a-f0-9]{64}", v) for k,v in item.items() if k.endswith("sha256"))
+            or any(type(v) is not int for k,v in item.items() if not k.endswith("sha256") and k != "aux_sends")):
+        return False
+    d, heads, target = item["target_tp"], item["heads"], item["target"]
+    if (not 1 <= d <= 8 or d == p or not 0 <= target < d or not 1 <= heads <= 65536
+            or heads % p or heads % d or max(p,d) % min(p,d) or {"payload_sha256", "aux_sends"} & item.keys() and p > d
+            or "target_layout_sha256" in item and (p >= d or item["page_size"] != 1 or "payload_sha256" not in item)):
+        return False
+    start, end = max(rank * (heads // p), target * (heads // d)), min((rank + 1) * (heads // p), (target + 1) * (heads // d))
+    pages, page, buffers, unit = (item[k] for k in ("pages", "page_size", "buffers", "head_bytes"))
+    return (end > start and (item["head_start"], item["head_end"]) == (start, end) and 1 <= pages <= 2048
+            and 1 <= page <= 65536 // pages and 2 <= buffers <= 4096 // pages and buffers % 2 == 0
+            and unit > 0 and 0 < pages * page * buffers * unit * (end - start) == item["completed_bytes"] <= 64 * 1024**2)
+
+
+def _completed_slices(events, room, rank, p, required):
+    selected = sorted((e for e in events if e["room"] == room), key=lambda e: e["seq"])
+    if required != set() or not _sequence_contiguous(events):
+        return []
+    bindings = [e for e in selected if e["kind"] == "request_binding"]
+    samples = [e for e in selected if e["kind"] == "expected_content"]
+    schedules = [e for e in selected if e["kind"] == "schedule"]
+    if len(bindings) != 1 or len(samples) != 1 or len(schedules) != 1:
+        return []
+    sample, schedule = samples[0], schedules[0]
+    summary = sample.get("summary")
+    if (bindings[0] != selected[0] or sample["rid"] != bindings[0]["rid"] or not sample["seq"] < schedule["seq"]
+            or not valid_content(summary) or summary["state_buffers"] or "reused_prefix" in sample
+            or not schedule["final"] or schedule["start"] != 0 or schedule["stop"] != summary["pages"]
+            or schedule["step"] not in (None, 1) or schedule["should_skip"]):
+        return []
+    complete_window = all(e["kind"] in {"request_binding", "expected_content", "schedule", "peer", "slice", "slice_complete",
+                                        "state_layout", "state_skipped", "aux_begin", "aux_tcp", "aux_tcp_send", "aux_return"}
+                          for e in selected)
+    evidence = []
+    for i, event in enumerate(selected):
+        if event["kind"] != "slice_complete":
+            continue
+        edge = event.get("transfer")
+        if (not valid_head_transfer(edge, rank, p) or {"payload_sha256", "target_layout_sha256", "aux_sends"} & edge.keys()
+                or [e["kind"] for e in selected[max(0,i-2):i]] != ["peer", "slice"] or selected[i-2]["dummy"]
+                or any(event[k] != schedule[k] for k in ("final", "start", "stop", "step"))
+                or event["seq"] <= schedule["seq"] or sample["location_sha256"] != edge["source_location_sha256"]
+                or edge["buffers"] != summary["kv_buffers"] or edge["pages"] != summary["pages"]
+                or edge["pages"] * edge["buffers"] * edge["page_size"] * edge["head_bytes"] * (edge["heads"] // p) != summary["kv_bytes"]):
+            return []
+        payloads = sample.get("head_slices", {})
+        if payloads.get("target_tp") == edge["target_tp"] and str(edge["target"]) in payloads.get("payloads", {}):
+            edge = {**edge, "payload_sha256": payloads["payloads"][str(edge["target"])]}
+        if p < edge["target_tp"]:
+            end = next((j for j in range(i+1, len(selected)) if selected[j]["kind"] == "peer"), len(selected))
+            aux = [e for e in selected[i+1:end] if e["kind"].startswith("aux_")]
+            if all(e.get("target_rank") == edge["target"] and e.get("target_tp") == edge["target_tp"]
+                   for e in aux if e["kind"] == "aux_tcp_send"):
+                sends = _tcp_sends([_component_event(e) for e in aux], room, rank)
+                if sends:
+                    edge = {**edge, "aux_sends": [{**s, "rank": edge["target"]} for s in sends]}
+            rest = selected[i+1:end]
+            if (complete_window and set(payloads) == {"target_tp", "payloads", "target_layout_sha256"} and len(rest) >= 6
+                    and [e["kind"] for e in rest[:2]] == ["state_layout", "state_skipped"] and not rest[0].get("types")
+                    and len(aux) == len(rest) - 2 and rest[2:] == aux and "aux_sends" in edge):
+                edge = {**edge, "target_layout_sha256": payloads["target_layout_sha256"]}
+        if not valid_head_transfer(edge, rank, p):
+            return []
+        evidence.append(edge)
+    if len(evidence) > 8 or len({e["target"] for e in evidence}) != len(evidence):
+        return []
+    return evidence
+
+
 def inspect_site_prefill(frozen, room, read_window):
     """Inspect one independently identified room from a sealed credentialed connector capture.
 
@@ -798,7 +1096,7 @@ def inspect_site_prefill(frozen, room, read_window):
     validate_watch(watch)
     rdma = frozen.get("loaded_sources") == RDMA_SOURCES and frozen.get("loaded_connector_sha256") == RDMA_SOURCES[CONNECTOR]
     if (type(room) is not int or room <= 0 or scope.get("role") != "prefill"
-            or not rdma and frozen.get("loaded_connector_sha256") not in (CANDIDATE_SHA256, SINGLE_CHUNK_SOURCES[CONNECTOR], PRE_CONTENT_SOURCES[CONNECTOR],
+            or not rdma and frozen.get("loaded_connector_sha256") not in (CANDIDATE_SHA256, SLICE_SOURCES[CONNECTOR], TP2_TP4_SLICE_SOURCES[CONNECTOR], SINGLE_CHUNK_SOURCES[CONNECTOR], PRE_CONTENT_SOURCES[CONNECTOR],
                                                             TCP_ONLY_SHA256, UNMETERED_LAYOUT_SHA256, SLOT_ONLY_SHA256)
             or not isinstance(gpus, list)
             or not 1 <= len(gpus) <= 8 or not isinstance(pids, list) or len(gpus) != len(pids)
@@ -844,7 +1142,7 @@ def inspect_site_prefill(frozen, room, read_window):
             good = (chunk["events"] == ["schedule", "peer", "batch_return", "direct_return"]
                     and chunk.get("sender_skipped") is False and chunk.get("dummy_peer") is False
                     and chunk["direct_return_codes"] == [0] and len(chunk["batches"]) == 1
-                    and (rdma or frozen["loaded_connector_sha256"] in (CANDIDATE_SHA256, SINGLE_CHUNK_SOURCES[CONNECTOR], PRE_CONTENT_SOURCES[CONNECTOR]))
+                    and (rdma or frozen["loaded_connector_sha256"] in (CANDIDATE_SHA256, SLICE_SOURCES[CONNECTOR], TP2_TP4_SLICE_SOURCES[CONNECTOR], SINGLE_CHUNK_SOURCES[CONNECTOR], PRE_CONTENT_SOURCES[CONNECTOR]))
                     and chunk.get("registered_kv_mapping") is True
                     and chunk["batches"][0]["return_code"] == 0 and chunk["batches"][0]["acknowledged_bytes"] > 0
                     and chunk["start"] == cursor and type(chunk["stop"]) is int and chunk["stop"] > cursor
@@ -868,11 +1166,19 @@ def inspect_site_prefill(frozen, room, read_window):
                        "observed_sync_state_slots": complete and _observed_sync_states(states), "chunks": chunks})
         if rdma:
             result[-1]["rdma_calls"] = native
-        if frozen.get("loaded_sources") in (PREFILL_CANDIDATE, RDMA_SOURCES, FULL_TRANSFER_SOURCES, SINGLE_CHUNK_SOURCES) and frozen["loaded_connector_sha256"] == frozen["loaded_sources"][CONNECTOR]:
+        pins = frozen.get("loaded_sources")
+        if pins in (SLICE_SOURCES, TP2_TP4_SLICE_SOURCES) and frozen["loaded_connector_sha256"] == pins[CONNECTOR]:
+            if slices := _completed_slices(events, room, rank, len(gpus), required.get(rank)):
+                if pins == TP2_TP4_SLICE_SOURCES:
+                    for edge in slices:
+                        if (len(gpus), edge["target_tp"]) != (2, 4):
+                            edge.pop("target_layout_sha256", None)
+                result[-1]["completed_slices"] = slices
+        if pins in (PREFILL_CANDIDATE, SLICE_SOURCES, TP2_TP4_SLICE_SOURCES, RDMA_SOURCES, FULL_TRANSFER_SOURCES, SINGLE_CHUNK_SOURCES) and frozen["loaded_connector_sha256"] == pins[CONNECTOR]:
             proof = _transfer_source(events, room, result[-1], required.get(rank))
             if proof and len(chunks) > 1 and frozen["loaded_sources"] == SINGLE_CHUNK_SOURCES:
                 proof = None
-            if proof and "reused_prefix" in proof and frozen["loaded_sources"] not in (PREFILL_CANDIDATE, RDMA_SOURCES):
+            if proof and "reused_prefix" in proof and pins not in (PREFILL_CANDIDATE, SLICE_SOURCES, TP2_TP4_SLICE_SOURCES, RDMA_SOURCES):
                 proof = None
             result[-1].update(proof or {"transfer_blocker": "prefill_content_unverified"})
     if observe_runtime(watch, frozen["engine_netns"]) != identity or time.time() >= frozen["lease_deadline"]:

@@ -188,6 +188,67 @@ def test_bound_receiver_registration_at_advertisement_and_commit(capture, monkey
     assert ("receiver_mr" in ranks[0]) == (defect == "none")
 
 
+@pytest.mark.parametrize("case", ["warm", "packed", "bad_wire", "cold", "cold_reconnected", "cold_partial", "missing_before", "missing_after",
+                                  "new_connection", "peer_changed", "namespace_changed", "mr_changed", "mixed_generation",
+                                  "contradiction", "older_connector"])
+def test_receiver_queue_pairing_requires_the_same_live_memory_and_connection(capture, monkeypatch, case):
+    from tests.test_pd_site_content import decode_content_packets
+
+    _, frozen, window, collect = capture
+    frozen["loaded_sources"] = decode.RDMA_SOURCES if case == "older_connector" else decode.RDMA_PAIR_SOURCES
+    packets, _, _ = decode_content_packets(monkeypatch, frozen, 12, "engine-received")
+    for packet in packets:
+        e = packet["event"]
+        if e["kind"] not in ("receive_before", "receive_after"):
+            continue
+        e["receiver_mr"] = {"coverage_sha256": "a" * 64, "generation_sha256": "b" * 64, "bytes": e["content"]["kv_bytes"]}
+        before, first = e["kind"] == "receive_before", e["rank"] == 0
+        if first and before and case.startswith("cold"):
+            e["receiver_route_pristine"] = True
+            continue
+        if first and ((before and case == "missing_before") or (not before and case == "missing_after")):
+            continue
+        generation = 2 if first and case.startswith("cold") else 71
+        queues = {"path": {"netns": [4, 200], "major_minor": "231:48", "port": 1},
+                  "peers": [["1" * 64, "2" * 64, generation], ["3" * 64, "4" * 64, generation]]}
+        if first and not before:
+            if case in {"new_connection", "cold_reconnected"}:
+                for peer in queues["peers"]:
+                    peer[2] += 1
+            elif case == "cold_partial":
+                queues["peers"].pop()
+            elif case == "mixed_generation":
+                queues["peers"][1][2] += 1
+            elif case == "peer_changed":
+                queues["peers"][1][1] = "5" * 64
+            elif case == "namespace_changed":
+                queues["path"]["netns"][1] += 1
+            elif case == "mr_changed":
+                e["receiver_mr"]["generation_sha256"] = "d" * 64
+            elif case == "contradiction":
+                e["receiver_route_pristine"] = True
+        if case in {"packed", "bad_wire"} and first:
+            from pilot_infra.pd_rdma_targets import _pilot_pack_queues
+
+            wire = _pilot_pack_queues(queues)
+            if case == "bad_wire":
+                wire[2] = wire[2][:-4]
+            e["receiver_queues"] = wire
+        else:
+            e["receiver_queues"] = queues
+    window["packets"] = packets
+    for rank, pid in enumerate(frozen["rank_pids"]):
+        window["watermarks"][f"rank-{rank}"]["attempts"] = sum(p["pid"] == pid for p in packets)
+    if case in {"mixed_generation", "contradiction", "older_connector", "bad_wire"}:
+        with pytest.raises(ValueError):
+            collect()
+        return
+    ranks = collect()["ranks"]
+    assert "receiver_queues" in ranks[1] and all("received_content" in row for row in ranks)
+    assert ("receiver_queues" in ranks[0]) == (case in {"warm", "cold", "packed"})
+    assert ("receiver_mr" in ranks[0]) == (case != "mr_changed")
+
+
 @pytest.mark.parametrize("defect", [
     "archive", "unsealed", "generation", "before_generation", "after_generation", "unreviewed_source",
     "foreign_window", "foreign_uid", "foreign_pid", "wrong_rank_process", "extra_dp", "duplicate_room",

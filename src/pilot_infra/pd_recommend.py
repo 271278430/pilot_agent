@@ -3,7 +3,7 @@
 import json
 import math
 import re
-from itertools import combinations
+from itertools import combinations, product
 
 from pydantic import ValidationError
 
@@ -12,12 +12,19 @@ from .contracts import target_tokens
 from .deployment_advice import advice_result, image_import_checks, pd_option, single_node_candidates
 from .deployment_knowledge import lookup
 from .distributed_contracts import DistributedPlan
-from .distributed_preparation import current_observation, device_preparation, fresh_observation
+from .distributed_preparation import (
+    current_observation,
+    device_preparation,
+    fresh_observation,
+    missing_help_flags,
+)
 from .distributed_recipes import pd_site_check
 from .node_authority import allowed_operations
 from .pd_baseline_history import baseline_target, matching_baselines, performance_experience
 from .pd_capacity import (
+    asset_kv_shard_layout,
     frozen_fractions,
+    head_slice_eligible,
     pd_capacity_advice,
     pd_kv_shard_layout,
     sglang_attention_layout,
@@ -193,8 +200,27 @@ def _pd_groups(image, idle, requirements, context, concurrency, obs, limits, mod
         yield tp, ids, fraction, -negative_free
 
 
-def _seed_roles(request, inventory, observations, servers, executors, matches, images):
-    """Choose an equal-TP pair and common static fraction using observed free memory on every rank."""
+def _seed_widths(viable, allow_unequal):
+    widths = {width for _, width in viable}
+    pairs = [(p, d) for p in widths for d in widths if p == d or allow_unequal and p < d and d % p == 0]
+    nodes = {w: sorted((n for n, tp in viable if tp == w), key=lambda n: (-max(row[2] for row in viable[n, w].values()), n)) for w in widths}
+    for p, d in sorted(pairs, key=lambda pair: (sum(pair), pair[0] != pair[1], pair)):
+        yield p, d, combinations(nodes[p], 2) if p == d else product(nodes[p], nodes[d])
+
+
+def _seed_head_slices(roles, images, models, context):
+    placements, assets = {}, {}
+    for node, image in zip(roles, images, strict=True):
+        role = node["role"]
+        if missing_help_flags(image["environment"], "sglang_server_help", ("--page-size", "--dtype")) != []:
+            return False
+        placements[role] = {k: node[k] for k in ("server_id", "gpu_ids")}
+        assets[role] = (models.get((node["server_id"], node["model_asset"])), image, len(node["gpu_ids"]))
+    layout = asset_kv_shard_layout(context, "ssh_tcp", placements, assets)
+    return head_slice_eligible({"mode": "sglang_pd", "pd_transport": "ssh_tcp", "nodes": roles}, layout)
+
+
+def _seed_roles(request, inventory, observations, servers, executors, matches, models, images):
     context, concurrency = request.effective_context, request.concurrency or 1
     try:
         _, output = target_tokens(context, "sglang", **request.workload_selection)
@@ -204,6 +230,8 @@ def _seed_roles(request, inventory, observations, servers, executors, matches, i
         return None, ["distributed_output_limit"]
     viable = {}
     images_by_id = {image["id"]: image for image in images}
+    models_by_id = {(m.get("server_id"), m["id"]): m for m in models
+                    if m["id"] in matches and m.get("manifest_digest") == matches[m["id"]]["manifest"]["digest"]}
     findings = set()
     node_limits = {}
     for node_id, row in inventory.items():
@@ -244,21 +272,18 @@ def _seed_roles(request, inventory, observations, servers, executors, matches, i
                       if (observation or {}).get("accelerator_platform") == "musa"
                       and servers[node]["connection"]["transport"] in {"ssh", "ssh_chain", "existing_tunnel"}}
     fallback = None
-    for tp in range(1, 9):
-        nodes = sorted((k for k, size in viable if size == tp), key=lambda k: (-max(opt[2] for opt in viable[k, tp].values()), k))
-        for left, right in combinations(nodes, 2):
+    for prefill_tp, decode_tp, pairs in _seed_widths(viable, request.pd_transport in (None, "ssh_tcp")):
+        unequal = prefill_tp != decode_tp
+        for left, right in pairs:
             musa_tcp_pair = left in musa_ssh_nodes and right in musa_ssh_nodes
-            if fallback and not musa_tcp_pair:
+            if left == right or (fallback or unequal) and not musa_tcp_pair:
                 continue
             if executors[left].get("node_identity") == executors[right].get("node_identity"):
                 findings.add("verify_node")
                 continue
-            for a, (p, p_fraction, p_free) in viable[left, tp].items():
-                for b, (d, d_fraction, d_free) in viable[right, tp].items():
-                    fraction = max(p_fraction, d_fraction)
-                    if min(p_free, d_free) * (1 - fraction) < 2048:
-                        findings.add("verify_rank_capacity")
-                        continue
+            matching_images = False
+            for a, (p, p_fraction, p_free) in viable[left, prefill_tp].items():
+                for b, (d, d_fraction, d_free) in viable[right, decode_tp].items():
                     pair = [images_by_id[a], images_by_id[b]]
                     if pair[0].get("platform") != pair[1].get("platform"):
                         continue
@@ -270,21 +295,32 @@ def _seed_roles(request, inventory, observations, servers, executors, matches, i
                     fingerprints = [validated_runtime_fingerprint(i.get("runtime_fingerprint"), i["digest"]) for i in pair]
                     if ids[0] != ids[1] and (not all(fingerprints) or fingerprints[0]["runtime_sha256"] != fingerprints[1]["runtime_sha256"]):
                         continue
+                    matching_images = True
+                    fraction = max(p_fraction, d_fraction)
+                    if min(p_free, d_free) * (1 - fraction) < 2048:
+                        findings.add("verify_rank_capacity")
+                        continue
                     transport = request.pd_transport or ("ssh_tcp" if musa_tcp_pair else None)
                     backend = pd_site_check(transport, (i.get("platform") for i in pair))
-                    suggestion = {"basis": "registered_asset_estimate", "tensor_ranks_per_node": tp, "context_length": context,
+                    roles = [{**p, "role": "prefill", "image_asset": a}, {**d, "role": "decode", "image_asset": b}]
+                    if unequal and not _seed_head_slices(roles, pair, models_by_id, context):
+                        findings.add("verify_unequal_tp_transfer")
+                        continue
+                    widths = ({"tensor_ranks_by_role": {"prefill": prefill_tp, "decode": decode_tp}}
+                              if unequal else {"tensor_ranks_per_node": prefill_tp})
+                    suggestion = {"basis": "registered_asset_estimate", **widths, "context_length": context,
                             "max_concurrency": concurrency, "mem_fraction_static": fraction,
                             **({"max_new_tokens": output, **request.workload_selection} if request.workload_selection else {}),
                             "limits_per_node": {k: min(node_limits[left][k], node_limits[right][k]) for k in node_limits[left]},
                             "requested_transport": request.pd_transport, "proposed_transport": transport,
-                            "roles": [{**p, "role": "prefill", "image_asset": a},
-                                      {**d, "role": "decode", "image_asset": b}],
+                            "roles": roles,
                             "next_checks": [backend, "review_peer_network", "review_runtime_limits", "compose_pair_draft"]}
                     if backend == "review_musa_tcp_site" or request.pd_transport == "rdma":
                         return suggestion, []
                     if fallback is None:
                         fallback = suggestion
-            findings.add("verify_matching_images")
+            if not matching_images:
+                findings.add("verify_matching_images")
     return (fallback, []) if fallback else (None, sorted(findings))
 
 
@@ -528,11 +564,11 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
         roles = [_role_checks(plan, n, inventory[n.server_id], observations[n.server_id], registered[n.server_id],
                               executors[n.server_id], matches[n.model_asset], locks, sizes[n.server_id],
                               images_by_node.get((n.server_id, n.image_asset))) for n in plan.nodes]
-        if shards:
+        if shards and not head_slice_eligible(plan.model_dump(), shards):
             for role in roles:
                 if shards.get("connector", {}).get("status") == "incompatible":
                     role["next_checks"].append("select_aligned_kv_shards")
-                role["next_checks"].append("verify_unequal_tp_transfer")
+                role["next_checks"].append(shards.get("connector", {}).get("request_blocker", "verify_unequal_tp_transfer"))
         gaps = sum(len(n["next_checks"]) for n in roles)
         checked = not gaps and service.preflight(plan.model_dump())["ready_for_review"]
         backend = pd_site_check(plan.pd_transport, ((observations[n.server_id] or {}).get("accelerator_platform") for n in plan.nodes))
@@ -565,7 +601,7 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
                 break
     result["next_checks"] = ["inspect_saved_plan"] if candidates else ["verify_peer_model"]
     if has_peer_model and not any(c["static_review_passed"] and (request.pd_transport or c["backend_check"] == "review_musa_tcp_site") for c in candidates):
-        proposal, steps = _seed_roles(request, inventory, observations, registered, executors, matches, images)
+        proposal, steps = _seed_roles(request, inventory, observations, registered, executors, matches, models, images)
         if owner and proposal and proposal["proposed_transport"] in {"ssh_tcp", "rdma"}:
             projected_models = {(model["server_id"], model["id"]): model for model in models if model.get("server_id")}
             inputs = []

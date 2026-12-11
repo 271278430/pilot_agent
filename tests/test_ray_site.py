@@ -277,6 +277,24 @@ def managed_ray_site(tmp_path, monkeypatch, loopback_vllm, online=True, *, chat=
                            streams=streams, loss=loss, calls_by_network=calls_by_network, commands_by_network=commands_by_network)
 
 
+def second_ray_topology(site, endpoint):
+    port, calls, _ = endpoint
+    plan = copy.deepcopy(site.raw)
+    plan.update(request_id="second-ray-pair", ray_site={**SITE, "network_id": "c" * 25})
+    for node in plan["nodes"]:
+        policy = site.servers[node["server_id"]]["policy"]
+        devices = site.observations[node["server_id"]]["gpus"]
+        gpu = node["gpu_ids"][0] + 4
+        devices.append({**devices[0], "index": gpu, "uuid": f"GPU-00000000-0000-0000-0000-{gpu:012d}"})
+        node["gpu_ids"] = [gpu]
+        policy["approvable_gpu_ids"].append(gpu)
+        node["ports"] = {k: port if k == "api" else p + 200 for k, p in node["ports"].items()}
+        policy["network_ports"].extend(node["ports"].values())
+    site.calls_by_network[plan["ray_site"]["network_id"]] = calls
+    site.commands_by_network[plan["ray_site"]["network_id"]] = render_commands(plan)
+    return plan
+
+
 def test_ray_draft_uses_each_selected_card_driver_and_budget(tmp_path, monkeypatch, loopback_vllm):
     site = managed_ray_site(tmp_path, monkeypatch, loopback_vllm)
     for index, (obs, image) in enumerate(zip(site.observations.values(), site.images, strict=True)):
@@ -298,14 +316,13 @@ def test_ray_draft_uses_each_selected_card_driver_and_budget(tmp_path, monkeypat
     assert not checked["ready_for_review"] and any("驱动" in issue for issue in checked["issues"]) and not choices()
 
 
-@pytest.mark.pilot_scenario("cross_node")
+@pytest.mark.pilot_scenario("cross_node", workflow="ray_worker_restore")
 @pytest.mark.parametrize("online", [False, True])
 def test_managed_ray_review_run_and_restore_through_normal_service(tmp_path, monkeypatch, loopback_vllm, online, record_property):
     site = managed_ray_site(tmp_path, monkeypatch, loopback_vllm, online)
     service, raw, servers, images, observations = site.service, site.raw, site.servers, site.images, site.observations
     port, http_calls, faults = loopback_vllm
     configs, events, streams, loss = site.configs, site.events, site.streams, site.loss
-    calls_by_network, commands_by_network = site.calls_by_network, site.commands_by_network
     query = {"model_asset": "model-0", "context_length": 512, "concurrency": 4}
 
     def advice(**filters):
@@ -434,20 +451,8 @@ def test_managed_ray_review_run_and_restore_through_normal_service(tmp_path, mon
         assert sum(action == "online_generate" for _, action in events) == 2 and len(http_calls) == 4
         from tests.test_serving_control import route_ids
 
-        with loopback_endpoint(answer="8") as (other_port, other_calls, _):
-            second = copy.deepcopy(raw)
-            second.update(request_id="ray-canary", ray_site={**SITE, "network_id": "c" * 25})
-            for node in second["nodes"]:
-                server = servers[node["server_id"]]
-                gpu = node["gpu_ids"][0] + 4
-                base = observations[node["server_id"]]["gpus"][0]
-                observations[node["server_id"]]["gpus"].append({**base, "index": gpu, "uuid": f"GPU-00000000-0000-0000-0000-{gpu:012d}"})
-                node["gpu_ids"] = [gpu]
-                server["policy"]["approvable_gpu_ids"].append(gpu)
-                node["ports"] = {k: other_port if k == "api" else p + 200 for k, p in node["ports"].items()}
-                server["policy"]["network_ports"].extend(node["ports"].values())
-            calls_by_network[second["ray_site"]["network_id"]] = other_calls
-            commands_by_network[second["ray_site"]["network_id"]] = render_commands(second)
+        with loopback_endpoint(answer="8") as endpoint:
+            second = second_ray_topology(site, endpoint)
             other = service.create(second)["id"]
             grant = service.review(other)
             deployed = service.start(other, grant["review_digest"])
@@ -556,6 +561,92 @@ def test_ray_chat_requires_reviewed_chat_admission_and_both_original_workers(tmp
     for thread in site.streams:
         thread.join(3)
         assert not thread.is_alive()
+
+
+@pytest.mark.pilot_scenario("online_optimization")
+@pytest.mark.parametrize("chat,failed_admission", [
+    pytest.param(False, False, marks=pytest.mark.pilot_scenario("online_optimization", workflow="ray_cold_standby")),
+    pytest.param(True, False, marks=pytest.mark.pilot_scenario("online_optimization", workflow="ray_cold_standby")),
+    pytest.param(True, True, marks=pytest.mark.pilot_scenario("online_optimization", workflow="ray_failed_admission"))])
+def test_reviewed_ray_standby_starts_on_load_and_settles_both_ranks(tmp_path, monkeypatch, loopback_vllm, chat, failed_admission):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from pilot_infra import serving_pd_standby
+    from pilot_infra.serving_control import CandidateLookup, ServingControl
+
+    site = managed_ray_site(tmp_path, monkeypatch, loopback_vllm, chat=chat)
+    service, sid = site.service, "elastic-ray"
+    base = service.create(site.raw)["id"]
+    accepted = service.start(base, service.review(base)["review_digest"])
+    control = ServingControl(service.infra)
+    control.replicas._distributed = service
+    def call(action, **args):
+        return control.call(action, {"service_id": sid, **args})
+    installed = call("create", task_id=base, policy={"max_gpus": 4, "max_replicas": 2, "max_concurrency": 1,
+        "max_queue": 0, "cooldown_seconds": 3, "idle_seconds": 3, "queue_threshold": 1})
+    with loopback_endpoint() as spare:
+        draft = service.create(second_ray_topology(site, spare))["id"]
+        review = service.review(draft)["review_digest"]
+        query = CandidateLookup(task_id=draft, service_id=sid, expected_revision=installed["revision"])
+        proof = serving_pd_standby.target(control, query, None)
+        assert proof["input_protocol"] == installed["input_protocol"] and proof["backend"] == "vllm_ray_cuda_v1"
+        args = {"task_ids": [base], "standby_task_ids": [draft], "expected_revision": query.expected_revision, "request_id": "approve-spare"}
+        with pytest.raises(ValueError, match="review changed"):
+            call("scale", **args, standby_reviews={draft: "0" * 64})
+        enrolled = call("scale", **args, standby_reviews={draft: proof["standby_pin"]})
+        assert enrolled["members"][1]["phase"] == "cold" and control.task_scope(draft)["ray_standby"]
+        assert service.get(draft).get("run_id") is None and not spare[1]
+        with pytest.raises(ValueError, match="standby"):
+            service.start(draft, review)
+        entered, resume = Event(), Event()
+        original = RaySiteAdapter.exchange
+        def hold(adapter, server, executor, payload, timeout=50):
+            if payload["action"] == "online_poll" and payload["request"]["request_id"] == "held":
+                entered.set()
+                assert resume.wait(12)
+            return original(adapter, server, executor, payload, timeout)
+        with service.store.db() as db:
+            db.execute("UPDATE serving_services SET last_scale=last_scale-4 WHERE service_id=?", (sid,))
+        request = {"prompt": "Four?", "expected_output": "4", "max_tokens": 3}
+        with monkeypatch.context() as patch, ThreadPoolExecutor(1) as pool:
+            patch.setattr(RaySiteAdapter, "exchange", hold)
+            held = pool.submit(call, "generate", request_id="held", **request)
+            try:
+                assert entered.wait(12)
+                assert call("generate", request_id="full", **request)["reason"] == "queue_full"
+                assert call("reconcile")["members"][1]["role"] == "baseline"
+            finally:
+                resume.set()
+            assert held.result(12)["task_id"] == base
+        if failed_admission:
+            spare[2].append(lambda body, choice, metadata: metadata.update(status=503))
+        call("reconcile")
+        member = call("reconcile")["members"][1]
+        attempt = service.get(draft)
+        assert attempt["deadline"] == proof["deadline"] and attempt["run_id"] != accepted["run_id"]
+        if failed_admission:
+            assert member["phase"] == "released" and member["reason"] == "acceptance_failed"
+            assert call("generate", request_id="still-live", **request)["task_id"] == base
+        else:
+            assert member["phase"] == "ready" and service.verified_evidence(attempt, attempt["evidence"])
+            replies = [call("generate", request_id=f"served-{n}", **request) for n in range(2)]
+            assert {r["task_id"] for r in replies} == {base, draft}
+            assert all(r["quality_passed"] and len(r["ray_workers"]) == 2 for r in replies)
+            with monkeypatch.context() as later:
+                later.setattr("pilot_infra.serving_control.time", SimpleNamespace(time=lambda: time.time() + 10))
+                assert call("reconcile")["members"][1]["role"] == "drain"
+                assert call("reconcile")["members"][1]["phase"] == "released"
+        restored = service.get(draft)
+        assert restored["restored"] and set(restored["cleanup_receipts"]) == set(site.servers)
+        assert service.get(base)["run_id"] == accepted["run_id"] and service.get(base)["status"] == "running"
+        active = call("view")
+        call("retire", expected_revision=active["revision"], request_id="finish")
+        assert call("reconcile")["lifecycle"] == "retired" and service.get(base)["restored"]
+        with service.store.db() as db:
+            assert not db.execute("SELECT 1 FROM locks").fetchone()
+        for thread in site.streams:
+            thread.join(3)
+            assert not thread.is_alive()
 
 
 def check_ray_terminal_recovery(control, request, task_id, loss, calls, faults, streams):

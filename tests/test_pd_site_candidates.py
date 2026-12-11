@@ -40,7 +40,7 @@ def sample(tmp_path, monkeypatch):
     write_sources(root, raw)
     monkeypatch.setattr(prefill, "PREFILL_ORIGINAL", {name: sha(raw[name]) for name in prefill.PREFILL_ORIGINAL})
     monkeypatch.setattr(decode, "ORIGINAL", {name: sha(raw[name]) for name in (decode.CHAT, decode.DECODE)})
-    monkeypatch.setattr(prefill, "build_site_prefill_sources", lambda data: {k: v + "# prefill\n" for k, v in data.items()})
+    monkeypatch.setattr(prefill, "build_slice_sources", lambda data: {k: v + "# prefill\n" for k, v in data.items()})
     monkeypatch.setattr(decode, "build_site_decode_sources", lambda sources: {k: v + "# decode\n" for k, v in sources.items()})
     monkeypatch.setattr(aux, "build_receiver", lambda source: source + "# decode\n")
     return root, raw
@@ -188,7 +188,7 @@ def test_installed_owner_entry_on_archived_engine_sources():
     original = json.loads(row[0])
     assert digest(original) == archive_digest
     names = {**prefill.PREFILL_ORIGINAL, **decode.ORIGINAL}
-    pins = {f"{role}/{name}": pin for role, material in (("prefill", prefill.PREFILL_CANDIDATE), ("decode", decode.CANDIDATE))
+    pins = {f"{role}/{name}": pin for role, material in (("prefill", prefill.SLICE_SOURCES), ("decode", decode.CANDIDATE))
             for name, pin in material.items()}
     pins[f"decode/{aux.CONNECTOR}"] = aux.RECEIVER_PIN
     cli = Path(sys.executable).with_name("pilot-harness.exe" if os.name == "nt" else "pilot-harness")

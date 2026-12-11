@@ -24,7 +24,7 @@ MAX_ARCHIVE = 6 * MAX_SOURCE + MAX_MANIFEST + 65_536
 
 def selected_sources(role):
     if role == "prefill":
-        return {name: (pin, prefill.PREFILL_CANDIDATE[name]) for name, pin in prefill.PREFILL_ORIGINAL.items()}
+        return {name: (pin, prefill.SLICE_SOURCES[name]) for name, pin in prefill.PREFILL_ORIGINAL.items()}
     if role == "decode":
         return {**{name: (pin, decode.CANDIDATE[name]) for name, pin in decode.ORIGINAL.items()},
                 aux.CONNECTOR: (aux.ORIGINAL_CONNECTOR, aux.RECEIVER_PIN)}
@@ -104,6 +104,10 @@ def checked_archive(path, archive_sha256):
 
 def _verify_bytes(content, pins, archive_sha256):
     manifest = json.loads(content["manifest.json"], object_pairs_hook=_unique)
+    legacy = {**pins, **{"prefill/" + name: {"role": "prefill", "source_sha256": original,
+                     "candidate_sha256": prefill.PREFILL_CANDIDATE[name]} for name, original in prefill.PREFILL_ORIGINAL.items()}}
+    if type(manifest) is dict and manifest.get("files") == legacy:
+        pins = legacy
     if (not isinstance(manifest, dict) or set(manifest) != {
             "schema", "artifact", "formal_acceptance", "files", "decode_aux_required_originals", "observation_scope"}
             or type(manifest["schema"]) is not int or manifest["schema"] != 1
@@ -116,6 +120,7 @@ def _verify_bytes(content, pins, archive_sha256):
         raise ValueError("Candidate bytes differ from the reviewed site runtime")
     if _sha(archive_bytes(content)) != archive_sha256:
         raise ValueError("The candidate files and manifest do not reproduce the reviewed archive")
+    return pins
 
 
 def _trusted(info, *, directory):
@@ -185,16 +190,17 @@ def _installed(folder, archive_sha256):
         path = folder / name
         _trusted(path.lstat(), directory=False)
         content[name] = _read_file(path, MAX_MANIFEST if name == "manifest.json" else MAX_SOURCE)
-    _verify_bytes(content, pins, archive_sha256)
+    return _verify_bytes(content, pins, archive_sha256)
 
 
-def verified_sources(state, archive_sha256, role):
+def verified_sources(state, archive_sha256, role, *, with_pins=False):
     names = selected_sources(role)
     _checksum(archive_sha256)
     with _store(state) as (anchor, _):
-        _installed(anchor / archive_sha256, archive_sha256)
+        pins = _installed(anchor / archive_sha256, archive_sha256)
     folder = Path(state) / "docker-candidates" / archive_sha256 / role
-    return {name: folder / name for name in names}
+    paths = {name: folder / name for name in names}
+    return (paths, {name: pins[role + "/" + name]["candidate_sha256"] for name in names}) if with_pins else paths
 
 
 def install_candidates(state, archive, archive_sha256):

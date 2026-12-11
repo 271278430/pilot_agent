@@ -88,6 +88,7 @@
 | [pd_peer_report.py](pd_peer_report.py) | 配对核查两端的发送与接收字节、流关闭状态和审阅身份，归档每轮结果。 |
 | [pd_rdma_candidate.py](pd_rdma_candidate.py) | 核对固定源码并导出原生 RDMA 诊断补丁，检查重编库的 ABI 和探针。 |
 | [pd_rdma_events.py](pd_rdma_events.py) | 按原请求检查发送端原生写入、发送队列及完成事件。 |
+| [pd_rdma_peer_candidate.py](pd_rdma_peer_candidate.py) | 为固定 Mooncake 源码生成接收队列观测，核对同一请求实际使用的对端。 |
 | [pd_rdma_targets.py](pd_rdma_targets.py) | 对照请求的写入范围和 Decode 注册内存代次。 |
 | [pd_recommend.py](pd_recommend.py) | 核对登记模型、节点身份、镜像和观测，汇总部署建议与已有 PD 实验证据。 |
 | [pd_rehearsal.py](pd_rehearsal.py) | 冻结单机对照或双机 PD 配方，核对引擎与占卡，通过直连或路由提交有标识的生成请求。 |
@@ -117,6 +118,7 @@
 | [pd_site_probe.py](pd_site_probe.py) | 在原运行的路由网络命名空间内发出一次固定请求并核验模型短答。 |
 | [pd_site_protocol.py](pd_site_protocol.py) | 定义双端站点操作、期限以及 Linux 套接字和对端 UID 的核验规则。 |
 | [pd_site_rdma_holder.py](pd_site_rdma_holder.py) | 从站点运行包只读核对持有已登记 RDMA 命名空间的容器、进程代次和每张 VF 的字符设备。 |
+| [pd_site_rdma_model.py](pd_site_rdma_model.py) | 在专属 VF 的命名空间中按审批启动模型、固定模型进程与制品，并按原运行回收。 |
 | [pd_site_rdma_runtime.py](pd_site_rdma_runtime.py) | 在有界的站点资格容器中核对已登记 VF、已加载传输库和回收结果。 |
 | [pd_site_registration.py](pd_site_registration.py) | 按 SSH 连接登记控制、观察服务及站点分配的 RDMA 命名空间，核对版本及在途运行后更新。 |
 | [pd_site_runtime.py](pd_site_runtime.py) | 使用 Linux 进程代次、网络命名空间和已接受的 TCP 连接核对实际容器与进程归属。 |
@@ -161,7 +163,7 @@
 | [serving_comparison.py](serving_comparison.py) | 在同一 Host 对照普通、PD 与受管 Ray 服务的聊天请求，保存预热、计时及每次尝试的原始依据。 |
 | [serving_control.py](serving_control.py) | 管理在线服务的路由版本、扩缩、灰度、回切和退役。 |
 | [serving_pd.py](serving_pd.py) | 将获批的活跃双机 PD 运行绑定为服务副本，并核对资源、请求与双端恢复。 |
-| [serving_pd_standby.py](serving_pd_standby.py) | 在冻结的两端审批和服务限额内按需启动 PD 备用拓扑，核对验收和恢复。 |
+| [serving_pd_standby.py](serving_pd_standby.py) | 在冻结的两端审批和服务限额内按需启动 PD 或 Ray 备用拓扑，核对验收和恢复。 |
 | [serving_ray.py](serving_ray.py) | 关联在线文本请求的租约、模型和两个 CUDA rank，按原尝试核查结果和退役。 |
 | [serving_replicas.py](serving_replicas.py) | 核对服务副本的租约、实例身份、启动和排空回执。 |
 | [serving_requests.py](serving_requests.py) | 按原尝试冻结路由去向，记录流式检点、取消和断线，并按窗口汇总请求告警。 |

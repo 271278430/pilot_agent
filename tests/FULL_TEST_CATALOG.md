@@ -23,7 +23,7 @@ Python 测试脚本：148；Node 测试脚本：24；辅助脚本：11。
 - [test_build_validation.py](test_build_validation.py)：9 个测试定义；False success, candidate changes and cleanup have separate outcome semantics.
 - [test_build_workbench.py](test_build_workbench.py)：22 个测试定义；Safety and recovery behavior; real S5000 builds have separate evidence.
 - [test_business_intent.py](test_business_intent.py)：1 个测试定义；Read-only capability hints shared with the semantic route; no secret paths.
-- [test_capacity_calibration.py](test_capacity_calibration.py)：19 个测试定义；Exercise approved fixed calibration Jobs from planning through cleanup and scoped reuse.
+- [test_capacity_calibration.py](test_capacity_calibration.py)：20 个测试定义；Exercise approved fixed calibration Jobs from planning through cleanup and scoped reuse.
 - [test_cli.py](test_cli.py)：2 个测试定义
 - [test_compaction_policy.py](test_compaction_policy.py)：1 个测试定义；Small models retain headroom; long-history summaries cannot use a fixed 1K cap.
 - [test_composition_settings_scope.py](test_composition_settings_scope.py)：2 个测试定义；Native scripted fixtures must not consume the user's live model catalogue.
@@ -53,7 +53,7 @@ Python 测试脚本：148；Node 测试脚本：24；辅助脚本：11。
 - [test_failed_engine_logs.py](test_failed_engine_logs.py)：7 个测试定义
 - [test_fleet_assets.py](test_fleet_assets.py)：46 个测试定义；Registration never implies execution; node operations retain exact ownership.
 - [test_fleet_worker.py](test_fleet_worker.py)：35 个测试定义；Portable journal/manifest behavior, no actual GPU claims.
-- [test_full_project_check.py](test_full_project_check.py)：17 个测试定义；The complete test entry discovers new scripts and detects a stale catalogue.
+- [test_full_project_check.py](test_full_project_check.py)：18 个测试定义；The complete test entry discovers new scripts and detects a stale catalogue.
 - [test_git_environment.py](test_git_environment.py)：1 个测试定义；Inherited Git config must remain valid after MCP secret filtering.
 - [test_goal_applications.py](test_goal_applications.py)：8 个测试定义
 - [test_gpu_occupancy.py](test_gpu_occupancy.py)：8 个测试定义；GPU query failures never masquerade as an empty device.
@@ -89,7 +89,7 @@ Python 测试脚本：148；Node 测试脚本：24；辅助脚本：11。
 - [test_pd_batch_comparison.py](test_pd_batch_comparison.py)：6 个测试定义
 - [test_pd_container.py](test_pd_container.py)：22 个测试定义；Exercise the real subprocess and HTTP boundary using CPU fixture packages in place of SGLang.
 - [test_pd_engine_inventory.py](test_pd_engine_inventory.py)：4 个测试定义
-- [test_pd_host_lifecycle.py](test_pd_host_lifecycle.py)：26 个测试定义；Owner Host review, admission and restart with two simulated PD site endpoints.
+- [test_pd_host_lifecycle.py](test_pd_host_lifecycle.py)：28 个测试定义；Owner Host review, admission and restart with two simulated PD site endpoints.
 - [test_pd_model_rank_residency.py](test_pd_model_rank_residency.py)：6 个测试定义
 - [test_pd_model_transport_ports.py](test_pd_model_transport_ports.py)：11 个测试定义
 - [test_pd_model_verification.py](test_pd_model_verification.py)：4 个测试定义；Owner weight verification reads the registered model once for a pair of runs.
@@ -98,28 +98,28 @@ Python 测试脚本：148；Node 测试脚本：24；辅助脚本：11。
 - [test_pd_parallel_trace.py](test_pd_parallel_trace.py)：8 个测试定义
 - [test_pd_peer_data.py](test_pd_peer_data.py)：9 个测试定义
 - [test_pd_peer_report.py](test_pd_peer_report.py)：5 个测试定义；Exercise paired byte accounting, review identity and retention after incomplete transport measurements.
-- [test_pd_rdma_candidate.py](test_pd_rdma_candidate.py)：12 个测试定义
+- [test_pd_rdma_candidate.py](test_pd_rdma_candidate.py)：15 个测试定义
 - [test_pd_rehearsal.py](test_pd_rehearsal.py)：27 个测试定义
 - [test_pd_relay.py](test_pd_relay.py)：11 个测试定义；Socket-level checks for bounded PD stream flow control, without GPUs or SSH.
-- [test_pd_runtime_recipe.py](test_pd_runtime_recipe.py)：29 个测试定义
-- [test_pd_site_adapter.py](test_pd_site_adapter.py)：20 个测试定义；Contract tests for the registered SSH to site-service boundary.
+- [test_pd_runtime_recipe.py](test_pd_runtime_recipe.py)：32 个测试定义
+- [test_pd_site_adapter.py](test_pd_site_adapter.py)：22 个测试定义；Contract tests for the registered SSH to site-service boundary.
 - [test_pd_site_aux.py](test_pd_site_aux.py)：2 个测试定义；Destination copies and request-bound receipts for Mooncake TCP auxiliary data.
 - [test_pd_site_bundle.py](test_pd_site_bundle.py)：8 个测试定义；Check the installed site archive against the original and candidate bytes pinned in the runtime.
 - [test_pd_site_candidates.py](test_pd_site_candidates.py)：10 个测试定义；Check the Owner's offline export, including the exact archived SGLang originals when present.
 - [test_pd_site_check.py](test_pd_site_check.py)：5 个测试定义；Owner PD site diagnostics, fixed filesystem checks, peer identity and redacted responses.
 - [test_pd_site_content.py](test_pd_site_content.py)：4 个测试定义；Exercise the request buffer hooks on distinct byte-addressable source and destination pools.
 - [test_pd_site_control.py](test_pd_site_control.py)：15 个测试定义；Durable node control, partial submissions, expiry and the real Host wire contract.
-- [test_pd_site_decode.py](test_pd_site_decode.py)：13 个测试定义；CPU coverage for the dedicated Decode capture and host process-generation binding.
-- [test_pd_site_docker.py](test_pd_site_docker.py)：21 个测试定义；Exercise the PD Docker lifecycle against daemon-shaped responses without taking a GPU.
+- [test_pd_site_decode.py](test_pd_site_decode.py)：14 个测试定义；CPU coverage for the dedicated Decode capture and host process-generation binding.
+- [test_pd_site_docker.py](test_pd_site_docker.py)：27 个测试定义；Exercise the PD Docker lifecycle against daemon-shaped responses without taking a GPU.
 - [test_pd_site_lane.py](test_pd_site_lane.py)：4 个测试定义；Bind the CPU echo to a reviewed task, two original carriers and both byte directions.
-- [test_pd_site_model_elf.py](test_pd_site_model_elf.py)：6 个测试定义
-- [test_pd_site_observer.py](test_pd_site_observer.py)：8 个测试定义；Exercise the observer RPC against local enrollments and its original capture.
-- [test_pd_site_observer_store.py](test_pd_site_observer_store.py)：19 个测试定义；Local SQLite enrollment, real loopback HTTP and recovery of site observer evidence.
+- [test_pd_site_model_elf.py](test_pd_site_model_elf.py)：7 个测试定义
+- [test_pd_site_observer.py](test_pd_site_observer.py)：9 个测试定义；Exercise the observer RPC against local enrollments and its original capture.
+- [test_pd_site_observer_store.py](test_pd_site_observer_store.py)：21 个测试定义；Local SQLite enrollment, real loopback HTTP and recovery of site observer evidence.
 - [test_pd_site_overlay.py](test_pd_site_overlay.py)：2 个测试定义；Run the same candidate source guard as the engine against real Python import resolution.
 - [test_pd_site_packages.py](test_pd_site_packages.py)：3 个测试定义；Freeze the per-node package source and budget, and exercise the site's offline cache.
-- [test_pd_site_prefill.py](test_pd_site_prefill.py)：24 个测试定义；KV connector diagnostics, loss handling and offline replay of the pinned Prefill source.
+- [test_pd_site_prefill.py](test_pd_site_prefill.py)：25 个测试定义；KV connector diagnostics, loss handling and offline replay of the pinned Prefill source.
 - [test_pd_site_probe.py](test_pd_site_probe.py)：8 个测试定义；Run the observer probe against a real loopback HTTP server with a fixture ownership record.
-- [test_pd_site_rdma_holder.py](test_pd_site_rdma_holder.py)：12 个测试定义
+- [test_pd_site_rdma_holder.py](test_pd_site_rdma_holder.py)：15 个测试定义
 - [test_pd_site_server.py](test_pd_site_server.py)：2 个测试定义；Exercise the node daemon's authenticated single-frame protocol and socket ownership.
 - [test_pd_site_serving.py](test_pd_site_serving.py)：15 个测试定义
 - [test_pd_staging_recovery.py](test_pd_staging_recovery.py)：2 个测试定义
@@ -138,7 +138,7 @@ Python 测试脚本：148；Node 测试脚本：24；辅助脚本：11。
 - [test_project_snapshot.py](test_project_snapshot.py)：4 个测试定义
 - [test_projects.py](test_projects.py)：14 个测试定义；Project admission, persistent identity and actual model-selection boundaries.
 - [test_publication_check.py](test_publication_check.py)：8 个测试定义；The publication guard detects private paths and credential patterns.
-- [test_ray_site.py](test_ray_site.py)：9 个测试定义
+- [test_ray_site.py](test_ray_site.py)：10 个测试定义
 - [test_rdma_topology.py](test_rdma_topology.py)：8 个测试定义
 - [test_recovery.py](test_recovery.py)：5 个测试定义
 - [test_registration_retirement.py](test_registration_retirement.py)：9 个测试定义
@@ -150,7 +150,7 @@ Python 测试脚本：148；Node 测试脚本：24；辅助脚本：11。
 - [test_resource_probe_stream.py](test_resource_probe_stream.py)：1 个测试定义；A remote exit status is not a promise that stdout has reached EOF.
 - [test_retrieval.py](test_retrieval.py)：4 个测试定义
 - [test_runtime_python.py](test_runtime_python.py)：2 个测试定义
-- [test_serving_comparison.py](test_serving_comparison.py)：19 个测试定义
+- [test_serving_comparison.py](test_serving_comparison.py)：20 个测试定义
 - [test_serving_control.py](test_serving_control.py)：19 个测试定义
 - [test_ssh_setup_recovery.py](test_ssh_setup_recovery.py)：9 个测试定义；Retry only a transient failure before yielding the registered SSH connection.
 - [test_storage.py](test_storage.py)：5 个测试定义

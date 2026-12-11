@@ -17,7 +17,7 @@ from tests.test_resource_authority import approved, fixture, proposal
 from tests.test_serving_control import route_ids
 
 
-@pytest.mark.pilot_scenario("online_optimization")
+@pytest.mark.pilot_scenario("online_optimization", workflow="tuning_canary_rollback")
 def test_authorized_tuning_http_traffic_canary_recovery_and_retirement(tmp_path, monkeypatch):
     infra, resources, observation = fixture(tmp_path)
     for card in observation["gpus"]:

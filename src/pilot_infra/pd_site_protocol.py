@@ -1,5 +1,7 @@
 """Wire limits and Linux socket identities shared by the Host and the PD site services."""
 
+import re
+
 PROTOCOL = "pilot-pd-site-v1"
 AUX_TCP_ENV = "SGLANG_MOONCAKE_SEND_AUX_TCP"
 CONTROL = frozenset({"admit", "lane_probe", "launch", "fence", "settle"})
@@ -22,6 +24,42 @@ class AdmissionIssue(ValueError):
             raise ValueError("Unknown site admission issue")
         self.code = code
         super().__init__(detail or ADMISSION_ISSUES[code])
+
+
+def rdma_model_material(value):
+    from .pd_site_overlay import _package_path
+
+    if (type(value) is not dict or set(value) != {"holder_profile_sha256", "native_elf_sha256", "sglang_package"}
+            or any(type(value[k]) is not str or not re.fullmatch("[0-9a-f]{64}", value[k])
+                   for k in ("holder_profile_sha256", "native_elf_sha256"))):
+        raise ValueError("Incomplete reviewed RDMA model material")
+    _package_path(value["sglang_package"])
+    return value
+
+
+def rdma_model_layout(plan):
+    nodes = plan["nodes"]
+    return (plan["mode"] == "sglang_pd" and plan.get("pd_transport") == "rdma"
+            and not any(plan.get(key) for key in ("pd_parallel", "pd_runtime", "pd_decode_radix_cache", "pd_online_serving"))
+            and len(nodes) == 2 and {n["role"] for n in nodes} == {"prefill", "decode"}
+            and len({len(n["gpu_ids"]) for n in nodes}) == 1
+            and all(len(n.get("rdma_devices") or ([n["rdma_device"]] if n.get("rdma_device") else [])) == 1 for n in nodes))
+
+
+def head_slice_fanout(plan):
+    if (plan.get("mode") != "sglang_pd" or plan.get("pd_transport") != "ssh_tcp"
+            or any(plan.get(key) for key in ("pd_parallel", "pd_runtime", "pd_decode_radix_cache", "pd_online_serving"))):
+        return 0
+    widths = {node["role"]: len(node["gpu_ids"]) for node in plan["nodes"]}
+    prefill, decode = widths["prefill"], widths["decode"]
+    return decode // prefill if 1 <= prefill < decode <= 8 and decode % prefill == 0 else 0
+
+
+def head_slice_sources(role):
+    from .pd_site_decode import AUX_SOURCES
+    from .pd_site_prefill import SLICE_SOURCES
+
+    return {"prefill": SLICE_SOURCES, "decode": AUX_SOURCES}[role]
 
 
 SITE_TIMEOUTS = {"inventory": 30, "admit": 60, "lane_probe": 20, "baseline": 30, "launch": 60,

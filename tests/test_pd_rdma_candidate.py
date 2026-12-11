@@ -6,11 +6,13 @@ import json
 import logging
 import os
 import shutil
+import socket
 import sqlite3
 import struct
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import zipfile
 from contextvars import ContextVar
@@ -202,6 +204,9 @@ def test_pinned_release_reproducible_cli_export_applies_to_upstream(tmp_path, re
         assert set(bundle.namelist()) == {"mooncake.patch", "sglang-prefill.patch", "sglang-decode.patch", "manifest.json"}
         manifest = json.loads(bundle.read("manifest.json"))
         assert sha(bundle.read("manifest.json")) == receipt["manifest_sha256"]
+        assert manifest["decode_required_originals"] == {rdma.aux.CODEC: rdma.aux.ORIGINAL_CODEC}
+        assert {**{name: item["candidate"] for name, item in manifest["decode_sources"].items()},
+                **manifest["decode_required_originals"]} == rdma.decode.RDMA_PAIR_SOURCES
         assert not any(manifest[k] for k in ("formal_acceptance", "verified_elf", "observed_model_process", "receiver_registration_verified"))
         assert manifest["probes"]["operand_bytes"] == {name: list(widths) for name, widths in rdma.OPERANDS.items()}
         receiver = tmp_path / "receiver"
@@ -301,6 +306,42 @@ def target_call(tag, size=64, **arguments):
     return rows
 
 
+def add_queue_path(rows, *, major=231, minor=48, netns=(4, 102)):
+    index = next(i for i, row in enumerate(rows) if row[0] == "doorbell")
+    _, chain, qp, peer, _, fd, port, *_ = rows[index]
+    rows.insert(index, ["queue_path", rows[0][1], chain, qp, peer, fd, port, major, minor, *netns])
+    return rows
+
+
+@pytest.mark.parametrize("defect", ["none", "missing", "partial", "foreign", "late", "duplicate", "wrong_fd", "wrong_qp", "wrong_peer", "wrong_port", "no_generation", "oversized", "mixed"])
+def test_native_send_path_is_bound_to_every_original_doorbell(defect):
+    from pilot_infra.pd_rdma_events import sender_writes
+
+    rows = add_queue_path(native_call())
+    state = add_queue_path(native_call(16, call=2, component=1, chain=7))
+    if defect == "missing":
+        del rows[5], state[5]
+    elif defect == "partial":
+        del state[5]
+    elif defect == "late":
+        rows[5], rows[6] = rows[6], rows[5]
+    elif defect == "duplicate":
+        rows.insert(5, list(rows[5]))
+    elif defect == "mixed":
+        state[5][8] += 1
+    elif defect == "no_generation":
+        rows[6][4] = state[6][4] = 0
+    elif defect != "none":
+        field = {"foreign": 1, "wrong_qp": 3, "wrong_peer": 4, "wrong_fd": 5, "wrong_port": 6, "oversized": 10}[defect]
+        rows[5][field] += 2**64 if defect == "oversized" else 1
+    if defect in {"none", "no_generation", "missing", "partial", "mixed"}:
+        writes = sender_writes([rows, state], 71, 0)
+        assert writes.get("sender_path") == ({"netns": [4, 102], "major_minor": "231:48", "port": 1} if defect in {"none", "no_generation"} else None)
+    else:
+        with pytest.raises(ValueError):
+            sender_writes([rows, state], 71, 0)
+
+
 @pytest.mark.parametrize("defect", ["none", "missing", "overlap", "unknown_wr", "foreign_call", "repeated", "cross_bucket", "late"])
 def test_native_destination_replays_only_the_completed_writes(defect):
     from pilot_infra.pd_rdma_events import sender_writes
@@ -359,6 +400,73 @@ def test_decode_observer_reads_only_selected_suffix_and_rejects_foreign_sizes(mo
     assert changed["coverage_sha256"] == first["coverage_sha256"] and changed["generation_sha256"] != first["generation_sha256"]
     engine.pilot_receiver_regions = lambda _, __, ranges: [("a" * 64, a, size - 1, 5) for a, size in ranges]
     assert not sample()
+
+
+@pytest.mark.parametrize("case", ["first", "warm", "legacy", "nine", "mixed", "other_context"])
+def test_exported_decode_measures_the_original_request_and_socket_inventory(sglang, monkeypatch, case):
+    from pilot_infra.pd_rdma_targets import unpack_queues
+    from tests.test_pd_site_content import Buffer, _request
+
+    sources = rdma.decode_candidate({name: sglang[name] for name in rdma.decode.ORIGINAL})
+    tree = ast.parse(sources[rdma.decode.DECODE])
+    helpers = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name.startswith("_pilot_")]
+    env = {"_pilot_site_pages": {}, "_pilot_site_loss": set(), "_pilot_site_measured": set()}
+    exec(compile(ast.Module(body=helpers, type_ignores=[]), rdma.decode.DECODE, "exec"), env)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(is_tensor=lambda x: isinstance(x, Buffer),
+                        uint8=Buffer.dtype, strided=Buffer.layout))
+    received = []
+    room, rid = 2**63-1, "f" * 128
+    class Socket:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def setblocking(self, block):
+            assert not block
+
+        def sendto(self, data, path):
+            assert len(data) <= 2048 and path == "/run/pilot-pd-evidence/events.sock"
+            received.append(json.loads(data)["event"])
+            return len(data)
+
+    monkeypatch.setattr(socket, "AF_UNIX", getattr(socket, "AF_UNIX", 1), raising=False)
+    monkeypatch.setattr(socket, "socket", lambda *_: Socket())
+    env["_pilot_site_pages"][(os.getpid(), "rank-0")] = (bytearray([1] + [0] * 15), threading.Lock())
+    calls = []
+    def regions(room_id, rank, ranges, queues=None):
+        calls.append((room_id, rank, ranges))
+        if queues is not None:
+            count = 9 if case == "nine" else 8
+            if case == "first" and len(calls) == 1:
+                queues.append("pristine")
+            else:
+                queues.extend((231, 48 + int(case == "other_context" and i == 0), 1, 4, 200, sha(bytes([i])),
+                               sha(bytes([128 + i])), count + int(case == "mixed" and i == 0)) for i in range(count))
+        return [("a" * 64, address, length, 5) for address, length in ranges]
+
+    class Engine:
+        pilot_receiver_regions = staticmethod(regions if case != "legacy" else lambda room, rank, ranges: regions(room, rank, ranges))
+
+    monkeypatch.setitem(sys.modules, "mooncake.engine", SimpleNamespace(TransferEngine=Engine))
+    _, _, _, _, payload = _request(0, room, rid, source=True, hybrid=False)
+    dst, dr, pages, _, blocks = _request(0, room, rid, source=False, hybrid=False)
+    dst.kv_manager.engine = SimpleNamespace(engine=Engine())
+    env["_pilot_decode_before"](dst, dr, pages, [], 0)
+    for source, target in zip(payload, blocks, strict=True):
+        target.numpy()[:] = source.numpy()
+    env["_pilot_decode_after"](dst.transfer_queue, dr, room)
+    assert len(calls) == 2 and calls[0] == calls[1] and calls[0][:2] == (room, 0)
+    assert [e["kind"] for e in received] == ["receive_before", "receive_after"]
+    for e in received:
+        if isinstance(e.get("receiver_queues"), list):
+            e["receiver_queues"] = unpack_queues(e["receiver_queues"])
+        rdma.decode._receive_event(e, 0)
+    assert bool(received[0].get("receiver_route_pristine")) == (case == "first")
+    rank = rdma.decode._received_content(list(enumerate(received, 1)), 3, {"room": room, "rid": rid, "rank": 0}, [])
+    assert rank["received_content"]["kv_bytes"] == rank["receiver_mr"]["bytes"]
+    assert len(rank.get("receiver_queues", {}).get("peers", [])) == (8 if case in {"first", "warm"} else 0)
 
 
 @pytest.mark.parametrize("defect", ["none", "lost", "read", "partial_post", "post_failure", "false_anchor", "foreign_anchor",
@@ -537,6 +645,129 @@ int main() {
     ctx.publish(region, IBV_ACCESS_REMOTE_WRITE);
     assert(sample(base,64) && key == 7 && version != first);
 }
+""")
+
+
+def test_pinned_cpp_queue_brackets_the_original_file_description_and_primary_port(tmp_path, release):
+    _, pristine = release
+    source = rdma.native_candidate(pristine)[rdma.POST]
+    sample = source[source.index("struct PilotQueuePath {"):source.index("\n};", source.index("~PilotQueuePath()")) + 3]
+    start = source.index("const bool pilot_before =")
+    assert start < source.index("int rc = ibv_post_send(", start) < source.index("const bool pilot_after =", start)
+    recv = source[source.index("bool RdmaEndPoint::pilotRoutesPristine()"):source.index("size_t RdmaEndPoint::getQPNumber() const")]
+    setup = source[source.index("int RdmaEndPoint::doSetupConnection(int qp_index,"):]
+    assert setup.index("pilot_route_generation_ = pilot_next_route.fetch_add") < setup.index("ibv_modify_qp(")
+    compile_program(tmp_path, """
+#include <cassert>
+#include <cerrno>
+#include <array>
+#include <vector>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+namespace fixture {
+constexpr int F_DUPFD_CLOEXEC = 11, SYS_kcmp = 15, KCMP_FILE = 0;
+constexpr int IBV_QPT_RC = 2, IBV_QPS_RTS = 3, IBV_DEVICE_AUTO_PATH_MIG = 16;
+constexpr int IBV_QP_STATE = 1, IBV_QP_DEST_QPN = 2, IBV_QP_PORT = 4, IBV_QP_AV = 8;
+int opened = 1, pinned = 0, held_fd = 77, closed = 0, mig = 0, actual_peer = 8, actual_port = 1, qstate = 3;
+int devno = 48, namespace_inode = 102;
+bool query_fails = false, file_query_allowed = true, has_fcntl_query = false, alternate_cq = false;
+struct stat { uint64_t st_dev, st_ino; int st_mode, st_rdev; };
+int fcntl(int fd, int cmd, int minimum) {
+    if (cmd == 1027) return has_fcntl_query ? int(fd == 5 && minimum == held_fd && pinned == opened) : -1;
+    assert(fd == 5 && cmd == F_DUPFD_CLOEXEC && minimum == 3); pinned = opened; return held_fd;
+}
+int getpid() { return 1; }
+int syscall(int, int, int, int, int fd, int held) {
+    return file_query_allowed && fd == 5 && held == held_fd && pinned == opened ? 0 : -1;
+}
+int fstat(int fd, struct stat *s) { assert(fd == held_fd); s->st_mode = 1; s->st_rdev = devno; return 0; }
+bool S_ISCHR(int mode) { return mode == 1; }
+int major(int) { return 231; }
+int minor(int val) { return val; }
+int stat(const char *path, struct stat *s) {
+    assert(!std::strcmp(path, "/proc/thread-self/ns/net")); s->st_dev = 4; s->st_ino = namespace_inode; return 0;
+}
+int close(int fd) { assert(fd == held_fd); ++closed; return 0; }
+struct ibv_context { int cmd_fd, async_fd; };
+struct ibv_pd { ibv_context *context; };
+struct ibv_cq { ibv_context *context; };
+struct ibv_qp { void *qp_context; ibv_context *context; ibv_pd *pd; ibv_cq *send_cq, *recv_cq; int qp_type; unsigned qp_num; };
+struct ibv_device_attr { int device_cap_flags; };
+union ibv_gid { unsigned char raw[16]; };
+struct Address { int port_num, is_global; struct { int sgid_index; ibv_gid dgid; } grh; };
+struct ibv_qp_attr { int qp_state; unsigned dest_qp_num; int port_num; Address ah_attr; };
+struct ibv_qp_init_attr { int qp_type; ibv_cq *send_cq, *recv_cq; };
+unsigned char local_address = 3, destination = 4;
+int ibv_query_gid(ibv_context*, int port, int index, ibv_gid *gid) {
+    assert(index == 3 && port == 1); gid->raw[0] = local_address; return 0;
+}
+int ibv_query_device(ibv_context*, ibv_device_attr* caps) { caps->device_cap_flags = mig; return 0; }
+int ibv_query_qp(ibv_qp *qp, ibv_qp_attr *attr, int mask, ibv_qp_init_attr *init) {
+    assert(mask == 15); *attr = {qstate, static_cast<unsigned>(actual_peer), actual_port, {actual_port}};
+    attr->ah_attr.is_global = 1; attr->ah_attr.grh.sgid_index = 3; attr->ah_attr.grh.dgid.raw[0] = destination;
+    *init = {qp->qp_type, alternate_cq ? nullptr : qp->send_cq, qp->recv_cq}; return query_fails;
+}
+""" + sample + """
+struct RdmaContext {
+    ibv_context *ctx; ibv_pd *domain;
+    auto context() { return ctx; } auto pd() { return domain; } uint8_t portNum() { return 1; }
+};
+struct RWSpinlock { struct WriteGuard { explicit WriteGuard(RWSpinlock&){} }; };
+constexpr int CONNECTED = 1;
+std::atomic<uint64_t> pilot_next_route{1};
+struct RdmaEndPoint {
+    RdmaContext& context_; ibv_cq *cq_; std::vector<ibv_qp*> qp_list_; std::vector<unsigned> peer_qp_num_list_;
+    uint64_t pilot_route_generation_ = 0; std::atomic<bool> active_{true}; std::atomic<int> status_{CONNECTED}; RWSpinlock lock_;
+    static bool pilotRoutesPristine();
+    std::vector<std::array<uint64_t,12>> pilotReceiverQueues(RdmaContext*);
+};
+""" + recv + """
+int run() {
+    ibv_context ctx{5, 6}, other{5, 7}; ibv_pd pd{&ctx}; ibv_cq cq{&ctx}; int owner;
+    ibv_qp qp{&owner, &ctx, &pd, &cq, &cq, IBV_QPT_RC, 7};
+    int initially_closed = closed;
+    {
+        PilotQueuePath p;
+        auto check = [&]{ return p.sample(&qp, &ctx, &pd, &cq, &owner, 7, 8, 1); };
+        assert(check() && check() && p.major_id == 231 && p.minor_id == 48 && p.ns_dev == 4 && p.ns_ino == 102);
+        assert(p.routed);
+        destination++; assert(check() && !p.routed); destination--;
+        opened++; assert(!check()); opened--;
+        actual_peer++; assert(!check()); actual_peer--;
+        actual_port++; assert(!check()); actual_port--;
+        qstate--; assert(!check()); qstate++;
+        devno++; assert(!check()); devno--;
+        namespace_inode++; assert(!check()); namespace_inode--;
+        ctx.async_fd = ctx.cmd_fd; assert(!check()); ctx.async_fd = 6;
+        file_query_allowed = false; assert(!check()); has_fcntl_query = true; assert(check());
+        opened++; assert(!check()); opened--; file_query_allowed = true;
+        qp.qp_num++; assert(!check()); qp.qp_num--;
+        mig = IBV_DEVICE_AUTO_PATH_MIG; assert(!check()); mig = 0;
+        query_fails = true; assert(!check()); query_fails = false;
+        qp.context = &other; assert(!check()); qp.context = &ctx;
+        alternate_cq = true; assert(!check()); alternate_cq = false;
+        assert(check());
+    }
+    assert(closed == initially_closed + 1);
+    RdmaContext receiver{&ctx, &pd}, unrelated{&ctx, &pd};
+    RdmaEndPoint ep{receiver, &cq, {&qp}, {8}}; qp.qp_context = &ep;
+    assert(ep.pilotRoutesPristine()); pilot_next_route++; assert(!ep.pilotRoutesPristine());
+    assert(ep.pilotReceiverQueues(&receiver).empty()); ep.pilot_route_generation_ = 12;
+    auto rows = ep.pilotReceiverQueues(&receiver);
+    assert(rows.size() == 1 && rows[0][0] == 231 && rows[0][1] == 48 && rows[0][2] == 1 && rows[0][3] == 4 &&
+           rows[0][4] == 102 && rows[0][5] == 3 && rows[0][7] == 7 && rows[0][8] == 4 && rows[0][10] == 8 && rows[0][11] == 12);
+    assert(ep.pilotReceiverQueues(&unrelated).empty());
+    ep.pilot_route_generation_++; assert(ep.pilotReceiverQueues(&receiver)[0][11] == 13);
+    destination = local_address; assert(ep.pilotReceiverQueues(&receiver).empty()); destination = 4;
+    qp.pd = nullptr; assert(ep.pilotReceiverQueues(&receiver).empty()); qp.pd = &pd;
+    ep.active_ = false; assert(ep.pilotReceiverQueues(&receiver).empty()); ep.active_ = true;
+    ep.status_ = 0; assert(ep.pilotReceiverQueues(&receiver).empty()); ep.status_ = CONNECTED;
+    ep.qp_list_.resize(9, &qp); ep.peer_qp_num_list_.resize(9, 8); assert(ep.pilotReceiverQueues(&receiver).empty());
+    return 0;
+}
+}
+int main() { return fixture::run(); }
 """)
 
 

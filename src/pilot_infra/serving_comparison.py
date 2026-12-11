@@ -51,6 +51,7 @@ class Prepare(Selection):
     timed_calls_per_service: int | None = Field(default=None, ge=2, le=MAX_TIMED_CALLS)
     concurrency: int | None = Field(default=None, ge=1, le=4)
     first_content_slo_ms: int | None = Field(default=None, ge=1, le=20000)
+    lifecycle_skew_seconds: int | None = Field(default=None, ge=0, le=14400)
 
     @model_validator(mode="after")
     def selected_services(self):
@@ -142,6 +143,65 @@ def measured_gpu_allocation(rows, steps, batch, gpu_count, reservations):
             "successful": len(rows), "gpu_seconds": gpu_seconds, "gpu_seconds_per_success": gpu_seconds / len(rows)}
 
 
+def lifecycle_allocation(db, pins, steps, rows, summary, reservations, status, load_comparable, skew):
+    def result(reason, sides=None):
+        return {"scope": "dedicated_pilot_task_reservations", "reason": reason, "sides": sides or {}}
+
+    if status != "measured" or load_comparable is False:
+        return result("fixed_load_unverified")
+    costs = {}
+    earliest, latest = [], []
+    for side, pin in pins.items():
+        tid, sid = pin["task_id"], pin["service_id"]
+        members = db.execute("SELECT task_id,service_id,phase FROM serving_members WHERE task_id=? OR service_id=? LIMIT 2",
+                             (tid, sid)).fetchall()
+        if len(members) != 1 or (members[0]["task_id"], members[0]["service_id"]) != (tid, sid):
+            return result("shared_deployment")
+        group = db.execute("SELECT origin,lifecycle FROM serving_services WHERE service_id=?", (sid,)).fetchone()
+        retired = db.execute("SELECT detail FROM serving_changes WHERE service_id=? AND action='retired'", (sid,)).fetchone()
+        if (not group or group["origin"] != tid or group["lifecycle"] != "retired" or members[0]["phase"] != "released"
+                or not retired or stored_json(retired["detail"], dict) != {"cleanup_confirmed": True}):
+            return result("retirement_unconfirmed")
+        if not reservations.get(side):
+            return result("reservation_unverified")
+        ledger, gpus, windows = reservations[side]
+        if (ledger["status"] != "settled" or len(windows) != 1 or ledger["intervals"] != gpus
+                or not finite(ledger["gpu_seconds"]) or ledger["gpu_seconds"] <= 0):
+            return result("reservation_unverified")
+        if db.execute("""SELECT 1 FROM gpu_reservations own JOIN gpu_reservations other ON other.resource=own.resource
+                      WHERE own.task_id=? AND other.task_id<>own.task_id AND other.acquired<own.released
+                      AND (other.released IS NULL OR other.released>own.acquired) LIMIT 1""", (tid,)).fetchone():
+            return result("shared_deployment")
+        device_windows = [list(r) for r in db.execute("SELECT acquired,released FROM gpu_reservations WHERE task_id=? ORDER BY resource", (tid,))]
+        starts, ends = zip(*device_windows, strict=True)
+        last_start, first_end = windows[0]
+        if (min(s["started"] for s in steps.values()) < last_start or max(s["ended"] for s in steps.values()) > first_end):
+            return result("exposure_mismatch")
+        expected = {r["request_id"] for r in rows if r["side"] == side}
+        traffic = db.execute("""SELECT service_id,request_id,task_id FROM serving_requests
+                    WHERE task_id=? OR (service_id=? AND created<=? AND coalesce(ended,?)>=?) LIMIT ?""",
+                             (tid, sid, max(ends), max(ends), min(starts), len(expected) + 1)).fetchall()
+        online = ledger["online_requests"]
+        if ({tuple(r) for r in traffic} != {(sid, rid, tid) for rid in expected}
+                or any(online[k] != len(expected) for k in ("assigned", "succeeded", "quality_checked", "quality_passed"))):
+            return result("other_lifetime_work")
+        if side == "single":
+            ops = db.execute("""SELECT id,action,status FROM operations WHERE task_id=?
+                                OR CASE WHEN json_valid(data) THEN json_extract(data,'$.consumer_task_id') END=? LIMIT 4""", (tid, tid)).fetchall()
+            if (len(ops) != 3 or any(o["status"] != "completed" for o in ops)
+                    or {o["id"] for o in ops if o["action"] == "launch"} != {pin["launch_id"]}
+                    or {o["id"] for o in ops if o["action"] == "test"} != {pin["test_id"]} or not any(o["action"] == "stop" for o in ops)):
+                return result("other_lifetime_work")
+        earliest.extend(starts)
+        latest.extend(ends)
+        correct = summary[side]["successful"]
+        costs[side] = {"reservation_windows": device_windows, "gpus": gpus, "gpu_seconds": ledger["gpu_seconds"],
+                       "correct_timed_replies": correct, "gpu_seconds_per_correct_reply": ledger["gpu_seconds"] / correct}
+    if max(earliest) - min(earliest) > skew or max(latest) - min(latest) > skew:
+        return result("exposure_mismatch")
+    return result(None, costs)
+
+
 def step_order(pins, workload):
     sides = tuple(side for side in BACKENDS if side in pins)
     if workload.get("concurrency", 1) > 1:
@@ -151,7 +211,7 @@ def step_order(pins, workload):
 
 def definition_sha(key, fingerprint, pins, workload):
     fields = {k: workload[k] for k in (*WORKLOAD_FIELDS, "client_sha256")}
-    fields.update({k: workload[k] for k in ("first_content_scope", "first_content_slo_ms", "timed_calls_per_service", "concurrency") if k in workload})
+    fields.update({k: workload[k] for k in ("first_content_scope", "first_content_slo_ms", "timed_calls_per_service", "concurrency", "lifecycle_skew_seconds") if k in workload})
     return digest([key, fingerprint, pins, fields, step_order(pins, workload)])
 
 
@@ -163,6 +223,8 @@ def read_definition(saved):
                 and ("ray" not in pins or "first_content_scope" in workload)
                 and type(workload.get("timed_calls_per_service", 2)) is int and 2 <= workload.get("timed_calls_per_service", 2) <= MAX_TIMED_CALLS
                 and type(workload.get("concurrency", 1)) is int and 1 <= workload.get("concurrency", 1) <= min(4, workload.get("timed_calls_per_service", 2))
+                and ("lifecycle_skew_seconds" not in workload or type(workload["lifecycle_skew_seconds"]) is int
+                     and 0 <= workload["lifecycle_skew_seconds"] <= 14400)
                 and ("first_content_slo_ms" not in workload or "first_content_scope" in workload
                      and type(workload.get("timeout_seconds")) is int and 1 <= workload["timeout_seconds"] <= 20
                      and type(workload["first_content_slo_ms"]) is int
@@ -185,7 +247,7 @@ def inputs_match(saved, pins, workload):
         spec = Prepare(comparison_id=saved["id"], **selection, prompt=prompt, expected_output=expected,
                        max_tokens=workload["max_tokens"], timeout_seconds=workload["timeout_seconds"],
                        first_content_slo_ms=workload.get("first_content_slo_ms"), timed_calls_per_service=workload.get("timed_calls_per_service"),
-                       concurrency=workload.get("concurrency"))
+                       concurrency=workload.get("concurrency"), lifecycle_skew_seconds=workload.get("lifecycle_skew_seconds"))
         return (digest(spec.model_dump(exclude_none=True)) == saved["fingerprint"] and sha(prompt) == workload["prompt_sha256"]
                 and sha(expected) == workload["expected_sha256"])
     except (KeyError, TypeError, ValueError):
@@ -385,6 +447,8 @@ class ServingComparison:
             workload["timed_calls_per_service"] = spec.timed_calls_per_service
         if spec.concurrency is not None:
             workload["concurrency"] = spec.concurrency
+        if spec.lifecycle_skew_seconds is not None:
+            workload["lifecycle_skew_seconds"] = spec.lifecycle_skew_seconds
         origin = timing_origin(self.store.root, "local")
         if not origin:
             raise ValueError("The comparison timing host could not be verified")
@@ -670,6 +734,7 @@ class ServingComparison:
         running = any(s["ended"] is None for s in steps.values())
         status = "incomplete" if reason else "running" if running else "measured" if len(steps) == len(order) else "ready"
         summary = {}
+        allocations = {}
         for side in pins:
             timed = [r for r in rows if r["side"] == side and r["phase"] == "measured" and r["status"] not in {"pending", "reserved", "not_dispatched"}]
             successful = [r for r in timed if r["status"] == "succeeded" and r["quality_passed"] is True and not r["reason"]]
@@ -690,6 +755,7 @@ class ServingComparison:
                 summary[side]["batch"] = batch_metrics(timed, concurrency, pins[side]["routing_limit"]) if status == "measured" else None
             if include_allocation:
                 reservations = self.task_reservations(db, pins[side]) if verified and reason != "receipt_changed" else None
+                allocations[side] = reservations
                 summary[side]["task_allocation"] = reservations[0] if reservations else None
                 summary[side]["timed_allocation"] = (measured_gpu_allocation(timed, steps, summary[side].get("batch"), *reservations[1:])
                                                      if reservations and status == "measured" else None)
@@ -710,12 +776,14 @@ class ServingComparison:
                 evidence = summary[side]["timed_evidence"]
                 evidence[f"delta_vs_{baseline_side}_ms"] = evidence["host_e2e_p95_ms"] - baseline
         return {"comparison_id": key, "status": status, "reason": reason, "next_step": len(steps) if status == "ready" else None,
+                **({"lifecycle_allocation": lifecycle_allocation(db, pins, steps, rows, summary, allocations, status, load_comparable, workload["lifecycle_skew_seconds"])}
+                   if include_allocation and "lifecycle_skew_seconds" in workload else {}),
                 "timing_scope": "host_serving_call_e2e", "traffic_scope": "pilot_managed_services_during_calls",
                 **({"load_comparable": load_comparable} if concurrency > 1 else {}),
                 **({"first_content_scope": FIRST_CONTENT_SCOPE} if has_first else {}),
                 "model_manifest_sha256": pins[baseline_side]["model"], "services": {s: {k: pins[s][k] for k in (
                     "service_id", "revision", "task_id", "launch_id", "test_id", "acceptance_sha256", "routing_limit") if k in pins[s]} for s in pins},
-                "workload": {k: workload[k] for k in (*WORKLOAD_FIELDS, "first_content_slo_ms", "timed_calls_per_service", "concurrency") if k in workload},
+                "workload": {k: workload[k] for k in (*WORKLOAD_FIELDS, "first_content_slo_ms", "timed_calls_per_service", "concurrency", "lifecycle_skew_seconds") if k in workload},
                 "rows": rows, "summary": summary, "other_requests": others}
 
     def task_reservations(self, db, pin):

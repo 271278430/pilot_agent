@@ -12,7 +12,7 @@ import struct
 import time
 
 from . import pd_site_aux
-from .pd_rdma_targets import valid_receiver
+from .pd_rdma_targets import unpack_queues, valid_queues, valid_receiver
 from .pd_site_content import _pilot_pd_content, _pilot_pd_ranges, valid_content, valid_reuse
 from .pd_site_runtime import observe_runtime, validate_watch
 
@@ -29,14 +29,17 @@ LEGACY_CANDIDATE = {
 FULL_TRANSFER_CANDIDATE = {**LEGACY_CANDIDATE, DECODE: "e847302bca699182c515fa0d6d32d20d883d4dd251f0f478d3ab371694f322e5"}
 CANDIDATE = {**LEGACY_CANDIDATE, DECODE: "a16025cda7495e49d3345ad268f85b088299c088a07bda7ba3baf0da52a01cc1"}
 RDMA_SOURCES = {**CANDIDATE, DECODE: "dbea4225a1d7c728eb6417381ab5a4ab7c7ff00330a95b6062129ac8eeee4f7b"}
+RDMA_PAIR_SOURCES = {**CANDIDATE, DECODE: "d91d70448f94bb5d3e8c4a292ac6483b4fa629b965c9beb02c551ea27ae0374a",
+                     pd_site_aux.CONNECTOR: pd_site_aux.RECEIVER_PIN, pd_site_aux.CODEC: pd_site_aux.ORIGINAL_CODEC}
+RDMA_PINS = (RDMA_SOURCES, RDMA_PAIR_SOURCES)
 LEGACY_AUX_SOURCES = {**LEGACY_CANDIDATE, pd_site_aux.CONNECTOR: pd_site_aux.RECEIVER_PIN,
                       pd_site_aux.CODEC: pd_site_aux.ORIGINAL_CODEC}
 AUX_SOURCES = {**CANDIDATE, pd_site_aux.CONNECTOR: pd_site_aux.RECEIVER_PIN,
                pd_site_aux.CODEC: pd_site_aux.ORIGINAL_CODEC}
 FULL_TRANSFER_AUX = {**FULL_TRANSFER_CANDIDATE, pd_site_aux.CONNECTOR: pd_site_aux.RECEIVER_PIN,
                      pd_site_aux.CODEC: pd_site_aux.ORIGINAL_CODEC}
-CONTENT_PINS = (CANDIDATE, AUX_SOURCES, FULL_TRANSFER_CANDIDATE, FULL_TRANSFER_AUX, RDMA_SOURCES)
-AUX_PINS = (AUX_SOURCES, FULL_TRANSFER_AUX, LEGACY_AUX_SOURCES)
+CONTENT_PINS = (CANDIDATE, AUX_SOURCES, FULL_TRANSFER_CANDIDATE, FULL_TRANSFER_AUX, *RDMA_PINS)
+AUX_PINS = (AUX_SOURCES, FULL_TRANSFER_AUX, LEGACY_AUX_SOURCES, RDMA_PAIR_SOURCES)
 DECODE_PINS = (*CONTENT_PINS, LEGACY_CANDIDATE, LEGACY_AUX_SOURCES)
 
 
@@ -328,8 +331,10 @@ def _receive_event(event, rank):
     if after:
         fields |= {"changed_segments", "metadata_room"}
     reuse = event.get("reused_prefix", {})
-    if (set(event) - {"receiver_mr"} not in (fields, fields | {"reused_prefix", "prefix_location_sha256"})
+    if (set(event) - {"receiver_mr", "receiver_queues", "receiver_route_pristine"} not in (fields, fields | {"reused_prefix", "prefix_location_sha256"})
             or "receiver_mr" in event and not valid_receiver(event["receiver_mr"], event["content"])
+            or "receiver_queues" in event and ("receiver_mr" not in event or not valid_queues(event["receiver_queues"]))
+            or "receiver_route_pristine" in event and (event["receiver_route_pristine"] is not True or "receiver_queues" in event or "receiver_mr" not in event)
             or "reused_prefix" in event and (not valid_reuse(reuse, event["content"])
                 or reuse["page_size"] != event["page_size"] or reuse["input_tokens"] != event["input_tokens"]
                 or type(event["prefix_location_sha256"]) is not str or not re.fullmatch("[a-f0-9]{64}", event["prefix_location_sha256"]))
@@ -362,9 +367,16 @@ def _received_content(events, sequence, commit, writes):
             or before["content"]["payload_sha256"] == after["content"]["payload_sha256"]
             or after["changed_segments"] != after["content"]["segments"]):
         return {}
-    return {"received_content": after["content"], "received_location_sha256": after["location_sha256"],
-            **({"receiver_mr": after["receiver_mr"]} if after.get("receiver_mr") and before.get("receiver_mr") == after["receiver_mr"] else {}),
-            **({"reused_prefix": after["reused_prefix"]} if "reused_prefix" in after else {})}
+    result = {"received_content": after["content"], "received_location_sha256": after["location_sha256"]}
+    if "reused_prefix" in after:
+        result["reused_prefix"] = after["reused_prefix"]
+    if after.get("receiver_mr") and before.get("receiver_mr") == after["receiver_mr"]:
+        result["receiver_mr"] = after["receiver_mr"]
+        queues = after.get("receiver_queues")
+        if queues and (before.get("receiver_queues") == queues or (
+                before.get("receiver_route_pristine") and queues["peers"][0][2] == len(queues["peers"]))):
+            result["receiver_queues"] = queues
+    return result
 
 
 def collect_site_decode(request, lookup_run, read_window):
@@ -421,8 +433,11 @@ def collect_site_decode(request, lookup_run, read_window):
             commits.append((pids.index(pid), packet["sequence"], event))
         elif (event.get("kind") in ("receive_before", "receive_after") and pid in pids
               and frozen["loaded_sources"] in CONTENT_PINS
-              and ("receiver_mr" not in event or frozen["loaded_sources"] == RDMA_SOURCES)
-              and ("reused_prefix" not in event or frozen["loaded_sources"] in (CANDIDATE, AUX_SOURCES, RDMA_SOURCES))):
+              and ("receiver_mr" not in event or frozen["loaded_sources"] in RDMA_PINS)
+              and (not {"receiver_queues", "receiver_route_pristine"}.intersection(event) or frozen["loaded_sources"] == RDMA_PAIR_SOURCES)
+              and ("reused_prefix" not in event or frozen["loaded_sources"] in (CANDIDATE, AUX_SOURCES, *RDMA_PINS))):
+            if type(event.get("receiver_queues")) is list:
+                event = {**event, "receiver_queues": unpack_queues(event["receiver_queues"])}
             _receive_event(event, pids.index(pid))
             received[pid].append((packet["sequence"], event))
         elif (event.get("kind") == "aux_tcp_written" and pid in pids
@@ -459,10 +474,16 @@ def collect_site_decode(request, lookup_run, read_window):
         raise TimeoutError("PD Decode collection expired")
     result = {"engine_identity": identity, "route": route, "ranks": [ranks[i] for i in range(len(gpus))]}
     if "model_elf_sha256" in window:
-        if (frozen["loaded_sources"] != RDMA_SOURCES or window["model_elf_sha256"] != frozen.get("native_elf_sha256")
+        if (frozen["loaded_sources"] not in RDMA_PINS or window["model_elf_sha256"] != frozen.get("native_elf_sha256")
                 or not isinstance(window["model_elf_sha256"], str) or not re.fullmatch("[0-9a-f]{64}", window["model_elf_sha256"])):
             raise ValueError("Decode process evidence differs from the prelaunch library pin")
         result["model_elf_sha256"] = window["model_elf_sha256"]
+        if "receiver_vf" in window:
+            from .rdma_topology import sender_vf_profile
+
+            if frozen["loaded_sources"] != RDMA_PAIR_SOURCES or window["receiver_vf"] != sender_vf_profile(frozen.get("rdma_receiver_vf")):
+                raise ValueError("Receiver VF differs from the original model registration")
+            result["receiver_vf"] = window["receiver_vf"]
     if frozen["loaded_sources"] in AUX_PINS:
         result["aux_tcp_writes"] = [event for _, event in writes if event["room"] == room]
     return result

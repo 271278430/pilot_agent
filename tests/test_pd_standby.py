@@ -87,7 +87,7 @@ def standby(online_pd):
     )
 
 
-@pytest.mark.pilot_scenario("online_optimization")
+@pytest.mark.pilot_scenario("online_optimization", workflow="pd_cold_standby")
 def test_preapproved_spare_uses_original_lease_then_drains_its_two_nodes(standby, monkeypatch):
     s = standby
     member = s.enroll()["members"][1]
