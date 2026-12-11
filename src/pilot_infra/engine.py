@@ -27,7 +27,7 @@ from .fleet_worker import (
     sglang_page_size,
     waiting_for_page_size,
 )
-from .inference_http import RequestGuard
+from .inference_http import RequestGuard, chat_payload
 from .inference_http import request as inference_request
 from .metrics import allocated_gpu_count, gpu_seconds_per_success, summarize, target_assessment
 from .metrics import percentile as percentile
@@ -653,16 +653,7 @@ class SGLangEngine:
         for prompt, check in QUALITY:
             if cancelled():
                 raise InterruptedError("Quality test stopped")
-            p = {
-                "model": self.model["id"],
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0,
-                "max_tokens": self.candidate["serving"]["max_new_tokens"],
-                "stop": self.candidate["serving"]["stop"],
-                "stream_options": {"include_usage": True},
-                "chat_template_kwargs": {"enable_thinking": False},
-            }
-            p.update(adapter)
+            p = chat_payload(self.model["id"], self.candidate["serving"], adapter, prompt)
             guard.check()
             row = self.request(p, guard=guard)
             row.update(prompt=prompt, passed=bool(row["ok"] and check(row.get("output", ""))))
@@ -775,6 +766,7 @@ class SGLangEngine:
             "cache_policy": {"mode": workload.get("cache_mode", "legacy_repeated"),
                              "seed": workload.get("seed"), "server_prefix_cache": "not_queried"},
             "adapter_digest": digest(adapter),
+            "chat_generation": {"model": self.model["id"], "adapter_options": adapter},
             **({"runtime_settings": runtime_settings} if runtime_settings and identity else {}),
             **({"speculative_probe": speculative_probe} if speculative_probe and identity else {}),
             **({"operator_profile": profile} if profile and identity else {}),

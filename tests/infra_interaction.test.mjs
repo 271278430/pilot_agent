@@ -794,9 +794,21 @@ test('the service panel follows an alert to the original request and clears stal
     const old=click('one');await settleUi();setQuery('two')
     const finishOld=respond
     const fresh=click(lookup);await settleUi()
-    respond({request_id:'two',service_id:'bound',status:'succeeded',deployment:{machine_id:'node-two',candidate_id:'c2',allocated_gpu_ids:[3]}})
+    const tr=key=>language==='zh'?key:english[key]
+    respond({request_id:'two',service_id:'bound',status:'succeeded',quality_passed:false,
+      generation_protocol:{max_tokens:8,requested_max_tokens:96,stop_count:2,enable_thinking:false},
+      deployment:{machine_id:'node-two',candidate_id:'c2',allocated_gpu_ids:[3]}})
     await fresh;finishOld({request_id:'one',service_id:'bound',status:'failed'});await old
     assert.match(text(panel.render()),/node-two.*GPU 3/)
+    assert.ok(text(panel.render()).includes(tr('输出与参考答案不符')))
+    assert.ok(text(panel.render()).includes(tr('生成请求的输出 token 上限')+' 8 · '+tr('原申请上限')+' 96 · '+tr('停止词数量')+' 2 · '+tr('思考已关闭')))
+    assert.ok(nodes(panel.render()).some(n=>n.type==='details'&&n.children[0]?.type==='summary'&&text(n.children[0])===tr('查看原始请求回执')&&!n.props.open))
+    for(const [id,quality,label] of [['passed',true,'参考答案核对通过'],['unchecked',null,'没有参考答案核对结果'],['legacy',undefined,'没有参考答案核对结果']]){
+      setQuery(id);const checking=click(lookup);await settleUi()
+      respond({service_id:'bound',request_id:id,status:'succeeded',...(quality===undefined?{}:{quality_passed:quality})});await checking
+      assert.ok(text(panel.render()).includes(tr(label)))
+      assert.ok(!text(panel.render()).includes(tr('生成请求的输出 token 上限')))
+    }
     setQuery('absent');const missing=click(lookup);await settleUi();respond(null);await missing
     assert.ok(!text(panel.render()).includes('node-two'))
     assert.ok(text(panel.render()).includes(language==='zh'?'未找到这条请求的回执。':'No receipt was found for this request.'))

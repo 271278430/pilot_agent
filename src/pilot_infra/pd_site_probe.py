@@ -1,5 +1,6 @@
 """Fixed HTTP acceptance request for a site observer inside the owned router's netns."""
 
+import hashlib
 import http.client
 import json
 import math
@@ -13,6 +14,7 @@ from .pd_site_runtime import observe_runtime, verify_router_connection
 
 PATH = "/v1/chat/completions"
 MAX_RESPONSE = 64 * 1024
+ONLINE_PROTOCOL = "pd-sse-v2"
 
 
 def _matches(value, pattern):
@@ -25,17 +27,59 @@ def expected_word(probe_id):
     return ("OK", "BLUE", "GREEN", "RED")[int(probe_id[-2:], 16) % 4]
 
 
-def probe_body(probe_id, model, port, router_identity):
-    word = expected_word(probe_id)
+def generation_body(model, marker, prompt, max_tokens, *, stream):
+    payload = {"model": model, "user": marker, "messages": [{"role": "user", "content": prompt}],
+               "stream": stream, "max_tokens": max_tokens, "temperature": 0, "chat_template_kwargs": {"enable_thinking": False}}
+    if stream:
+        payload["stream_options"] = {"include_usage": True}
+    return payload
+
+
+def encode_generation(payload):
+    return json.dumps(payload, separators=(",", ":"), allow_nan=False).encode()
+
+
+def generation_protocol(payload, encoded):
+    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
+    return {"version": ONLINE_PROTOCOL, "method": "POST", "path": PATH, "model": payload["model"],
+            "stream": payload["stream"], "max_tokens": payload["max_tokens"], "temperature": payload["temperature"],
+            "enable_thinking": payload["chat_template_kwargs"]["enable_thinking"],
+            "request_sha256": hashlib.sha256(canonical).hexdigest(), "wire_sha256": hashlib.sha256(encoded).hexdigest()}
+
+
+def short_answer_body(probe_id, model):
+    return generation_body(model, probe_id, f"Reply with exactly the word {expected_word(probe_id)}.", 8, stream=False)
+
+
+def matches_protocol(value, expected):
+    return (type(value) is dict and value == expected
+            and all(type(value[key]) is type(item) for key, item in expected.items()))
+
+
+def verified_probe_reply(http, model, marker, protocol):
+    fields = {"request_id", "path", "status", "model", "output"}
+    if protocol:
+        fields.add("generation_protocol")
+    if (type(http) is not dict or set(http) != fields or http["request_id"] != marker or http["model"] != model
+            or http["path"] != PATH or type(http["status"]) is not int or http["status"] != 200
+            or type(http["output"]) is not str or http["output"].strip() != expected_word(marker)):
+        return False
+    if protocol is None:
+        return True
+    payload = short_answer_body(marker, model)
+    return protocol == ONLINE_PROTOCOL and matches_protocol(http["generation_protocol"], generation_protocol(payload, encode_generation(payload)))
+
+
+def probe_body(probe_id, model, port, router_identity, *, protocol=None):
     if not _matches(model, r"[A-Za-z0-9_.-]{1,80}") or type(port) is not int or not 1024 <= port <= 65535:
         raise ValueError("Invalid frozen PD router endpoint")
     if (type(router_identity) is not dict or set(router_identity) != {"container_id", "runtime_sha256"}
             or any(not _matches(i, r"[a-f0-9]{64}") for i in router_identity.values())):
         raise ValueError("Invalid frozen PD router generation")
-    return {"request_id": probe_id, "path": PATH, "port": port, "model": model, "user": probe_id,
-            "router_identity": dict(router_identity),
-            "messages": [{"role": "user", "content": f"Reply with exactly the word {word}."}],
-            "stream": False, "max_tokens": 8, "temperature": 0, "chat_template_kwargs": {"enable_thinking": False}}
+    if protocol not in (None, ONLINE_PROTOCOL):
+        raise ValueError("Unsupported PD generation protocol")
+    return {"request_id": probe_id, "path": PATH, "port": port, "router_identity": dict(router_identity),
+            **({"generation_protocol_version": protocol} if protocol else {}), **short_answer_body(probe_id, model)}
 
 
 def _current_netns():
@@ -125,7 +169,11 @@ def probe_site_http(request, lookup_run, claim_probe, *, observe_router_now=None
         raise ValueError("PD probe is outside the original isolated router namespace")
     probe_id, model, port = frozen["acceptance_probe_id"], frozen["served_model_name"], frozen["router_port"]
     router_identity = frozen["router_identity"]
-    body = probe_body(probe_id, model, port, router_identity)
+    supplied = request.get("body")
+    if type(supplied) is not dict:
+        raise ValueError("Missing PD probe body")
+    protocol = supplied.get("generation_protocol_version")
+    body = probe_body(probe_id, model, port, router_identity, protocol=protocol)
     # Send the payload constructed from the local freeze. The caller may not introduce
     # another prompt, marker, port, URL, header or sampling parameter.
     if json.dumps(request.get("body"), sort_keys=True, allow_nan=False) != json.dumps(body, sort_keys=True):
@@ -144,7 +192,8 @@ def probe_site_http(request, lookup_run, claim_probe, *, observe_router_now=None
     timeout = until - time.time()
     if timeout <= 0:
         raise TimeoutError("PD probe expired before connecting")
-    payload = {k: v for k, v in body.items() if k not in {"port", "path", "request_id", "router_identity"}}
+    payload = short_answer_body(probe_id, model)
+    encoded = encode_generation(payload)
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     timer = None
     try:
@@ -163,14 +212,15 @@ def probe_site_http(request, lookup_run, claim_probe, *, observe_router_now=None
         timer.start()
         verify_router_connection(frozen, channel, until)
         # http.client neither follows 3xx nor uses proxy environment variables.
-        conn.request("POST", PATH, json.dumps(payload, separators=(",", ":")).encode(),
-                     {"Content-Type": "application/json", "X-Request-Id": probe_id})
+        conn.request("POST", PATH, encoded, {"Content-Type": "application/json", "X-Request-Id": probe_id})
         with conn.getresponse() as response:
             result = _completion(response, model, probe_id)
         if observe(frozen) != router_identity:
             raise ValueError("PD router generation changed during the request")
         if time.time() >= until:
             raise TimeoutError("PD probe response arrived after its deadline")
+        if protocol:
+            result["generation_protocol"] = generation_protocol(payload, encoded)
         return result
     finally:
         if timer is not None:

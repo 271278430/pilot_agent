@@ -5,12 +5,17 @@ import time
 
 import httpx
 
-from .inference_http import GenerationStream, RequestGuard, stream_events
+from .inference_http import GenerationStream, RequestGuard, chat_payload, stream_events
+from .store import digest
 
 CHECKPOINT_INTERVAL_SECONDS = .5
 
 
-def generate(endpoint, model, request, attempt, deadline, cancelled, progress, received):
+def generate(endpoint, request, attempt, deadline, cancelled, progress, received, serving, profile):
+    model = profile["model"]
+    body = chat_payload(model, serving, profile["adapter_options"], request.prompt, limit=request.max_tokens)
+    body.update(stream=True, user=attempt)
+    encoded = json.dumps(body, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
     stream = GenerationStream(model=model)
     first = last_content = None
     content_chunks = 0
@@ -36,12 +41,18 @@ def generate(endpoint, model, request, attempt, deadline, cancelled, progress, r
 
     async def consume():
         nonlocal first, last_content, content_chunks
-        body = {"model": model, "messages": [{"role": "user", "content": request.prompt}],
-                "max_tokens": request.max_tokens, "stream": True, "temperature": 0,
-                "stream_options": {"include_usage": True}, "user": attempt}
+        if cancelled() or time.time() >= deadline:
+            raise InterruptedError("Request cancelled or deadline reached")
+        progress({"identity_before_send": True, "generation_protocol": {
+            "method": "POST", "path": "/v1/chat/completions", "model": model, "stream": True, "temperature": body["temperature"],
+            "enable_thinking": body["chat_template_kwargs"]["enable_thinking"], "requested_max_tokens": request.max_tokens,
+            "max_tokens": body["max_tokens"], "stop_count": len(body["stop"]), "stop_sha256": digest(body["stop"]),
+            "adapter_sha256": profile["adapter_sha256"], "request_sha256": digest(body),
+            "wire_sha256": hashlib.sha256(encoded).hexdigest()}})
         async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as client:
             async with client.stream("POST", endpoint.rstrip("/") + "/v1/chat/completions",
-                                     json=body, headers={"X-Request-ID": attempt, "Accept-Encoding": "identity"},
+                                     content=encoded, headers={"Content-Type": "application/json", "X-Request-ID": attempt,
+                                                               "Accept-Encoding": "identity"},
                                      timeout=max(.01, deadline - time.time())) as response:
                 response.raise_for_status()
                 async for payload in stream_events(response, 512 << 10):
@@ -50,7 +61,7 @@ def generate(endpoint, model, request, attempt, deadline, cancelled, progress, r
                         if not stream.finish or not stream.output or any(type(usage.get(k)) is not int or usage[k] <= 0
                                                                         for k in ("prompt_tokens", "completion_tokens")):
                             raise ValueError("Incomplete generation receipt")
-                        if usage["completion_tokens"] > request.max_tokens:
+                        if usage["completion_tokens"] > body["max_tokens"]:
                             raise ValueError("Reported output exceeds request budget")
                         return
                     if stream.accept(json.loads(payload)):

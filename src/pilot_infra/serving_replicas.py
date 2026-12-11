@@ -1,3 +1,5 @@
+import ast
+import hashlib
 import json
 import time
 import uuid
@@ -6,7 +8,9 @@ from contextlib import contextmanager
 from repopilot.storage import now
 
 from . import serving_pd
+from .fleet_worker import validate_adapter_options
 from .process_engine import engine_for
+from .store import digest
 
 
 def close(engine):
@@ -67,10 +71,75 @@ class ServingReplicas:
                     or identity.get("model_manifest") != candidate["model_manifest_digest"]
                     or identity.get("config_digest") != candidate["digest"]):
                 raise ValueError("Live acceptance does not identify this managed container generation")
-            return {**self.snapshot(owner, candidate), "launch_id": launch["id"], "test_id": result["job_id"],
-                    "container_id": identity["container_id"], "started_at": identity["started_at"]}
+            frozen = {**self.snapshot(owner, candidate), "launch_id": launch["id"], "test_id": result["job_id"],
+                      "container_id": identity["container_id"], "started_at": identity["started_at"]}
+            return {**frozen, "chat_generation": self.accepted_chat(frozen, engine)}
         finally:
             close(engine)
+
+    def accepted_chat(self, frozen, engine):
+        model, candidate = engine.model["id"], engine.candidate
+        material = {k: v for k, v in candidate.items() if k not in {"digest", "created", "id", "parent_id", "request_id", "reason"}}
+        if digest(material) != frozen["digest"]:
+            raise ValueError("The serving recipe differs from its accepted candidate")
+        stored = frozen.get("chat_generation")
+        if stored is not None:
+            if stored["model"] != model or digest(validate_adapter_options(stored["adapter_options"])) != stored["adapter_sha256"]:
+                raise ValueError("The replica chat protocol differs from its accepted generation")
+            return stored
+        job = self.infra.store.operation(frozen["test_id"])
+        if (job["task_id"] != frozen["task_id"] or job["action"] not in {"test", "rollback"} or job["status"] != "completed"
+                or job["data"]["candidate_id"] != candidate["id"]):
+            raise ValueError("Cannot locate the original chat acceptance")
+        original = self.infra.store.path(job["data"]["consumer_task_id"], f"jobs/{job['id']}/result.json").read_bytes()
+        if hashlib.sha256(original).hexdigest() != job["data"]["result"]["evidence_sha256"]:
+            raise ValueError("The original chat acceptance evidence changed")
+        receipt = json.loads(original)
+        if (receipt.get("passed") is not True or receipt.get("candidate_digest") != frozen["digest"]
+                or any(receipt["identity"].get(k) != frozen[k] for k in ("container_id", "started_at"))):
+            raise ValueError("Chat acceptance belongs to another candidate or container")
+        expected = receipt.get("adapter_digest")
+        settings = receipt.get("chat_generation")
+        if settings is None:
+            options = self.legacy_options(frozen["task_id"], candidate, expected)
+            if options.get("max_tokens", 0) > candidate["serving"]["max_new_tokens"]:
+                raise ValueError("Retest the original candidate within its accepted output budget")
+        else:
+            if set(settings) != {"model", "adapter_options"} or settings["model"] != model:
+                raise ValueError("Chat acceptance names a different served model")
+            options = validate_adapter_options(settings["adapter_options"])
+            if digest(options) != expected:
+                raise ValueError("Accepted chat adapter options have changed")
+        return {"model": model, "adapter_options": options, "adapter_sha256": digest(options)}
+
+    def legacy_options(self, task_id, candidate, expected):
+        from .service import DEFAULT_ADAPTER
+
+        default_source = hashlib.sha256(DEFAULT_ADAPTER.encode()).hexdigest()
+        if expected == digest({}) or expected is None and candidate["source_sha256"] == default_source:
+            return {}
+        with self.infra.store.db() as db:
+            checked = db.execute("SELECT DISTINCT json_extract(data,'$.result.options') FROM operations WHERE task_id=? "
+                                 "AND action='adapter_check' AND status='completed' AND json_extract(data,'$.candidate_id')=? "
+                                 "AND json_extract(data,'$.result.source_sha256')=? AND json_type(data,'$.result.options')='object'",
+                                 (task_id, candidate["id"], candidate["source_sha256"]))
+            for row in checked:
+                options = json.loads(row[0])
+                if digest(options) == expected:
+                    return validate_adapter_options(options)
+        path = self.infra.store.path(task_id, f"candidates/{candidate['id']}/adapter.py")
+        with path.open("rb") as stream:
+            source = stream.read(65537)
+        if len(source) <= 65536 and hashlib.sha256(source).hexdigest() == candidate["source_sha256"]:
+            try:
+                match ast.parse(source).body:
+                    case [ast.FunctionDef(name="build_options", body=[ast.Return(value=literal)])]:
+                        options = ast.literal_eval(literal)
+                        if digest(options) == expected:
+                            return validate_adapter_options(options)
+            except (SyntaxError, TypeError, ValueError, RecursionError):
+                pass
+        raise ValueError("Retest the original candidate to recover its accepted adapter options")
 
     def candidate(self, task, frozen):
         candidate = next((c for c in task["state"]["candidates"] if c["id"] == frozen["candidate_id"]), None)

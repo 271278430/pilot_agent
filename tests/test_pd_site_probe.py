@@ -1,6 +1,7 @@
 """Run the observer probe against a real loopback HTTP server with a fixture ownership record."""
 
 import copy
+import hashlib
 import json
 import os
 import socket
@@ -32,7 +33,9 @@ def router(monkeypatch):
             self.send_error(405)
 
         def do_POST(self):
-            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            raw = self.rfile.read(int(self.headers["Content-Length"]))
+            mode["wire_sha256"] = hashlib.sha256(raw).hexdigest()
+            data = json.loads(raw)
             calls.append((self.path, dict(self.headers), data))
             reply = {"model": data["model"], "choices": [
                 {"index": 0, "message": {"role": "assistant", "content": "GREEN"}, "finish_reason": "stop"}
@@ -106,6 +109,19 @@ def test_real_short_answer_http_has_both_markers_and_single_claim(router):
     with pytest.raises(ValueError, match="claimed"):
         probe_site_http(request, lookup, claim)
     assert len(calls) == 1
+
+
+def test_reviewed_short_answer_protocol_matches_the_received_bytes(router):
+    request, _, lookup, claim, mode, calls, _ = router
+    request["body"]["generation_protocol_version"] = "pd-sse-v2"
+    result = probe_site_http(request, lookup, claim)
+    _, _, payload = calls[0]
+    proof = result["generation_protocol"]
+    assert "generation_protocol_version" not in payload and result["output"] == "GREEN"
+    assert payload["chat_template_kwargs"] == {"enable_thinking": False} and payload["stream"] is False
+    assert proof["wire_sha256"] == mode["wire_sha256"]
+    assert proof["request_sha256"] == hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    assert proof["max_tokens"] == 8 and proof["version"] == "pd-sse-v2"
 
 
 @pytest.mark.parametrize("change", ["scope", "namespace", "host_network", "model", "port", "path", "prompt", "flag",

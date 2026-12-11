@@ -5,6 +5,9 @@ import re
 import time
 import uuid
 
+from .pd_site_probe import ONLINE_PROTOCOL
+from .store import digest
+
 
 def registered(db, task_id):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pd_tasks'").fetchone():
@@ -20,7 +23,7 @@ def snapshot(task):
 
     plan, evidence = task["plan"], task.get("evidence")
     if (task["status"] != "running" or task.get("execution_backend") != "pd_site_v1" or task.get("restored")
-            or plan.get("pd_online_serving") is not True or plan.get("mode") != "sglang_pd"
+            or plan.get("pd_online_serving") is not True or plan.get("pd_online_protocol") != ONLINE_PROTOCOL or plan.get("mode") != "sglang_pd"
             or plan.get("pd_transport") != "ssh_tcp" or (plan.get("pd_parallel") or {}).get("dp_size", 1) != 1
             or type(task.get("deadline")) not in (int, float) or not math.isfinite(task["deadline"])
             or time.time() >= task["deadline"] or not DistributedService.verified_evidence(task, evidence)):
@@ -100,15 +103,19 @@ class PDReplica:
                 return False
             before, text = prior.get("output_chars", 0), result.get("text")
             if (sample["completion_tokens"] > prior["max_tokens"] or sample["output_chars"] < before
+                    or self.task["plan"].get("pd_online_protocol") == ONLINE_PROTOCOL
+                    and prior.get("pd_expected_protocol_sha256") != digest(sample.get("generation_protocol"))
                     or sample["output_chars"] == before and sample["output_sha256"] != prior.get("output_sha256")
                     or text is not None and before and hashlib.sha256(text[:before].encode()).hexdigest() != prior["output_sha256"]):
                 return False
+            settled = {k: sample[k] for k in ("output_sha256", "output_chars", "completion_tokens")}
+            patch = {"pd_attempt_settled": True, "pd_settlement": settled}
+            if "generation_protocol" in sample:
+                patch["generation_protocol"] = sample["generation_protocol"]
             with self.service.store.db() as db:
-                db.execute("UPDATE serving_requests SET evidence=json_set(evidence,'$.pd_attempt_settled',json('true'),"
-                           "'$.pd_settlement',json(?)) "
+                db.execute("UPDATE serving_requests SET evidence=json_patch(evidence,?) "
                            "WHERE service_id=? AND request_id=? AND attempt_id=? AND status=?",
-                           (json.dumps({k: sample[k] for k in ("output_sha256", "output_chars", "completion_tokens")}),
-                            member["service_id"], row["request_id"], row["attempt_id"], row["status"]))
+                           (json.dumps(patch), member["service_id"], row["request_id"], row["attempt_id"], row["status"]))
         return True
 
 

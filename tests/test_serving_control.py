@@ -14,6 +14,7 @@ import pytest
 from pilot_infra.service import InfraService
 from pilot_infra.serving_control import ServingControl
 from pilot_infra.serving_transport import CHECKPOINT_INTERVAL_SECONDS
+from pilot_infra.store import digest
 from pilot_infra.worker import run
 from tests.test_pilot_infra import FakeEngine, create, plan, setup, start
 
@@ -35,7 +36,8 @@ def serving_engine(endpoint_url, stopped, generations, failing):
         def test(self, adapter, cancelled, plan):
             if self.tid in failing:
                 raise ValueError("candidate failed acceptance")
-            return super().test(adapter, cancelled, plan)
+            return {**super().test(adapter, cancelled, plan), "adapter_digest": digest(adapter),
+                    "chat_generation": {"model": self.model["id"], "adapter_options": adapter}}
 
         def stop(self):
             stopped.append(self.tid)
@@ -69,9 +71,12 @@ def serving_lifecycle(tmp_path, monkeypatch, stream_handlers, infra):
             self.end_headers()
 
         def do_POST(self):
-            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            content = self.rfile.read(int(self.headers["Content-Length"]))
+            body = json.loads(content)
             assert self.path == "/v1/chat/completions" and self.headers["X-Request-ID"] == body["user"]
             prompt = body["messages"][0]["content"]
+            if observer := stream_handlers.get(None):
+                observer(content)
             requests.append((body["user"], body["model"], prompt))
             self.send_response(200)
             self.end_headers()
@@ -99,16 +104,18 @@ def serving_lifecycle(tmp_path, monkeypatch, stream_handlers, infra):
     monkeypatch.setattr("pilot_infra.worker.machine_probe", lambda: {})
     infra.engine_factory = Engine
 
-    def job(job_id):
-        run(tmp_path, job_id, Engine, lambda *args: {})
+    def job(job_id, adapter=None):
+        run(tmp_path, job_id, Engine, lambda *args: adapter or {})
 
-    def deploy(gpu, cold=False):
-        t = start(infra, create(infra, plan=plan(gpu_ids=[gpu])))
+    def deploy(gpu, cold=False, *, serving=None, adapter=None, source=None):
+        t = start(infra, create(infra, plan=plan(gpu_ids=[gpu], serving=serving or {})))
+        if source is not None:
+            (infra.workspace(t) / "adapter.py").write_bytes(source.encode())
         candidate = infra.candidate(t, {"request_id": uuid.uuid4().hex, "serving": t["plan"]["serving"],
                                         "reason": "exercise serving acceptance"})
         if not cold:
             for action in ("launch", "test"):
-                job(infra.submit(t, action, candidate["id"])["job_id"])
+                job(infra.submit(t, action, candidate["id"])["job_id"], adapter)
         return t["id"]
 
     control = ServingControl(infra)
@@ -137,6 +144,123 @@ def route_ids(prefix="r"):
 def dispatch_checkpoint_stream(root, endpoint):
     infra = InfraService(root, engine_factory=serving_engine(endpoint, [], {}, set()), spawn_jobs=False)
     call(ServingControl(infra), "generate", request_id="checkpoint", prompt="private checkpoint prompt", timeout_seconds=45.0)
+
+
+@pytest.mark.parametrize("adapter,request_limit,effective,stop", [
+    ({}, 20, 20, ["候选结束"]), ({"max_tokens": 12, "stop": ["适配结束"]}, 20, 12, ["适配结束"]),
+    ({"max_tokens": 64, "stop": []}, 32, 32, []), ({"max_tokens": 12}, 3, 3, ["候选结束"]),
+])
+def test_original_accepted_recipe_reaches_http_and_retains_both_quality_outcomes(serving, stream_handlers, adapter, request_limit, effective, stop):
+    ctl, deploy, _, output, *_ = serving
+    source = "def build_options():\n    return " + repr(adapter) + "\n"
+    task = deploy(0, serving={"max_new_tokens": 32, "stop": ["候选结束"]}, adapter=adapter, source=source)
+    call(ctl, "create", task_id=task)
+    sent = []
+    stream_handlers[None] = sent.append
+    request = {"request_id": "original", "prompt": "只输出答案，三加四？", "max_tokens": request_limit, "expected_output": "7"}
+    original = call(ctl, "generate", **request)
+    assert original["text"] == "ok" and original["quality_passed"] is False
+    wire, = sent
+    body = json.loads(wire)
+    assert body == {"model": task, "messages": [{"role": "user", "content": request["prompt"]}],
+                    "temperature": 0, "max_tokens": effective, "stop": stop, "chat_template_kwargs": {"enable_thinking": False},
+                    "stream_options": {"include_usage": True}, "stream": True, "user": original["attempt_id"]}
+    assert original["generation_protocol"] == {
+        "model": task, "method": "POST", "path": "/v1/chat/completions", "temperature": 0, "stream": True, "enable_thinking": False,
+        "max_tokens": effective, "requested_max_tokens": request_limit, "adapter_sha256": digest(adapter), "stop_count": len(stop),
+        "stop_sha256": digest(stop), "request_sha256": digest(body), "wire_sha256": hashlib.sha256(wire).hexdigest()}
+    output[task] = "7"
+    retry = call(ctl, "generate", **{**request, "request_id": "independent", "prompt": "三加四等于几？"})
+    assert retry["text"] == "7" and retry["quality_passed"] is True and retry["generation_protocol"]["request_sha256"] == digest(json.loads(sent[1]))
+    receipt = call(ServingControl(ctl.infra), "generate", **request)
+    assert receipt == {k: v for k, v in original.items() if k != "text"}
+    assert len(sent) == 2
+    with ctl.infra.store.db() as db:
+        assert dict(db.execute("SELECT request_id,quality FROM serving_requests")) == {"original": 0, "independent": 1}
+        stored = [json.loads(row[0]) for row in db.execute("SELECT evidence FROM serving_requests")]
+    retained = json.dumps([*stored, receipt], ensure_ascii=False)
+    assert all(private not in retained for private in [request["prompt"], "三加四等于几？", *stop])
+    for option in ("model", "messages", "stop", "stream", "endpoint", "chat_template_kwargs"):
+        with pytest.raises(ValueError, match="Extra inputs"):
+            call(ctl, "generate", **request, **{option: "caller override"})
+    assert len(sent) == 2
+    with ctl.infra.store.db() as db:
+        db.execute("UPDATE serving_requests SET evidence='{}' WHERE request_id='original'")
+    old = call(ctl, "view", request_id="original")["receipt"]
+    assert old["quality_passed"] is False and "generation_protocol" not in old
+
+
+@pytest.mark.parametrize("defect", ["candidate", "adapter", "usage"])
+def test_serving_rejects_changed_recipe_and_output_past_effective_limit(serving, stream_handlers, defect):
+    ctl, deploy, _, _, arrivals, *_ = serving
+    adapter = {"max_tokens": 8}
+    task = deploy(0, adapter=adapter, source="def build_options():\n    return {'max_tokens': 8}\n")
+    call(ctl, "create", task_id=task)
+    with ctl.infra.store.db() as db:
+        if defect == "candidate":
+            db.execute("UPDATE tasks SET state=json_set(state,'$.candidates[0].serving.stop',json(?)) WHERE id=?", ('["changed"]', task))
+        if defect == "adapter":
+            db.execute("UPDATE serving_members SET snapshot=json_set(snapshot,'$.chat_generation.adapter_options.max_tokens',16)")
+
+    def report_overrun(wire):
+        wire.write(b'data: {"choices":[{"finish_reason":"length"}],"usage":{"prompt_tokens":3,"completion_tokens":9}}\n\ndata: [DONE]\n\n')
+        wire.flush()
+
+    stream_handlers["check"] = report_overrun
+    receipt = call(ctl, "generate", request_id="attempt", prompt="check", max_tokens=16)
+    assert receipt["status"] == "failed" and receipt["quality_passed"] is None
+    if defect == "usage":
+        assert len(arrivals) == 1 and receipt["reason"] == "stream_interrupted"
+        assert receipt["generation_protocol"]["max_tokens"] == 8 and receipt["completion_tokens"] == 9
+    else:
+        assert not arrivals and receipt["reason"] == "acceptance_denied" and "generation_protocol" not in receipt
+
+
+@pytest.mark.parametrize("archive", ["default", "literal", "checked", "dynamic", "altered", "digest_mismatch", "over_budget"])
+def test_serving_recovers_old_accepted_options_only_from_matching_original_evidence(serving, stream_handlers, archive):
+    ctl, deploy, job, *_ = serving
+    options = {} if archive == "default" else {"max_tokens": 12, "stop": ["saved"]}
+    if archive == "over_budget":
+        options["max_tokens"] = 128
+    source = ("def build_options():\n    return " + repr(options) + "\n" if archive not in {"checked", "dynamic"} else
+              "def build_options():\n    n = 6 + 6\n    return {'max_tokens': n, 'stop': ['saved']}\n")
+    task = deploy(0, adapter=options, source=source)
+    frozen = ctl.replicas.freeze(task)
+    cid, jid = frozen["candidate_id"], frozen["test_id"]
+    if archive == "checked":
+        job(ctl.infra.submit(ctl.infra.store.get(task), "adapter_check", cid)["job_id"], options)
+    call(ctl, "create", task_id=task)
+    path = ctl.infra.store.path(task, f"jobs/{jid}/result.json")
+    result = json.loads(path.read_bytes())
+    del result["chat_generation"]
+    if archive == "default":
+        del result["adapter_digest"]
+    if archive == "digest_mismatch":
+        result["adapter_digest"] = digest({"max_tokens": 24})
+    path.write_bytes(json.dumps(result).encode())
+    with ctl.infra.store.db() as db:
+        db.execute("UPDATE operations SET data=json_set(json_remove(data,'$.result.chat_generation'),'$.result.evidence_sha256',?) WHERE id=?",
+                   (hashlib.sha256(path.read_bytes()).hexdigest(), jid))
+        db.execute("UPDATE serving_members SET snapshot=json_remove(snapshot,'$.chat_generation') WHERE task_id=?", (task,))
+    if archive == "altered":
+        path.write_bytes(path.read_bytes() + b" ")
+    sent = []
+    stream_handlers[None] = sent.append
+    receipt = call(ctl, "generate", request_id="archived", prompt="test archived recipe")
+    if archive in {"dynamic", "altered", "digest_mismatch", "over_budget"}:
+        assert receipt["status"] == "failed" and receipt["reason"] == "acceptance_denied"
+        assert not sent and "identity_before_send" not in receipt
+        assert call(ctl, "view")["members"][0]["phase"] == "unhealthy"
+        return
+    assert receipt["status"] == "succeeded" and receipt["quality_passed"] is None
+    assert receipt["generation_protocol"]["adapter_sha256"] == digest(options)
+    wire, = sent
+    body = json.loads(wire)
+    assert body["chat_template_kwargs"] == {"enable_thinking": False}
+    assert body["stop"] == options.get("stop", []) and body["max_tokens"] == options.get("max_tokens", 32)
+    with ctl.infra.store.db() as db:
+        member = json.loads(db.execute("SELECT snapshot FROM serving_members WHERE task_id=?", (task,)).fetchone()[0])
+    assert member["chat_generation"] == {"model": task, "adapter_options": options, "adapter_sha256": digest(options)}
 
 
 @pytest.mark.parametrize("defect", ["id", "model", "choice"])

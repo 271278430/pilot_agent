@@ -64,7 +64,7 @@ class Site:
             result = ({"pd_state_manifest": _fixture_pd_manifest(body["node"], scope)}
                       if scope["role"] == "prefill" else {})
         elif action == "serving_capability":
-            result = {"online_protocol": "pd-sse-v1"}
+            result = {"online_protocol": "pd-sse-v2"}
         elif action == "admit":
             result = dict.fromkeys(ADMISSION, True)
         elif action == "baseline":
@@ -85,6 +85,11 @@ class Site:
         elif action == "probe":
             result = simulated_evidence(self.task)["http"]
             result["output"] = body["messages"][0]["content"].split()[-1].rstrip(".")
+            if "generation_protocol_version" in body:
+                from pilot_infra.pd_site_probe import encode_generation, generation_protocol, short_answer_body
+
+                payload = short_answer_body(body["request_id"], body["model"])
+                result["generation_protocol"] = generation_protocol(payload, encode_generation(payload))
         elif action == "collect":
             evidence = simulated_evidence(self.task)["kv_transfer"]
             result = {"route": next(r for r in evidence["route_evidence"] if r["role"] == scope["role"]),

@@ -9,7 +9,8 @@ import pytest
 from pydantic import ValidationError
 
 from pilot_infra.benchmark import input_tokens
-from pilot_infra.inference_http import RequestGuard, request
+from pilot_infra.inference_http import RequestGuard, chat_payload, request
+from pilot_infra.store import digest
 from tests.test_pilot_infra import SGLangEngine, create, plan, setup, start
 
 
@@ -140,6 +141,13 @@ def test_warmup_cancellation_sends_no_further_samples(tmp_path, monkeypatch):
     assert state["native_calls"] == 1
 
 
+@pytest.mark.parametrize("options", [{"model": "other"}, {"messages": []}, {"endpoint": "other"}, {"stream": False},
+                                     {"chat_template_kwargs": {"enable_thinking": True}}, {"temperature": .1}])
+def test_chat_recipe_rejects_unsupported_adapter_options(options):
+    with pytest.raises(ValueError):
+        chat_payload("bound-model", {"max_new_tokens": 32, "stop": []}, options, "original prompt")
+
+
 @pytest.mark.parametrize("engine_name", ["sglang", "vllm"])
 @pytest.mark.parametrize("short_warmup", [False, True])
 def test_matrix_receipt_exposes_goodput_and_rejects_wrong_warmup_counts(tmp_path, monkeypatch, engine_name, short_warmup):
@@ -150,7 +158,7 @@ def test_matrix_receipt_exposes_goodput_and_rejects_wrong_warmup_counts(tmp_path
     assets = service.assets.read()
     assets["images"][0]["engine"] = engine_name
     service.assets.path.write_text(json.dumps(assets))
-    proposal = plan(serving={"attention_backend": "torch_native"}, ttft_slo_ms=600000,
+    proposal = plan(serving={"attention_backend": "torch_native", "max_new_tokens": 32, "stop": ["candidate-stop"]}, ttft_slo_ms=600000,
                     workload={"input_lengths": [32], "concurrency": [2], "requests_per_case": 4, "max_new_tokens": 8})
     task = start(service, create(service, plan=proposal))
     candidate = service.candidate(task, {"request_id": "metrics-candidate", "serving": proposal["serving"],
@@ -165,11 +173,14 @@ def test_matrix_receipt_exposes_goodput_and_rejects_wrong_warmup_counts(tmp_path
                         "gpu_ids": list(task["plan"]["gpu_ids"]), "checks": {"devices": True}})
     monkeypatch.setattr(engine, "endpoint", lambda: "http://measurement.invalid")
     quality = iter(["A", "4", "猫", '{"ok":true}'])
-    observed = []
+    observed, chats = [], []
+    adapter = {"max_tokens": 64, "stop": ["accepted-stop"]}
 
     def respond(request):
         payload = json.loads(request.content)
         if "messages" in payload:
+            assert request.url.path == "/v1/chat/completions"
+            chats.append(payload)
             item = {"choices": [{"delta": {"content": next(quality)}}], "usage": {"completion_tokens": 1}}
         else:
             assert request.url.path == ("/generate" if engine_name == "sglang" else "/v1/completions")
@@ -186,7 +197,13 @@ def test_matrix_receipt_exposes_goodput_and_rejects_wrong_warmup_counts(tmp_path
     transport = httpx.MockTransport(respond)
     monkeypatch.setattr("pilot_infra.inference_http.httpx.AsyncClient",
                         lambda **kwargs: original(transport=transport, **kwargs))
-    result = engine.test({})
+    result = engine.test(adapter)
+    assert result["chat_generation"] == {"model": engine.model["id"], "adapter_options": adapter}
+    assert result["adapter_digest"] == digest(adapter)
+    assert [c["messages"] for c in chats] == [[{"role": "user", "content": row["prompt"]}] for row in result["quality"]]
+    assert len(chats) == 4 and all(c["model"] == engine.model["id"] and c["stop"] == ["accepted-stop"]
+                                  and c["max_tokens"] == 32 and c["temperature"] == 0 and c["stream"] is True
+                                  and c["chat_template_kwargs"] == {"enable_thinking": False} for c in chats)
     case = result_summary(result)["cases"][0]
     assert len(set(observed)) == 6 and case["attempted"] == 4 and "warmup" not in case
     assert case["ttft_goodput"]["met"] == 4

@@ -61,7 +61,7 @@ Python 测试脚本：143；Node 测试脚本：24；辅助脚本：11。
 - [test_harness_integration.py](test_harness_integration.py)：6 个测试定义
 - [test_host_settings.py](test_host_settings.py)：2 个测试定义；Actual installed Host registry, blank Sessions, CLI and cold restoration.
 - [test_host_settings_contract.py](test_host_settings_contract.py)：7 个测试定义；Applied settings bridge, native profile layering and Owner preflight.
-- [test_inference_controls.py](test_inference_controls.py)：11 个测试定义
+- [test_inference_controls.py](test_inference_controls.py)：12 个测试定义
 - [test_inference_metrics.py](test_inference_metrics.py)：19 个测试定义
 - [test_inference_optimization.py](test_inference_optimization.py)：12 个测试定义
 - [test_inference_rollout_scenario.py](test_inference_rollout_scenario.py)：1 个测试定义
@@ -116,9 +116,9 @@ Python 测试脚本：143；Node 测试脚本：24；辅助脚本：11。
 - [test_pd_site_overlay.py](test_pd_site_overlay.py)：2 个测试定义；Run the same candidate source guard as the engine against real Python import resolution.
 - [test_pd_site_packages.py](test_pd_site_packages.py)：3 个测试定义；Freeze the per-node package source and budget, and exercise the site's offline cache.
 - [test_pd_site_prefill.py](test_pd_site_prefill.py)：22 个测试定义；KV connector diagnostics, loss handling and offline replay of the pinned Prefill source.
-- [test_pd_site_probe.py](test_pd_site_probe.py)：7 个测试定义；Run the observer probe against a real loopback HTTP server with a fixture ownership record.
+- [test_pd_site_probe.py](test_pd_site_probe.py)：8 个测试定义；Run the observer probe against a real loopback HTTP server with a fixture ownership record.
 - [test_pd_site_server.py](test_pd_site_server.py)：2 个测试定义；Exercise the node daemon's authenticated single-frame protocol and socket ownership.
-- [test_pd_site_serving.py](test_pd_site_serving.py)：12 个测试定义
+- [test_pd_site_serving.py](test_pd_site_serving.py)：15 个测试定义
 - [test_pd_staging_recovery.py](test_pd_staging_recovery.py)：2 个测试定义
 - [test_pd_state_batch_material.py](test_pd_state_batch_material.py)：5 个测试定义
 - [test_pd_transfer_probe.py](test_pd_transfer_probe.py)：8 个测试定义
@@ -146,7 +146,7 @@ Python 测试脚本：143；Node 测试脚本：24；辅助脚本：11。
 - [test_resource_probe_stream.py](test_resource_probe_stream.py)：1 个测试定义；A remote exit status is not a promise that stdout has reached EOF.
 - [test_retrieval.py](test_retrieval.py)：4 个测试定义
 - [test_runtime_python.py](test_runtime_python.py)：2 个测试定义
-- [test_serving_control.py](test_serving_control.py)：15 个测试定义
+- [test_serving_control.py](test_serving_control.py)：18 个测试定义
 - [test_ssh_setup_recovery.py](test_ssh_setup_recovery.py)：9 个测试定义；Retry only a transient failure before yielding the registered SSH connection.
 - [test_storage.py](test_storage.py)：5 个测试定义
 - [test_tools.py](test_tools.py)：8 个测试定义

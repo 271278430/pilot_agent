@@ -8,10 +8,19 @@ import uuid
 
 import httpx
 
+from .fleet_worker import validate_adapter_options
 from .inference_stream import GenerationStream
 
 MEASUREMENT_STREAM_BYTES = 8 << 20
 MAX_STREAM_FRAMES = 4096
+
+
+def chat_payload(model, serving, adapter, prompt, *, limit=None):
+    options = validate_adapter_options(adapter)
+    max_tokens = min(serving["max_new_tokens"], options.get("max_tokens", serving["max_new_tokens"]))
+    return {"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0,
+            "stop": options.get("stop", serving.get("stop", [])), "max_tokens": min(max_tokens, limit) if limit is not None else max_tokens,
+            "chat_template_kwargs": {"enable_thinking": False}, "stream_options": {"include_usage": True}}
 
 
 async def stream_events(response, byte_limit):

@@ -1,5 +1,6 @@
 """Owner Host review, admission and restart with two simulated PD site endpoints."""
 
+import base64
 import copy
 import hashlib
 import json
@@ -16,6 +17,7 @@ from pilot_host.business_cli import main as business
 from pilot_infra.asset_service import AssetService
 from pilot_infra.distributed_service import DistributedService
 from pilot_infra.fleet_transport import FleetTransport
+from pilot_infra.pd_site_probe import encode_generation, generation_body, generation_protocol
 from pilot_infra.resource_registry import ResourceRegistry
 from tests.test_distributed_planning import lock_count, plan, preflight_fixture
 from tests.test_pd_site_adapter import Site, extend_with_tcp_observations, write_config
@@ -608,6 +610,7 @@ def online_pd(host_site, tmp_path, monkeypatch):
     assert task["status"] == "running" and data.verified_evidence(task, task["evidence"])
     events = []
     state = {"result": "succeeded"}
+    protocols = {}
     original = FleetTransport.observe_files
 
     def exchange(self, server, command, arguments, timeout):
@@ -625,6 +628,10 @@ def online_pd(host_site, tmp_path, monkeypatch):
                 result["components"]["engine"] = {**ids[role], "runtime_sha256": "a" * 64}
         elif action == "serving_begin":
             assert role == "prefill" and req["body"]["deadline"] <= selected["deadline"]
+            body = req["body"]
+            payload = generation_body(selected["plan"]["served_model_name"], body["attempt"], base64.b64decode(body["prompt_b64"]).decode(),
+                                      body["max_tokens"], stream=True)
+            protocols[body["attempt"]] = generation_protocol(payload, encode_generation(payload))
             if hook := state.get("begin"):
                 hook()
             result = {"status": "running"}
@@ -636,7 +643,9 @@ def online_pd(host_site, tmp_path, monkeypatch):
             if state["result"] == "succeeded":
                 result.update(text="4", sample={"output_chars": 1, "content_chunks": 1, "ttft_ms": 2.,
                               "tpot_estimate_ms": None, "output_sha256": hashlib.sha256(b"4").hexdigest(),
-                              "prompt_tokens": 8, "completion_tokens": 1})
+                              "prompt_tokens": 8, "completion_tokens": 1, "generation_protocol": protocols[req["body"]["attempt"]]})
+                if state.get("wrong_wire"):
+                    result["sample"]["generation_protocol"] = {**protocols[req["body"]["attempt"]], "wire_sha256": "0" * 64}
         return {**{k: req[k] for k in ("protocol", "action", "scope", "nonce")}, "result": result}
 
     monkeypatch.setattr(FleetTransport, "observe_files", exchange)
@@ -688,7 +697,7 @@ def test_private_pd_online_traffic_drain_and_reopen(online_pd, tmp_path):
     assert stopped["run_id"] == task["run_id"] and all(v["restored"] for v in stopped["cleanup_receipts"].values())
 
 
-@pytest.mark.parametrize("original", ["succeeded", "failed", "cancelled", "unknown"])
+@pytest.mark.parametrize("original", ["succeeded", "failed", "cancelled", "unknown", "wrong_wire"])
 def test_online_pd_reads_only_original_attempt_or_fences_both_nodes(online_pd, original):
     _, owner, domain, site, task, state, events = online_pd
     tid, sid = task["id"], "recovery"
@@ -699,9 +708,12 @@ def test_online_pd_reads_only_original_attempt_or_fences_both_nodes(online_pd, o
     assert uncertain["status"] == "unknown" and uncertain["pd_dispatch_intent"]
     assert owner("view", service_id=sid)["members"][0]["phase"] == "uncertain"
     assert owner("generate", **args)["attempt_id"] == uncertain["attempt_id"]
-    state["result"] = original
+    state["wrong_wire"] = original == "wrong_wire"
+    state["result"] = "succeeded" if state["wrong_wire"] else original
     result = owner("reconcile", service_id=sid)
     assert result["members"][0]["phase"] == ("ready" if original == "succeeded" else "uncertain")
+    receipt = owner("view", service_id=sid, request_id="disconnect")["receipt"]
+    assert ("generation_protocol" in receipt) == (original == "succeeded")
     assert {a for _, _, a in events if a} == {uncertain["attempt_id"]}
     assert sum(action == "serving_begin" for action, _, _ in events) == 1
     owner("retire", service_id=sid, expected_revision=group["revision"], request_id="retire")

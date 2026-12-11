@@ -45,6 +45,7 @@ from .pd_capacity import (
     sglang_attention_layout,
 )
 from .pd_participants import reviewed_device_partitions
+from .pd_site_probe import ONLINE_PROTOCOL
 from .rdma_topology import mapped_paths
 from .resource_assessment import (
     check_capacity,
@@ -573,6 +574,8 @@ class DistributedService:
         for option in ("pd_decode_radix_cache", "pd_online_serving"):
             if plan.get(option) is True:
                 expected[option] = True
+        if "pd_online_protocol" in plan:
+            expected["pd_online_protocol"] = plan["pd_online_protocol"]
         if DistributedPlan.model_validate(expected).model_dump() != plan:
             raise ValueError("草稿布局、负载或限额与采纳的双机建议不符。")
         current = self.preflight(plan)
@@ -585,12 +588,13 @@ class DistributedService:
 
     def create(self, args, session_id=None, *, adoption=None, proposal=None):
         plan = DistributedPlan.model_validate(args).model_dump()
-        request_digest = digest(plan)
         with self.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT data FROM pd_tasks WHERE request_id=?", (plan["request_id"],)).fetchone()
             if row:
                 task = json.loads(row[0])
+                if "pd_online_protocol" in task["plan"] and plan.get("pd_online_serving"):
+                    plan.setdefault("pd_online_protocol", ONLINE_PROTOCOL)
                 # Older drafts predate the defaulted PD transport field. Keep
                 # their original digest while comparing normalized semantics.
                 if (task["plan_digest"] != digest(task["plan"])
@@ -601,10 +605,12 @@ class DistributedService:
                 if session_id and task.get("session_id") != session_id:
                     raise ValueError("跨机草稿属于其他会话")
                 return task
+            if plan.get("pd_online_serving"):
+                plan["pd_online_protocol"] = ONLINE_PROTOCOL
             self.store.require_available_assets(*(node[k] for node in plan["nodes"] for k in ("image_asset", "model_asset")))
             if adoption:
                 self._check_adoption(db, plan, adoption, proposal)
-            task = {"id": uuid.uuid4().hex, "plan": plan, "plan_digest": request_digest,
+            task = {"id": uuid.uuid4().hex, "plan": plan, "plan_digest": digest(plan),
                     "server_ids": [n["server_id"] for n in plan["nodes"]], "status": "draft",
                     "restored": True, "created_at": self.clock()}
             if adoption:
@@ -694,6 +700,8 @@ class DistributedService:
             ranks = summary["transfer_verification"]["verified_ranks"]
             summary.update(request_id=task["acceptance_probe_id"], evidence_sha256=digest(evidence),
                            prefill_ranks=ranks, decode_ranks=ranks)
+            if "generation_protocol" in evidence["http"]:
+                summary["generation_protocol"] = evidence["http"]["generation_protocol"]
         return summary
 
     def inspect_for_agent(self, args, *, session_id=None):
@@ -716,6 +724,8 @@ class DistributedService:
         plan = DistributedPlan.model_validate(task["plan"])
         formal = self._formal_run_summary(task)
         options = {key: True for key in ("pd_decode_radix_cache", "pd_online_serving") if getattr(plan, key)}
+        if plan.pd_online_protocol:
+            options["pd_online_protocol"] = plan.pd_online_protocol
         if request.run_id:
             if plan.mode != "sglang_pd":
                 raise ValueError("A historical PD inspection requires a PD plan")
@@ -1187,14 +1197,15 @@ class DistributedService:
             if task.get("execution_backend") == "pd_site_v1" or any("pd_site_binding" in node for node in reviewed_nodes):
                 from .pd_evidence import ready_component_identity
                 from .pd_site_collection import collection_digest, transfer_verification
-                from .pd_site_probe import expected_word
+                from .pd_site_probe import verified_probe_reply
 
                 try:
                     expected = {role: ready_component_identity(task, node, "engine") for role, node in by_role.items()}
                     expected["router"] = ready_component_identity(task, by_role["prefill"], "router")
                     collection = task["site_collection"]
                     return (evidence.get("site_generations") == expected and collection["router_identity"] == expected["router"]
-                            and http == collection["http"] and http["output"].strip() == expected_word(probe_id)
+                            and http == collection["http"] and verified_probe_reply(
+                                http, task["plan"]["served_model_name"], probe_id, task["plan"].get("pd_online_protocol"))
                             and transfer_verification(task, collection)["status"] == "verified"
                             and evidence.get("site_collection_sha256") == collection_digest(collection))
                 except (ValueError, KeyError, AttributeError, TypeError, RecursionError, OverflowError):

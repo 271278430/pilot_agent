@@ -2833,6 +2833,23 @@ window.__ModuleLoader__.load({
         stream_interrupted:'推理流中断',authorization_changed:'请求授权发生变化',identity_changed:'流结束时实例核验失败',
         dispatcher_exited:'派发进程退出',dispatcher_unconfirmed:'派发结果待核对',deadline:'请求到期',transport_error:'请求传输异常'})
       const operationState=key=>Object.hasOwn(operationLabels,key)?operationLabels[key]:domainDiagnostic(key)
+      function referenceResult(receipt){
+        if(receipt.quality_passed===true)return T('参考答案核对通过')
+        if(receipt.quality_passed===false)return T('输出与参考答案不符')
+        return T('没有参考答案核对结果')
+      }
+      function generationSettings(protocol){
+        if(!protocol)return null
+        const fields=[]
+        if(Number.isSafeInteger(protocol.max_tokens)&&protocol.max_tokens>0){
+          fields.push(T('生成请求的输出 token 上限')+' '+protocol.max_tokens)
+          if(Number.isSafeInteger(protocol.requested_max_tokens)&&protocol.requested_max_tokens>protocol.max_tokens)
+            fields.push(T('原申请上限')+' '+protocol.requested_max_tokens)
+        }
+        if(Number.isSafeInteger(protocol.stop_count)&&protocol.stop_count>=0)fields.push(T('停止词数量')+' '+protocol.stop_count)
+        if(typeof protocol.enable_thinking==='boolean')fields.push(protocol.enable_thinking?T('思考已开启'):T('思考已关闭'))
+        return fields.length?h('p',null,fields.join(' · ')):null
+      }
       function OnlineRequest({service,sessionId,disabled}){
         const serviceId=service.service_id
         function outputCap(){
@@ -2868,7 +2885,7 @@ window.__ModuleLoader__.load({
           h('label',null,T('预期输出（可留空）'),h('input',{value:expected,disabled:sending||disabled,onChange:e=>setExpected(e.target.value)})),
           h('label',null,T('本次请求输出 token 上限'),h('input',{type:'number',min:1,max:cap,step:1,value:tokenInput,placeholder:String(Math.min(32,cap)),disabled:sending||disabled||!cap,onChange:e=>setTokenInput(e.target.value)})),
           btn(T('发送请求'),send,disabled||sending||!admitted),pending.current&&btn(T('取消本次请求'),cancel,false),
-          receipt&&h('p',{role:'status'},receipt.text||operationState(receipt.reason??receipt.status)),
+          receipt&&h('div',{role:'status'},h('p',null,receipt.text||operationState(receipt.reason??receipt.status)),h('p',null,referenceResult(receipt))),
           error&&h('p',{role:'alert'},domainDiagnostic(error)))
       }
       function ServingObservation({service,sessionId,taskId}){
@@ -2896,10 +2913,11 @@ window.__ModuleLoader__.load({
           btn(T('查询请求回执'),()=>lookup(query),busy||!/^[a-zA-Z0-9_-]{1,100}$/.test(query)),error&&h('p',{role:'alert'},domainDiagnostic(error)),
           result&&!receipt&&h('p',{role:'status'},T('未找到这条请求的回执。')),
           receipt&&h('div',null,h('p',null,receipt.request_id+' · '+operationState(receipt.status)),
+            h('p',null,referenceResult(receipt)),generationSettings(receipt.generation_protocol),
             receipt.deployment&&(Array.isArray(receipt.deployment.allocated_nodes)?allocationList(receipt.deployment.allocated_nodes):
               h('p',null,[receipt.deployment.machine_id,receipt.deployment.candidate_id,
                 Array.isArray(receipt.deployment.allocated_gpu_ids)&&'GPU '+receipt.deployment.allocated_gpu_ids.join(', ')].filter(Boolean).join(' · '))),
-            h('pre',null,JSON.stringify(receipt,null,2))))
+            h('details',null,h('summary',null,T('查看原始请求回执')),h('pre',null,JSON.stringify(receipt,null,2)))))
       }
       function allocationList(nodes){
         return h('ul',null,...nodes.filter(n=>['prefill','decode'].includes(n?.role)&&Array.isArray(n.gpu_ids)).map(n=>

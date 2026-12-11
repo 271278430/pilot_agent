@@ -5,6 +5,7 @@ import re
 import time
 
 from .pd_evidence import ready_component_identity
+from .pd_site_probe import ONLINE_PROTOCOL, PATH, encode_generation, generation_body, generation_protocol, matches_protocol
 from .store import digest
 
 
@@ -15,6 +16,7 @@ class PDOnlineClient:
         evidence = task.get("evidence")
         if (task.get("status") != "running" or task.get("execution_backend") != "pd_site_v1"
                 or task["plan"].get("pd_transport") != "ssh_tcp" or task["plan"].get("pd_online_serving") is not True
+                or task["plan"].get("pd_online_protocol") != ONLINE_PROTOCOL
                 or self.clock() >= task["deadline"] or not isinstance(evidence, dict) or not evidence.get("site_collection_sha256")
                 or not DistributedService.verified_evidence(task, evidence)):
             raise ValueError("Online PD requires the original accepted running deployment")
@@ -42,8 +44,12 @@ class PDOnlineClient:
         if (type(result) is not dict or set(result) - {"status", "sample", "text"} or result.get("status") not in
                 {"running", "succeeded", "failed", "unknown", "cancelled"}):
             raise ValueError("Invalid original online PD attempt receipt")
-        if result["status"] == "succeeded" and not _sample(result.get("sample"), result.get("text"),
-                                                            task["plan"]["max_new_tokens"], complete=True):
+        plan, sample = task["plan"], result.get("sample")
+        if sample is not None and (not _sample(sample, result.get("text"), plan["max_new_tokens"])
+                                   or "generation_protocol" in sample and not _online_protocol(sample["generation_protocol"], plan)):
+            raise ValueError("Invalid original online PD measurement")
+        if result["status"] == "succeeded" and (not _sample(sample, result.get("text"), plan["max_new_tokens"], complete=True)
+                or plan.get("pd_online_protocol") == ONLINE_PROTOCOL and "generation_protocol" not in sample):
             raise ValueError("No complete original online PD attempt measurement")
         return result
 
@@ -56,6 +62,8 @@ class PDOnlineClient:
                 or not 0 < len(request.prompt.encode()) <= 65536 or not 1 <= request.max_tokens <= task["plan"]["max_new_tokens"]):
             raise ValueError("Online PD attempt expired before dispatch")
         identities = self.online_identity(task, deadline=end)
+        payload = generation_body(task["plan"]["served_model_name"], attempt, request.prompt, request.max_tokens, stream=True)
+        expected = generation_protocol(payload, encode_generation(payload))
         prefill = next(node for node in task["plan"]["nodes"] if node["role"] == "prefill")
         body = {"plan": task["plan"], "components": identities["prefill"], "deadline": end, "attempt": attempt,
                 "receipt_sha256": digest(task["site_collection"]["prefill"]["receipt"]), "prompt_b64": base64.b64encode(request.prompt.encode()).decode("ascii"),
@@ -68,7 +76,7 @@ class PDOnlineClient:
         refresh = time.monotonic() + 3
         pause = .15
         retry_read = True
-        progress({"identity_before_send": True, "pd_dispatch_intent": True})
+        progress({"identity_before_send": True, "pd_dispatch_intent": True, "pd_expected_protocol_sha256": digest(expected)})
         try:
             try:
                 self._call(task, prefill, "serving_begin", body)
@@ -93,7 +101,8 @@ class PDOnlineClient:
                 sample, text = result.get("sample"), result.get("text")
                 if type(text) is not str or not text.startswith(previous) or len(text) > 65536:
                     raise ValueError("Online PD stream prefix is unavailable")
-                if not _sample(sample, text, request.max_tokens):
+                if (not _sample(sample, text, request.max_tokens) or ("generation_protocol" in sample or text)
+                        and not matches_protocol(sample.get("generation_protocol"), expected)):
                     raise ValueError("Invalid online PD measurement")
                 if text and first is None:
                     first = time.monotonic()
@@ -117,15 +126,29 @@ class PDOnlineClient:
                     receipt = self.online_attempt(*key, cancel=True)
                     measured = receipt.get("sample")
                     if (_sample(measured, None, request.max_tokens) and measured["output_chars"] >= len(previous)
+                            and (not measured["output_chars"] and "generation_protocol" not in measured
+                                 or matches_protocol(measured.get("generation_protocol"), expected))
                             and (measured["output_chars"] != len(previous) or measured["output_sha256"] == hashlib.sha256(previous.encode()).hexdigest())):
                         progress(measured)
                 except (ValueError, OSError, RuntimeError):
                     pass
 
 
+def _online_protocol(value, plan):
+    if type(value) is not dict:
+        return False
+    limit = value.get("max_tokens")
+    if (type(limit) is not int or not 1 <= limit <= plan["max_new_tokens"]
+            or not all(type(value.get(k)) is str and re.fullmatch("[a-f0-9]{64}", value[k]) for k in ("request_sha256", "wire_sha256"))):
+        return False
+    return matches_protocol(value, {"version": ONLINE_PROTOCOL, "method": "POST", "path": PATH, "model": plan["served_model_name"],
+                                    "stream": True, "temperature": 0, "enable_thinking": False, "max_tokens": limit,
+                                    "request_sha256": value["request_sha256"], "wire_sha256": value["wire_sha256"]})
+
+
 def _sample(value, text, max_tokens, *, complete=False):
     fields = {"output_chars", "output_sha256", "content_chunks", "ttft_ms", "tpot_estimate_ms", "prompt_tokens", "completion_tokens"}
-    return (type(value) is dict and set(value) == fields and type(value["output_chars"]) is int and 0 <= value["output_chars"] <= 65536
+    return (type(value) is dict and set(value) - {"generation_protocol"} == fields and type(value["output_chars"]) is int and 0 <= value["output_chars"] <= 65536
             and type(value["output_sha256"]) is str and re.fullmatch("[a-f0-9]{64}", value["output_sha256"])
             and (text is None or type(text) is str and value["output_chars"] == len(text) and value["output_sha256"] == hashlib.sha256(text.encode()).hexdigest())
             and type(value["content_chunks"]) is int and 0 <= value["content_chunks"] <= min(4096, value["output_chars"])

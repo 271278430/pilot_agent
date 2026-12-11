@@ -17,7 +17,7 @@ from .node_source import node_source
 from .pd_online_client import PDOnlineClient
 from .pd_participants import prefill_state_requirements
 from .pd_site_check import ssh_route_status
-from .pd_site_probe import expected_word, probe_body
+from .pd_site_probe import ONLINE_PROTOCOL, probe_body, verified_probe_reply
 from .pd_site_protocol import (
     ADMISSION,
     ADMISSION_ISSUES,
@@ -340,6 +340,8 @@ class PDSiteAdapter(PDOnlineClient):
             raise UnsupportedSiteObservation("当前 PD 逐请求采集器支持同宽 TP 和一个 DP 组。请选择可核验的布局。")
         if task["plan"].get("pd_online_serving") and any(row.get("platform") != "musa" for row in checked["nodes"]):
             raise UnsupportedSiteObservation("当前在线 PD 站点适配器需要两组已登记的 MUSA 设备。")
+        if task["plan"].get("pd_online_serving") and task["plan"].get("pd_online_protocol") != ONLINE_PROTOCOL:
+            raise UnsupportedSiteObservation("请新建在线 PD 草稿并审阅生成协议后再启动。")
         row = next(r for r in checked["nodes"] if r["role"] == "prefill")
         requirements = prefill_state_requirements(row["pd_state_manifest"], row, nodes["prefill"]["gpu_ids"])
         if task["plan"].get("pd_decode_radix_cache") and any(requirements.values()):
@@ -352,7 +354,7 @@ class PDSiteAdapter(PDOnlineClient):
                     capability = self._call(task, node, "serving_capability")
                 except (ValueError, TimeoutError):
                     capability = None
-                if capability != {"online_protocol": "pd-sse-v1"}:
+                if capability != {"online_protocol": ONLINE_PROTOCOL}:
                     raise UnsupportedSiteObservation("节点观察服务尚未确认支持受租约约束的在线 PD 请求，请更新站点组件后重新审阅。")
             try:
                 result = self._call(task, node, "admit", with_recipe=True)
@@ -472,9 +474,10 @@ class PDSiteAdapter(PDOnlineClient):
         evidence = PDEvidenceAccumulator(task)
         nodes = {node["role"]: node for node in task["plan"]["nodes"]}
         probe_id = task["acceptance_probe_id"]
+        protocol = task["plan"].get("pd_online_protocol")
         engines = {role: ready_component_identity(task, node, "engine") for role, node in nodes.items()}
         probe = probe_body(probe_id, task["plan"]["served_model_name"], nodes["prefill"]["ports"]["router"],
-                           ready_component_identity(task, nodes["prefill"], "router"))
+                           ready_component_identity(task, nodes["prefill"], "router"), protocol=protocol)
         recovered = []
         def observe(role, action, body, read_action, read_body):
             try:
@@ -491,10 +494,7 @@ class PDSiteAdapter(PDOnlineClient):
 
         http = observe("prefill", "probe", probe, "read_probe",
                        {"request_id": probe_id, "router_identity": probe["router_identity"]})
-        if (set(http) != {"request_id", "path", "status", "model", "output"}
-                or http["path"] != probe["path"] or http["request_id"] != probe_id or type(http["status"]) is not int
-                or http["status"] != 200 or http["model"] != task["plan"]["served_model_name"]
-                or not isinstance(http["output"], str) or http["output"].strip() != expected_word(probe_id)):
+        if not verified_probe_reply(http, task["plan"]["served_model_name"], probe_id, protocol):
             raise ValueError("PD 独立请求的输出未通过短答校验")
         evidence.add("http", http)
         generations = {"router": probe["router_identity"]}

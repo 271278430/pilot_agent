@@ -143,6 +143,7 @@ class DistributedPlan(Contract):
     pd_memory_fraction: float | None = Field(default=None, strict=True, gt=0, lt=1, allow_inf_nan=False)
     pd_decode_radix_cache: bool = Field(default=False, strict=True)
     pd_online_serving: bool = Field(default=False, strict=True)
+    pd_online_protocol: Literal["pd-sse-v2"] | None = None
     nodes: list[DistributedNode] = Field(min_length=2, max_length=2)
     served_model_name: str = Field(pattern=r"^[A-Za-z0-9_.-]{1,80}$")
     context_length: int = Field(default=4096, ge=512, le=262144)
@@ -164,7 +165,7 @@ class DistributedPlan(Contract):
     @model_serializer(mode="wrap")
     def serialize(self, handler):
         fields = handler(self)
-        for key in ("ray_parallel", "ray_site", "ray_gpu_memory_utilization"):
+        for key in ("ray_parallel", "ray_site", "ray_gpu_memory_utilization", "pd_online_protocol"):
             if fields.get(key) is None:
                 fields.pop(key, None)
         if not self.pd_decode_radix_cache:
@@ -183,6 +184,8 @@ class DistributedPlan(Contract):
 
     @model_validator(mode="after")
     def topology(self):
+        if self.pd_online_protocol and not self.pd_online_serving:
+            raise ValueError("An online PD protocol requires online serving approval")
         if self.pd_online_serving and (self.mode != "sglang_pd" or self.pd_transport != "ssh_tcp"
                 or len(self.nodes[0].gpu_ids) != len(self.nodes[1].gpu_ids) or self.pd_parallel and self.pd_parallel.dp_size != 1):
             raise ValueError("Online PD serving requires a reviewed SSH/TCP plan with equal TP groups and one DP group")

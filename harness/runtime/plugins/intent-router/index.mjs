@@ -389,6 +389,20 @@ function omitOffTopicReply(session,replySeq,batch){
   }
 }
 export class IntentRouter extends Service{
+  contextProviders=new WeakMap()
+  registerContext(agent){
+    const render=()=>{
+      const route=this.current(agent)
+      return route.managed?JSON.stringify(route):''
+    }
+    const unregister=agent.ctx.systemPrompt.context({name:SECTION,order:340,required:true,interpolate:false,text:render})
+    this.contextProviders.set(agent,render)
+    return ()=>{
+      if(this.contextProviders.get(agent)===render)this.contextProviders.delete(agent)
+      unregister()
+    }
+  }
+  contextText(agent){return this.contextProviders.get(agent)?.()}
   constructor(ctx,config){super(ctx,'pilotIntentRouter');this.config=config;this.catalog=JSON.parse(readFileSync(config.catalog??resolve(config.root,'src/pilot_infra/intent_catalog.json'),'utf8'));this.fingerprint=sha(this.catalog);this.decisions=new Map();this.pending=new Map();this.inputs=new WeakMap();this.claims=new WeakMap();ctx.pilotWorkspace.attachRouter(this)}
   root(agent){if(!agent)return;return this.ctx.agents.get(this.ctx.pilotWorkspace.rootId(agent))??agent}
   // The loop claims every steering message synchronously before resolving
@@ -519,6 +533,7 @@ export class IntentRouter extends Service{
     })
   }
   dispose(agent){
+    this.contextProviders.delete(agent)
     this.decisions.delete(agent.id)
     for(const [key,entry] of this.pending){
       if(key.startsWith(agent.id+':')){
@@ -634,7 +649,7 @@ export function apply(ctx,config){
   const managedRoot=agent=>!agent.session.header.parentSession&&ctx.agentPresets.composedPreset(agent.ctx)==='infra-lead'
   ctx.on('agent/inbox/claimed',event=>{if(managedRoot(event.agent))router.claimHuman(event)})
   ctx.on('agent/created',({agent})=>{
-    agent.ctx.effect(()=>agent.ctx.systemPrompt.context({name:SECTION,order:340,required:true,interpolate:false,text:()=>router.current(agent).managed?JSON.stringify(router.current(agent)):''}))
+    agent.ctx.effect(()=>router.registerContext(agent))
   })
   ctx.on('agent/assistant-stream',({agent,frame})=>{
     if(frame.type==='end'&&frame.outcome.kind==='committed'&&frame.outcome.eventType==='assistant/message'&&managedRoot(agent))

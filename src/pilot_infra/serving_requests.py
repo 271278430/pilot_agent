@@ -89,7 +89,8 @@ class ServingRequests:
             evidence["output_scope"] = "complete" if row["status"] == "succeeded" else "confirmed_prefix"
         return {**{k: row[k] for k in ("service_id", "request_id", "status", "attempt_id", "task_id", "lane", "revision",
                                         "created", "started", "ended", "reason")},
-                "cancel_requested": bool(row["cancel"]), **evidence}
+                "cancel_requested": bool(row["cancel"]), **evidence,
+                "quality_passed": None if row["quality"] is None else bool(row["quality"])}
 
     @staticmethod
     def alerts(db, service_id, task_id, since):
@@ -275,14 +276,16 @@ class ServingRequests:
 
         try:
             with replicas.engine(frozen, verify_pd=False) as engine:
-                reason = "stream_interrupted"
                 if pd:
+                    reason = "stream_interrupted"
                     text, sample = engine.generate(request, attempt, deadline, interrupted, progress, received)
                     evidence["pd_attempt_settled"] = True
                 else:
-                    progress({"identity_before_send": True})
-                    text, sample = serving_transport.generate(engine.endpoint(), engine.model["id"], request, attempt,
-                                                             deadline, interrupted, progress, received)
+                    reason = "acceptance_denied"
+                    profile = replicas.accepted_chat(frozen, engine)
+                    reason = "stream_interrupted"
+                    text, sample = serving_transport.generate(engine.endpoint(), request, attempt, deadline, interrupted,
+                                                             progress, received, engine.candidate["serving"], profile)
                 evidence.update(sample)
                 reason = "identity_changed"
                 if not pd:
@@ -310,8 +313,11 @@ class ServingRequests:
                        (status, reason, time.time(), quality, json.dumps(evidence), sid, rid))
             if quarantine or uncertain:
                 db.execute("UPDATE serving_members SET phase=?,reason=? WHERE service_id=? AND task_id=? "
-                           "AND (phase='ready' OR (phase='unhealthy' AND ?)) AND snapshot=?",
+                           "AND (phase='ready' OR (phase='unhealthy' AND ?)) AND json(snapshot)=json(?)",
                            ("uncertain" if uncertain else "unhealthy", reason, sid, frozen["task_id"], bool(uncertain), json.dumps(frozen)))
+            elif status == "succeeded" and not pd and "chat_generation" not in frozen:
+                db.execute("UPDATE serving_members SET snapshot=? WHERE service_id=? AND task_id=? AND phase='ready' AND json(snapshot)=json(?)",
+                           (json.dumps({**frozen, "chat_generation": profile}), sid, frozen["task_id"], json.dumps(frozen)))
             result = self.receipt(self.lookup(db, sid, rid))
         if result["status"] == "succeeded":
             result["text"] = text

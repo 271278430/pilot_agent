@@ -11,7 +11,9 @@ import threading
 import time
 
 from .inference_stream import GenerationStream
-from .pd_site_probe import PATH, _current_netns, _reject_number, _unique
+from .pd_site_probe import (
+    ONLINE_PROTOCOL, PATH, _current_netns, _reject_number, _unique, encode_generation, generation_body, generation_protocol, verified_probe_reply,
+)
 from .pd_site_runtime import observe_runtime, verify_router_connection
 
 
@@ -29,13 +31,14 @@ def _key(scope, body):
 
 def _components(observer, scope, plan, *, receipt=None):
     if (type(plan) is not dict or _digest(plan) != scope["plan_digest"] or plan.get("pd_online_serving") is not True
-            or plan.get("mode") != "sglang_pd" or plan.get("pd_transport") != "ssh_tcp"):
+            or plan.get("pd_online_protocol") != ONLINE_PROTOCOL or plan.get("mode") != "sglang_pd" or plan.get("pd_transport") != "ssh_tcp"):
         raise ValueError("This PD run has no approved online traffic")
     node, = [n for n in plan["nodes"] if n["role"] == scope["role"] and n["server_id"] == scope["server_id"]]
     record = observer._record(scope)
     frozen = record["enrollment"]
     if scope["role"] == "prefill" and (record["lifecycle"] != "active" or record["probe_state"] != "completed"
-                                      or plan["served_model_name"] != frozen.get("served_model_name")):
+            or plan["served_model_name"] != frozen.get("served_model_name")
+            or not verified_probe_reply(record.get("completion"), frozen["served_model_name"], frozen["acceptance_probe_id"], ONLINE_PROTOCOL)):
         raise ValueError("Online PD requires its original accepted router")
     live = observer._readiness(scope, arm=False)
     if (set(live) != ({"engine", "router"} if scope["role"] == "prefill" else {"engine"})
@@ -86,9 +89,9 @@ class OnlineStream:
         self.stream = GenerationStream(model=model)
         self.lock = threading.RLock()
         self.stop = threading.Event()
-        self.started = time.monotonic()
-        self.end = self.started + deadline - time.time()
-        self.heartbeat = self.started
+        self.started = time.perf_counter()
+        self.heartbeat = time.monotonic()
+        self.end = self.heartbeat + deadline - time.time()
         self.deadline = deadline
         self.first = self.last = None
         self.chunks = 0
@@ -96,6 +99,7 @@ class OnlineStream:
         self.delivered = False
         self.channel = None
         self.worker = None
+        self.protocol = None
 
     def sample(self):
         with self.lock:
@@ -104,7 +108,8 @@ class OnlineStream:
             return {"output_chars": len(text), "output_sha256": hashlib.sha256(text.encode()).hexdigest(), "content_chunks": self.chunks,
                     "ttft_ms": (self.first - self.started) * 1000 if self.first is not None else None,
                     "tpot_estimate_ms": (self.last - self.first) * 1000 / (n - 1) if self.chunks > 1 and type(n) is int and n > 1 else None,
-                    "prompt_tokens": usage.get("prompt_tokens"), "completion_tokens": n}
+                    "prompt_tokens": usage.get("prompt_tokens"), "completion_tokens": n,
+                    **({"generation_protocol": self.protocol} if self.protocol else {})}
 
     def abort(self):
         self.stop.set()
@@ -157,7 +162,7 @@ class OnlineStream:
                 if "model" in frame:
                     seen_model = seen_model or frame["model"] == model
                 if changed:
-                    self.last = time.monotonic()
+                    self.last = time.perf_counter()
                     self.first = self.first or self.last
                     self.chunks += 1
 
@@ -191,10 +196,12 @@ class OnlineStream:
             valid()
             self.check()
             model = frozen["served_model_name"]
-            payload = {"model": model, "messages": [{"role": "user", "content": body["prompt"]}], "user": body["attempt"],
-                       "stream": True, "stream_options": {"include_usage": True}, "temperature": 0, "max_tokens": body["max_tokens"]}
-            conn.request("POST", PATH, json.dumps(payload).encode(), {"Content-Type": "application/json", "X-Request-ID": body["attempt"],
-                                                                    "Accept-Encoding": "identity"})
+            payload = generation_body(model, body["attempt"], body["prompt"], body["max_tokens"], stream=True)
+            encoded = encode_generation(payload)
+            conn.request("POST", PATH, encoded, {"Content-Type": "application/json", "X-Request-ID": body["attempt"],
+                                                 "Accept-Encoding": "identity"})
+            with self.lock:
+                self.protocol = generation_protocol(payload, encoded)
             with conn.getresponse() as response:
                 self.consume(response, model, body["max_tokens"])
             self.check()

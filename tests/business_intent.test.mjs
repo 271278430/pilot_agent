@@ -7,6 +7,7 @@ import {resolve,join} from 'node:path'
 import {tmpdir} from 'node:os'
 import * as Budget from '../harness/plugin/budget.mjs'
 import * as Rules from '../harness/plugin/intent.mjs'
+import {apply as applyContext} from '../harness/runtime/plugins/context/index.mjs'
 import {RuntimeDiagnostics} from '../harness/runtime/plugins/workspace/diagnostics.mjs'
 
 const catalog=JSON.parse(readFileSync(new URL('../src/pilot_infra/intent_catalog.json',import.meta.url)))
@@ -217,6 +218,69 @@ function fixture(text='你能部署Qwen吗',intent='domain_question'){
     llm:{stream:async function*(options){calls++;assert.equal(options.purpose,'pilot-business-intent');assert.equal(options.sessionId,'root');await new Promise(resolve=>setTimeout(resolve,5));yield {type:'text-delta',text:JSON.stringify({relevance:'related',intent,confidence:1,reason:'fixture',evidence_quote:text,missing_fields:[]})}}}}
   const router=new api.IntentRouter(ctx,{catalog:resolve('src/pilot_infra/intent_catalog.json'),read_tools:['pilot_infra_status'],history_tools:['session_search']})
   return {router,ctx,actor,records,view,count:()=>calls,attributions:()=>attributions}
+}
+
+for(const intentFirst of [false,true]){
+  test(`one live intent projection across permissions, tasks and session restore (intent first: ${intentFirst})`,async()=>{
+    const {router,ctx}=fixture(),hooks=new Map(),views=new WeakMap(),intents=new WeakMap()
+    const workspace=ctx.pilotWorkspace
+    router.current=agent=>intents.get(agent)
+    Object.assign(workspace,{router,rootId:agent=>agent.id,intent:agent=>router.current(agent),routing:agent=>router.current(agent),
+      cachedView:agent=>views.get(agent),ensure:async agent=>views.get(agent),stepView:async event=>views.get(event.agent),
+      request:async()=>({text:'Current task facts'})})
+    ctx.on=(name,fn)=>hooks.set(name,fn)
+    applyContext(ctx)
+    const agent=()=>{
+      const sections=new Map()
+      return {id:'root',session:{header:{}},sections,ctx:{effect:fn=>fn(),systemPrompt:{context:section=>{
+        sections.set(section.name,section)
+        return ()=>sections.delete(section.name)
+      }}}}
+    }
+    const activate=(actor,task,status)=>{
+      views.set(actor,{task:{id:task,state:{status,session_id:task}}})
+      intents.set(actor,{managed:true,source:'semantic',scope:'execute',task_status:status,can_execute:status==='running'})
+    }
+    const text=(actor,name)=>actor.sections.get(name).text()
+    const facts='pilot:delivery-facts',intent='pilot:business-intent'
+    const current=agent()
+    activate(current,'original','running')
+    let remove
+    if(intentFirst)remove=router.registerContext(current)
+    await hooks.get('agent/created')({agent:current})
+    if(!intentFirst){
+      assert.match(text(current,facts),/"can_execute":true/)
+      remove=router.registerContext(current)
+    }
+    assert.doesNotMatch(text(current,facts),/Current request admission/)
+    assert.equal(JSON.parse(text(current,intent)).can_execute,true)
+    activate(current,'replacement','paused')
+    await hooks.get('agent/pre-step')({agent:current},async()=>{})
+    assert.match(text(current,facts),/replacement/)
+    assert.doesNotMatch(text(current,facts),/original|Current request admission/)
+    assert.equal(JSON.parse(text(current,intent)).can_execute,false)
+    const restored=agent()
+    activate(restored,'restored','paused')
+    await hooks.get('agent/created')({agent:restored})
+    assert.match(text(restored,facts),/"can_execute":false/)
+    router.registerContext(restored)
+    remove()
+    assert.match(text(current,facts),/"can_execute":false/)
+    assert.match(text(current,facts),/replacement/)
+    hooks.get('agent/disposed')({agent:current})
+    assert.doesNotMatch(text(restored,facts),/Current request admission/)
+    assert.match(text(restored,facts),/restored/)
+    assert.equal(JSON.parse(text(restored,intent)).can_execute,false)
+    workspace.intent=actor=>({...router.current(actor),anchor:'new-input'})
+    assert.match(text(restored,facts),/"anchor":"new-input"/)
+    workspace.intent=actor=>router.current(actor)
+    intents.set(restored,{managed:false})
+    assert.equal(text(restored,intent),'')
+    assert.match(text(restored,facts),/"managed":false/)
+    workspace.router=undefined
+    activate(restored,'restored','paused')
+    assert.match(text(restored,facts),/"can_execute":false/)
+  })
 }
 test('one input shares one attributed auxiliary request across concurrent tools',async()=>{
   const f=fixture()

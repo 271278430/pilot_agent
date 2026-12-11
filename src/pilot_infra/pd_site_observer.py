@@ -26,7 +26,7 @@ from .pd_site_prefill import (
     SINGLE_CHUNK_SOURCES,
 )
 from .pd_site_prefill_capture import SitePrefillCapture, diagnostic_receipt
-from .pd_site_probe import _reject_number, _unique
+from .pd_site_probe import ONLINE_PROTOCOL, _reject_number, _unique
 from .pd_site_runtime import observe_runtime
 from .pd_site_serving import PDOnlineRequests
 
@@ -401,7 +401,7 @@ class PDSiteObserver:
             return self._inventory(scope, body)
         if action == "serving_capability" and not body and type(scope) is dict and "run_id" not in scope:
             _site_scope({**scope, "run_id": "0" * 32})
-            return {"online_protocol": "pd-sse-v1"}
+            return {"online_protocol": ONLINE_PROTOCOL}
         _site_scope(scope)
         if action.startswith("serving_"):
             return self.online.handle(request)

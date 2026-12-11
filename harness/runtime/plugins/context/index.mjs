@@ -24,13 +24,13 @@ export function projectHelp(view,route) {
     +(overview?'. Give a concise overview and preserve the listed limitations.':'')+'. Do not invent controls or create a task.'
 }
 export function apply(ctx, config={}) {
-  const facts = new Map()
+  const facts = new WeakMap()
   async function refresh(agent, signal, event) {
     const role = ctx.agentPresets.composedPreset(agent.ctx)
     const route = ctx.pilotWorkspace.intent?.(agent)
     if (!agent.session.header.parentSession && route?.managed && route.source !== 'pending'
         && ['reply', 'clarify', 'project_help'].includes(route.scope)) {
-      facts.delete(agent.id)
+      facts.delete(agent)
       return
     }
     const view = event ? await ctx.pilotWorkspace.stepView(event) : await ctx.pilotWorkspace.ensure(agent, signal)
@@ -55,7 +55,7 @@ export function apply(ctx, config={}) {
       : view.application.status === 'running'
         ? `Execution Session; delivery status: ${view.application.status}.\n`
         : `Review only; delivery status: ${view.application.status}. Use pilot_revise_plan for an editable unstarted plan, or pilot_feedback for stopped application changes. Do not delegate or execute. The user starts or continues in the delivery panel.\n`
-    facts.set(agent.id, identity + phase + text)
+    facts.set(agent, identity + phase + text)
   }
   function currentFacts(agent) {
     const intent = ctx.pilotWorkspace.intent?.(agent)
@@ -66,7 +66,11 @@ export function apply(ctx, config={}) {
       if(route.scope==='clarify')return 'Clarify only the missing goal or fields. Current task status: '+(route.task_status??'none')+'.'
       if(route.scope==='reply')return 'A local reply acknowledges this message. No business action was requested.'
     }
-    return (facts.get(agent.id) ?? '') + (intent ? `\nCurrent request admission: ${JSON.stringify(intent)}. This is distinct from expert failure routing.` : '')
+    const text = facts.get(agent) ?? ''
+    if (!intent) return text
+    const admission = JSON.stringify(intent)
+    if (intent.managed && ctx.pilotWorkspace.router?.contextText?.(agent) === admission) return text
+    return `${text}\nCurrent request admission: ${admission}. This is distinct from expert failure routing.`
   }
   ctx.on('agent/created', async ({ agent, signal }) => {
     await refresh(agent, signal)
@@ -105,5 +109,5 @@ export function apply(ctx, config={}) {
     await refresh(event.agent, event.signal, event)
     return next()
   })
-  ctx.on('agent/disposed', ({ agent }) => facts.delete(agent.id))
+  ctx.on('agent/disposed', ({ agent }) => facts.delete(agent))
 }
