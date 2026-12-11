@@ -5,6 +5,7 @@ import hashlib
 import json
 import subprocess
 import time
+import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -479,8 +480,6 @@ class SGLangEngine:
         )
 
     def launch(self, cancelled=lambda: False):
-        import uuid
-
         from repopilot.storage import atomic_json
 
         from .container_runtime import base_args, image_admitted
@@ -640,7 +639,7 @@ class SGLangEngine:
 
     def test(self, adapter, cancelled=lambda: False, plan=None):
         deadline = self.task.get("_execution_deadline_epoch", self.task.get("state", {}).get("deadline_epoch"))
-        with RequestGuard(cancelled, deadline) as guard:
+        with RequestGuard(cancelled, deadline, measurement_id=uuid.uuid4().hex) as guard:
             return self._test(adapter, guard, plan or self.task["plan"])
 
     def _test(self, adapter, guard, plan):
@@ -664,18 +663,20 @@ class SGLangEngine:
                 if cancelled():
                     raise InterruptedError("Performance test stopped")
                 base = self.performance_payload(length, workload)
+                batch_id = digest([guard.measurement_id, self.task.get("_operation_id"), length, concurrency])
                 def prepared(sample, base=base, length=length, concurrency=concurrency):
                     return benchmark.payload(base, length, workload, f"{concurrency}:{sample}", vocabulary)
-                def send(payload, length=length):
+                def send(payload, length=length, batch_id=batch_id):
                     guard.check()
                     row = self.request(payload, native=True, timeout=workload["timeout_seconds"], guard=guard)
+                    row["batch_id"] = batch_id
                     if row["ok"] and (row.get("input_tokens") != length or row.get("output_tokens") != workload["max_new_tokens"]):
                         row.update(ok=False, token_count_mismatch=True, error="Token counts differ from the frozen workload")
                     return row
                 warmup_payloads = [prepared(f"warmup-{n}") for n in range(2)]
                 warmup = [send(payload) for payload in warmup_payloads]
                 payloads = [prepared(f"sample-{n}") for n in range(workload["requests_per_case"])]
-                begin = time.perf_counter()
+                begin_ns = time.perf_counter_ns()
                 executor = concurrent.futures.ThreadPoolExecutor(max_workers=concurrency)
                 try:
                     interval = workload.get("burst_interval_ms")
@@ -690,7 +691,8 @@ class SGLangEngine:
                     raise
                 finally:
                     executor.shutdown(wait=True, cancel_futures=True)
-                elapsed = time.perf_counter() - begin
+                end_ns = time.perf_counter_ns()
+                elapsed = (end_ns - begin_ns) / 1_000_000_000
                 mismatches = {}
                 for phase, samples in (("warmup", warmup), ("measured", rows)):
                     counts = benchmark.token_count_mismatches(samples)
@@ -703,6 +705,7 @@ class SGLangEngine:
                         "warmup_attempted": len(warmup),
                         **({"token_count_mismatches": mismatches} if mismatches else {}),
                         "concurrency": concurrency,
+                        "batch_id": batch_id, "batch_start_ns": begin_ns, "batch_end_ns": end_ns,
                         "cache_mode": workload.get("cache_mode", "legacy_repeated"),
                         "input_payload_digests": [digest(p) for p in payloads],
                         "warmup_payload_digests": [digest(p) for p in warmup_payloads],
@@ -774,7 +777,7 @@ class SGLangEngine:
             "identity": after,
             "quality": quality,
             "cases": cases,
-            "metrics_protocol": "pilot-client-inference-metrics-v3",
+            "metrics_protocol": benchmark.PRECISE_METRICS, "client_clock_id": guard.measurement_id,
             "performance_target": target,
             "gates": {
                 "identity": identity,

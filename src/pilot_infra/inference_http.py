@@ -49,8 +49,9 @@ async def stream_events(response, byte_limit):
 
 
 class RequestGuard:
-    def __init__(self, cancelled=lambda: False, deadline_epoch=None):
+    def __init__(self, cancelled=lambda: False, deadline_epoch=None, *, measurement_id=None):
         self.callback, self.deadline = cancelled, deadline_epoch
+        self.measurement_id = measurement_id
         self.stopped, self.closed = threading.Event(), threading.Event()
         self.lock = threading.Lock()
 
@@ -178,6 +179,9 @@ def request(url, payload, *, sglang_native=False, timeout=90, guard=None, client
     guard.check()
     client_request_id = client_request_id or uuid.uuid4().hex
     started_at = time.time()
+    start_ns = time.perf_counter_ns() if guard.measurement_id else None
     result = asyncio.run(_stream(url, payload, sglang_native, timeout, guard, client_request_id))
+    if start_ns is not None:
+        result.update(client_clock_id=guard.measurement_id, started_ns=start_ns, finished_ns=time.perf_counter_ns())
     return {**result, "client_request_id": client_request_id,
             "started_at": started_at, "finished_at": time.time()}

@@ -166,7 +166,7 @@ def frozen_conditions(assets, limits, plan, candidate, result, *, placement=Fals
     require(verified_pids, "configuration_mismatch")
     protocol = "vllm-completions-matrix-v2" if engine == "vllm" else "sglang-native-matrix-v2"
     require(result["protocol"] == "pilot-quality-smoke-v2+" + protocol
-            and result["metrics_protocol"] == "pilot-client-inference-metrics-v3"
+            and result["metrics_protocol"] in {benchmark.LEGACY_METRICS, benchmark.PRECISE_METRICS}
             and result["protocol_digest"] == benchmark.identity(plan["workload"])
             and result["cache_policy"].get("mode") == plan["workload"]["cache_mode"]
             and result["cache_policy"].get("seed") == plan["workload"]["seed"]
@@ -174,6 +174,7 @@ def frozen_conditions(assets, limits, plan, candidate, result, *, placement=Fals
             and type(identity.get("jit_compile_jobs")) is type(plan["serving"].get("jit_compile_jobs"))
             and identity.get("jit_compile_jobs") == plan["serving"].get("jit_compile_jobs"), "configuration_mismatch")
     return {
+        "metrics_protocol": result["metrics_protocol"],
         "node": (plan["machine_id"], identity["machine_identity"], identity["boot_id"]),
         "assets": (manifest["digest"], image["digest"], environment.get("runtime_packages_sha256")),
         "runtime": (runtime_conditions(image), identity.get("cuda_driver_binding_sha256")),
@@ -184,19 +185,18 @@ def frozen_conditions(assets, limits, plan, candidate, result, *, placement=Fals
 
 
 def peak_client_concurrency(rows):
-    events = []
-    for row in rows:
-        start, end = row["started_at"], row["finished_at"]
-        if start < end:
-            events.extend(((start, 1), (end, -1)))
-    active = peak = 0
-    for _, change in sorted(events):
-        active += change
-        peak = max(peak, active)
-    return peak
+    if not rows:
+        return 0
+    clock, batch = rows[0].get("client_clock_id"), rows[0].get("batch_id")
+    return benchmark.peak_concurrency(benchmark.request_interval(row, clock, batch) for row in rows)
 
 
 def measured_cases(result, plan, model, gpu_count, started):
+    try:
+        peaks = benchmark.batch_concurrency(result, plan["workload"])
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        reason = str(exc) if isinstance(exc, ValueError) else "incomplete_measurements"
+        raise Incomparable(reason) from exc
     quality = result["quality"]
     require(len(quality) == len(QUALITY), "quality_failed")
     for row, (prompt, check) in zip(quality, QUALITY, strict=True):
@@ -252,17 +252,9 @@ def measured_cases(result, plan, model, gpu_count, started):
                     and all(type(row[k]) in {int, float} and math.isfinite(row[k]) for k in ("ttft_ms", "latency_ms", "started_at", "finished_at"))
                     and 0 <= row["ttft_ms"] <= row["latency_ms"] and 0 < row["started_at"] <= row["finished_at"],
                     "incomplete_measurements")
-        peak = peak_client_concurrency(rows)
-        require(peak == concurrency, "concurrency_unverified")
-        if (interval := workload.get("burst_interval_ms")) is not None:
-            previous_end = None
-            for i in range(0, len(rows), concurrency):
-                wave = rows[i:i + concurrency]
-                require(peak_client_concurrency(wave) == len(wave) and (previous_end is None or
-                        min(r["started_at"] for r in wave) - previous_end + .001 >= interval / 1000), "burst_unverified")
-                previous_end = max(r["finished_at"] for r in wave)
+        peak = peaks[key]
         elapsed = case["elapsed_seconds"]
-        require(type(elapsed) in {int, float} and math.isfinite(elapsed) and 0 < elapsed <= result["observed_at"] - started
+        require((result.get("metrics_protocol") == benchmark.PRECISE_METRICS or elapsed <= result["observed_at"] - started)
                 and elapsed >= max(r["latency_ms"] for r in rows) / 1000, "incomplete_measurements")
         metrics = summarize(rows, elapsed, ttft_slo_ms=plan["ttft_slo_ms"])
         output[key] = {k: metrics[k] for k in ("attempted", "successful", "elapsed_seconds", "ttft_p95_ms", "latency_p95_ms", "output_tokens_per_second")}
@@ -385,6 +377,8 @@ def layout_difference(first_run, second_run, *, compare_recipes=False):
     (a, left, first, a_requests, a_container), (b, right, second, b_requests, b_container) = first_run, second_run
     if a_container == b_container or a_requests & b_requests:
         return "reused_evidence"
+    if a["metrics_protocol"] != b["metrics_protocol"]:
+        return "metrics_protocol_mismatch"
     for key, reason in (("node", "node_mismatch"), ("gpu_type", "device_mismatch"), ("assets", "asset_mismatch"), ("runtime", "runtime_mismatch")):
         if a[key] != b[key]:
             return reason
@@ -412,6 +406,8 @@ def placement_difference(first_run, second_run):
     (a, left, first, a_requests, a_container), (b, right, second, b_requests, b_container) = first_run, second_run
     if a_container == b_container or a_requests & b_requests:
         return "reused_evidence"
+    if a["metrics_protocol"] != b["metrics_protocol"]:
+        return "metrics_protocol_mismatch"
     same_node = a["node"][0] == b["node"][0]
     if not same_node and (a["node"][1] == b["node"][1] or set(left.values()) & set(right.values())):
         return "device_mismatch"

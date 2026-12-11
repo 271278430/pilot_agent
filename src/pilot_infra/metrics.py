@@ -4,6 +4,8 @@ import math
 import re
 import statistics
 
+from . import benchmark
+
 
 def percentile(values, fraction):
     values = sorted(values)
@@ -143,6 +145,17 @@ def compare_measurements(baseline, candidate, workload, *, ttft_slo_ms=None, gpu
         return {**result, "reason": "quality_gate_failed"}
     if baseline.get("metrics_protocol") != candidate.get("metrics_protocol"):
         return {**result, "reason": "metrics_protocol_mismatch"}
+    precise = baseline.get("metrics_protocol") == benchmark.PRECISE_METRICS
+    if not precise and any(benchmark.has_precise_timing(item) for item in pair):
+        return {**result, "reason": "incomplete_measurements"}
+    if precise:
+        try:
+            for item in pair:
+                benchmark.batch_concurrency(item, workload)
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            return {**result, "reason": str(exc) if isinstance(exc, ValueError) else "incomplete_measurements"}
+        if baseline["client_clock_id"] == candidate["client_clock_id"] or baseline["job_id"] == candidate["job_id"]:
+            return {**result, "reason": "reused_evidence"}
     matrix = [(length, concurrency) for length in workload["input_lengths"] for concurrency in workload["concurrency"]]
     count = workload["requests_per_case"]
     indexed = []
@@ -181,4 +194,4 @@ def compare_measurements(baseline, candidate, workload, *, ttft_slo_ms=None, gpu
             row["ttft_goodput"] = {"ttft_slo_ms": ttft_slo_ms, "met": {"baseline": before[0], "candidate": after[0]},
                                   "requests_per_second": {"baseline": before[1], "candidate": after[1], "delta": after[1] - before[1]}}
         comparisons.append(row)
-    return {**result, "status": "paired_observation", "cases": comparisons}
+    return {**result, "status": "paired_observation", "cases": comparisons, "concurrency_verified": precise}

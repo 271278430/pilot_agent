@@ -261,7 +261,7 @@ def test_measured_placements_use_one_client_and_engine_and_archive_exact_scope(t
 
 
 def record_tp_test(service, gpu_ids, defect=None, *, placement=None, concurrency=1, requests=2, runtime_settings=None, transform_result=None,
-                   ttft_slo_ms=100):
+                   ttft_slo_ms=100, burst_interval_ms=None):
     import hashlib
     import uuid
 
@@ -278,7 +278,8 @@ def record_tp_test(service, gpu_ids, defect=None, *, placement=None, concurrency
 
     task, launch, job, auth, proposal, observation = (ident() for _ in range(6))
     plan = make_plan(gpu_ids=gpu_ids, authorization_id=auth, ttft_slo_ms=ttft_slo_ms, workload={
-        "input_lengths": [32], "concurrency": [concurrency], "requests_per_case": requests, "max_new_tokens": 8})
+        "input_lengths": [32], "concurrency": [concurrency], "requests_per_case": requests, "max_new_tokens": 8,
+        "burst_interval_ms": burst_interval_ms})
     if placement:
         plan = InfraPlan.model_validate({**placement["template"]["plan"], "authorization_id": auth}).model_dump()
     workload = plan["workload"]
@@ -490,6 +491,77 @@ def test_layout_comparison_requires_observed_timed_request_concurrency(tmp_path,
         assert all(result["cases"][0][side]["peak_client_concurrency"] == concurrency for side in ("baseline", "candidate"))
     else:
         assert result["status"] == "not_comparable" and result["side"] == "candidate" and result["reason"] == "concurrency_unverified"
+
+
+@pytest.mark.parametrize(("defect", "reason"), [
+    (None, None), ("legacy", "metrics_protocol_mismatch"), ("mixed", "incomplete_measurements"),
+    ("wrong_batch", "incomplete_measurements"), ("wrong_clock", "incomplete_measurements"), ("outside", "incomplete_measurements"),
+    ("touching", "concurrency_unverified"), ("early_wave", "burst_unverified"), ("partial", "incomplete_measurements"),
+    ("downgrade", "incomplete_measurements"), ("no_case_clock", "incomplete_measurements"),
+])
+def test_precise_batch_replay_keeps_subtick_overlap_and_rejects_foreign_intervals(tmp_path, defect, reason):
+    import uuid
+
+    from pilot_infra import benchmark
+    from pilot_infra.deployment_comparison import compare_runs
+    from pilot_infra.metrics import compare_measurements
+    from pilot_infra.service import InfraService
+    from pilot_infra.store import digest
+
+    service, records = InfraService(tmp_path), []
+    def stamp(plan, result, identity):
+        candidate = bool(records)
+        records.append(result)
+        if candidate and defect == "legacy":
+            last = result["cases"][0]["rows"][-1]
+            last["started_at"] += .02
+            last["finished_at"] += .02
+            return
+        result.update(metrics_protocol=benchmark.PRECISE_METRICS, client_clock_id=uuid.uuid4().hex)
+        clock = result["client_clock_id"]
+        case, = result["cases"]
+        batch = digest([clock, result["job_id"], case["input_length"], case["concurrency"]])
+        for index, row in enumerate(result["quality"] + case["warmup"]):
+            start = index * 300_000_000
+            row.update(client_clock_id=clock, started_ns=start, finished_ns=start + 200_000_000, latency_ms=150)
+        for row in case["warmup"]:
+            row["batch_id"] = batch
+        base = 2_000_000_000
+        spans = [(0, 104_241_000), (101_000_000, 102_129_000), (200_000_000, 399_758_000)]
+        if candidate and defect == "touching":
+            spans[1] = (spans[0][1], spans[0][1] + 1_129_000)
+        if candidate and defect == "early_wave":
+            spans[2] = (spans[0][1] + 19_999_999, spans[2][1])
+        case.update(batch_id=batch, batch_start_ns=base, batch_end_ns=base+500_000_000, elapsed_seconds=.5,
+                    attempted=3, successful=3, metric_samples={"ttft": 3}, ttft_p95_ms=1)
+        for row, (start, end) in zip(case["rows"], spans, strict=True):
+            row.update(client_clock_id=clock, batch_id=batch, started_ns=base+start, finished_ns=base+end,
+                       started_at=3, finished_at=3, latency_ms=(end-start)/1_000_000, ttft_ms=1)
+        row = case["rows"][1]
+        if candidate:
+            if defect == "mixed":
+                for key in ("client_clock_id", "batch_id", "started_ns", "finished_ns"):
+                    del row[key]
+            elif defect == "wrong_batch":
+                row["batch_id"] = digest([clock, result["job_id"], 64, case["concurrency"]])
+            elif defect == "wrong_clock":
+                row["client_clock_id"] = records[0]["client_clock_id"]
+            elif defect == "outside":
+                row["finished_ns"] = case["batch_end_ns"] + 1
+            elif defect == "partial":
+                del row["started_ns"]
+            elif defect == "no_case_clock":
+                del case["batch_id"]
+            elif defect == "downgrade":
+                result["metrics_protocol"] = benchmark.LEGACY_METRICS
+    jobs = [record_tp_test(service, ids, concurrency=2, requests=3, burst_interval_ms=20, transform_result=stamp)
+            for ids in ([0], [0, 1])]
+    comparison = compare_runs(service, dict(zip(("baseline_job_id", "candidate_job_id"), jobs, strict=True)))
+    assert comparison["reason"] == reason
+    basic = compare_measurements(*records, {"input_lengths": [32], "concurrency": [2], "requests_per_case": 3, "burst_interval_ms": 20})
+    assert basic["reason"] == ("metrics_protocol_mismatch" if defect == "downgrade" else reason)
+    if not defect:
+        assert basic["concurrency_verified"] and comparison["cases"][0]["candidate"]["peak_client_concurrency"] == 2
 
 
 @pytest.mark.parametrize("platform,objective,slo,defect,reason,winner", [
@@ -815,7 +887,7 @@ def test_comparison_aligns_cases_and_never_ranks_unpaired_or_incomplete_data(def
     if reason:
         assert result["status"] == "not_comparable" and not result["cases"]
     else:
-        assert result["status"] == "paired_observation"
+        assert result["status"] == "paired_observation" and result["concurrency_verified"] is False
         assert result["cases"][0]["input_length"] == 64
         assert result["cases"][0]["ttft_p95_ms"] == {"baseline": 14, "candidate": 10, "delta": -4}
         assert result["cases"][0]["output_tokens_per_second"]["delta"] == 7

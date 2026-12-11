@@ -110,7 +110,7 @@ def engine_measurement(infra, db, task, job, candidate, *, operator=False, build
     summary = {"task_id": tid, "job_id": job["id"], "launch_job_id": launch["id"], "ttft_slo_ms": objective,
                "ttft_target_met": None if objective is None else all(c["ttft_p95_ms"] <= objective for c in cases.values()),
                "evidence_sha256": data["result"]["evidence_sha256"], "effective_settings": raw.get("runtime_settings", {}), "profile": profile}
-    conditions = {"node": plan["machine_id"], "assets": [model["manifest_digest"], image["digest"]],
+    conditions = {"metrics_protocol": raw.get("metrics_protocol"), "node": plan["machine_id"], "assets": [model["manifest_digest"], image["digest"]],
                   "runtime": [candidate["runtime_digest"], (candidate.get("engine_source") or {}).get("profile_digest")],
                   "settings": [candidate["serving"], plan["workload"], objective, candidate["source_sha256"], raw["adapter_digest"]]}
     return summary, (conditions, devices[0], cases, ids, identity["container_id"]), candidate
