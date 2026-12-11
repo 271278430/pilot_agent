@@ -395,7 +395,8 @@ class DistributedService:
                     if layout:
                         attention_tp = sizing["attention_tp_size"] = layout["attention_tp_size"]
                         problems.extend(layout["issues"])
-                    report["capacity_advice"] = pd_capacity_advice(plan, node, model, current, attention_layout=layout)
+                    report["capacity_advice"] = pd_capacity_advice(plan, node, model, current, attention_layout=layout,
+                        observation_action="verify_node" if not identity_matches else None)
                 if not model:
                     problems.append("目标节点没有已核验的指定模型")
                 if not image:
@@ -773,7 +774,7 @@ class DistributedService:
                 executor = self.assets.executor(node.server_id) if server else None
             except ValueError:
                 executor = None
-            observation = current_observation(server, executor, self.infra.resources)
+            observation, observation_action, executor_action = current_observation(server, executor, self.infra.resources, self.clock())
             projection = projected.get((node.server_id, "model", node.model_asset))
             if (not model or model.get("status") != "ready" or model.get("operation_id") or not projection
                     or not re.fullmatch(r"[a-f0-9]{64}", str(projection.get("manifest_digest")))):
@@ -786,17 +787,18 @@ class DistributedService:
                 except ValueError as exc:
                     parallel["parallel_layout_issue"] = str(exc)
             layout = sglang_attention_layout(plan, node, projection, image_projection)
-            advice = pd_capacity_advice(plan, node, projection, observation, attention_layout=layout)
+            advice = pd_capacity_advice(plan, node, projection, observation, attention_layout=layout, observation_action=observation_action)
             model_sha = projection.get("manifest_digest") if projection else None
             if advice and not projection and server and model and model.get("status") == "registered":
                 historical = self.assets.historical_model_manifest(model, server)
                 if historical:
                     operation_id, previous = historical
                     model_sha = previous["manifest"]["digest"]
-                    advice = pd_capacity_advice(plan, node, previous, None)
+                    advice = pd_capacity_advice(plan, node, previous, None, observation_action=observation_action or "verify_local_asset")
                     advice.update(basis="historical_model_estimate", operation_id=operation_id,
                                   model_manifest_digest=previous["manifest"]["digest"])
-                    advice["next_checks"].insert(0, "verify_local_asset")
+                    if "verify_local_asset" not in advice["next_checks"]:
+                        advice["next_checks"].insert(0, "verify_local_asset")
             if plan.mode == "sglang_pd" and model_sha:
                 baseline_targets.append(baseline_target(server, node.model_asset, model_sha,
                     assets.get((node.server_id, "image", node.image_asset)), node.gpu_ids))
@@ -804,8 +806,8 @@ class DistributedService:
                           "authority": authority,
                           **parallel,
                           **({"capacity_advice": advice} if advice else {}),
-                          "preparation": prepare_node(node, authority, server, executor, assets, projected,
-                                                      commands, observation, self.clock()),
+                          "preparation": prepare_node(node, authority, server, executor_action, assets, projected,
+                                                      commands, observation, observation_action),
                           "historical_image_probe": historical_image_probe(
                               self.assets, node, server, assets.get((node.server_id, "image", node.image_asset)), commands,
                               projected.get((node.server_id, "model", node.model_asset))),

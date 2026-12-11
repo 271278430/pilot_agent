@@ -404,6 +404,60 @@ def test_resource_matched_tp_and_pd_select_compatible_authorized_cards(fleet, di
     assert not checked["ready_for_review"] and any("驱动" in issue for issue in checked["issues"])
 
 
+def test_fresh_fleet_without_executors_needs_preparation_while_other_node_is_stale(fleet):
+    service, servers, observations, models, images = fleet
+    draft = service.create(plan())
+    for server_id, obs in observations.items():
+        obs["gpus"] = [{**obs["gpus"][0], "index": i, "uuid": f"gpu-{i}"} for i in range(8)]
+        servers[server_id]["policy"]["approvable_gpu_ids"] = list(range(8))
+    servers["stale"] = {**servers["node-0"], "id": "stale"}
+    observations["stale"] = {**observations["node-0"], "server_id": "stale", "received_at": service.clock() - 601}
+    models.append({**models[0], "id": "model-stale", "server_id": "stale"})
+    images.append({**images[0], "id": "image-stale", "server_id": "stale"})
+    def absent(*args):
+        raise ValueError("执行器未配置")
+    service.assets.executor = absent
+    recommendation = service.readiness({"model_asset": "model-0"})
+    assert not recommendation["asset_proposal"] and not recommendation["deployment_advice"]["preferred"]
+    assert not recommendation["ready_for_execution"] and "refresh_observation" in recommendation["deployment_advice"]["blocking_checks"]
+    for node in recommendation["nodes"]:
+        assert node["idle_authorized_gpu_ids"] is None and "prepare_executor" in node["next_checks"]
+        assert ("refresh_observation" in node["next_checks"]) == (node["server_id"] == "stale")
+    assert not service.preflight(draft["plan"])["ready_for_review"]
+    inspection = service.inspect_for_agent({"task_id": draft["id"]})
+    for node in inspection["nodes"]:
+        checks = {r["check"]: r for r in node["preparation"]}
+        assert checks["observation"]["status"] == "passed" and checks["devices"]["status"] == "unknown"
+        assert checks["executor"]["action"] == checks["devices"]["action"] == "prepare_executor"
+        assert "prepare_executor" in node["capacity_advice"]["next_checks"] and "refresh_observation" not in node["capacity_advice"]["next_checks"]
+        assert "static_budget_bytes" not in node["capacity_advice"]
+    observations["node-0"]["gpu_processes_known"] = False
+    row = service.readiness({"model_asset": "model-0", "server_ids": ["node-0"]})["nodes"][0]
+    assert {"prepare_executor", "refresh_observation"} <= set(row["next_checks"]) and row["idle_authorized_gpu_ids"] is None
+    assert service.inspect_for_agent({"task_id": draft["id"]})["nodes"][0]["capacity_advice"]["next_checks"][0] == "refresh_observation"
+    with service.store.db() as db:
+        assert db.execute("SELECT COUNT(*) FROM locks").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize(("change", "action"), [("worker_version", "prepare_executor"), ("fingerprint", "verify_node"), ("platform", "verify_node")])
+def test_changed_executor_does_not_admit_fresh_cards_or_repeat_observation(fleet, monkeypatch, change, action):
+    service, _, observations, _, _ = fleet
+    draft = service.create(plan())
+    if change == "worker_version":
+        monkeypatch.setattr("pilot_infra.distributed_preparation.worker_current", lambda _: False)
+    elif change == "fingerprint":
+        observations["node-0"]["identity"]["machine_fingerprint"] = "d" * 64
+    else:
+        observations["node-0"]["accelerator_platform"] = "cuda"
+    args = {"model_asset": "model-0", "server_ids": ["node-0"]}
+    rec = service.readiness(args)
+    assert rec["nodes"][0]["idle_authorized_gpu_ids"] is None and rec["deployment_advice"]["preferred"] is None
+    assert action in rec["nodes"][0]["next_checks"] and "refresh_observation" not in rec["nodes"][0]["next_checks"]
+    node = service.inspect_for_agent({"task_id": draft["id"]})["nodes"][0]
+    assert next(r for r in node["preparation"] if r["check"] == "devices")["action"] == action
+    assert action in node["capacity_advice"]["next_checks"] and "refresh_observation" not in node["capacity_advice"]["next_checks"]
+
+
 @pytest.mark.parametrize(("change", "check"), [
     ("stale", "refresh_observation"), ("policy", "review_policy"), ("foreign_image", "verify_serving_image"),
     ("busy_unknown", "refresh_observation"), ("context", "check_context_limit"),

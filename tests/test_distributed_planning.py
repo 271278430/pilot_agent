@@ -787,6 +787,7 @@ def preflight_fixture(tmp_path, monkeypatch, *, simulated_state_inspector=True, 
     if transport == "ssh":
         monkeypatch.setattr("pilot_infra.asset_service.AssetService.executor", lambda self, key: executors[key])
     monkeypatch.setattr("pilot_infra.distributed_service.worker_current", lambda _: True)
+    monkeypatch.setattr("pilot_infra.distributed_preparation.worker_current", lambda _: True)
     if simulated_state_inspector:
         # Test-only substitute for the future independent engine inspector.
         original = service.preflight
@@ -803,7 +804,6 @@ def preflight_fixture(tmp_path, monkeypatch, *, simulated_state_inspector=True, 
 
 def test_saved_draft_checks_only_the_selected_devices_and_asset_revisions(tmp_path, monkeypatch):
     service, _, observations, models, images = preflight_fixture(tmp_path, monkeypatch)
-    monkeypatch.setattr("pilot_infra.distributed_preparation.worker_current", lambda _: True)
     assets = [{"server_id": item["server_id"], "kind": kind, "asset_id": item["id"], "status": "ready"}
               for kind, group in (("model", models), ("image", images)) for item in group]
     service.assets.rows = lambda _: assets
@@ -818,7 +818,7 @@ def test_saved_draft_checks_only_the_selected_devices_and_asset_revisions(tmp_pa
     assert selected(0)["devices"] == {"check": "devices", "status": "blocked", "action": "wait_for_idle_gpus", "busy_gpu_ids": [0]}
     assert selected(1)["devices"]["status"] == selected(1)["observation"]["status"] == "unknown"
     observations["node-0"]["identity"] = {"machine_fingerprint": "e" * 64}
-    assert selected(0)["devices"] == {"check": "devices", "status": "unknown", "action": "refresh_observation"}
+    assert selected(0)["devices"] == {"check": "devices", "status": "unknown", "action": "verify_node"}
     env = images[0]["environment"]
     env["cli_diagnostics"]["sglang_sampling_import"] = {"status": "timeout"}
     assert selected(0)["server_cli"]["status"] == "unknown"

@@ -12,10 +12,9 @@ from .contracts import target_tokens
 from .deployment_advice import advice_result, image_import_checks, pd_option, single_node_candidates
 from .deployment_knowledge import lookup
 from .distributed_contracts import DistributedPlan
-from .distributed_preparation import current_observation, device_preparation
+from .distributed_preparation import current_observation, device_preparation, fresh_observation
 from .distributed_recipes import pd_site_check
-from .fleet_transport import worker_current
-from .node_authority import allowed_operations, current_node_check
+from .node_authority import allowed_operations
 from .pd_baseline_history import baseline_target, matching_baselines, performance_experience
 from .pd_capacity import frozen_fractions, pd_capacity_advice, sglang_attention_layout
 from .resource_assessment import (
@@ -51,14 +50,12 @@ def _available(observed, required):
 def _node_inventory(service, server, executor, model_assets, images, signature, locks):
     node_id = server["id"]
     policy = server["policy"]
-    observation = current_observation(server, executor, service.infra.resources)
+    observation, observation_action, executor_action = current_observation(server, executor, service.infra.resources, service.clock())
     checks = []
     if not server["enabled"] or policy["mode"] != "review" or not {"network", "inference", "containers"} <= allowed_operations(policy):
         checks.append("review_policy")
-    if not executor or not worker_current(executor):
-        checks.append("prepare_executor")
-    elif not current_node_check(server, executor, service.clock()):
-        checks.append("verify_node")
+    if executor_action:
+        checks.append(executor_action)
     eligible = None
     if observation and gpu_occupancy_known(observation):
         busy = {p["gpu_uuid"] for p in observation["gpu_processes"]}
@@ -66,8 +63,8 @@ def _node_inventory(service, server, executor, model_assets, images, signature, 
                           and g["index"] in policy["approvable_gpu_ids"] and f"{node_id}:gpu:{g['index']}" not in locks)
         if not eligible:
             checks.append("no_available_devices")
-    else:
-        checks.append("refresh_observation")
+    elif (action := observation_action or "refresh_observation") not in checks:
+        checks.append(action)
     matches = {k: item for k, item in model_assets.items() if item["server_id"] == node_id}
     if not matches:
         checks.append("verify_peer_model")
@@ -352,6 +349,11 @@ def _ray_advice(service, drafts, matches, images, inventory, observations, execu
         if any(matches[n.model_asset]["basis"] != "current" or (n.server_id, n.image_asset) not in images for n in plan.nodes):
             checks.add("verify_ray_assets")
             continue
+        pending = {step for n in plan.nodes for step in inventory[n.server_id]["next_checks"]
+                   if step in {"prepare_executor", "verify_node", "refresh_observation"}}
+        if pending:
+            checks.update(pending)
+            continue
         pending = {row["action"] for node in plan.nodes for row in device_preparation(node, observations[node.server_id])
                    if row["status"] != "passed"}
         if pending:
@@ -393,23 +395,10 @@ def _ray_advice(service, drafts, matches, images, inventory, observations, execu
     return options, checks
 
 
-def _knowledge_observation(resources, server, observation):
-    observation = observation or resources.latest(server["id"], required=False)
-    if (not observation or observation.get("server_id") != server["id"]
-            or observation.get("schema_version") != 1 or observation.get("scope") != "whole-machine"
-            or not re.fullmatch(r"[a-f0-9]{64}", str((observation.get("identity") or {}).get("machine_fingerprint")))):
-        return None
-    try:
-        resources.fresh(server, observation)
-    except (KeyError, TypeError, ValueError):
-        return None
-    return observation
-
-
 def _deployment_knowledge(service, advice, servers, model_digest=None, images=(), observations=None, baseline_targets=()):
     nodes = {}
     for key, server in servers.items():
-        obs = _knowledge_observation(service.infra.resources, server, (observations or {}).get(key)) or {}
+        obs = fresh_observation(service.infra.resources, server, (observations or {}).get(key)) or {}
         drivers = {gpu["index"]: gpu["driver"] for gpu in obs.get("gpus", []) if isinstance(gpu, dict) and type(gpu.get("index")) is int
                    and isinstance(gpu.get("driver"), str) and re.fullmatch(r"[0-9][0-9A-Za-z.+_-]{0,39}", gpu["driver"])}
         nodes[key] = {**server, "observed_platform": obs.get("accelerator_platform"), "gpu_drivers": drivers,

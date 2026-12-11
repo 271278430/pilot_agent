@@ -135,7 +135,7 @@ def _linear_state(config, geometry, attention_tp, runtime):
             "estimated_bytes_per_rank_per_slot": conv * 2 + temporal * (4 if dtype == "float32" else 2)}
 
 
-def pd_capacity_advice(plan, node, model, observation, *, attention_layout=None):
+def pd_capacity_advice(plan, node, model, observation, *, attention_layout=None, observation_action=None):
     """Explain a single-request sizing estimate; no result grants admission."""
     if plan.mode != "sglang_pd":
         return None
@@ -157,7 +157,7 @@ def pd_capacity_advice(plan, node, model, observation, *, attention_layout=None)
               "ep_size": plan.pd_parallel.ep_size if plan.pd_parallel else 1}
     if attention_layout:
         report["attention_layout"] = attention_layout
-    budget, issue = _device_budget(observation, node.gpu_ids, inputs["mem_fraction_static"])
+    budget, issue = (None, observation_action) if observation_action else _device_budget(observation, node.gpu_ids, inputs["mem_fraction_static"])
     checks = [issue] if issue else []
     if budget:
         report.update(budget)

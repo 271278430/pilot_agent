@@ -131,24 +131,46 @@ def historical_image_probe(assets, node, server, image_asset, commands, model=No
     }
 
 
-def current_observation(server, executor, resources):
-    observation = resources.latest(server["id"], required=False) if server and executor else None
-    if observation:
-        try:
-            resources.fresh(server, observation)
-        except (ValueError, KeyError, TypeError):
-            observation = None
-    if (not observation or observation.get("schema_version") != 1 or observation.get("scope") != "whole-machine"
-            or not executor.get("machine_identity") or not executor.get("platform")
-            or (observation.get("identity") or {}).get("machine_fingerprint") != executor["machine_identity"]
-            or observation.get("accelerator_platform") != executor["platform"]):
+def fresh_observation(resources, server, observation=None):
+    observation = observation or resources.latest(server["id"], required=False)
+    if (not isinstance(observation, dict) or observation.get("server_id") != server["id"]
+            or observation.get("schema_version") != 1 or observation.get("scope") != "whole-machine"
+            or not isinstance(observation.get("identity"), dict)
+            or not re.fullmatch(r"[a-f0-9]{64}", str(observation["identity"].get("machine_fingerprint")))):
+        return None
+    try:
+        resources.fresh(server, observation)
+    except (ValueError, KeyError, TypeError):
         return None
     return observation
 
 
-def device_preparation(node, observation):
+def current_observation(server, executor, resources, now):
+    if not server:
+        return None, "register_server", "register_server"
+    probe = (executor or {}).get("probe")
+    epoch = probe.get("executor_epoch") if isinstance(probe, dict) else None
+    executor_action = None
+    if not executor or not worker_current(executor) or not isinstance(epoch, str) or not re.fullmatch(r"[a-f0-9]{32}", epoch):
+        executor_action = "prepare_executor"
+    elif not current_node_check(server, executor, now):
+        executor_action = "verify_node"
+    observation = fresh_observation(resources, server)
+    if not observation or not observation.get("accelerator_platform"):
+        return None, "refresh_observation", executor_action
+    if executor and ((observation["identity"]["machine_fingerprint"], observation["accelerator_platform"])
+                     != (executor.get("machine_identity"), executor.get("platform"))):
+        return None, "verify_node", executor_action or "verify_node"
+    if executor_action:
+        return None, executor_action if gpu_occupancy_known(observation) else "refresh_observation", executor_action
+    return observation, None, None
+
+
+def device_preparation(node, observation, action=None):
     if observation is None:
-        return [_row("observation", "unknown", "refresh_observation"), _row("devices", "unknown", "refresh_observation")]
+        action = action or "refresh_observation"
+        status = _row("observation", "passed") if action == "prepare_executor" else _row("observation", "unknown", action)
+        return [status, _row("devices", "unknown", action)]
     rows = [_row("observation", "passed")]
     if not gpu_occupancy_known(observation):
         rows.append(_row("devices", "unknown", "refresh_observation"))
@@ -166,7 +188,7 @@ def device_preparation(node, observation):
     return rows
 
 
-def prepare_node(node, authority, server, executor, assets, projected, commands, observation, now):
+def prepare_node(node, authority, server, executor_action, assets, projected, commands, observation, observation_action):
     if not server:
         rows = [_row("authority", "blocked", "register_server")]
     elif (not authority["enabled"] or authority["mode"] != "review" or any(authority[key] for key in
@@ -174,14 +196,11 @@ def prepare_node(node, authority, server, executor, assets, projected, commands,
         rows = [_row("authority", "blocked", "review_policy")]
     else:
         rows = [_row("authority", "passed")]
-    epoch = ((executor or {}).get("probe") or {}).get("executor_epoch")
-    if not executor or not worker_current(executor) or not isinstance(epoch, str) or not re.fullmatch(r"[a-f0-9]{32}", epoch):
-        rows.append(_row("executor", "blocked", "prepare_executor"))
-    elif not current_node_check(server, executor, now):
-        rows.append(_row("executor", "unknown", "verify_node"))
+    if executor_action:
+        rows.append(_row("executor", "unknown" if executor_action == "verify_node" else "blocked", executor_action))
     else:
         rows.append(_row("executor", "passed"))
-    rows.extend(device_preparation(node, observation))
+    rows.extend(device_preparation(node, observation, observation_action))
     image = None
     for kind, asset_id in (("model", node.model_asset), ("image", node.image_asset)):
         asset = assets.get((node.server_id, kind, asset_id))

@@ -318,7 +318,6 @@ def make_plan_catalog(tmp_path, monkeypatch):
 
     service, servers, obs, models, images = preflight_fixture(tmp_path, monkeypatch, simulated_state_inspector=False)
     service.registry.catalog = lambda: list(servers.values())
-    monkeypatch.setattr("pilot_infra.pd_recommend.worker_current", lambda _: True)
     for observation in obs.values():
         observation["identity"]["architecture"] = "x86_64"
         for gpu in observation["gpus"]:

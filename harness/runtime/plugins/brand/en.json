@@ -1059,7 +1059,7 @@
   "登记该节点": "Register this node",
   "核对节点权限和配额": "Review node permissions and quotas",
   "核验并启用执行器": "Verify and enable the executor",
-  "重新核验节点目录": "Verify node directories again",
+  "重新核验节点身份和目录": "Recheck the node identity and directories",
   "检查所选卡号及显存": "Check the selected devices and memory",
   "等待所选设备空闲": "Wait for the selected devices to become idle",
   "登记节点上的资产": "Register the asset on this node",
