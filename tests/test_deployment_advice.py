@@ -179,11 +179,16 @@ def test_three_node_inventory_selects_by_resources_and_results_are_stable(fleet)
     servers[third] = copy.deepcopy(servers["node-1"])
     servers[third]["id"] = third
     servers[third]["last_node_check"]["node_identity"] = "e" * 64
-    executor = {**original("node-1"), "node_identity": "e" * 64, "machine_identity": "d" * 64}
+    servers[third]["last_node_check"]["network_interfaces"][0]["address"] = "10.0.0.3"
+    executor = copy.deepcopy(original("node-1"))
+    executor.update(node_identity="e" * 64, machine_identity="d" * 64)
+    executor["probe"]["executor_epoch"] = "3" * 32
     service.assets.executor = lambda key: executor if key == third else original(key)
     observations[third] = copy.deepcopy(observations["node-1"])
+    observations[third].update(id="obs-z", server_id=third)
     observations[third]["identity"]["machine_fingerprint"] = executor["machine_identity"]
-    observations[third]["gpus"][0]["free_mib"] = 31500
+    observations[third]["gpus"][0].update(uuid="gpu-z", free_mib=31500)
+    observations[third]["digest"] = digest({k: v for k, v in observations[third].items() if k != "digest"})
     models.append({**models[1], "id": "model-z", "server_id": third})
     images.append({**images[1], "id": "image-z", "server_id": third})
     observations["node-0"]["gpu_processes"] = [{"gpu_uuid": "gpu-0"}]
@@ -197,6 +202,11 @@ def test_three_node_inventory_selects_by_resources_and_results_are_stable(fleet)
     assert exploratory["pd_transport"] == "ssh_tcp" and "review_musa_tcp_site" in exploratory["required_checks"]
     assert "compose_pair_draft" in exploratory["required_checks"] and exploratory["basis"] == "capacity_estimate"
     assert all(n["server_id"] != "node-0" for c in first["alternatives"] for n in c["nodes"])
+    observations[third]["server_id"] = "node-1"
+    observations[third]["digest"] = digest({k: v for k, v in observations[third].items() if k != "digest"})
+    mismatched = service.readiness(request)
+    assert mismatched["deployment_advice"]["preferred"]["nodes"][0]["server_id"] == "node-1"
+    assert next(row for row in mismatched["nodes"] if row["server_id"] == third)["idle_authorized_gpu_ids"] is None
 
 
 def pair_adoption(service, **selection):
