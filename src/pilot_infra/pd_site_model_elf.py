@@ -84,13 +84,13 @@ def _verify_code(mappings, segments):
 
 @contextmanager
 def _mapped_file(proc, address, identity):
-    try:
-        stream = (proc / "map_files" / address).open("rb")
-    except PermissionError:
-        parts = identity[0].split(b"/")[1:]
-        if not 2 <= len(parts) <= 64 or any(name in (b"", b".", b"..") for name in parts):
-            raise ValueError("Untrusted mapped file path") from None
-        with ExitStack() as handles:
+    with ExitStack() as handles:
+        try:
+            fd = os.open(proc / "map_files" / address, os.O_PATH)
+        except PermissionError:
+            parts = identity[0].split(b"/")[1:]
+            if not 2 <= len(parts) <= 64 or any(name in (b"", b".", b"..") for name in parts):
+                raise ValueError("Untrusted mapped file path") from None
             flags = os.O_PATH | os.O_DIRECTORY
             directory = os.open(proc / "root", flags)
             handles.callback(os.close, directory)
@@ -98,15 +98,14 @@ def _mapped_file(proc, address, identity):
                 directory = os.open(name, flags | os.O_NOFOLLOW, dir_fd=directory)
                 handles.callback(os.close, directory)
             fd = os.open(parts[-1], os.O_PATH | os.O_NOFOLLOW, dir_fd=directory)
-            handles.callback(os.close, fd)
-            node = os.fstat(fd)
-            if (not stat.S_ISREG(node.st_mode) or (os.major(node.st_dev), os.minor(node.st_dev), node.st_ino) != identity[1:]):
-                raise ValueError("Process root does not contain the mapped inode") from None
-            with Path(f"/proc/self/fd/{fd}").open("rb") as stream:
-                yield stream
-        return
-    with stream:
-        yield stream
+        handles.callback(os.close, fd)
+        node = os.fstat(fd)
+        if (not stat.S_ISREG(node.st_mode) or (os.major(node.st_dev), os.minor(node.st_dev), node.st_ino) != identity[1:]):
+            raise ValueError("Mapped handle does not refer to the original regular inode")
+        with Path(f"/proc/self/fd/{fd}").open("rb") as stream:
+            if not os.path.samestat(node, os.fstat(stream.fileno())):
+                raise ValueError("Readable handle differs from the pinned mapping")
+            yield stream
 
 
 def _loaded_digest(proc, cache, deadline):

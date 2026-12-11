@@ -29,6 +29,8 @@ SAMPLE_FIELDS = {"status": str, "attempt_id": str, "prompt_tokens": int, "comple
                  "finish_reason": str, "quality_passed": bool}
 WORKLOAD_FIELDS = ("prompt_sha256", "expected_sha256", "max_tokens", "timeout_seconds")
 RANK_FIELDS = ("server_id", "rank", "gpu_id", "bundle_index")
+COMPARISON_REASONS = {"batch_stopped", "concurrent_traffic", "dispatch_unknown", "finish_mismatch", "protocol_mismatch",
+                      "quality_mismatch", "receipt_changed", "request_incomplete", "service_changed", "timing_unavailable", "token_mismatch"}
 
 
 class Selection(Contract):
@@ -87,6 +89,10 @@ def stored_json(value, kind):
 
 def finite(value):
     return type(value) in (int, float) and math.isfinite(value)
+
+
+def valid_reason(value):
+    return value is None or isinstance(value, str) and value in COMPARISON_REASONS
 
 
 def forward_interval(receipt, start, end):
@@ -573,7 +579,7 @@ class ServingComparison:
                 row["batch_interval_ns"] = None
             if step := steps.get(n):
                 original = self.control.requests.lookup(db, sid, rid)
-                fault = step["reason"]
+                fault = step["reason"] if valid_reason(step["reason"]) else "receipt_changed"
                 try:
                     receipt = self.control.requests.receipt(original) if original and not (fault and step["ended"] is None) else {}
                 except (TypeError, ValueError):
@@ -648,11 +654,12 @@ class ServingComparison:
                         HAVING r.created<=max(s.ended) AND (r.ended IS NULL OR r.ended>=min(s.started)))))
             """, (pins[side]["service_id"], key, json.dumps([i for i, assigned in enumerate(order) if assigned == side]), key,
                   concurrency > 1, key, json.dumps([i for i, assigned in enumerate(order) if i >= len(pins) and assigned == side]))).fetchone()[0] for side in pins}
-        if saved["outcome"]:
+        if saved["outcome"] is not None:
             archived = stored_json(saved["outcome"], dict)
-            if not archived or "reason" not in archived or type(archived.get("other_requests")) is not dict or any(
-                    type(archived["other_requests"].get(s)) is not int or archived["other_requests"][s] < 0 for s in pins):
-                reason = reason or "receipt_changed"
+            if (not archived or set(archived) != {"reason", "other_requests"} or not valid_reason(archived["reason"])
+                    or type(archived["other_requests"]) is not dict or archived["other_requests"].keys() != pins.keys()
+                    or any(type(n) is not int or n < 0 for n in archived["other_requests"].values())):
+                reason = "receipt_changed"
             else:
                 reason = reason or archived["reason"]
                 others = {s: max(others[s], archived["other_requests"][s]) for s in pins}

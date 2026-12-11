@@ -136,12 +136,18 @@ def test_same_host_single_vs_pd_real_serving_calls_replay_and_archive(pair):
         "UPDATE serving_comparison_steps SET elapsed_ms='wrong' WHERE step=1",
         "UPDATE serving_comparison_steps SET started=started-1 WHERE step=1",
         "UPDATE serving_comparison_steps SET ended=ended+1 WHERE step=2",
+        "UPDATE serving_comparisons SET outcome=json_set(outcome,'$.reason',json_array())",
+        "UPDATE serving_comparisons SET outcome=json_set(outcome,'$.reason','')",
+        "UPDATE serving_comparisons SET outcome=json_set(outcome,'$.reason','untrusted terminal detail')",
+        "UPDATE serving_comparisons SET outcome=json_set(outcome,'$.other_requests.ray',0)",
+        "UPDATE serving_comparison_steps SET reason='untrusted terminal detail' WHERE step=1",
     ):
         with comp.store.db() as db:
             db.execute("BEGIN")
             db.execute(statement)
             changed = comp.report(db, comp.find(db, key["comparison_id"]))
             assert changed["status"] == "incomplete" and changed["next_step"] is None, statement
+            assert "untrusted terminal detail" not in json.dumps(changed)
             assert all(s["elapsed_ms_mean"] is None for s in changed["summary"].values())
             assert all(s.get("first_content_ms_mean") is None for s in changed["summary"].values())
             assert all(s.get("first_content_goodput") is None for s in changed["summary"].values())

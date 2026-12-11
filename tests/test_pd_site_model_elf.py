@@ -1,11 +1,14 @@
 import hashlib
 import json
 import os
+import stat
 import struct
 import subprocess
 import sys
 import time
 from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -39,6 +42,8 @@ def test_linux_maps_and_backing_elf_are_cross_checked(tmp_path, monkeypatch, def
     if not hasattr(os, "major"):
         monkeypatch.setattr(os, "major", lambda _: 8, raising=False)
         monkeypatch.setattr(os, "minor", lambda _: 9, raising=False)
+    if sys.platform != "linux":
+        monkeypatch.setattr(pd_site_model_elf, "_mapped_file", lambda proc, addr, identity: (proc / "map_files" / addr).open("rb"))
     inode = node.st_ino + int(defect == "wrong_inode")
     perm = {"no_exec": "r--p", "writable_exec": "rwxp"}.get(defect, "r-xp")
     path = "/usr/lib/mooncake/" + pd_site_model_elf.LIBRARY.decode()
@@ -61,13 +66,46 @@ def test_linux_maps_and_backing_elf_are_cross_checked(tmp_path, monkeypatch, def
             pd_site_model_elf._loaded_digest(tmp_path, {}, deadline)
 
 
+@pytest.mark.parametrize("case", ["original", "device", "wrong_inode", "changed_handle"])
+def test_map_files_pins_and_validates_inode_before_opening_its_contents(monkeypatch, case):
+    opened, released = [], []
+    flags = getattr(os, "O_PATH", 0x200000)
+    monkeypatch.setattr(os, "O_PATH", flags, raising=False)
+    monkeypatch.setattr(os, "major", lambda _: 8, raising=False)
+    monkeypatch.setattr(os, "minor", lambda _: 9, raising=False)
+    proc = Path("/proc/7")
+    def pin(path, mode):
+        opened.append((path, mode))
+        assert path == proc / "map_files/1000-2000" and mode == flags
+        return 20
+    def inspect(fd):
+        return SimpleNamespace(st_dev=8, st_ino=10 if case == "wrong_inode" or fd == 21 and case == "changed_handle" else 9,
+                               st_mode=stat.S_IFCHR if case == "device" else stat.S_IFREG)
+    def readable(path, mode):
+        assert path == Path("/proc/self/fd/20") and mode == "rb"
+        opened.append((path, mode))
+        return nullcontext(SimpleNamespace(fileno=lambda: 21))
+    monkeypatch.setattr(os, "open", pin)
+    monkeypatch.setattr(os, "close", released.append)
+    monkeypatch.setattr(os, "fstat", inspect)
+    monkeypatch.setattr(Path, "open", readable)
+    mapping = pd_site_model_elf._mapped_file(proc, "1000-2000", (b"/mooncake/test", 8, 9, 9))
+    if case == "original":
+        with mapping as stream:
+            assert stream.fileno() == 21
+    else:
+        with pytest.raises(ValueError), mapping:
+            pytest.fail("A different inode became readable")
+    assert len(opened) == (1 if case in {"device", "wrong_inode"} else 2)
+    assert released == [20]
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Live Linux process mappings required")
 def test_real_native_extension_mapping_matches_the_loaded_file(tmp_path):
     import ctypes
     import math
     import platform
     import shutil
-    from pathlib import Path
 
     if platform.machine() != "x86_64" or not getattr(math, "__file__", None):
         pytest.skip("The qualified adapter requires an x86_64 ELF")
