@@ -367,7 +367,7 @@ def test_matching_load_keeps_older_experiment_when_latest_runs_do_not_qualify(tm
 
 @pytest.mark.parametrize("case", [
     "valid", "loader", "other_setting", "multiple", "changed_overlay", "sandbox", "input", "historical",
-    "missing_batch", "unknown_platform", "wrong_image", "wrong_task", "warmup",
+    "missing_batch", "unknown_platform", "wrong_image", "wrong_gpus", "wrong_task", "warmup",
 ])
 def test_owner_performance_history_uses_current_scope_and_original_samples(tmp_path, case):
     service, items, request = pair(tmp_path, case, owner=True)
@@ -384,6 +384,8 @@ def test_owner_performance_history_uses_current_scope_and_original_samples(tmp_p
         before = list(db.iterdump())
     if case == "wrong_image":
         rows[0]["image_asset"] = "different"
+    if case == "wrong_gpus":
+        rows[0]["gpu_ids"] = [2, 3]
     if case == "wrong_task":
         rows[1]["source_task_id"] = "1a" * 16
     rows[0]["metrics"] = {"ttft_p95_ms": 12345}
@@ -392,7 +394,7 @@ def test_owner_performance_history_uses_current_scope_and_original_samples(tmp_p
     if case in {"valid", "loader"}:
         report = details(service, request)
         assert result == [{
-            "platform": platform, "server_id": "node", "image_asset": "engine",
+            "platform": platform, "server_id": "node", "image_asset": "engine", "gpu_ids": [0, 1],
             "setting": "gemv_autotune_max_tokens" if case == "valid" else "loader_threads",
             "baseline_value": None if case == "valid" else 2, "candidate_value": 2 if case == "valid" else 4,
             "baseline_run_id": items[0][1], "candidate_run_id": items[1][1],
