@@ -14,10 +14,14 @@ from tests.test_resource_authority import fixture, proposal, target
 
 @pytest.fixture
 def experiment(tmp_path, monkeypatch):
-    infra, resources, _ = fixture(tmp_path)
+    infra, resources, observation = fixture(tmp_path)
     fleet = AssetService(tmp_path)
     model = model_request("a100-server")
-    stack = {**recipe(), "id": "cuda-stack", "platform": "cuda", "device_templates": []}
+    stack = {**recipe(), "id": "cuda-stack", "label": "SGLang CUDA test recipe", "platform": "cuda",
+             "minimum_driver": "535.1.0", "device_templates": [], "evidence_url": "https://github.com/sgl-project/sglang"}
+    for gpu in observation["gpus"]:
+        gpu["driver"] = "550.54.15"
+    resources.observe({"server_id": model["server_id"]})
     image = {**model, "asset_id": "node-image", "request_id": uuid.uuid4().hex, "kind": "image", "label": "node image",
              "source": {"kind": "existing", "location": "sha256:" + "a"*64}, "stack_id": stack["id"]}
     stack_request = register_test_experiment(fleet, "stack", {"recipe": stack})
