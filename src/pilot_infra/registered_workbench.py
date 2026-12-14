@@ -93,6 +93,7 @@ class RegisteredWorkbench:
 from pathlib import Path
 v=json.load(sys.stdin);base=Path(v['root']);marker=json.loads((base/'pilot-executor.json').read_text())
 assert marker['owner_namespace']==v['owner_namespace']
+assert marker.get('executor_epoch')==v['executor_epoch'],'Executor changed after review'
 assert v['subdir']!='workspaces' or not marker.get('image_store'),'Build recipe cannot use the registered dedicated store'
 assert hashlib.sha256((base/'worker.py').read_bytes()).hexdigest()==v['executor_worker_sha256']
 p=base/v['subdir']/(v['prefix']+v['task_id'])
@@ -112,6 +113,7 @@ print(json.dumps({'ok':True,'value':{'prepared':True,'root':str(p)}}))
                 "subdir": self.subdir,
                 "prefix": self.prefix,
                 "owner_namespace": self.executor["owner_namespace"],
+                "executor_epoch": self.executor["probe"].get("executor_epoch"),
                 "executor_worker_sha256": self.executor["probe"]["worker_sha256"],
                 "source": base64.b64encode(source).decode(),
                 "source_sha256": self.scope["worker_sha256"],

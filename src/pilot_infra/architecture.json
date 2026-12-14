@@ -1128,7 +1128,7 @@
       "subtitle": "Owner保存 /连接测试 /同步",
       "kind": "policy",
       "points": [
-        "Web 和 CLI 共用 Host 设置协调器。同步前检查跨机运行及清理状态，同一 Host 将设置同步与正式 PD 启动互斥执行。",
+        "通过 Host 同步设置时，协调器检查会话和持久化的业务状态。同一 Host 的资产准备、执行器变更、网络探测、构建准备与执行、正式 PD/Ray 启动与设置同步互斥。",
         "每个稳定模型配置ID映射独立原生provider/API Key/图片能力/容量；旧单模型无损迁移为apps。",
         "输入框复用原生选模，选择写入本会话；Pilot薄适配将全局默认持久化限制为设置操作，专家按原生已记录请求继承。",
         "主控本机资源默认项目resources；服务器资源路径在节点单独核验和登记，已有位置保持，Docker存储由daemon管理。"
@@ -9297,8 +9297,8 @@
           {
             "id": "settings_input",
             "component": "host_settings",
-            "label": "工作区 / 模型 / 资源",
-            "subtitle": "Owner保存与空闲同步",
+            "label": "编辑设置",
+            "subtitle": "Owner 通过 Web 或 CLI 配置",
             "x": 40,
             "y": 4760,
             "w": 250,
@@ -9310,8 +9310,8 @@
           {
             "id": "settings_save",
             "component": "host_settings",
-            "label": "工作区 / 模型 / 资源",
-            "subtitle": "Owner保存与空闲同步",
+            "label": "保存待同步配置",
+            "subtitle": "记录所选模型和目录",
             "x": 390,
             "y": 4760,
             "w": 250,
@@ -9323,8 +9323,8 @@
           {
             "id": "settings_sync",
             "component": "host_settings",
-            "label": "工作区 / 模型 / 资源",
-            "subtitle": "Owner保存与空闲同步",
+            "label": "核对空闲状态",
+            "subtitle": "检查会话、资源操作和清理回执",
             "x": 750,
             "y": 4760,
             "w": 340,
@@ -9336,8 +9336,8 @@
           {
             "id": "settings_native",
             "component": "host_settings",
-            "label": "工作区 / 模型 / 资源",
-            "subtitle": "Owner保存与空闲同步",
+            "label": "应用原生设置",
+            "subtitle": "同步期间协调新任务的启动",
             "x": 750,
             "y": 5000,
             "w": 340,
@@ -9349,8 +9349,8 @@
           {
             "id": "settings_applied",
             "component": "host_settings",
-            "label": "工作区 / 模型 / 资源",
-            "subtitle": "Owner保存与空闲同步",
+            "label": "记录生效版本",
+            "subtitle": "核对模型目录与会话选择",
             "x": 390,
             "y": 5000,
             "w": 250,
@@ -9362,8 +9362,8 @@
           {
             "id": "settings_root",
             "component": "host_settings",
-            "label": "工作区 / 模型 / 资源",
-            "subtitle": "Owner保存与空闲同步",
+            "label": "使用生效配置",
+            "subtitle": "新会话读取默认模型与目录",
             "x": 40,
             "y": 5000,
             "w": 250,
@@ -9375,8 +9375,8 @@
           {
             "id": "settings_probe",
             "component": "host_settings",
-            "label": "工作区 / 模型 / 资源",
-            "subtitle": "Owner保存与空闲同步",
+            "label": "单独测试连接",
+            "subtitle": "检查供应商或模型端点",
             "x": 390,
             "y": 5250,
             "w": 250,

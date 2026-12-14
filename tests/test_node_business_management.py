@@ -271,6 +271,101 @@ def test_network_partial_bootstrap_is_in_compensation_scope(tmp_path, monkeypatc
         service.run(task["id"])
 
 
+@pytest.mark.parametrize("change", ["disabled", "epoch", "root", "unknown_cleanup", "archive_failed"])
+def test_network_probes_claim_only_the_reviewed_executors(tmp_path, monkeypatch, change):
+    import sqlite3
+
+    from pilot_infra.network_service import RegisteredNetwork
+
+    service = NetworkService(tmp_path)
+    peers = []
+    with service.registry.db() as db:
+        for index, key in enumerate(("west", "east"), 1):
+            address = f"192.0.2.{index}"
+            server = {"id": key, "enabled": True, "policy": {"mode": "review", "operations": ["network"],
+                      "network_ports": [23181], "max_duration_seconds": 60},
+                      "last_node_check": {"network_interfaces": [{"address": address}]}}
+            executor = {"enabled": True, "server_revision": 1, "root": "/data/pilot", "node_identity": key,
+                        "probe": {"executor_epoch": str(index) * 32}}
+            db.execute("INSERT INTO servers VALUES(?,1,?)", (key, json.dumps(server)))
+            db.execute("INSERT INTO fleet_executors VALUES(?,?)", (key, json.dumps(executor)))
+            peers.append({"server_id": key, "address": address})
+    task = service.create({"request_id": "reviewed-pair", "title": "Network probe", "peers": peers})
+    current = service.assets.executor("east")
+    if change == "epoch":
+        current["probe"]["executor_epoch"] = "f" * 32
+    elif change == "root":
+        current["root"] += "-new"
+    elif change == "disabled":
+        current["enabled"] = False
+    else:
+        current["cleanup"] = {"status": "unknown" if change == "unknown_cleanup" else "archive_failed"}
+    with service.registry.db() as db:
+        db.execute("UPDATE fleet_executors SET data=? WHERE server_id='east'", (json.dumps(current),))
+
+    admit = RegisteredNetwork.admit
+    def admit_while_claiming(peer):
+        blocker = sqlite3.connect(service.store.database, timeout=0)
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                blocker.execute("BEGIN IMMEDIATE")
+        finally:
+            blocker.close()
+        return admit(peer)
+
+    dispatched = []
+    monkeypatch.setattr(RegisteredNetwork, "admit", admit_while_claiming)
+    monkeypatch.setattr(RegisteredNetwork, "bootstrap", lambda peer: dispatched.append(peer.server["id"]))
+    monkeypatch.setattr(RegisteredNetwork, "call", lambda peer, action, args: {"ready": True})
+    if change == "archive_failed":
+        result = service.run(task["id"])
+        assert result["passed"] and result["restored"] and dispatched == ["west", "east"]
+    else:
+        with pytest.raises(ValueError, match="执行器"):
+            service.run(task["id"])
+        assert service.get(task["id"])["status"] == "draft" and not dispatched
+    with service.store.db() as db:
+        assert not db.execute("SELECT 1 FROM locks WHERE task_id=?", (task["id"],)).fetchone()
+
+
+@pytest.mark.parametrize(("reviewed", "installed"), [(None, None), ("a" * 32, "a" * 32), ("a" * 32, "b" * 32), (None, "b" * 32)])
+def test_workspace_creation_checks_the_installed_executor_before_writing(tmp_path, reviewed, installed):
+    import hashlib
+    import subprocess
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from pilot_infra.network_service import RegisteredNetwork
+
+    marker = {"owner_namespace": "fixture"}
+    if installed is not None:
+        marker["executor_epoch"] = installed
+    (tmp_path / "pilot-executor.json").write_text(json.dumps(marker))
+    (tmp_path / "worker.py").write_bytes(b"fixture")
+    probe = {"worker_sha256": hashlib.sha256(b"fixture").hexdigest()}
+    if reviewed is not None:
+        probe["executor_epoch"] = reviewed
+    executor = {"root": str(tmp_path), "owner_namespace": "fixture", "probe": probe}
+    scope = {"executor": executor, "server": {}, "worker_sha256": hashlib.sha256(Path(RegisteredNetwork.worker_file).read_bytes()).hexdigest()}
+    peer = RegisteredNetwork(tmp_path, {"node_scope": scope}, "probe")
+    peer.admit = lambda: []
+
+    def exchange(server, command, payload):
+        result = subprocess.run([sys.executable, *command[1:]], input=json.dumps(payload), text=True, capture_output=True, timeout=10)
+        if result.returncode:
+            raise ValueError(result.stderr)
+        return json.loads(result.stdout)
+
+    peer.transport = SimpleNamespace(exchange=exchange)
+    if reviewed == installed:
+        assert peer.bootstrap()["prepared"] and Path(peer.directory, "lease.json").is_file()
+    else:
+        with pytest.raises(ValueError, match="Executor changed after review"):
+            peer.bootstrap()
+        assert not Path(peer.directory).exists()
+
+
 def test_pd_recipe_requires_ready_model_contract_and_network_nodes_are_distinct():
     with pytest.raises(ValueError):
         RecipeSave(

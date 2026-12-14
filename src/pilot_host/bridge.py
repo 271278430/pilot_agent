@@ -164,10 +164,7 @@ class HostDomain:
             from pilot_infra.asset_service import AssetService
             from pilot_infra.distributed_service import DistributedService
 
-            asset_active = any(
-                o["status"] in {"submitted", "running", "unknown"}
-                for o in AssetService(self.root).operation_rows()
-            )
+            asset_active = AssetService(self.root).has_unsettled_work()
             with self.apps.db.connect() as db:
                 app_active = any(
                     self.apps.get(r[0]).status == "running"

@@ -9,7 +9,7 @@ function fixture({status='prepared',active=null,mode='review',agentStatus='idle'
   const agent={id:'root',status:agentStatus,session:{},ctx:{}}
   const ctx={effect:fn=>fn(),on(){},connection:{rpc:{handle:(_path,fn)=>{handler=fn}}},
     pilotWorkspace:{request:async(op,id,role,args)=>{calls.push({op,id,role,args});if(op==='infra-distributed-start'&&onStart)return onStart();if(op==='infra-distributed-recover'&&onRecover)return onRecover();if(op==='infra-workbench-catalog')return {tasks:[task]};if(op==='infra-network-run')return {...task,status:'failed',restored:true};if(op==='infra-workbench-create')return task;return task}},
-    pilotHostSettings:{withDistributedStart:start=>start()},
+    pilotHostSettings:{withResourceOperation:run=>run()},
     sessionController:{resolveAgent:async()=>({agent}),prompt:async args=>{prompts.push(args)},create:async()=>{throw new Error('Duplicate Session')}},
     agents:{get:()=>({status:childStatus})},subagents:{listChildren:async()=>[{id:'child'}]},agentPresets:{composedPreset:()=> 'infra-lead'},
     sandboxPolicy:{resolve:()=>({mode:mode==='observe'?'read-only':'review'})}}

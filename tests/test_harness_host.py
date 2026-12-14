@@ -26,6 +26,7 @@ from pilot_apps.store import source_hash
 from pilot_host.bridge import HostDomain
 from pilot_host.cli import composition
 from pilot_projects.store import ProjectStore
+from repopilot.environment import process_start_id
 from repopilot.harness import dsh_executable
 from repopilot.mock_model import ScriptedModel
 from scripts.local_entry import Entry
@@ -137,7 +138,7 @@ def test_local_launcher_only_redirects_the_loopback_home(tmp_path):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell process arguments")
-def test_windows_launcher_preserves_paths_with_spaces_without_binding_service_ports(tmp_path):
+def test_windows_launcher_preserves_paths_with_spaces_without_binding_service_ports(tmp_path, request):
     root = tmp_path / "Pilot 中文 & workspace"
     scripts = root / "scripts"
     package = root / "src/pilot_host"
@@ -150,40 +151,175 @@ def test_windows_launcher_preserves_paths_with_spaces_without_binding_service_po
     state = root / ".local/local-launch.json"
     state.parent.mkdir()
     state.write_text(json.dumps({"root": str(root), "host_pid": 999999}, ensure_ascii=False), encoding="utf-8")
-    capture = """import argparse,json,os,sys
+    release = state.parent / "finish-recording"
+    live = {}
+    def finish_recorders():
+        release.touch()
+        limit = time.monotonic() + 5
+        while any(process_start_id(pid) == birth for pid, birth in live.items()) and time.monotonic() < limit:
+            time.sleep(.05)
+    request.addfinalizer(finish_recorders)
+    capture = """import argparse,json,os,sys,time
 from pathlib import Path
+sys.path.insert(0,os.environ['PILOT_TEST_SRC'])
+from repopilot.environment import process_start_id
 p=argparse.ArgumentParser()
 p.add_argument('--root',required=True)
 p.add_argument('--port',required=True)
 args=p.parse_args()
 assert Path(args.root)==Path.cwd()
 assert Path(os.environ['PILOT_HOST_ROOT'])==Path.cwd()
-(Path(args.root)/'.local'/('argv-'+args.port+'.json')).write_text(json.dumps(sys.argv),encoding='utf-8')
+births={pid:process_start_id(pid) for pid in (os.getpid(),os.getppid())}
+(Path(args.root)/'.local'/('argv-'+args.port+'.json')).write_text(json.dumps({'argv':sys.argv,'births':births}),encoding='utf-8')
+deadline=time.monotonic()+45
+while not (Path(args.root)/'.local/finish-recording').exists() and time.monotonic()<deadline:
+    time.sleep(.05)
 """
     (package / "cli.py").write_text(capture)
     (scripts / "local_entry.py").write_text(capture)
     # The fake stale identity and port observations never inspect live services.
     runner = "function Get-CimInstance { return }; function Get-NetTCPConnection { return }; & $env:PILOT_TEST_LAUNCHER"
-    run = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", runner],
-                         env={**os.environ, "PILOT_TEST_LAUNCHER": str(scripts / "start_local.ps1")},
-                         cwd=root, capture_output=True, timeout=40)
-    assert run.returncode == 0, run.stderr
-    for port, entry in [("18888", package / "cli.py"), ("18900", scripts / "local_entry.py")]:
+    launch_log = state.parent / "launcher.log"
+    with launch_log.open("wb") as output:
+        run = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", runner],
+                             env={**os.environ, "PILOT_TEST_LAUNCHER": str(scripts / "start_local.ps1"),
+                                  "PILOT_TEST_SRC": str(Path(__file__).resolve().parents[1] / "src")},
+                             cwd=root, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, timeout=40)
+    assert run.returncode == 0, launch_log.read_bytes()
+    saved = json.loads(state.read_text(encoding="utf-8"))
+    assert saved["root"] == str(root) and saved["host_pid"] != saved["entry_pid"]
+    for port, role, entry in [("18888", "host", package / "cli.py"), ("18900", "entry", scripts / "local_entry.py")]:
         receipt = root / ".local" / f"argv-{port}.json"
         limit = time.monotonic() + 4
         while not receipt.exists() and time.monotonic() < limit:
             time.sleep(.05)
         assert receipt.exists(), f"Isolated argument recorder for {port} did not receive its paths"
-        argv = json.loads(receipt.read_text(encoding="utf-8"))
+        capture = json.loads(receipt.read_text(encoding="utf-8"))
+        argv = capture["argv"]
         assert (root / argv[0]).resolve() == entry
         assert argv[1:] == ["--root", str(root), "--port", port]
-    saved = json.loads(state.read_text(encoding="utf-8"))
-    assert saved["root"] == str(root) and saved["host_pid"] != saved["entry_pid"]
+        birth = capture["births"][str(saved[f"{role}_pid"])]
+        assert birth and saved[f"{role}_created_filetime"] == str(int(birth.removeprefix("windows:"), 16))
+        live.update({int(pid): birth for pid, birth in capture["births"].items()})
+    existing = state.read_bytes()
+    repeat = "function Get-NetTCPConnection { throw 'Running roots should be recognized before checking ports' }; & $env:PILOT_TEST_LAUNCHER"
+    recognized = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", repeat],
+                                env={**os.environ, "PILOT_TEST_LAUNCHER": str(scripts / "start_local.ps1")},
+                                cwd=root, capture_output=True, timeout=30)
+    assert recognized.returncode == 0, recognized.stderr
+    assert state.read_bytes() == existing
     assert not list(state.parent.glob("local-launch.json.*.tmp"))
     stopped = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", runner],
                              env={**os.environ, "PILOT_TEST_LAUNCHER": str(scripts / "stop_local.ps1")},
                              cwd=root, capture_output=True, timeout=30)
     assert stopped.returncode == 0, stopped.stderr
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows process identity and termination")
+@pytest.mark.parametrize("record", ["current", "reused", "late_snapshot", "late_child", "reused_entry", "listening",
+                                  "legacy", "legacy_reused", "legacy_other_command"])
+def test_windows_stop_checks_root_and_child_generations_before_retiring_a_process_tree(tmp_path, record):
+    from datetime import UTC, datetime, timedelta
+
+    root = tmp_path / "Pilot owned test"
+    scripts = root / "scripts"
+    scripts.mkdir(parents=True)
+    stop = scripts / "stop_local.ps1"
+    shutil.copyfile(Path(__file__).resolve().parents[1] / "scripts" / stop.name, stop)
+    state = root / ".local/local-launch.json"
+    state.parent.mkdir()
+    python = root / ".venv/Scripts/python.exe"
+    owned, rows = {}, {}
+
+    def launch(name):
+        child = subprocess.Popen([sys._base_executable, "-I", "-c", "import time; time.sleep(90)"],
+                                 creationflags=subprocess.CREATE_NO_WINDOW)
+        owned[name] = child
+        birth = process_start_id(child.pid)
+        assert birth
+        rows[name] = {"ProcessId": child.pid, "ParentProcessId": 0, "filetime": str(int(birth.removeprefix("windows:"), 16)),
+                      "ExecutablePath": str(python), "CommandLine": name}
+
+    observe = r"""
+$ErrorActionPreference = 'Stop'
+$table = Get-Content -LiteralPath 'processes.json' -Encoding UTF8 -Raw | ConvertFrom-Json
+$handles = @{}
+foreach ($row in $table) {
+    $ticks = [long]$row.filetime
+    $row | Add-Member -NotePropertyName CreationDate -NotePropertyValue ([datetime]::FromFileTime($ticks - $ticks % 10))
+    $process = [Diagnostics.Process]::GetProcessById([int]$row.ProcessId)
+    $null = $process.Handle
+    $handles[[int]$row.ProcessId] = $process
+}
+function Get-CimInstance([string]$ClassName, [string]$Filter) {
+    if ($ClassName -ne 'Win32_Process' -or $Filter) { throw 'Expected one process snapshot' }
+    $table
+}
+function Get-NetTCPConnection {
+    if ($env:PILOT_TEST_LISTENER) { [pscustomobject]@{State='Listen'; LocalPort=18900; OwningProcess=[int]$env:PILOT_TEST_LISTENER} }
+}
+try { & $env:PILOT_TEST_LAUNCHER } finally {
+    $exits = @{}
+    foreach ($process in $handles.Values) {
+        if ($process.HasExited) { $exits[[string]$process.Id] = [string]$process.ExitTime.ToFileTimeUtc() }
+        $process.Dispose()
+    }
+    [IO.File]::WriteAllText((Join-Path $env:PILOT_TEST_ROOT 'exits.json'), (ConvertTo-Json $exits))
+}
+"""
+    try:
+        for name in ("orphan", "host", "child", "grandchild", "orphan_child", "entry"):
+            launch(name)
+        for child, parent in (("orphan", "host"), ("child", "host"), ("grandchild", "child"), ("orphan_child", "orphan")):
+            rows[child]["ParentProcessId"] = owned[parent].pid
+        rows["host"]["CommandLine"] = f'"{python}" -B -m pilot_host.cli --root "{root}" --port 18888'
+        rows["entry"]["CommandLine"] = f'"{python}" -B "{scripts / "local_entry.py"}" --root "{root}" --port 18900'
+        if record == "legacy":
+            rows["host"]["CommandLine"] += " "
+            rows["entry"]["CommandLine"] += "\t"
+        saved = {"root": str(root), "host_pid": owned["host"].pid, "entry_pid": owned["entry"].pid,
+                 "host_port": 18888, "entry_port": 18900, "started_at": datetime.now(UTC).isoformat()}
+        if record == "late_snapshot":
+            rows["host"]["filetime"] = rows["orphan"]["filetime"]
+        elif record == "late_child":
+            rows["child"]["filetime"] = str((int(rows["host"]["filetime"]) + int(rows["child"]["filetime"])) // 2)
+        if not record.startswith("legacy"):
+            saved.update(host_created_filetime=rows["host"]["filetime"], entry_created_filetime=rows["entry"]["filetime"])
+        if record == "reused":
+            saved["host_created_filetime"] = rows["orphan"]["filetime"]
+        elif record == "reused_entry":
+            saved["entry_created_filetime"] = rows["host"]["filetime"]
+        elif record == "legacy_reused":
+            saved["started_at"] = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
+        elif record == "legacy_other_command":
+            rows["host"]["CommandLine"] += " --other"
+        state.write_text(json.dumps(saved), encoding="utf-8")
+        (root / "processes.json").write_text(json.dumps(list(rows.values())), encoding="utf-8")
+        result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", observe], cwd=root,
+                                env={**os.environ, "PILOT_TEST_LAUNCHER": str(stop), "PILOT_TEST_ROOT": str(root),
+                                     "PILOT_TEST_LISTENER": str(owned["orphan_child"].pid) if record == "listening" else ""},
+                                capture_output=True, timeout=35)
+        assert (root / "exits.json").is_file(), result.stderr.decode("oem", "replace")
+        exits = json.loads((root / "exits.json").read_text(encoding="utf-8-sig"))
+        if record in {"current", "legacy", "listening"}:
+            assert (result.returncode != 0) == (record == "listening"), result.stderr
+            if record == "listening":
+                assert b"18900" in result.stderr and json.loads(state.read_text(encoding="utf-8-sig")) == saved
+            assert set(exits) == {str(owned[name].pid) for name in ("host", "child", "grandchild", "entry")}
+            ordered = [int(exits[str(owned[name].pid)]) for name in ("grandchild", "child", "host")]
+            assert ordered == sorted(ordered)
+        elif record == "late_child":
+            assert result.returncode == 0, result.stderr
+            assert set(exits) == {str(owned["host"].pid), str(owned["entry"].pid)}
+        else:
+            assert result.returncode != 0
+            assert not exits
+        assert owned["orphan"].poll() is None and owned["orphan_child"].poll() is None
+    finally:
+        for child in owned.values():
+            if child.poll() is None:
+                child.terminate()
+            child.wait(timeout=10)
 
 
 def test_temporary_harness_home_cannot_replace_running_host_entry(tmp_path):

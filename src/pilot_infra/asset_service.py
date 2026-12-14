@@ -89,6 +89,13 @@ class AssetService:
             raise ValueError("执行器配置已失效或停用，请重新核验")
         return value
 
+    def require_reviewed_executor(self, server_id, reviewed):
+        current = self.executor(server_id)
+        if (current.get("configuring") or (current.get("cleanup") or {}).get("status") in {"archiving", "running", "unknown"}
+                or not isinstance(reviewed, dict) or (current | {"cleanup": None}) != (reviewed | {"cleanup": None})):
+            raise ValueError("节点执行器与审阅记录不一致，请重新审阅任务")
+        return current
+
     def executors(self):
         with self.registry.db() as db:
             return [json.loads(row[0]) for row in db.execute("SELECT data FROM fleet_executors")]
@@ -99,6 +106,20 @@ class AssetService:
                 json.loads(r[0])
                 for r in db.execute("SELECT data FROM fleet_operations ORDER BY rowid DESC")
             ]
+
+    def has_unsettled_work(self):
+        with self.registry.db() as db:
+            row = db.execute("""
+                SELECT EXISTS (
+                    SELECT 1 FROM fleet_operations
+                    WHERE json_extract(data, '$.status') IN ('submitted', 'running', 'unknown')
+                ) OR EXISTS (
+                    SELECT 1 FROM fleet_executors
+                    WHERE json_extract(data, '$.configuring') = 1
+                       OR json_extract(data, '$.cleanup.status') IN ('archiving', 'running', 'unknown')
+                )
+            """).fetchone()
+        return bool(row[0])
 
     def historical_model_manifest(self, asset, server):
         """Read a previous model verification for planning after temporary registration cleanup."""

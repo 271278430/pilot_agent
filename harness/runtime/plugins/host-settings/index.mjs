@@ -12,7 +12,7 @@ const clone=v=>JSON.parse(JSON.stringify(v))
 export class HostSettings extends Service {
   constructor(ctx,config){
     super(ctx,'pilotHostSettings');this.root=config.root;this.busy=false;this.barrier=null;this.broken=C.stored(this.root)?.last_sync?.needs_repair===true
-    this.syncing=false;this.distributedStarts=0
+    this.syncing=null;this.resourceOperations=0
     try{this.composedCompaction=C.compactionSignature(C.activeModels(this.config().applied))}catch{this.composedCompaction=null}
     // Native picker records the Session choice, then also offers to persist a
     // deployment default. Pilot keeps the latter an explicit settings action.
@@ -192,15 +192,19 @@ export class HostSettings extends Service {
       return {passed:true,models:[...ids].sort().map(id=>({id})),message:'模型列表已读取；能力和容量仍需确认'}
     }catch{return {passed:false,models:[],message:'模型列表读取失败，请检查网络、地址与服务协议'}}
   }
-  async withDistributedStart(start){
-    if(this.syncing)throw new C.SettingError('配置正在同步，请在同步后重新审阅部署')
-    this.distributedStarts++
-    try{return await start()}finally{this.distributedStarts--}
+  async withResourceOperation(run,{waitForSync=false}={}){
+    while(this.syncing){
+      if(!waitForSync)throw new C.SettingError('配置正在同步，请在同步完成后重试此操作')
+      await this.syncing
+    }
+    this.resourceOperations++
+    try{return await run()}finally{this.resourceOperations--}
   }
   async sync(args){
-    if(this.distributedStarts)throw new C.SettingError('还有执行中或尚未确认结束的任务，请先暂停或恢复核对再同步')
-    this.syncing=true
-    try{return await this.applySettings(args)}finally{this.syncing=false}
+    if(this.resourceOperations)throw new C.SettingError('还有执行中或尚未确认结束的任务，请先暂停或恢复核对再同步')
+    const sync=Promise.withResolvers()
+    this.syncing=sync.promise
+    try{return await this.applySettings(args)}finally{this.syncing=null;sync.resolve()}
   }
   async applySettings(args){
     const value=this.config();this.revision(value,args)

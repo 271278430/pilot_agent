@@ -83,16 +83,17 @@ export function apply(ctx) {
       }
       if(serving&&!read){
         const run=()=>bridge('serving-authorized',id,{action,input:args,allowed_tasks:scope.map(row=>row.task_id)},signal)
-        return action==='reconcile'&&scope.some(row=>row.pd_standby||row.ray_standby)?ctx.pilotHostSettings.withDistributedStart(run):run()
+        return action==='reconcile'&&scope.some(row=>row.pd_standby||row.ray_standby)?ctx.pilotHostSettings.withResourceOperation(run):run()
       }
       return bridge(endpoint,id,args,signal)
     }
     if (endpoint.startsWith('asset-') || endpoint==='resource-executor') {
-      return bridge(endpoint,'',args,signal)
+      const run=()=>bridge(endpoint,'',args,signal)
+      return ['resource-executor','asset-executor-cleanup','asset-prepare'].includes(endpoint)?ctx.pilotHostSettings.withResourceOperation(run):run()
     }
     if (endpoint==='workbench-save-profile') return bridge(endpoint,'',args,signal)
     if (endpoint==='distributed-start'||endpoint==='distributed-probe-site-lane'){
-      return ctx.pilotHostSettings.withDistributedStart(async()=>{
+      return ctx.pilotHostSettings.withResourceOperation(async()=>{
         const task=await bridge('distributed-view','',{task_id:args.task_id},signal)
         if(task?.id!==args.task_id)throw new Error('返回的准备状态与当前方案不一致。请重新读取。')
         if(task.session_id){
@@ -129,18 +130,16 @@ export function apply(ctx) {
     }
     if (endpoint.startsWith('distributed-')) return bridge(endpoint,'',args,signal)
     if (endpoint.startsWith('network-')) {
-      let task
-      if (endpoint === 'network-run') {
-        task=await bridge('network-view','',{task_id:args.task_id},signal)
-        if (task.session_id) {
-          const agent=await resolveAgent(task.session_id)
-          if (ctx.agentPresets.composedPreset(agent.ctx)!=='infra-lead') throw new Error('Pilot root Session required')
-          if (ctx.sandboxPolicy.resolve({session:agent.session}).mode==='read-only') throw new Error('This network Session is observation-only; switch to reviewed execution first')
-          await requireIdleTree(agent,signal)
-        }
+      if(endpoint!=='network-run')return bridge(endpoint,'',args,signal)
+      const task=await bridge('network-view','',{task_id:args.task_id},signal)
+      if (task.session_id) {
+        const agent=await resolveAgent(task.session_id)
+        if (ctx.agentPresets.composedPreset(agent.ctx)!=='infra-lead') throw new Error('Pilot root Session required')
+        if (ctx.sandboxPolicy.resolve({session:agent.session}).mode==='read-only') throw new Error('This network Session is observation-only; switch to reviewed execution first')
+        await requireIdleTree(agent,signal)
       }
-      const value=await bridge(endpoint,'',args,signal)
-      if (endpoint === 'network-run' && task?.session_id) {
+      const value=await ctx.pilotHostSettings.withResourceOperation(()=>bridge(endpoint,'',args,signal))
+      if (task.session_id) {
         try {
           await ctx.sessionController.prompt({sessionId:SessionId(task.session_id),requestId:'network-owner-settled-'+task.id,mode:'queue',content:[{type:'text',text:'Owner executed the existing bounded network task '+task.id+'. Read network_status for actual results and restoration. A TCP test is not RDMA or PD validation. Preserve failure and unknown cleanup states; do not rerun the task or create another plan.'}]},signal)
         } catch(error) { return {...value,notification_error:String(error.message).slice(0,500)} }
@@ -209,6 +208,8 @@ export function apply(ctx) {
           if (ctx.sandboxPolicy.resolve({session:agent.session}).mode === 'read-only') throw new Error('This workbench Session is observation-only; switch to reviewed execution first')
           await requireIdleTree(agent, signal)
         }
+        if(endpoint==='workbench-prepare'||endpoint==='workbench-run')
+          return ctx.pilotHostSettings.withResourceOperation(()=>bridge(endpoint,'',args,signal))
         if (endpoint === 'workbench-agent') {
           if (!task?.session_id || task.status !== 'prepared' || task.active_operation) throw new Error('Prepare and settle the existing workbench before starting its agent')
           await ctx.sessionController.prompt({sessionId:SessionId(task.session_id),requestId:'workbench-owner-'+crypto.randomUUID(),mode:'queue',content:[{type:'text',text:'Owner started the existing prepared software task. Read workbench_status for task '+task.id+'. Use its frozen node, image, device scope and trusted checks to pursue the saved goal. Preserve the baseline and failures, use the software subagent only as admitted, freeze complete source before running, report separate numerical/performance/quality evidence and restore task-owned objects. Do not create another plan or replay unknown operations.'}]},signal)

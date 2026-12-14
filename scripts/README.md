@@ -31,8 +31,8 @@
 | [render_preview.py](render_preview.py) | 将演示界面截图合成为主页预览动画。 |
 | [render_workflow.py](render_workflow.py) | 生成主页流程动画，需安装 Pillow 和中文字体。 |
 | [stage_infra.py](stage_infra.py) | Copy source to an isolated QA root; never switch the user's running Host. |
-| [start_local.ps1](start_local.ps1) | 启动 本地操作脚本。 |
-| [stop_local.ps1](stop_local.ps1) | stop 本地操作脚本。 |
+| [start_local.ps1](start_local.ps1) | 启动本机 Web 入口和 Host，保存两者的进程身份。 |
+| [stop_local.ps1](stop_local.ps1) | 从本机启动记录核对 Host、Web 入口及其子进程，停止可确认归属的进程。 |
 | [sync_infra_stage.py](sync_infra_stage.py) | Refresh the isolated Infra QA sources with a hash-checked tar frame. |
 | [update_architecture.py](update_architecture.py) | Generate or check documentation from the current architecture catalogue. |
 | [update_directory_readmes.py](update_directory_readmes.py) | 生成或检查各目录的 README 索引。 |

@@ -1,9 +1,12 @@
 """Durable reviewed source/environment workbench, with pinned SSH executors."""
 
+import errno
 import json
+import os
 import re
 import shlex
 import uuid
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
 import paramiko
@@ -431,17 +434,36 @@ class BuildService:
             },
         }
 
-    def remote(self, task, cleanup=False):
-        snapshot = self.root / ".local/build-executors" / (task["id"] + ".json")
-        profile = (
-            json.loads(snapshot.read_text(encoding="utf-8"))["profile"]
-            if snapshot.is_file()
-            else self.profile(task["plan"]["profile_id"])
-        )
+    def execution_snapshot(self, task):
+        path = self.root / ".local/build-executors" / (task["id"] + ".json")
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+    @contextmanager
+    def workspace_change(self, task_id):
+        from .resource_registry import private_path
+
+        path = private_path(self.root, f".local/build-executors/{task_id}.lock")
+        with path.open("a+b") as stream:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                raise ValueError("Workspace preparation or cleanup is in progress") from error
+            yield
+
+    def remote(self, task, cleanup=False, snapshot=None):
+        if snapshot is None:
+            snapshot = self.execution_snapshot(task)
+        profile = snapshot["profile"] if snapshot else self.profile(task["plan"]["profile_id"])
         if task["profile_digest"] != digest(profile):
             raise ValueError("Executor profile changed; review a new build plan")
-        saved = json.loads(snapshot.read_text(encoding="utf-8")) if snapshot.is_file() else {}
-        scope = saved.get("node_scope")
+        scope = snapshot.get("node_scope")
         if scope and digest(scope) != task.get("node_scope_digest"):
             raise ValueError("Node execution scope changed after review")
         if not scope and self.remote_factory is RegisteredWorkbench:
@@ -456,20 +478,31 @@ class BuildService:
 
     def prepare(self, task_id):
         task = self.task(task_id)
-        if task["status"] != "draft":
-            raise ValueError("Prepare requires an unstarted reviewed draft")
-        self.update(task_id, status="preparing")
+        with self.workspace_change(task_id):
+            return self._prepare(task)
+
+    def _prepare(self, task):
+        from .asset_service import AssetService
+
+        task_id = task["id"]
+        snapshot = self.execution_snapshot(task)
+        scope = snapshot.get("node_scope")
+        with self.store.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("""
+                UPDATE build_tasks SET data=json_set(data, '$.status', 'preparing')
+                WHERE id=? AND json_extract(data, '$.status')='draft'
+            """, (task_id,)).rowcount:
+                raise ValueError("Prepare requires an unstarted reviewed draft")
+            if scope:
+                AssetService(self.root).require_reviewed_executor(scope["server"]["id"], scope["executor"])
         try:
-            with self.remote(task) as remote:
-                remote.bootstrap()
-                snapshot = self.root / ".local/build-executors" / (task["id"] + ".json")
-                materials = (
-                    json.loads(snapshot.read_text(encoding="utf-8"))["materials"]
-                    if snapshot.is_file()
-                    else self.materials(self.profile(task["plan"]["profile_id"]))
-                )
+            with self.remote(task, snapshot=snapshot) as remote:
+                materials = (snapshot["materials"] if snapshot
+                             else self.materials(self.profile(task["plan"]["profile_id"])))
                 if task.get("materials_digest") and digest(materials) != task["materials_digest"]:
                     raise ValueError("Reviewed preparation materials changed")
+                remote.bootstrap()
                 result = remote.call("prepare", materials)
             return self.update(
                 task_id,
@@ -656,6 +689,13 @@ class BuildService:
         return self.settle(task_id, task["active_operation"], result)
 
     def cleanup(self, task_id):
+        task = self.task(task_id)
+        if task["status"] == "restored":
+            return task
+        with self.workspace_change(task_id):
+            return self._cleanup(task_id)
+
+    def _cleanup(self, task_id):
         task = self.task(task_id)
         if task["status"] == "restored":
             return task

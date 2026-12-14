@@ -317,6 +317,93 @@ def test_same_root_cannot_silently_acquire_a_second_build(tmp_path):
         s.create({**plan(), "request_id": "another-request"}, "root-one")
 
 
+def test_only_one_observer_of_a_build_draft_can_prepare_it(tmp_path, monkeypatch):
+    from pilot_infra.asset_service import AssetService
+
+    first = service(tmp_path)
+    task_id = first.create(plan())["id"]
+    second = BuildService(tmp_path, remote_factory=FakeRemote)
+    assets = AssetService(tmp_path)
+    read = first.task
+    bootstraps = []
+
+    def interleave(task_id):
+        original = read(task_id)
+        assert second.prepare(task_id)["status"] == "prepared"
+        return original
+
+    def bootstrap(remote):
+        assert second.task(task_id)["status"] == "preparing"
+        with pytest.raises(ValueError, match="未结算"):
+            assets.cleanup_executor({"server_id": "fixture-server"})
+        bootstraps.append(task_id)
+
+    monkeypatch.setattr(first, "task", interleave)
+    monkeypatch.setattr(FakeRemote, "bootstrap", bootstrap)
+    with pytest.raises(ValueError, match="unstarted reviewed draft"):
+        first.prepare(task_id)
+    assert bootstraps == [task_id]
+    assert second.task(task_id)["status"] == "prepared"
+
+
+def interrupt_build_bootstrap(root, task_id, channel):
+    class PendingRemote(FakeRemote):
+        def bootstrap(self):
+            channel.send("bootstrap")
+            channel.recv()
+            os._exit(42)
+
+    BuildService(root, remote_factory=PendingRemote).prepare(task_id)
+
+
+def test_cleanup_waits_for_live_bootstrap_and_recovers_after_process_exit(tmp_path):
+    from multiprocessing import get_context
+
+    builds = service(tmp_path)
+    task_id = builds.create(plan())["id"]
+    processes = get_context("spawn")
+    host, worker = processes.Pipe()
+    process = processes.Process(target=interrupt_build_bootstrap, args=(tmp_path, task_id, worker))
+    process.start()
+    worker.close()
+    try:
+        assert host.poll(30) and host.recv() == "bootstrap"
+        with pytest.raises(ValueError, match="Workspace preparation or cleanup is in progress"):
+            builds.cleanup(task_id)
+        host.send("exit")
+        process.join(15)
+        assert process.exitcode == 42
+        assert builds.task(task_id)["status"] == "preparing"
+        assert builds.cleanup(task_id)["restored"]
+    finally:
+        if process.is_alive():
+            process.terminate()
+        process.join(10)
+        host.close()
+
+
+@pytest.mark.parametrize("change", ["disabled", "replaced"])
+def test_build_prepare_refuses_executor_changes_after_review(tmp_path, monkeypatch, change):
+    from pilot_infra.asset_service import AssetService
+
+    builds = service(tmp_path)
+    task_id = builds.create(plan())["id"]
+    assets = AssetService(tmp_path)
+    original = assets.executor("fixture-server")
+    if change == "disabled":
+        assets.configure_executor({"server_id": "fixture-server", "expected_revision": 1,
+                                   "root": original["root"], "enabled": False})
+    else:
+        with assets.registry.db() as db:
+            db.execute("UPDATE fleet_executors SET data=? WHERE server_id=?",
+                       (json.dumps({**original, "checked_at": 42}), "fixture-server"))
+    monkeypatch.setattr(FakeRemote, "bootstrap", lambda _: pytest.fail("unexpected remote bootstrap"))
+    with pytest.raises(ValueError, match="执行器"):
+        builds.prepare(task_id)
+    assert builds.task(task_id)["status"] == "draft"
+    assert builds.cleanup(task_id)["restored"]
+
+
 def test_partial_read_and_unique_patch_preserve_other_engine_text(tmp_path):
     root, identity, _ = owned(tmp_path)
     source = root / "source/engine/core.py"

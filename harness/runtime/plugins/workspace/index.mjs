@@ -273,8 +273,9 @@ export function registerTools(ctx, config) {
       if (operation === 'infra-tool' && !['infra_status','infra_assets','infra_probe','infra_evidence','infra_source_read','infra_strategy','infra_resource_catalog','infra_resource_observe','infra_resource_assess','infra_resource_review','infra_serving_status','infra_optimization_inspect','infra_distributed_readiness','infra_distributed_inspect','infra_distributed_probe','infra_workbench_profiles','infra_workbench_status','infra_workbench_read','infra_engine_source_status','infra_engine_source_read','infra_engine_source_search','infra_asset_catalog','infra_asset_discover','infra_asset_status','infra_stack_candidates','infra_model_metadata','infra_compatibility_docs'].includes(tool.name)
         && ctx.sandboxPolicy.resolve({ session: agent.session }).mode === 'read-only')
         throw new Error('This Session is observation-only; the owner must change permission before execution planning')
-      let value = await workspace.request(operation, rootId, config.role,
+      const request=()=>workspace.request(operation, rootId, config.role,
         operation === 'infra-tool' ? { name: tool.name.slice(6), input: args } : operation === 'tool' ? { name: tool.name, input: args } : args, exec.signal)
+      let value=await (tool.name==='infra_workbench_run'?ctx.pilotHostSettings.withResourceOperation(request):request())
       if (tool.name==='infra_asset_request_prepare'&&!value.decision) {
         const asset=value.scope.asset
         const reason=`Pilot asset preparation ${value.id} / SHA256 ${value.digest}\nNode: ${asset.server_id}; asset: ${asset.asset_id}; revision: ${asset.revision}\nSource: ${JSON.stringify(asset.source)}${asset.runtime_packages ? `\nRead-only runtime package source: ${JSON.stringify(asset.runtime_packages)}` : ""}\nMaximum size: ${asset.max_bytes} bytes. ${value.scope.allow_download ? "Verify on node first. Fetch missing content from this source within the size limit." : "Verify local content only. Upstream access is disabled."}`
@@ -285,7 +286,8 @@ export function registerTools(ctx, config) {
         const scope=model ? resources+'\nModel class check: '+model.asset_id+' / revision '+model.revision+' / '+model.architectures.join(', ')
           +' / manifest SHA256 '+model.manifest_digest : resources
         const decision=await ctx.approval.request({agent,toolName:'pilot_'+tool.name,callId:exec.callId,reason:scope,displayReason:scope,signal:exec.signal})
-        value=await workspace.request('infra-asset-native-decision',rootId,'native-approval',{review_id:value.id,expected_digest:value.digest,decision})
+        const submit=()=>workspace.request('infra-asset-native-decision',rootId,'native-approval',{review_id:value.id,expected_digest:value.digest,decision})
+        value=await (decision==='allowed-once'?ctx.pilotHostSettings.withResourceOperation(submit,{waitForSync:true}):submit())
       }
       if (tool.name==='infra_asset_request_prepare') {
         // The exact source remains visible to the Owner's approval above;

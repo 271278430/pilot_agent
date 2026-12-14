@@ -6,48 +6,88 @@ import {fileURLToPath} from 'node:url'
 import {Context} from '../harness/runtime/node_modules/@deepseek-ai/cordis/lib/index.js'
 import * as Plugin from '../harness/runtime/plugins/host-settings/index.mjs'
 import * as C from '../harness/runtime/plugins/host-settings/config.mjs'
+import * as InfraDomain from '../harness/runtime/plugins/infra-domain/index.mjs'
 import {PilotWorkspace} from '../harness/runtime/plugins/workspace/index.mjs'
 import {resolveChildAgentOptions} from '../harness/runtime/node_modules/@deepseek-ai/dsh-subagent/lib/index.js'
 const privateRoot=fileURLToPath(new URL('../.local/',import.meta.url))
 const model=(extra={})=>({model_id:'scripted',base_url:'https://fixture.invalid/v1',context_window:32768,max_output_tokens:6000,auth_required:true,...extra})
-async function fixture(){
+async function fixture({infra=false}={}){
  mkdirSync(privateRoot,{recursive:true})
  const root=mkdtempSync(join(privateRoot,'host-settings-test-'));mkdirSync(join(root,'runs/harness-inbox'),{recursive:true})
- const ctx=new Context(),keys=new Map([['REPOPILOT_API_KEY','fixture-secret-2']]);let rpc,selection=C.selection(model()),providers={apps:C.profile({...model(),credential_ref:'REPOPILOT_API_KEY'})},revision=1,idle=true,fail=false
+ const ctx=new Context(),routes=new Map(),keys=new Map([['REPOPILOT_API_KEY','fixture-secret-2']]);let selection=C.selection(model()),providers={apps:C.profile({...model(),credential_ref:'REPOPILOT_API_KEY'})},revision=1,idle=true,fail=false
  const actor={id:'root',status:'idle',model:{current:()=>actor.selected,select:s=>actor.selected=s},selected:selection}
  await ctx.plugin({apply(c){
-  c.provide('connection',{rpc:{handle:(_p,fn)=>{rpc=fn;return()=>{}}}})
+  c.provide('connection',{rpc:{handle:(path,fn)=>{routes.set(path,fn);return()=>routes.delete(path)}}})
   c.provide('pilotWorkspace',{request:async()=>({idle})})
   c.provide('settings',{describe:()=>[{ns:'llm-pi-ai',value:{providers},revision}],mutate:async(_n,ops,r)=>{if(r!==undefined)assert.equal(r,revision);assert.equal(ops.length,1);assert.equal(ops[0].op,'set');assert.deepEqual(ops[0].path,['providers']);providers=ops[0].value;revision++}})
   c.provide('credentials',{config:{path:join(root,'.local/.credentials.yaml')},describe:async ref=>({configured:keys.has(ref)}),resolve:async ref=>({value:keys.get(ref)}),set:async(ref,key)=>{keys.set(ref,key)}})
   c.provide('llm',{resolveCallConfig:async()=>{if(fail)throw new Error('fixture failure')}})
   c.provide('agents',{list:()=>[actor]});c.provide('agentPresets',{});c.provide('sessionController',{})
+  if(infra)for(const name of ['workspaceRegistry','subagents','permissionPresets','sandboxPolicy'])c.provide(name,{})
   c.provide('agentDefaultModel',{currentSelection:()=>selection,saveSelection:async s=>{selection=s}})
  }})
  await ctx.plugin(Plugin,{root})
- return {root,ctx,actor,keys,clearProfiles:()=>{providers={}},call:async(op,p={},principal='owner')=>rpc(op,p,undefined,{principal:{kind:principal}}),idle:v=>idle=v,fail:v=>fail=v,close:async()=>{await ctx.fiber.dispose();rmSync(root,{recursive:true})}}
+ if(infra)await ctx.plugin(InfraDomain)
+ const rpc=path=>(op,p={},principal='owner')=>routes.get(path)(op,p,undefined,{principal:{kind:principal}})
+ return {root,ctx,actor,keys,clearProfiles:()=>{providers={}},call:rpc('/pilot-host-settings-api'),infra:rpc('/pilot-infra-api'),idle:v=>idle=v,fail:v=>fail=v,close:async()=>{await ctx.fiber.dispose();rmSync(root,{recursive:true})}}
 }
-test('a reviewed launch and a settings sync cannot overlap in either order',async()=>{
+test('Owner resource operations share the settings barrier in both orders and keep unconfirmed receipts fenced',async()=>{
+ const f=await fixture({infra:true})
+ try{
+  const sync=()=>f.call('sync',{expected_revision:0}),calls=[]
+  const original=f.ctx.pilotWorkspace.request
+  let pending,entered,lost=false
+  f.ctx.pilotWorkspace.request=async(op,id,role,args)=>{
+   calls.push(op);assert.equal(role,'owner')
+   if(op===pending?.op){entered.resolve();await pending.release.promise}
+   if(op==='settings-preflight')return original(op,id,role,args)
+   if(op==='infra-distributed-view')return {id:args.task_id}
+   if(op==='infra-workbench-catalog')return {tasks:[{id:'build'}]}
+   if(op==='infra-asset-prepare'&&lost){f.idle(false);throw new Error('lost receipt')}
+   return {}
+  }
+  const actions=[['resource-executor',{enabled:true}],['resource-executor',{enabled:false}],['asset-executor-cleanup',{}],['asset-prepare',{}],
+   ['distributed-start',{task_id:'deployment'}],['distributed-probe-site-lane',{task_id:'deployment'}],['network-run',{task_id:'network'}],
+   ['workbench-prepare',{task_id:'build'}],['workbench-run',{task_id:'build'}]]
+  for(const [op,args] of actions){
+   pending={op:'infra-'+op,release:Promise.withResolvers()};entered=Promise.withResolvers()
+   const running=f.infra(op,args)
+   await entered.promise
+   assert.match((await sync()).error.message,/尚未确认/)
+   pending.release.resolve();assert.equal((await running).ok,true)
+  }
+  pending={op:'settings-preflight',release:Promise.withResolvers()};entered=Promise.withResolvers()
+  const syncing=sync();await entered.promise
+  const count=calls.length
+  for(const [op,args] of actions){
+   assert.equal((await f.infra(op,args,'agent')).error.code,'pilot/forbidden')
+   assert.match((await f.infra(op,args)).error.message,/配置正在同步/)
+  }
+  assert.deepEqual(calls.slice(count),['infra-network-view','infra-workbench-catalog','infra-workbench-catalog'])
+  for(const op of ['asset-executor-check','asset-catalog','asset-refresh','asset-reconcile','asset-cancel','network-cleanup','distributed-recover','workbench-cleanup','workbench-recover'])assert.equal((await f.infra(op)).ok,true)
+  pending.release.resolve();assert.equal((await syncing).ok,true)
+
+  lost=true;pending=null
+  assert.match((await f.infra('asset-prepare')).error.message,/lost receipt/)
+  assert.equal(f.ctx.pilotHostSettings.resourceOperations,0)
+  assert.match((await sync()).error.message,/尚未确认/)
+  assert.equal(calls.at(-1),'settings-preflight')
+  f.idle(true);assert.equal((await sync()).ok,true)
+ }finally{await f.close()}
+})
+test('an approved asset submission survives a concurrent settings sync and is executed once after settlement',async()=>{
  const f=await fixture()
  try{
   const settings=f.ctx.pilotHostSettings
-  let finishStart
-  const starting=settings.withDistributedStart(()=>new Promise(resolve=>finishStart=resolve))
-  assert.equal((await f.call('sync',{expected_revision:0})).ok,false)
-  finishStart();await starting
-
-  let finishSync,preflightReached
-  const preflight=new Promise(resolve=>preflightReached=resolve)
-  f.ctx.pilotWorkspace.request=async()=>{preflightReached();await new Promise(resolve=>finishSync=resolve);return {idle:true}}
-  const syncing=f.call('sync',{expected_revision:0})
-  await preflight
-  let launches=0
-  await assert.rejects(settings.withDistributedStart(()=>launches++),/同步/)
-  finishSync();assert.equal((await syncing).ok,true)
-  await settings.withDistributedStart(()=>launches++)
-  assert.equal(launches,1)
-  await assert.rejects(settings.withDistributedStart(async()=>{throw new Error('lost reply')}),/lost reply/)
-  assert.equal(settings.distributedStarts,0)
+  for(const idle of [true,false]){
+   const started=Promise.withResolvers(),finish=Promise.withResolvers(),calls=[]
+   f.ctx.pilotWorkspace.request=async()=>{started.resolve();await finish.promise;return {idle}}
+   const syncing=f.call('sync',{expected_revision:0});await started.promise
+   const approved=settings.withResourceOperation(()=>calls.push('submit'),{waitForSync:true})
+   assert.equal(settings.resourceOperations,0);assert.deepEqual(calls,[])
+   finish.resolve();assert.equal((await syncing).ok,idle)
+   await approved;assert.deepEqual(calls,['submit']);assert.equal(settings.resourceOperations,0)
+  }
  }finally{await f.close()}
 })
 test('saved parameters and key remain unapplied until idle native sync; failures restore profile and selection',async()=>{

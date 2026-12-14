@@ -98,6 +98,8 @@ WORDS = {
     "single": "单角色", "ml": "机器学习", "issue": "问题",
 }
 FILES = {
+    "start_local.ps1": "启动本机 Web 入口和 Host，保存两者的进程身份。",
+    "stop_local.ps1": "从本机启动记录核对 Host、Web 入口及其子进程，停止可确认归属的进程。",
     "rmsnorm_bf16_check.py": "在已分配的 CUDA 设备上核验 BF16 RMSNorm 的误差与独立计时。",
     "swiglu_bf16_check.py": "在原生支持 BF16 的 CUDA 卡上，将 SwiGLU 候选及 SGLang 原算子对照 FP64 参考，再对二者交替计时。",
     "pd_site_registration.py": "按 SSH 连接登记控制、观察服务及站点分配的 RDMA 命名空间，核对版本及在途运行后更新。",

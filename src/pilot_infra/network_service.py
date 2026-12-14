@@ -59,12 +59,14 @@ class RegisteredNetwork(RegisteredWorkbench):
     subdir, prefix = "network-tasks", "pilot-network-"
 
     def admit(self, edit=False):
-        server = ResourceRegistry(self.project).get(self.server["id"])
+        assets = AssetService(self.project)
+        server = assets.registry.get(self.server["id"])
         if server["revision"] != self.server["revision"]:
             raise ValueError("网络任务节点配置或权限已变化，需重新审阅")
         require_operation(server, "network")
         if self.scope["port"] not in server["policy"].get("network_ports", []):
             raise ValueError("网络任务端口超出节点允许范围")
+        assets.require_reviewed_executor(server["id"], self.executor)
         return []
 
 
@@ -213,13 +215,6 @@ class NetworkService:
         if task["status"] != "draft":
             raise ValueError("原网络任务已开始，先核对或清理；不得重放")
         plan = task["plan"]
-        for index, _peer in enumerate(plan["peers"]):
-            self.peer(task, index).admit()
-            if (
-                plan["duration_seconds"]
-                > task["scopes"][index]["server"]["policy"]["max_duration_seconds"]
-            ):
-                raise ValueError("网络实验时限超过节点限额")
         task.update(
             status="starting",
             nonce=uuid.uuid4().hex,
@@ -233,7 +228,10 @@ class NetworkService:
             )
             if current["status"] != "draft":
                 raise ValueError("网络任务已由其他请求启动，不能重复执行")
-            for scope in task["scopes"]:
+            for index, scope in enumerate(task["scopes"]):
+                self.peer(task, index).admit()
+                if plan["duration_seconds"] > scope["server"]["policy"]["max_duration_seconds"]:
+                    raise ValueError("网络实验时限超过节点限额")
                 key = scope["server"]["id"] + ":port:" + str(scope["port"])
                 if db.execute("SELECT 1 FROM locks WHERE resource=?", (key,)).fetchone():
                     raise ValueError("该网络端口已由其他Pilot任务预留")

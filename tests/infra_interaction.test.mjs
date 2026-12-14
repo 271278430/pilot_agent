@@ -230,7 +230,7 @@ for(const backend of ['pd','ray'])test(backend+' standby requires both owning se
  },{sessionController:{resolveAgent:async id=>({agent:agents[id]})},agents:{get:id=>agents[id]},subagents:{listChildren:async()=>[]},
     agentPresets:{composedPreset:()=>'infra-lead'},permissionPresets:{current:()=> 'review'},
     sandboxPolicy:{resolve:({session})=>({mode:classes.get(session)??'workspace-write'})},
-    pilotHostSettings:{withDistributedStart:async run=>{guard.push('start');try{
+    pilotHostSettings:{withResourceOperation:async run=>{guard.push('start');try{
      if(!allowStart)throw new Error('Host start unavailable')
      return await run()
     }finally{guard.push('end')}}}})
@@ -266,7 +266,7 @@ test('Owner retirement can withdraw a PD cold start while its reconciliation is 
   assert.equal(op,'infra-serving-authorized')
   if(args.action==='reconcile'){arrived();await release}
   return {action:args.action}
- },{pilotHostSettings:{withDistributedStart:run=>run()}})
+ },{pilotHostSettings:{withResourceOperation:run=>run()}})
  const input={service_id:'cold'},running=rpc('serving-reconcile','',input)
  await started
  try{
@@ -1564,22 +1564,29 @@ test('successful chat plan renames its native Session and ends the planning turn
   assert.equal(ended, 1)
 })
 
-test('observation-only Session rejects domain mutations before reaching Python', async () => {
+test('agent workbench runs require a writable session and host admission before submitting', async () => {
   const tools = new Map(), operations = []
+  let mode='read-only',syncing=true
   const ctx = { effect: fn => fn(), tools: { register: definition => tools.set(definition.name, definition) },
-    sandboxPolicy: { resolve: () => ({ mode: 'read-only' }) }, pilotWorkspace: {
+    pilotHostSettings:{withResourceOperation:run=>{if(syncing)throw new Error('syncing');return run()}},
+    sandboxPolicy: { resolve: () => ({ mode }) }, pilotWorkspace: {
       rootId: () => 'root', ensure: async () => ({}),intent:()=>Intent.classify('帮我部署Qwen3'),
       request: async operation => { operations.push(operation); return {} },
     } }
   const code = readFileSync(new URL('../harness/runtime/plugins/workspace/index.mjs', import.meta.url), 'utf8')
     .replace(/^import .*$/gm, '').replaceAll('export ', '')
-  vm.runInNewContext(code + '\nregisterTools(ctx, {role:"infra-lead",tools:[{name:"infra_plan"},{name:"infra_resource_observe"}]})', {
+  vm.runInNewContext(code + '\nregisterTools(ctx, {role:"infra-lead",tools:[{name:"infra_plan"},{name:"infra_resource_observe"},{name:"infra_workbench_run"}]})', {
     ctx, Intent,Service: class {}, defineTool: value => value,
   })
   await assert.rejects(() => tools.get('pilot_infra_plan').execute({}, { agent: { id: 'root' } }), /observation-only|read-only/i)
   assert.deepEqual(operations, [])
   await tools.get('pilot_infra_resource_observe').execute({}, { agent: { id: 'root' } })
   assert.deepEqual(operations, ['infra-tool'])
+  const run=()=>tools.get('pilot_infra_workbench_run').execute({}, {agent:{id:'root'}})
+  await assert.rejects(run,/observation-only/i)
+  mode='workspace-write';await assert.rejects(run,/syncing/)
+  assert.deepEqual(operations,['infra-tool'])
+  syncing=false;await run();assert.deepEqual(operations,['infra-tool','infra-tool'])
 })
 
 test('resource approval shows the reviewed container PID limit and SGLang KV page size',async()=>{
@@ -1602,21 +1609,33 @@ test('resource approval shows the reviewed container PID limit and SGLang KV pag
 })
 
 test('asset approval shows the exact source to the Owner but redacts the model result', async () => {
-  let tool,reason,ended=0
+  let tool,reason,ended=0,decision='allowed-once',guarded=false,approvals=0,submits=0
   const review={id:'review',digest:'digest',decision:null,scope:{asset:{asset_id:'asset',server_id:'node',revision:1,source:{kind:'existing',location:'/private-model'},max_bytes:1024},
     probe_model:{asset_id:'model-a',revision:3,architectures:['FixtureModel'],manifest_digest:'d'.repeat(64)},
     image_probe_limits:{gpu_count:1,exclusive_gpu_id:0,cpu_cores:2,memory_gib:4,duration_seconds:150,network:'none'}}}
   const decided={...review,decision:'allowed-once',job_id:'job',operation:{id:'job',asset_id:'asset',server_id:'node',status:'submitted',executor_snapshot:{server_snapshot:{connection:{host:'private-host'}}}}}
   const ctx={effect:fn=>fn(),tools:{register:definition=>{tool=definition}},sandboxPolicy:{resolve:()=>({mode:'workspace-write'})},
-    approval:{request:async request=>{reason=request.displayReason;return 'allowed-once'}},pilotWorkspace:{rootId:()=> 'root',ensure:async()=>({}),intent:()=>Intent.classify('帮我部署Qwen3'),
-      request:async operation=>operation==='infra-tool'?review:decided}}
+    pilotHostSettings:{withResourceOperation:async(run,options)=>{assert.equal(options.waitForSync,true);guarded=true;try{return await run()}finally{guarded=false}}},
+    approval:{request:async request=>{assert.equal(guarded,false);approvals++;reason=request.displayReason;return decision}},
+    pilotWorkspace:{rootId:()=> 'root',ensure:async()=>({}),intent:()=>Intent.classify('帮我部署Qwen3'),
+      request:async(op,id,role,args)=>{
+        if(op==='infra-tool')return review
+        assert.equal(op,'infra-asset-native-decision');assert.equal(role,'native-approval');assert.equal(id,'root')
+        assert.deepEqual({...args},{review_id:'review',expected_digest:'digest',decision})
+        assert.equal(guarded,decision==='allowed-once');submits++
+        return decision==='allowed-once'?decided:{...review,decision}
+      }}}
   const code=readFileSync(new URL('../harness/runtime/plugins/workspace/index.mjs',import.meta.url),'utf8').replace(/^import .*$/gm,'').replaceAll('export ','')
   vm.runInNewContext(code+'\nregisterTools(ctx,{role:"infra-lead",tools:[{name:"infra_asset_request_prepare"}]})',{ctx,Intent,Service:class {},defineTool:value=>value})
-  const result=await tool.execute({}, {agent:{id:'root'},callId:'call',concludeTurn:()=>ended++})
+  const run=()=>tool.execute({}, {agent:{id:'root'},callId:'call',concludeTurn:()=>ended++})
+  const result=await run()
   assert.match(reason,/private-model/);assert.equal(result.decision,'allowed-once');assert.equal(result.job_id,'job');assert.equal(ended,1)
   assert.match(reason,/network none \/ exclusive GPU 0/)
   assert.match(reason,/Model class check: model-a \/ revision 3 \/ FixtureModel \/ manifest SHA256 d{64}/)
   assert.doesNotMatch(JSON.stringify(result),/private-model|private-host|executor_snapshot|FixtureModel/)
+  for(decision of ['rejected','cancelled','unavailable'])assert.equal((await run()).decision,decision)
+  review.decision='cancelled';assert.equal((await run()).decision,'cancelled')
+  assert.equal(approvals,4);assert.equal(submits,4);assert.equal(ended,1)
 })
 
 

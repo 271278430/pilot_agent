@@ -75,6 +75,94 @@ def test_preflight_accepts_history_but_refuses_active_or_unsettled_infra(tmp_pat
     assert domain.call("settings-preflight", role="owner") == {"idle": True}
 
 
+def test_preflight_waits_for_executor_configuration_and_retry(tmp_path, monkeypatch):
+    from tests.test_fleet_assets import fleet
+
+    service, transport, server = fleet(tmp_path)
+    domain = HostDomain(tmp_path)
+    request = {"server_id": server["id"], "expected_revision": server["revision"],
+               "enabled": True, "root": "/data/pilot-test-executor"}
+    bootstrap = transport.bootstrap
+
+    def lost_reply(server_arg, executor):
+        assert domain.call("settings-preflight", role="owner") == {"idle": False}
+        raise TimeoutError("bootstrap reply lost")
+
+    monkeypatch.setattr(transport, "bootstrap", lost_reply)
+    with pytest.raises(TimeoutError, match="bootstrap reply lost"):
+        service.configure_executor(request)
+    assert domain.call("settings-preflight", role="owner") == {"idle": False}
+    monkeypatch.setattr(transport, "bootstrap", bootstrap)
+    assert service.configure_executor(request)["enabled"]
+    assert domain.call("settings-preflight", role="owner") == {"idle": True}
+
+
+def test_preflight_follows_original_asset_submission_until_settled(tmp_path, monkeypatch):
+    from tests.test_fleet_assets import fleet, model_request
+
+    service, transport, server = fleet(tmp_path)
+    domain = HostDomain(tmp_path)
+    asset = service.save(model_request(server["id"]))
+    transport.lost = True
+    call = transport.call
+
+    def remote(server_arg, executor, action, payload):
+        if action == "submit":
+            assert domain.call("settings-preflight", role="owner") == {"idle": False}
+        return call(server_arg, executor, action, payload)
+
+    monkeypatch.setattr(transport, "call", remote)
+    with pytest.raises(ValueError, match="响应丢失"):
+        service.prepare({"asset_id": asset["asset_id"], "expected_revision": asset["revision"],
+                         "request_id": "preflight-asset-prepare"})
+    operation_id = service.asset(asset["asset_id"])["operation_id"]
+    assert service.operation(operation_id)["status"] == "unknown"
+    assert domain.call("settings-preflight", role="owner") == {"idle": False}
+    assert service.refresh(operation_id)["status"] == "running"
+    assert domain.call("settings-preflight", role="owner") == {"idle": False}
+    transport.jobs[operation_id] = {"status": "cancelled"}
+    assert service.refresh(operation_id)["status"] == "cancelled"
+    assert domain.call("settings-preflight", role="owner") == {"idle": True}
+    assert sum(action == "submit" for action, _ in transport.calls) == 1
+
+
+@pytest.mark.parametrize("outcome", ["completed", "archive_failed", "refused", "unknown"])
+def test_preflight_follows_executor_cleanup_receipt(tmp_path, monkeypatch, outcome):
+    from tests.test_fleet_assets import fleet
+
+    service, transport, server = fleet(tmp_path)
+    domain = HostDomain(tmp_path)
+    calls = []
+
+    def remote(server_arg, executor, action, payload):
+        calls.append(action)
+        assert domain.call("settings-preflight", role="owner") == {"idle": False}
+        if action == "export":
+            if outcome == "archive_failed":
+                raise TimeoutError("export failed")
+            return {"operations": [], "services": []}
+        assert action == "cleanup_executor"
+        if outcome == "unknown":
+            raise TimeoutError("cleanup reply lost")
+        if outcome == "refused":
+            return {"restored": False, "declined_before_worker": True, "reason": "mounted_filesystem_present"}
+        return {"restored": True}
+
+    monkeypatch.setattr(transport, "call", remote)
+    request = {"server_id": server["id"]}
+    if outcome == "completed":
+        assert service.cleanup_executor(request)["restored"]
+    else:
+        with pytest.raises(ValueError if outcome == "refused" else TimeoutError):
+            service.cleanup_executor(request)
+    assert domain.call("settings-preflight", role="owner") == {"idle": outcome != "unknown"}
+    assert service.executor(server["id"], cleanup=True)["cleanup"]["status"] == outcome
+    if outcome == "unknown":
+        with pytest.raises(ValueError, match="不能重放"):
+            service.cleanup_executor(request)
+    assert calls == (["export"] if outcome == "archive_failed" else ["export", "cleanup_executor"])
+
+
 @pytest.mark.parametrize("status,restored,idle", [
     ("draft", True, True), ("draft", False, False), ("stopped", True, True), ("failed", True, True),
     ("starting", False, False), ("running", False, False), ("stopping", False, False),
