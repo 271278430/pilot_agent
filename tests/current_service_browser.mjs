@@ -85,9 +85,10 @@ try{
     await page.waitForFunction(previous=>window.pilotReconnectProbe.opened()>previous,generation)
     assert.equal(await draft.inputValue(),'2')
     await page.getByRole('button',{name:'历史记录',exact:true}).click()
-    await page.locator('[data-pilot-history]').waitFor()
+    const history=page.locator('[data-pilot-history]')
+    await history.locator('summary').filter({hasText:'评测协议与问题集'}).waitFor()
+    assert.deepEqual(await history.getByRole('alert').allTextContents(),[])
     assert.equal(await page.locator('form.infra-editor').count(),0)
-
   }
   assert.deepEqual(errors,[])
 }finally{await browser.close()}

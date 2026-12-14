@@ -15,6 +15,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
@@ -224,6 +225,42 @@ def test_job_settlement_rolls_back_state_and_locks_if_event_write_fails(tmp_path
     with service.store.db() as db:
         assert not db.execute("SELECT 1 FROM locks WHERE task_id=?", (task["id"],)).fetchone()
         assert db.execute("SELECT 1 FROM events WHERE kind='job_settled'").fetchone()
+
+
+def test_concurrent_settlement_acknowledgments_merge_from_the_same_snapshot(tmp_path, monkeypatch):
+    service = setup(tmp_path)
+    task = create(service)
+    task_id, session = task["id"], task["state"]["session_id"]
+    previous, first, second = "a" * 32, "b" * 32, "c" * 32
+    for job in (previous, first, second):
+        service.store.event(task_id, "job_settled", {"id": job})
+
+    def acknowledge(*jobs, role="owner"):
+        return service.dispatch("infra-notified", session, role, {"job_ids": list(jobs)})["state"]["notified_jobs"]
+
+    assert acknowledge(previous) == [previous]
+    original = service.task
+    readers = Barrier(2)
+
+    def simultaneous_read(session_id):
+        current = original(session_id)
+        assert current["state"]["notified_jobs"] == [previous]
+        readers.wait(timeout=10)
+        return current
+
+    with monkeypatch.context() as scoped, ThreadPoolExecutor(max_workers=2) as pool:
+        scoped.setattr(service, "task", simultaneous_read)
+        pending = [pool.submit(acknowledge, job) for job in (first, second)]
+        for job, future in zip((first, second), pending, strict=True):
+            assert job in future.result(timeout=20)
+    expected = [previous, first, second]
+    assert service.store.get(task_id)["state"]["notified_jobs"] == expected
+    assert acknowledge(first, first) == expected
+    with pytest.raises(ValueError, match="settled jobs"):
+        acknowledge(first, "unknown")
+    with pytest.raises(ValueError, match="settled jobs"):
+        acknowledge(first, role="infra-lead")
+    assert service.store.get(task_id)["state"]["notified_jobs"] == expected
 
 
 def test_refresh_preserves_live_worker_and_newer_job_after_settlement(tmp_path):

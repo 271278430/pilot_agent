@@ -224,6 +224,75 @@ def test_manual_execution_is_owner_only_and_uses_same_task(tmp_path):
     assert len(service.store.list()) == 1
     returned = service.dispatch("infra-engine-agent", session, "owner", {})
     assert returned["task"]["state"]["execution_mode"] == "agent"
+    replayed = service.dispatch("infra-engine-manual", session, "owner", {})
+    assert replayed["task"]["state"]["execution_mode"] == "agent"
+
+
+def record_running_modes(service):
+    with service.store.db() as db:
+        db.execute("CREATE TABLE observed_execution_modes (mode TEXT)")
+        db.execute("""CREATE TRIGGER log_running_mode AFTER UPDATE OF state ON tasks
+                      WHEN json_extract(NEW.state, '$.status') = 'running'
+                      BEGIN INSERT INTO observed_execution_modes VALUES (json_extract(NEW.state, '$.execution_mode')); END""")
+
+    def observations():
+        with service.store.db() as db:
+            return [row[0] for row in db.execute("SELECT mode FROM observed_execution_modes ORDER BY rowid")]
+
+    return observations
+
+
+@pytest.mark.parametrize("initial_status", ["draft", "paused", "failed", "running"])
+def test_owner_takeover_persists_manual_before_running_and_old_request_cannot_retake(tmp_path, initial_status):
+    service, _, _ = fixture(tmp_path, create_task=False)
+    task = create(service, plan=plan(engine_source_profile="fixture-engine"))
+    if initial_status != "draft":
+        task = start(service, task)
+        if initial_status != "running":
+            task = service.store.update(task["id"], status=initial_status)
+    modes = record_running_modes(service)
+    session = task["state"]["session_id"]
+    request = {"request_id": "manual-takeover", "expected_revision": task["revision"]}
+    taken = service.dispatch("infra-engine-manual", session, "owner", request)["task"]
+    assert modes() and set(modes()) == {"manual"}
+    assert taken["state"]["execution_mode"] == "manual" and taken["revision"] == task["revision"] + 1
+    assert service.dispatch("infra-engine-manual", session, "owner", request)["task"]["revision"] == taken["revision"]
+    paused = service.control(task["id"], "pause", {"request_id": "manual-pause", "expected_revision": taken["revision"]})["task"]
+    resumed = service.control(task["id"], "resume", {"request_id": "manual-resume", "expected_revision": paused["revision"]})["task"]
+    assert resumed["state"]["execution_mode"] == "manual" and set(modes()) == {"manual"}
+    handed = service.dispatch("infra-engine-agent", session, "owner", {})["task"]
+    replayed = service.dispatch("infra-engine-manual", session, "owner", request)["task"]
+    assert handed["state"]["execution_mode"] == replayed["state"]["execution_mode"] == "agent"
+    assert handed["revision"] == replayed["revision"]
+    with pytest.raises(ValueError, match="revision conflict"):
+        service.dispatch("infra-engine-manual", session, "owner", {"request_id": "another-owner-request", "expected_revision": resumed["revision"]})
+    assert len([event for event in service.store.events(task["id"]) if event["kind"] == "execution_mode"]) == 2
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_agent_owned_resume_preserves_agent_defaults(tmp_path, legacy):
+    service = setup(tmp_path)
+    task = start(service, create(service))
+    paused = service.control(task["id"], "pause", {"request_id": "agent-pause", "expected_revision": task["revision"]})["task"]
+    if legacy:
+        with service.store.db() as db:
+            db.execute("UPDATE tasks SET state=json_remove(state,'$.execution_mode') WHERE id=?", (task["id"],))
+    resumed = service.control(task["id"], "resume", {"request_id": "agent-resume", "expected_revision": paused["revision"]})["task"]
+    assert resumed["state"]["status"] == "running" and resumed["state"]["execution_mode"] == "agent"
+
+
+def test_owner_takeover_reuses_source_authority_before_acquiring_devices(tmp_path):
+    service, _, _ = fixture(tmp_path, create_task=False)
+    task = create(service, plan=plan(engine_source_profile="fixture-engine"))
+    server = service.resources.registry.get(task["plan"]["machine_id"])
+    service.resources.registry.policy({"server_id": server["id"], "expected_revision": server["revision"],
+                                       "policy": {**server["policy"], "allow_source_edit": False}})
+    with pytest.raises(ValueError, match="关闭源码"):
+        service.dispatch("infra-engine-manual", task["state"]["session_id"], "owner",
+                         {"request_id": "denied-takeover", "expected_revision": task["revision"]})
+    assert service.store.get(task["id"])["state"]["status"] == "draft"
+    with service.store.db() as db:
+        assert not db.execute("SELECT 1 FROM locks WHERE task_id=?", (task["id"],)).fetchone()
 
 
 class ReloadEngine(FakeEngine):
@@ -350,8 +419,10 @@ def test_manual_rollback_reopens_with_new_acceptance_and_compact_finish(tmp_path
     run(service.root, j["job_id"], engine_factory=ReloadEngine, adapter_loader=lambda *a: {})
     prior = {"passed": True, "current_candidate": "c2"}
     service.store.update(task["id"], status="completed", outcome=prior)
+    modes = record_running_modes(service)
     j = service.rollback(service.store.get(task["id"]), c1["id"], manual=True)
     reopened = service.store.get(task["id"])
+    assert modes() and set(modes()) == {"manual"}
     assert reopened["state"]["execution_mode"] == "manual"
     assert reopened["state"]["outcome"] == {} and reopened["state"]["outcome_history"] == [prior]
     run(service.root, j["job_id"], engine_factory=ReloadEngine, adapter_loader=lambda *a: {})

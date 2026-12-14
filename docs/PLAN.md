@@ -78,7 +78,7 @@ Pilot 帮助推理工程师在固定模型权重下选择部署方案，取得�
 | 11 | 工作区、上下文与历史恢复 | 根会话隔离、压缩和重启恢复已有回归。一次遍历可取回 3,000 节点的专家树。Windows 本机启停保存 Host 和 Web 入口各自的创建时间。停止时逐级核对进程归属，遇到 PID 复用时保留无关进程。[历史回归](../tests/test_native_history_isolation.py) · [深树回归](../tests/history_isolation.test.mjs) · [本机启停回归](../tests/test_harness_host.py) | 长任务压缩并重启 Host 后，能从原会话找回目标、消息与证据。跨会话读取按权限拒绝。 |
 | 12 | 版本化方案、审批与预算 | 一次性审批绑定方案、资源与版本，经费有预留和结算。普通部署在审批和激活时重读最新观测。所选卡被占用、显存不足或节点与物理卡身份变化会拦截，其他卡的用量变化允许继续。[资源审批](../tests/test_resource_authority.py) · [预算回归](../tests/test_budget_reservations.py) | 变更方案后原批准失效。覆盖拒绝、过期、额度不足与并发重试，核对作业及扣费次数。 |
 | 13 | 工具、MCP 与专家协作 | 已通过本机原生 Host 与 stdio MCP 验收。Host 重启后按直属关系、持久角色和当前任务策略恢复同一专家。专家的两次结果回到原父会话，每笔供应商调用在根账本结算一次。缺少用量的在途调用按预留估算。MCP 在返回前退出时保留待核查状态，Owner 重新连接后可继续。[专家恢复验收](../agent_checks/test_expert_settlement.py) · [预算中断回归](../tests/budget_reservations.test.mjs) · [MCP 回归](../tests/test_mcp_official_host.py) · [专家路由](../tests/test_expert_routing.py) | 专家接收有界任务，结果及费用归回原根会话。超时、退出和越权时能继续处理或交回。 |
-| 14 | 长任务、取消与人工交接 | 原根会话可核对已提交作业，离线期间的通知在恢复时补读。撤权与超期共用原任务清理作业，未知副作用进入人工核查。[分布式恢复](../tests/test_distributed_recovery.py) · [授权清理](../tests/test_resource_authority.py) | 断线后凭原作业编号核对进度，确认副作用再决定恢复动作。取消、撤权、到期和重启都能结算租约及受管资源。 |
+| 14 | 长任务、取消与人工交接 | 暂停后继续沿用任务原有控制权，Owner 可手动接管或显式交还 Agent。原根会话可核对已提交作业，离线期间的通知在恢复时按当前归属补读。撤权与超期共用原任务清理作业，未知副作用进入人工核查。[分布式恢复](../tests/test_distributed_recovery.py) · [授权清理](../tests/test_resource_authority.py) | 断线后凭原作业编号核对进度，确认副作用再决定恢复动作。取消、撤权、到期和重启都能结算租约及受管资源。 |
 | 16 | Web 操作与证据追溯 | 部署详情支持按当前任务核对验收、采样、服务、灰度和调优。中英文组件回归覆盖表单切换、原请求重试和只读权限，真实浏览器覆盖待启动、测量与分享。[界面操作](../tests/infra_interaction.test.mjs) · [浏览器流程](../tests/calibration_browser.mjs) | 在普通用户、Owner 和只读状态下分别走完有效操作。覆盖双击、延迟、失败重试、重连和语言切换，始终指向本次选择的任务。 |
 
 ## 资源、授权与治理

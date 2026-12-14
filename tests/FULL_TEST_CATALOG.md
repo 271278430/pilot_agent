@@ -46,7 +46,7 @@ Python 测试脚本：148；Node 测试脚本：24；辅助脚本：11。
 - [test_domain_evaluation.py](test_domain_evaluation.py)：10 个测试定义；Independent scoring, immutable admissions and public evidence boundaries.
 - [test_engine_lifecycle.py](test_engine_lifecycle.py)：5 个测试定义；Real Linux CPU process/sandbox lifecycle; these are not GPU accuracy tests.
 - [test_engine_official_approval.py](test_engine_official_approval.py)：1 个测试定义；Locked Harness native approval outcomes with scripted model; no GPU build/run.
-- [test_engine_source.py](test_engine_source.py)：14 个测试定义；Contract behavior fixtures; real sandbox/GPU evidence is recorded separately.
+- [test_engine_source.py](test_engine_source.py)：17 个测试定义；Contract behavior fixtures; real sandbox/GPU evidence is recorded separately.
 - [test_environment.py](test_environment.py)：3 个测试定义
 - [test_execution_sandbox.py](test_execution_sandbox.py)：11 个测试定义；Broker contracts and filesystem attacks; real Docker evidence is separate.
 - [test_expert_routing.py](test_expert_routing.py)：7 个测试定义；Routing and model projections; these are mechanism checks, not model scores.
@@ -129,7 +129,7 @@ Python 测试脚本：148；Node 测试脚本：24；辅助脚本：11。
 - [test_pd_transport_benchmark.py](test_pd_transport_benchmark.py)：4 个测试定义；Receipt contracts for 12 native 512-KiB writes per rank, using deterministic local buffers.
 - [test_pd_workload.py](test_pd_workload.py)：12 个测试定义
 - [test_pd_workspace.py](test_pd_workspace.py)：7 个测试定义；Owner audit of run-scoped container tmpfs and shared staging, including failure recovery.
-- [test_pilot_infra.py](test_pilot_infra.py)：40 个测试定义；Business behavior fixtures; these are not actual SGLang/GPU evaluations.
+- [test_pilot_infra.py](test_pilot_infra.py)：41 个测试定义；Business behavior fixtures; these are not actual SGLang/GPU evaluations.
 - [test_plan_result_ui.py](test_plan_result_ui.py)：1 个测试定义；Run the thin UI plugin's history and delivery-action lifecycle checks.
 - [test_plan_revision.py](test_plan_revision.py)：9 个测试定义；Plan changes use the same domain operation from chat and Web, with no execution.
 - [test_preview_controls.py](test_preview_controls.py)：2 个测试定义

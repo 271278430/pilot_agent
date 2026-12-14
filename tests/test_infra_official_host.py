@@ -411,7 +411,10 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
                 assert after["task"]["state"]["status"] == "paused" and after["budget"] == before["budget"] and not seen
                 assert "test-current-service" not in after["actions"]
                 task = service.store.update(task["id"], execution_mode="manual")
-                task = service.control(task["id"], "resume", {"request_id": "verify-fixture", "expected_revision": task["revision"]})["task"]
+                rpc(client, "resource-session-permission", {"session_id": session, "mode": "review"}, "pilot-infra-api")
+                resume = {"session_id": session, "request_id": "verify-fixture", "expected_revision": task["revision"]}
+                task = rpc(client, "resume", resume, "pilot-infra-api")["task"]
+                assert task["state"]["execution_mode"] == "manual" and not seen
                 recorded = service.submit(task, "test", candidate["id"])["job_id"]
                 run(tmp_path, recorded, FakeEngine, lambda *args: {})
                 task = service.store.get(task["id"])

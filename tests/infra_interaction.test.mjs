@@ -431,7 +431,7 @@ test('pause interrupts the actual native catalog child id before cancelling the 
 
 test('Owner start and resume direct the bound root to its current deployment candidate and evidence', async () => {
   const calls=[], prompts=[]
-  const task={id:'task',plan:{kind:'deploy_verify'},state:{status:'running'}}
+  const task={id:'task',revision:2,plan:{kind:'deploy_verify'},state:{status:'running'}}
   const rpc=rpcFixture(async operation=>{
     calls.push(operation)
     return {task}
@@ -442,7 +442,7 @@ test('Owner start and resume direct the bound root to its current deployment can
   for (const endpoint of ['start','resume']) {
     const reply=await rpc(endpoint,'root',{request_id:endpoint+'-request',expected_revision:1})
     assert.equal(reply.ok,true)
-    assert.deepEqual(calls.splice(0),['infra-view','infra-bind','infra-'+endpoint])
+    assert.deepEqual(calls.splice(0),['infra-view','infra-bind','infra-'+endpoint,'infra-view'])
     const prompt=prompts.pop()
     assert.equal(prompt.sessionId,'root')
     assert.equal(prompt.requestId,'infra-control-'+endpoint+'-request')
@@ -452,12 +452,106 @@ test('Owner start and resume direct the bound root to its current deployment can
   }
   for (const plan of [{kind:'diagnose_repair'},{kind:'deploy_verify',engine_source_profile:'engine'}]) {
     task.plan=plan
+    task.revision=3
     assert.equal((await rpc('resume','root',{request_id:'resume-other',expected_revision:2})).ok,true)
     assert.doesNotMatch(prompts.pop().content[0].text,/baseline_candidate/)
   }
   task.state.execution_mode='manual'
+  task.revision=4
   assert.equal((await rpc('resume','root',{request_id:'owner-resume',expected_revision:3})).ok,true)
   assert.equal(prompts.length,0)
+  task.state.execution_mode='agent'
+  for(const status of ['paused','cancelled','running']){
+    task.state.status=status
+    const revision=status==='running'?1:3
+    assert.equal((await rpc('resume','root',{request_id:'resume-request',expected_revision:revision})).ok,true)
+    assert.equal(prompts.length,0)
+  }
+})
+
+test('a successful control response does not wake a root whose live mode changed before admission',async()=>{
+  let reads=0
+  const prompts=[],task={id:'task',revision:2,plan:{kind:'deploy_verify'},state:{status:'running',execution_mode:'agent'}}
+  const rpc=rpcFixture(async op=>{
+    if(op==='infra-view'&&++reads===2)return {task:{...task,state:{...task.state,execution_mode:'manual'}}}
+    return {task}
+  },{
+    sessionController:{resolveAgent:async()=>({agent:{session:{}}}),prompt:async payload=>prompts.push(payload)},
+    sandboxPolicy:{resolve:()=>({mode:'workspace-write'})},
+  })
+  const reply=await rpc('resume','root',{request_id:'manual-during-resume',expected_revision:1})
+  assert.equal(reply.ok,true)
+  assert.equal(reply.value.task.state.execution_mode,'manual')
+  assert.deepEqual(prompts,[])
+})
+
+function settlementFixture(handler){
+  const hooks=new Map(),prompts=[],calls=[]
+  const agent={id:'root',status:'idle',session:{header:{}}}
+  const request=async (op,id,role,args)=>{calls.push(op);return handler(op,args)}
+  const rpc=rpcFixture(request,{
+    on:(event,listener)=>hooks.set(event,listener),agentPresets:{composedPreset:()=> 'infra-lead'},
+    agents:{get:()=>agent},subagents:{listChildren:async()=>[]},pilotWorkspace:{request,waitTree:async()=>{}},
+    sessionController:{prompt:async message=>prompts.push(message.requestId),cancel:async()=>{}},
+  })
+  hooks.get('agent/created')({agent})
+  return {rpc,calls,prompts,check(){hooks.get('agent/status')({agent,status:'idle'});return new Promise(setImmediate)}}
+}
+
+test('asset settlement reconciles without waking a paused, manual or managed task',async()=>{
+  for(const [status,mode,kind,notify] of [
+    [null,null,null,true],['running',undefined,'deploy_verify',true],['running','agent','deploy_verify',true],
+    ['running','manual','deploy_verify',false],['paused','agent','deploy_verify',false],['cancelled','agent','deploy_verify',false],
+    ['running','managed','capacity_calibration',false],
+  ]){
+    const task=status&&{id:'task',plan:{kind},state:{status,execution_mode:mode,active_job:'another-job'}}
+    const fixture=settlementFixture(op=>op==='infra-asset-monitor'?[{id:'download'}]:{task,events:[]})
+    await fixture.check()
+    assert.deepEqual(fixture.prompts,notify?['infra-settled-asset-download']:[])
+    assert.deepEqual(fixture.calls,['infra-asset-monitor','infra-view',...(notify?['infra-asset-notified']:[])])
+  }
+})
+
+test('job notification rechecks the task after a stale view and retries only an unacknowledged job',async()=>{
+  const event={kind:'job_settled',seq:41,data:{id:'job',action:'test',status:'completed'}}
+  for(const change of ['manual','paused','revision','binding','already-notified','overlapping-pause']){
+    let reads=0,release,entered
+    const reading=new Promise(resolve=>{entered=resolve}),gate=new Promise(resolve=>{release=resolve})
+    const task={id:'task',revision:2,state:{status:'running',execution_mode:'agent',notified_jobs:[]}}
+    const fixture=settlementFixture(async op=>{
+      if(op==='infra-asset-monitor')return []
+      if(op==='infra-view'){
+        reads++
+        if(reads===2){
+          entered()
+          const old=structuredClone(task)
+          await gate
+          if(change==='overlapping-pause')return {task:old,events:[event]}
+        }
+        return {task:structuredClone(task),events:[event]}
+      }
+      if(op==='infra-notified')task.state.notified_jobs=['job']
+      return {task}
+    })
+    const first=fixture.check()
+    await reading
+    if(change==='manual')task.state.execution_mode='manual'
+    if(change==='paused')task.state.status='paused'
+    if(change==='revision')task.revision++
+    if(change==='binding')task.id='different'
+    if(change==='already-notified')task.state.notified_jobs=['job']
+    if(change==='overlapping-pause'){
+      task.state.status='paused'
+      assert.equal((await fixture.rpc('pause','root',{request_id:'pause-now',expected_revision:2})).ok,true)
+    }
+    release()
+    await first
+    assert.deepEqual(fixture.prompts,[],change)
+    assert.ok(!fixture.calls.includes('infra-notified'),change)
+    task.id='task';task.state.status='running';task.state.execution_mode='agent'
+    await fixture.check()
+    assert.deepEqual(fixture.prompts,change==='already-notified'?[]:['infra-settled-job'],change)
+  }
 })
 
 test('native settlement notification contains only a Job reference and preserves raw evidence', async () => {

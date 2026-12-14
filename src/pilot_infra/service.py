@@ -634,8 +634,12 @@ class InfraService:
     def control(self, task_id, action, args, role="owner"):
         if role != "owner":
             raise ValueError("Task controls and budget require the Web owner")
-        request = Control.model_validate(args)
         task = self.store.get(task_id)
+        takeover = action == "engine-manual"
+        legacy_takeover = takeover and not args
+        if legacy_takeover:
+            args = {"request_id": f"legacy-manual-{task_id}", "expected_revision": task["revision"]}
+        request = Control.model_validate(args)
         payload = {"action": action, **request.model_dump()}
         previous, operation = False, None
         with self.store.db() as db:
@@ -653,16 +657,31 @@ class InfraService:
                 (task_id, request.request_id),
             ).fetchone()
             if old:
-                if json.loads(old[0]) != payload:
+                original = json.loads(old[0])
+                if legacy_takeover and original.get("action") == action:
+                    payload["expected_revision"] = original["expected_revision"]
+                if original != payload:
                     raise ValueError("Control ID conflict")
                 previous = True
             elif task["revision"] != request.expected_revision:
                 raise ValueError("Task revision conflict; reload before retrying")
-            elif action not in self.actions(task):
-                raise ValueError("Action unavailable for the current task state")
             # Reserve control before any external side effect. Unsettled controls
             # remain auditable and may only reconcile, never blindly replay.
             if not previous:
+                if takeover:
+                    status = task["state"]["status"]
+                    if (not task["plan"].get("engine_source_profile") or self.owner(task)["id"] != task_id
+                            or task["state"].get("active_job")):
+                        raise ValueError("Manual source operations require an idle engine deployment task")
+                    if legacy_takeover and status != "running":
+                        raise ValueError("Review the current task revision before starting manual execution")
+                    if status not in {"draft", "paused", "failed", "running"}:
+                        raise ValueError("Completed deployments only allow reviewed rollback")
+                    self.resources.check_task(task, "source_write")
+                    if status != "running":
+                        action = "start" if status == "draft" else "resume"
+                if action != "engine-manual" and action not in self.actions(task):
+                    raise ValueError("Action unavailable for the current task state")
                 if action in {"start", "resume"}:
                     self.validate(task["plan"])
                     owner = self.owner(task)
@@ -678,17 +697,20 @@ class InfraService:
                             "INSERT OR IGNORE INTO locks VALUES(?,?)", (resource, owner["id"])
                         )
                     manual_experiment = action == "resume" and task["state"].get("owner_optimization_id")
+                    resume_manual = action == "resume" and task["state"].get("execution_mode") == "manual"
                     task["state"].update(
                         status="running",
                         phase="optimization" if manual_experiment else "inspect",
                         error=None,
-                        execution_mode="manual" if manual_experiment else "agent",
+                        execution_mode="manual" if takeover or manual_experiment or resume_manual else "agent",
                         deadline_epoch=time.time() + task["plan"]["deadline_seconds"],
                     )
                     if manual_experiment and grant:
                         task["state"]["deadline_epoch"] = min(task["state"]["deadline_epoch"], grant["expires_at"])
                     if task["plan"]["kind"] == "capacity_calibration":
                         operation = self.claim_calibration(db, task, grant)
+                elif takeover:
+                    task["state"]["execution_mode"] = "manual"
                 elif action in {"pause", "cancel"}:
                     task["state"].update(
                         status="paused" if action == "pause" else "cancelled", phase=action
@@ -705,6 +727,9 @@ class InfraService:
                     "UPDATE tasks SET revision=revision+1,state=? WHERE id=?",
                     (json.dumps(task["state"]), task_id),
                 )
+                if takeover:
+                    db.execute("INSERT INTO events(task_id,kind,data,created) VALUES(?,?,?,?)",
+                               (task_id, "execution_mode", json.dumps({"mode": "manual", "source": "owner-web"}), now()))
                 if task["plan"]["kind"] == "capacity_calibration":
                     db.execute("INSERT INTO events(task_id,kind,data,created) VALUES(?,?,?,?)",
                                (task_id, "control", json.dumps(payload), now()))
@@ -1374,11 +1399,11 @@ class InfraService:
         self.resources.check_task(owner, "rollback", candidate)
         if measured.get("candidate_digest") != candidate["digest"]:
             raise ValueError("Rollback candidate differs from historical acceptance")
+        changes = {}
         if task["state"]["status"] != "running":
             if task["state"]["status"] != "completed":
                 raise ValueError("Start or resume the task before rollback")
-            self.store.update(
-                task["id"],
+            changes.update(
                 status="running",
                 phase="rollback",
                 outcome={},
@@ -1389,7 +1414,9 @@ class InfraService:
                 deadline_epoch=time.time() + task["plan"]["deadline_seconds"],
             )
         if manual:
-            self.store.update(task["id"], execution_mode="manual")
+            changes["execution_mode"] = "manual"
+        if changes:
+            self.store.update(task["id"], **changes)
         self.store.event(
             task["id"],
             "rollback_requested",
@@ -1935,25 +1962,7 @@ class InfraService:
                 raise ValueError("Engine management requires authenticated Owner")
             task = self.task(session_id)
             if endpoint == "engine-manual":
-                if (
-                    not task["plan"].get("engine_source_profile")
-                    or task["id"] != self.owner(task)["id"]
-                    or task["state"].get("active_job")
-                ):
-                    raise ValueError(
-                        "Manual source operations require an idle engine deployment task"
-                    )
-                self.resources.check_task(task, "source_write")
-                action = "start" if task["state"]["status"] == "draft" else "resume"
-                if task["state"]["status"] in {"draft", "paused", "failed"}:
-                    self.control(task["id"], action, args, role)
-                elif task["state"]["status"] != "running":
-                    raise ValueError("Completed deployments only allow reviewed rollback")
-                self.store.update(task["id"], execution_mode="manual")
-                self.store.event(
-                    task["id"], "execution_mode", {"mode": "manual", "source": "owner-web"}
-                )
-                return self.view(self.store.get(task["id"]))
+                return self.control(task["id"], endpoint, args, role)
             if endpoint in {"engine-finish", "engine-agent"}:
                 experiment = args.get("experiment_id")
                 if args and (set(args) != {"experiment_id"} or not isinstance(experiment, str) or not re.fullmatch("[a-f0-9]{32}", experiment)):
@@ -1973,7 +1982,7 @@ class InfraService:
                         raise ValueError("Idle manual task required before returning to Agent")
                     state.pop("owner_optimization_id", None)
                     state["execution_mode"] = "agent"
-                    db.execute("UPDATE tasks SET state=? WHERE id=?", (json.dumps(state), task["id"]))
+                    db.execute("UPDATE tasks SET revision=revision+1,state=? WHERE id=?", (json.dumps(state), task["id"]))
                     db.execute("INSERT INTO events(task_id,kind,data,created) VALUES(?,?,?,?)",
                                (task["id"], "execution_mode", json.dumps({"mode": "agent", "source": "owner-web", "experiment_id": experiment}), now()))
                 self.store.sync(task)
@@ -2195,13 +2204,16 @@ class InfraService:
                 self.store.sync(task)
             return self.view(self.store.get(task["id"]), verify_service=False)
         if endpoint == "notified":
-            ids = task["state"].get("notified_jobs", [])
-            observed = {
-                e["data"]["id"] for e in self.store.events(task["id"]) if e["kind"] == "job_settled"
-            }
-            if role != "owner" or not set(args["job_ids"]).issubset(observed):
-                raise ValueError("Only actual settled jobs can be acknowledged")
-            return self.store.update(
-                task["id"], notified_jobs=sorted(set(ids) | set(args["job_ids"]))
-            )
+            with self.store.db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                observed = {r[0] for r in db.execute(
+                    "SELECT json_extract(data,'$.id') FROM events WHERE task_id=? AND kind='job_settled'", (task["id"],)
+                )}
+                if role != "owner" or not set(args["job_ids"]).issubset(observed):
+                    raise ValueError("Only actual settled jobs can be acknowledged")
+                state = json.loads(db.execute("SELECT state FROM tasks WHERE id=?", (task["id"],)).fetchone()[0])
+                state["notified_jobs"] = sorted(set(state.get("notified_jobs", [])) | set(args["job_ids"]))
+                db.execute("UPDATE tasks SET state=? WHERE id=?", (json.dumps(state), task["id"]))
+            self.store.sync(task)
+            return self.store.get(task["id"])
         raise ValueError("Unknown Infra endpoint")

@@ -4635,7 +4635,7 @@
   "默认auto先由主控处理；模型理解当前输入并选择回复、工具或协作。": "By default auto is handled by the master first; the model understands the current input and selects responses, tools, or collaborations.",
   "默认主目录在Pilot Host服务器；公开desired/applied配置在 .local/host-settings.json；Key在Host原生私有凭据库。": "The default home directory is in the Pilot Host server; the public desired/applied configuration is in .local/host-settings.json; the key is in the Host's native private credential library.",
   "需要时由所有者保存新上限，或留空取消累计上限；已用账本保留。": "The owner can save the new limit when needed, or leave it blank to cancel the cumulative limit; the used ledger is retained.",
-  "需要智能体继续时点击交回智能体执行，它沿用当前候选、批准和证据。": "When you need the agent to continue, click Submit Agent Execution, which inherits the current candidates, approvals, and evidence.",
+  "暂停后点“继续”会保留手动控制。要让智能体继续处理原候选、批准和证据，点“交回智能体执行”。": "Resuming a paused manual task keeps you in control. To have the agent continue with the existing candidates, approvals and evidence, return the task to the agent.",
   "非root / 禁网无GPU；不挂宿主控制目录": "Non-root/no network, no GPU; no host control directory",
   "非root / 禁网无GPU；与MCP独立配额": "Non-root/no GPU; independent quota from MCP",
   "非root/禁网/无GPU/只读根与输入；私有tmpfs及CPU/RAM/PIDs限额，超时、取消、卸载与确切身份清理。": "Non-root/forbidden network/no GPU/read-only root and input; private tmpfs and CPU/RAM/PIDs limits, timeout, cancellation, uninstall and exact identity cleanup.",

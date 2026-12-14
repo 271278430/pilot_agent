@@ -4,9 +4,18 @@ export const name = 'pilot-infra-domain'
 export const inject = ['connection', 'pilotWorkspace', 'pilotHostSettings', 'sessionController', 'workspaceRegistry', 'agents', 'subagents', 'agentPresets', 'permissionPresets', 'sandboxPolicy']
 export function apply(ctx) {
   const distributedTask = task => ['distributed_pd','distributed_ray'].includes(task?.kind)
-  const pending = new Map(), cleaning = new Set(), checking = new Set(), abort = new AbortController()
+  const pending = new Map(), cleaning = new Set(), checking = new Map(), abort = new AbortController()
   ctx.effect(() => () => abort.abort())
   const bridge = (operation, id, args = {}, signal) => ctx.pilotWorkspace.request('infra-' + operation, id, 'owner', args, signal)
+  function agentControls(task) {
+    const state=task?.state
+    return state?.status==='running' && (state.execution_mode??'agent')==='agent'
+      && !state.owner_optimization_id && !state.authority_stop_reason && task.plan?.kind!=='capacity_calibration'
+  }
+  function unnotifiedJobs(view) {
+    const notified=view.task.state.notified_jobs??[]
+    return view.events.filter(event=>event.kind==='job_settled'&&!notified.includes(event.data.id))
+  }
   async function resolveAgent(id) {
     const found = await ctx.sessionController.resolveAgent(SessionId(id))
     if ('error' in found) throw found.error
@@ -304,7 +313,10 @@ export function apply(ctx) {
       }
       const view = await bridge(endpoint, id, args, signal)
       if (view.task?.plan?.kind === 'capacity_calibration') return { ...view, sessionId: id }
-      if (['start', 'resume'].includes(endpoint)&&view.task?.state?.execution_mode!=='manual') {
+      if (['start', 'resume'].includes(endpoint)&&agentControls(view.task)&&view.task.revision===args.expected_revision+1) {
+        const current=await bridge('view',id,{verify_service:false},signal)
+        if(!agentControls(current.task)||current.task.id!==view.task.id||current.task.revision!==view.task.revision)
+          return {...current,sessionId:id}
         const workflow = view.task?.plan?.kind === 'deploy_verify' && !view.task.plan.engine_source_profile
           ? 'When current facts supply baseline_candidate, its model and image match the grant. Pass it unchanged to pilot_infra_candidate. For a saved candidate, inspect its last Job and evidence. Use pilot_infra_launch for an untried candidate, then pilot_infra_test for the running service when independent testing is due. Diagnose a failed Job from its evidence and reconcile an unknown result before retrying.'
           : 'Continue from the registered candidates and evidence for the current task kind.'
@@ -337,6 +349,7 @@ export function apply(ctx) {
         if (cleaning.has(key)||(active&&!mayInterrupt)) throw new Error('A task operation is still being settled')
         if (cleanup) cleaning.add(key)
         else pending.set(key,endpoint)
+        if (checking.has(key)) checking.set(key,false)
         claimed=true
       }
       return { ok: true, value: await work(endpoint, payload ?? {}, signal) }
@@ -348,23 +361,29 @@ export function apply(ctx) {
   ctx.on('agent/disposed', ({ agent }) => roots.delete(agent.id))
   async function check(agent, idle = false) {
     if (ctx.agentPresets.composedPreset(agent.ctx) !== 'infra-lead') return
-    if (checking.has(agent.id)) return
-    checking.add(agent.id)
+    const id=String(agent.id)
+    if (checking.has(id)||pending.has(id)||cleaning.has(id)) return
+    checking.set(id,true)
+    const read=()=>bridge('view',id,{verify_service:false},abort.signal)
     try {
+      let assets
+      try { assets=await bridge('asset-monitor',id,{},abort.signal) }
+      catch(error) { if(abort.signal.aborted)throw error }
+      const view=await read()
+      if(!checking.get(id)||!(view?.task===null||agentControls(view?.task)))return
       try {
-        const assets=await bridge('asset-monitor',String(agent.id),{},abort.signal)
         if (Array.isArray(assets)&&assets.length) {
           const operation=assets.at(-1)
           await ctx.sessionController.prompt({sessionId:agent.id,requestId:'infra-settled-asset-'+operation.id,mode:'queue',content:[{type:'text',text:'The approved node asset operation settled. Read pilot_infra_asset_status for operation '+operation.id+'. This is asset preparation, not model deployment or task completion. Do not replay an unknown operation or create a default task.'}]},abort.signal)
           await bridge('asset-notified',String(agent.id),{operation_id:operation.id},abort.signal)
         }
       } catch(error) { if(abort.signal.aborted)throw error }
-      const view = await bridge('view', String(agent.id), {verify_service:false}, abort.signal)
-      if (!view.task || view.task.state.status !== 'running') return
-      if (view.task.state.execution_mode==='manual' || view.task.plan?.kind==='capacity_calibration') return
-      const notified = view.task.state.notified_jobs ?? []
-      const settled = view.events.filter(e => e.kind === 'job_settled' && !notified.includes(e.data.id))
-      if (settled.length) {
+      if (!checking.get(id)||!view.task) return
+      if (unnotifiedJobs(view).length) {
+        const current=await read()
+        if(!checking.get(id)||!agentControls(current.task)||current.task.id!==view.task.id||current.task.revision!==view.task.revision)return
+        const settled=unnotifiedJobs(current)
+        if(!settled.length)return
         const event = settled[settled.length - 1]
         await ctx.sessionController.prompt({ sessionId: agent.id, requestId: 'infra-settled-' + event.data.id, mode: 'queue',
           content: [{ type: 'text', text: 'The bounded Infra Job settled. This is progress, not completion. Current domain facts contain its summary. Read only the needed registered evidence, then choose the next operation. Job reference: ' + JSON.stringify({event_id:event.seq,job_id:event.data.id,action:event.data.action,candidate_id:event.data.candidate_id,status:event.data.status,evidence:event.data.evidence}) }] }, abort.signal)
@@ -373,16 +392,15 @@ export function apply(ctx) {
         // A timer may have overlapped the idle edge. Settle the official tree
         // again so that an active child cannot be mistaken for abandonment.
         await ctx.pilotWorkspace.waitTree(agent, abort.signal)
-        const current = await bridge('view', String(agent.id), {verify_service:false}, abort.signal)
+        const current = await read()
         const state = current.task?.state
-        if (!state || current.task.id !== view.task.id || state.status !== 'running'
-          || state.execution_mode === 'manual' || state.active_job || agent.status !== 'idle') return
+        if (!checking.get(id)||!agentControls(current.task)||current.task.id !== view.task.id||state.active_job||agent.status !== 'idle') return
         // A Job can finish while waitTree is waiting for the expert. Let the
         // next settlement pass notify the root before declaring it idle.
-        if (current.events.some(e => e.kind === 'job_settled' && !(state.notified_jobs ?? []).includes(e.data.id))) return
+        if (unnotifiedJobs(current).length) return
         await bridge('idle', String(agent.id), {expected_revision: current.task.revision}, abort.signal)
       }
-    } finally { checking.delete(agent.id) }
+    } finally { checking.delete(id) }
   }
   ctx.on('agent/status', ({ agent, status }) => {
     if (status !== 'idle' || !roots.has(agent.id)) return
