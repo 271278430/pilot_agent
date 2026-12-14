@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import multiprocessing
 import threading
 import time
@@ -508,27 +509,33 @@ def test_release_settles_fixed_window_while_new_traffic_continues(serving, strea
     ("no_reference", "quality_sample_shortfall"), ("no_requests", "request_sample_shortfall"),
     ("within_gates", None), ("inflight_failure", "quality_rate"),
 ])
-def test_retention_closes_the_original_full_traffic_window_before_retiring_the_baseline(serving, scenario, reason):
+def test_retention_closes_the_original_full_traffic_window_before_retiring_the_baseline(serving, monkeypatch, scenario, reason):
     ctl, deploy, _, _, _, _, entered, resume, _, _ = serving
     base, candidate = deploy(0), deploy(1)
     call(ctl, "create", task_id=base)
     call(ctl, "release", expected_revision=1, request_id="full-observation", candidate_task_id=candidate,
-         steps=[50, 100], min_samples=1, min_quality_rate=None if scenario == "no_requests" else 1.)
+         steps=[50, 100], rollback_seconds=2, min_samples=1, min_quality_rate=None if scenario == "no_requests" else 1.)
     for rid in route_ids().values():
         call(ctl, "generate", request_id=rid, prompt="reference", expected_output="ok")
-    assert call(ctl, "reconcile")["release"]["state"] == "retained"
+    promoted = call(ctl, "reconcile")["release"]
+    until = promoted["since"] + 2
+    assert promoted["state"] == "retained" and promoted["retain_until"] == until
+    now = until
+    clock = SimpleNamespace(time=lambda: now, sleep=time.sleep, monotonic=time.monotonic,
+                            perf_counter=time.perf_counter, perf_counter_ns=time.perf_counter_ns)
+    monkeypatch.setattr("pilot_infra.serving_control.time", clock)
+    monkeypatch.setattr("pilot_infra.serving_requests.time", clock)
     if scenario != "no_requests":
-        call(ctl, "generate", request_id="full-traffic", prompt="test",
-             expected_output=None if scenario == "no_reference" else "ok")
+        receipt = call(ctl, "generate", request_id="full-traffic", prompt="test",
+                       expected_output=None if scenario == "no_reference" else "ok")
+        assert receipt["started"] == until
     with ThreadPoolExecutor(1) as pool:
         pending = None
         try:
             if scenario == "inflight_failure":
                 pending = pool.submit(call, ctl, "generate", request_id="inflight", prompt="wait", expected_output="incorrect")
                 assert entered.wait(10)
-            until = time.time()
-            with ctl.infra.store.db() as db:
-                db.execute("UPDATE serving_services SET release=json_set(release,'$.retain_until',?)", (until,))
+            now = math.nextafter(until, math.inf)
             if pending:
                 waiting = call(ServingControl(ctl.infra), "reconcile")
                 assert waiting["release"]["state"] == "retained" and waiting["members"][0]["role"] == "reserve"
@@ -536,7 +543,8 @@ def test_retention_closes_the_original_full_traffic_window_before_retiring_the_b
             resume.set()
         if pending:
             assert pending.result(10)["status"] == "succeeded"
-    call(ctl, "generate", request_id="outside-window", prompt="later reference", expected_output="ok")
+    outside = call(ctl, "generate", request_id="outside-window", prompt="later reference", expected_output="ok")
+    assert outside["status"] == "succeeded" and outside["started"] == now
     final = call(ServingControl(ctl.infra), "reconcile")
     release = final["release"]
     assert release["state"] == ("rolled_back" if reason else "completed")

@@ -679,7 +679,7 @@ class ServingControl:
         if release["percent"] == 100:
             db.execute("UPDATE serving_members SET role='reserve' WHERE service_id=? AND role='baseline'", (sid,))
             db.execute("UPDATE serving_members SET role='baseline' WHERE service_id=? AND role='canary'", (sid,))
-            release.update(state="retained", retain_until=time.time() + release["rollback_seconds"])
+            release.update(state="retained", retain_until=release["since"] + release["rollback_seconds"])
             db.execute("UPDATE serving_services SET desired=? WHERE service_id=?", (json.dumps([release["candidate_task_id"]]), sid))
         db.execute("UPDATE serving_services SET release=? WHERE service_id=?", (json.dumps(release), sid))
         self.record(db, sid, "advance_release", {"percent": release["percent"]})
