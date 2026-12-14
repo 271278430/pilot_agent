@@ -291,6 +291,112 @@ def test_draft_cannot_build_and_wrong_root_cannot_edit(tmp_path):
     assert FakeRemote.attempts == 0
 
 
+@pytest.mark.pilot_scenario("resource_selection", workflow="asset_lifecycle")
+def test_owner_retires_reviewed_recipe_after_cleanup_and_keeps_frozen_results(tmp_path, capsys):
+    from pilot_host.bridge import HostDomain
+    from pilot_host.business_cli import main
+    from pilot_infra.usage_guide import current_guide
+
+    builds = service(tmp_path)
+    host = HostDomain(tmp_path)
+    legacy = tmp_path / ".local/workbench-profiles.json"
+    initial = legacy.read_bytes()
+    profile = builds.catalog()["profiles"][0]
+    review = {"profile_id": profile["id"], "expected_revision": profile["revision"], "expected_digest": profile["profile_digest"]}
+    task = builds.bind(builds.create(plan())["id"], "review-root")
+    for action in ("draft", "prepared"):
+        if action == "prepared":
+            builds.prepare(task["id"])
+        with pytest.raises(ValueError, match="先清理"):
+            host.call("infra-workbench-retire-profile", role="owner", arguments=review)
+    builds.freeze(task["id"])
+    builds.run({"task_id": task["id"], "request_id": "checked-candidate", "candidate_id": "c1"})
+    restored = builds.cleanup(task["id"])
+    original = builds.execution_snapshot(restored)
+    bundle = builds.export_source({"task_id": task["id"], "candidate_id": "c1"}, downloading=True)
+    with pytest.raises(ValueError, match="owner"):
+        host.call("infra-workbench-retire-profile", role="infra-lead", arguments=review)
+    for changes in ({"expected_digest": "a" * 64}, {"expected_revision": 1}, {"profile_id": "another"}):
+        with pytest.raises(ValueError, match="版本或摘要"):
+            builds.retire_profile({**review, **changes})
+    reviewed = tmp_path / "retire.json"
+    reviewed.write_text(json.dumps(review))
+    main(["--root", str(tmp_path), "software", "retire-profile", "--file", str(reviewed)])
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["retired"] and receipt["revision"] == 1
+    assert host.call("infra-workbench-retire-profile", role="owner", arguments=review) == receipt
+    assert legacy.read_bytes() == initial and builds.catalog()["profiles"] == []
+    assert current_guide(SimpleNamespace(root=tmp_path, assets=SimpleNamespace(read=lambda: {})))["configuration"]["cpu_executors"] == 0
+    assert builds.execution_snapshot(restored) == original and builds.task(task["id"]) == restored
+    assert builds.export_source({"task_id": task["id"], "candidate_id": "c1"}, downloading=True) == bundle
+    assert builds.create(plan(), "review-root") == restored
+    assert builds.create(plan()) == restored
+    with pytest.raises(ValueError, match="identity changed"):
+        builds.create(plan(), "foreign-root")
+    with pytest.raises(ValueError, match="not registered"):
+        builds.create({**plan(), "request_id": "new-task-after-retirement"})
+
+
+def test_reusing_retired_musa_recipe_id_cannot_apply_stale_writes(tmp_path):
+    builds = service(tmp_path)
+    recipe = {"id": "fixture", "label": "MUSA RMS", "server_id": "fixture-server",
+              "image_digest": "sha256:" + "d" * 64, "template": "rmsnorm_musa"}
+    def review():
+        profile = builds.catalog()["profiles"][0]
+        return {"profile_id": profile["id"], "expected_revision": profile["revision"], "expected_digest": profile["profile_digest"]}
+
+    old = review()
+    assert builds.save_profile({"recipe": recipe})["revision"] == 1
+    with pytest.raises(ValueError, match="版本或摘要"):
+        builds.retire_profile(old)
+    current = review()
+    receipt = builds.retire_profile(current)
+    assert receipt["revision"] == 2 and builds.catalog()["profiles"] == []
+    with pytest.raises(ValueError, match="版本冲突"):
+        builds.save_profile({"recipe": recipe})
+    assert builds.save_profile({"recipe": {**recipe, "label": "Second registration"}, "expected_revision": 2})["revision"] == 3
+    with pytest.raises(ValueError, match="版本或摘要"):
+        builds.retire_profile(current)
+    assert builds.profile("fixture")["label"] == "Second registration"
+
+
+def test_recipe_retirement_refuses_missing_frozen_materials_and_unreleased_resources(tmp_path):
+    builds = service(tmp_path)
+    profile = builds.catalog()["profiles"][0]
+    review = {"profile_id": profile["id"], "expected_revision": profile["revision"], "expected_digest": profile["profile_digest"]}
+    task = builds.cleanup(builds.create(plan())["id"])
+    with builds.store.db() as db:
+        db.execute("INSERT INTO locks(resource,task_id) VALUES(?,?)", ("test-reservation", task["id"]))
+    with pytest.raises(ValueError, match="先清理"):
+        builds.retire_profile(review)
+    builds.store.release(task["id"])
+    path = tmp_path / ".local/build-executors" / (task["id"] + ".json")
+    snapshot = json.loads(path.read_bytes())
+    path.write_text(json.dumps({**snapshot, "materials": {}}))
+    with pytest.raises(ValueError, match="冻结材料"):
+        builds.retire_profile(review)
+    assert builds.catalog()["profiles"] == [profile]
+
+
+def test_workbench_create_rechecks_recipe_after_its_registration_changes(tmp_path, monkeypatch):
+    builds = service(tmp_path)
+    profile = builds.catalog()["profiles"][0]
+    review = {"profile_id": profile["id"], "expected_revision": profile["revision"], "expected_digest": profile["profile_digest"]}
+    original = builds.profile
+
+    def replaced_after_read(profile_id):
+        selected = original(profile_id)
+        monkeypatch.setattr(builds, "profile", original)
+        receipt = builds.retire_profile(review)
+        builds.save_profile({"expected_revision": receipt["revision"], "recipe": {**selected, "label": "Second registration"}})
+        return selected
+
+    monkeypatch.setattr(builds, "profile", replaced_after_read)
+    with pytest.raises(ValueError, match="版本或摘要"):
+        builds.create(plan())
+    assert builds.catalog()["tasks"] == []
+
+
 def test_lost_reply_is_recovered_without_relaunch_and_receipt_is_idempotent(tmp_path):
     s = service(tmp_path)
     t = s.create(plan(), "root-one")

@@ -111,6 +111,9 @@ def execute_probe(code, probe):
 
 
 def test_network_registration_binds_isolation_members_and_container_addresses():
+    from pilot_infra import fleet_worker
+    from pilot_infra.ray_site import source
+
     info = {"Id": SITE["network_id"], "Name": "pilot", "Scope": "swarm", "Driver": "overlay", "Internal": True,
             "Attachable": True, "Ingress": False, "Options": {"encrypted": ""}, "IPAM": {"Config": [{"Subnet": "10.40.0.0/24"}]},
             "Labels": {"pilot.ray.members": "a,b"}, "Containers": {"lb-pilot": {"Name": "pilot-endpoint"}}}
@@ -123,8 +126,9 @@ def test_network_registration_binds_isolation_members_and_container_addresses():
         DistributedPlan.model_validate({**plan("vllm_ray"), "ray_site": {**SITE, "head_address": "8.8.8.8"}})
     data = {"limits": {"cpu_cores": 2, "memory_gib": 4.5}, "model_path": "/models/bound", "site": SITE,
             "image_digest": "sha256:" + "f" * 64, "deadline": 100, "bootstrap": "trusted"}
-    argv = container_args(data, "owned", "GPU-uuid", {"pilot.ray.task": "bound"}, {"address": SITE["worker_address"]},
-                          SimpleNamespace(LEASE_SUPERVISOR="lease"))
+    data["vllm_uuid_compat"] = source("vllm_compat")
+    argv = container_args(data, "owned", "GPU-uuid", {"pilot.ray.task": "bound"}, {"address": SITE["worker_address"]}, fleet_worker)
+    assert argv.index(data["vllm_uuid_compat"]) < argv.index(data["bootstrap"])
     assert argv[0] == "create" and "--privileged" not in argv and "--publish" not in argv
     assert argv[argv.index("--network") + 1] == SITE["network_id"]
     assert argv[argv.index("--gpus") + 1] == "device=GPU-uuid" and "--read-only" in argv
@@ -191,7 +195,7 @@ def managed_ray_site(tmp_path, monkeypatch, loopback_vllm, online=True, *, chat=
             if cfg["serve"]:
                 for flag, value in (("--gpu-memory-utilization", "0.4"), ("--max-num-seqs", "4")):
                     assert cfg["serve"].count(flag) == 1 and cfg["serve"][cfg["serve"].index(flag) + 1] == value
-            assert source_digests().keys() == {"ray_node", "ray_bootstrap", "ray_worker_probe", "ray_site"}
+            assert source_digests().keys() == {"ray_node", "ray_bootstrap", "ray_worker_probe", "ray_site", "vllm_compat"}
             cid = hashlib.sha256((run + key).encode()).hexdigest()
             receipts[identity] = {**cfg["binding"], "gpu_uuid": data["gpu_uuid"], "rank": int(data["role"] == "worker"),
                     "bundle_index": int(data["role"] == "worker"), "container_id": cid, "host_gpu_pid": 1234,

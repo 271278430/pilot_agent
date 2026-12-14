@@ -859,7 +859,7 @@ def test_gpu_allocation_budget_needs_frozen_devices_and_measured_wall_time(defec
 @pytest.mark.parametrize("defect, reason", [
     (None, None), ("quality", "quality_gate_failed"), ("payload", "unmatched_input_payloads"),
     ("short", "incomplete_measurements"), ("missing", "missing_metric"), ("dropped", "workload_matrix_mismatch"),
-    ("protocol", "metrics_protocol_mismatch")])
+    ("protocol", "metrics_protocol_mismatch"), ("quality_set", "quality_set_mismatch"), ("custom_baseline", "quality_set_mismatch")])
 def test_comparison_aligns_cases_and_never_ranks_unpaired_or_incomplete_data(defect, reason):
     workload = {"input_lengths": [64, 256], "concurrency": [1], "requests_per_case": 2}
     cases = [{"input_length": length, "concurrency": 1, "attempted": 2, "successful": 2, "metric_samples": {"ttft": 2},
@@ -871,6 +871,14 @@ def test_comparison_aligns_cases_and_never_ranks_unpaired_or_incomplete_data(def
     b["cases"][1].update(ttft_p95_ms=10, output_tokens_per_second=57)
     if defect == "quality":
         b["gates"]["quality"] = False
+    elif defect in {"quality_set", "custom_baseline"}:
+        from pilot_infra.benchmark import quality_scope
+
+        cases = [{"prompt": "status", "expected_sha256": "a" * 64}]
+        a["quality_set"] = quality_scope({"quality_cases": cases})
+        if defect == "quality_set":
+            workload["quality_cases"] = cases
+            b["quality_set"] = quality_scope({"quality_cases": [{**cases[0], "expected_sha256": "b" * 64}]})
     elif defect == "payload":
         b["cases"][0]["input_payload_digests"].reverse()
     elif defect == "short":

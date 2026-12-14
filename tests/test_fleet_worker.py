@@ -621,7 +621,8 @@ def test_remote_launch_rejects_path_not_checked_with_image(tmp_path, monkeypatch
         worker.launch(tmp_path, request, uuid.uuid4().hex)
 
 
-@pytest.mark.parametrize("mode", ["resume", "ignored", "wrong_range", "corrupt_prefix", "expired"])
+@pytest.mark.parametrize("mode", ["resume", "ignored", "wrong_range", "corrupt_prefix", "expired",
+    pytest.param("rate_limited", marks=pytest.mark.pilot_scenario("resource_selection", workflow="asset_lifecycle"))])
 def test_interrupted_model_download_resumes_only_approved_pinned_content(tmp_path, monkeypatch, mode):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
@@ -640,6 +641,11 @@ def test_interrupted_model_download_resumes_only_approved_pinned_content(tmp_pat
             byte_range = self.headers.get("Range")
             requests.append((name, byte_range))
             blob = material[name]
+            if mode == "rate_limited" and len(requests) == 2:
+                self.send_response(429)
+                self.send_header("Retry-After", "60")
+                self.end_headers()
+                return
             if byte_range and mode != "ignored":
                 self.send_response(206)
                 start = 3 if mode == "wrong_range" else 4
@@ -690,15 +696,44 @@ def test_interrupted_model_download_resumes_only_approved_pinned_content(tmp_pat
                 with pytest.raises(worker.AssetIntegrityError, match="hash mismatch"):
                     prepare()
                 assert not partial.exists()
+            if mode == "rate_limited":
+                with pytest.raises(worker.urllib.error.HTTPError) as failure:
+                    prepare()
+                assert worker.model_source_retry(failure.value, 1000.1) == {"http_status": 429, "not_before_epoch": 1061}
+                failure.value.close()
+                assert partial.read_bytes() == data[:4]
             result = prepare()
             assert (Path(result["path"]) / "config.json").read_bytes() == data
             assert requests[:2] == [("config.json", None), ("config.json", "bytes=4-")]
-            assert result["resumed_bytes"] == (4 if mode == "resume" else 0)
+            assert result["resumed_bytes"] == (4 if mode in ("resume", "rate_limited") else 0)
             assert result["downloaded_bytes"] == manifest["bytes"] - result["resumed_bytes"]
             assert not list((tmp_path / "assets").rglob("*.part"))
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_model_source_throttling_settles_the_original_operation_with_verified_progress(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from urllib.error import HTTPError
+
+    op = uuid.uuid4().hex
+    request = {"action": "asset_prepare", "kind": "model", "source": {"kind": "huggingface"},
+               "deadline": time.time() + 60, "boot_id": "boot", "machine_identity": "node"}
+    path = worker.journal(tmp_path, op)
+    worker.atomic(path, {"request": request, "pid": 1, "status": "submitted"})
+    monkeypatch.setattr(worker, "alive", lambda _: True)
+    monkeypatch.setattr(worker, "identity", lambda: "node")
+    monkeypatch.setattr(worker, "boot", lambda: "boot")
+    monkeypatch.setattr(worker, "fcntl", SimpleNamespace(flock=lambda *_: None, LOCK_EX=1))
+    def throttled(*_):
+        worker.atomic(path, {**json.loads(path.read_text()), "progress": {"downloaded_bytes": 300}})
+        raise HTTPError("https://example.invalid/model", 429, "Too Many Requests", {"Retry-After": "60"}, None)
+    monkeypatch.setattr(worker, "perform", throttled)
+    worker.run_operation(tmp_path, op)
+    row = json.loads(path.read_text())
+    assert row["status"] == "failed" and row["progress"] == {"downloaded_bytes": 300}
+    assert row["source_retry"]["http_status"] == 429 and row["ended_at"] + 59 <= row["source_retry"]["not_before_epoch"] <= row["ended_at"] + 61
 
 
 @pytest.mark.parametrize(("corrupt", "slow"), [(False, False), (True, False), ("low_disk", False), (False, True)])

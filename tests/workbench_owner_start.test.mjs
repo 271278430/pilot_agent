@@ -31,6 +31,16 @@ for(const config of [{status:'draft'},{status:'restored'},{active:'unknown-op'},
 test('Preparation remains manual and does not prompt a model',async()=>{
   const f=fixture({status:'draft'}),r=await f.invoke('workbench-prepare');assert.equal(r.ok,true);assert.equal(f.prompts.length,0)
 })
+test('retire-profile passes the reviewed recipe identity through the Owner RPC only',async()=>{
+  const f=fixture(),args={profile_id:'rms',expected_revision:4,expected_digest:'a'.repeat(64)}
+  assert.equal((await f.invoke('workbench-retire-profile','guest',args)).ok,false)
+  assert.deepEqual(f.calls,[])
+  assert.equal((await f.invoke('workbench-retire-profile','owner',args)).ok,true)
+  assert.equal(f.calls.length,1)
+  assert.equal(f.calls[0].op,'infra-workbench-retire-profile')
+  assert.equal(f.calls[0].role,'owner')
+  assert.equal(f.calls[0].args.expected_digest,args.expected_digest)
+})
 test('Retrying create reuses an already bound Session',async()=>{
   const f=fixture(),r=await f.invoke('workbench-create');assert.equal(r.ok,true);assert.equal(r.value.sessionId,'root');assert.equal(f.prompts.length,0)
 })

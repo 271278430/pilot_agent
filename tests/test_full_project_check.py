@@ -320,7 +320,7 @@ def test_report_identifies_clean_and_modified_checkouts_without_listing_private_
     (9, 0, 1, False, False), (9, 0, 0, True, True),
 ])
 def test_product_scenarios_require_the_selected_workflows_to_finish(tmp_path, monkeypatch, total, skipped, code, complete, changed):
-    monkeypatch.setattr(full_project_check, "SCENARIO_WORKFLOWS", {g: ("primary",) for g in full_project_check.SCENARIO_WORKFLOWS})
+    monkeypatch.setattr(full_project_check, "SCENARIO_WORKFLOWS", {g: {"primary": range(1, 32)} for g in full_project_check.SCENARIO_WORKFLOWS})
     start = {"commit": "a" * 40, "clean": False, "worktree_sha256": "a" * 64}
     revisions = iter([start, {**start, "worktree_sha256": "e" * 64} if changed else start])
     monkeypatch.setattr(full_project_check, "source_revision", lambda *_: next(revisions))
@@ -352,7 +352,7 @@ def test_node_summary_parses_tap_and_spec_reporters(tmp_path, prefix):
     ("misspelled", "", False),
 ])
 def test_full_suite_checks_product_scenarios_without_repeating_their_workloads(tmp_path, monkeypatch, group, outcome, passed):
-    monkeypatch.setattr(full_project_check, "SCENARIO_WORKFLOWS", {g: ("primary",) for g in full_project_check.SCENARIO_WORKFLOWS})
+    monkeypatch.setattr(full_project_check, "SCENARIO_WORKFLOWS", {g: {"primary": range(1, 32)} for g in full_project_check.SCENARIO_WORKFLOWS})
     cases = scenario_case(group, "primary", outcome) + scenario_case("cross_node", "primary") + scenario_case("online_optimization", "primary")
     (tmp_path / "pytest.xml").write_text(f"<testsuite>{cases}<testcase><skipped/></testcase></testsuite>")
     summary = full_project_check.scenario_summary(tmp_path)
@@ -380,6 +380,8 @@ def test_all_groups_must_cover_their_distinct_plan_workflows(tmp_path, fault):
     summary = full_project_check.scenario_summary(tmp_path)
     assert all(summary["groups"].values()) and summary["passed"] == (fault == "none")
     assert summary["missing_workflows"] == ([] if fault == "none" else ["resource_selection." + selected])
+    assert set(summary["plan_features"]) == {f"{i:02}" for i in range(1, 32)}
+    assert summary["plan_features"]["16"]["passed"] == (fault == "none")
     assert bool(summary["invalid_workflow_cases"]) == (fault in {"wrong_group", "unknown", "duplicate"})
     assert summary["workflow_sources"]["resource_selection"]["measured_placement_archive"] == ["tests.acceptance::test_measured_placement_archive"]
 

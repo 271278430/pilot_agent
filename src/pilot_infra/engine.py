@@ -231,6 +231,10 @@ class SGLangEngine:
             from .parallel_measurement import observer_source
 
             command = observed_layout_command(command, self.candidate, self.image, observer_source())
+        if self.image.get("engine") == "vllm":
+            from .fleet_worker import vllm_uuid_command
+
+            command = vllm_uuid_command(command, Path(__file__).with_name("vllm_compat.py").read_text(encoding="utf-8"))
         if (
             self.image.get("engine") == "vllm"
             and self.candidate["serving"]["attention_backend"] == "torch_native"
@@ -648,16 +652,22 @@ class SGLangEngine:
         if not before["passed"]:
             raise ValueError("Cannot test wrong or stopped model identity")
         vocabulary = benchmark.model_vocabulary(self.model)
-        quality = []
-        for prompt, check in QUALITY:
+        quality, workload = [], plan["workload"]
+        custom = workload.get("quality_cases")
+        prompts = [case["prompt"] for case in custom] if custom else [prompt for prompt, _ in QUALITY]
+        for index, prompt in enumerate(prompts):
             if cancelled():
                 raise InterruptedError("Quality test stopped")
             p = chat_payload(self.model["id"], self.candidate["serving"], adapter, prompt)
             guard.check()
-            row = self.request(p, guard=guard)
-            row.update(prompt=prompt, passed=bool(row["ok"] and check(row.get("output", ""))))
+            if custom:
+                row = self.request(p, guard=guard, timeout=workload["timeout_seconds"])
+                row["passed"] = benchmark.exact_chat_passed(row, p, custom[index]["expected_sha256"])
+            else:
+                row = self.request(p, guard=guard)
+                row.update(prompt=prompt, passed=bool(row["ok"] and QUALITY[index][1](row.get("output", ""))))
             quality.append(row)
-        cases, workload = [], plan["workload"]
+        cases = []
         for length in workload["input_lengths"]:
             for concurrency in workload["concurrency"]:
                 if cancelled():
@@ -757,12 +767,8 @@ class SGLangEngine:
         target = target_assessment(cases, complete, slo)
         perf = complete and (slo is None or target["status"] == "passed")
         return {
-            "protocol": "pilot-quality-smoke-v2+"
-            + (
-                "vllm-completions-matrix-v2"
-                if self.image.get("engine") == "vllm"
-                else "sglang-native-matrix-v2"
-            ),
+            "protocol": benchmark.quality_protocol(workload, self.image.get("engine")),
+            **({"quality_set": benchmark.quality_scope(workload)} if custom else {}),
             "candidate_id": self.candidate["id"],
             "candidate_digest": self.candidate["digest"],
             "protocol_digest": benchmark.identity(workload),
@@ -795,7 +801,7 @@ class SGLangEngine:
             and all(q["passed"] for q in quality)
             and (perf if plan["performance_required"] else complete),
             "limits": [
-                "Four protocol smoke probes, not a general accuracy benchmark",
+                "Quality applies to the frozen exact-answer prompts" if custom else "Four protocol smoke probes, not a general accuracy benchmark",
                 "Shared machine load is observable but not controlled",
                 "Short performance samples; no significance claim",
             ],

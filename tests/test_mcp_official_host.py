@@ -19,6 +19,7 @@ from tests.intent_fixture import with_intent_fixture
 from tests.test_pilot_infra import setup
 
 
+@pytest.mark.pilot_scenario("resource_selection", workflow="mcp_approval")
 @pytest.mark.parametrize("outcome", ["allowed-once", "rejected"])
 def test_native_mcp_same_config_route_approval_and_real_catalog(tmp_path, outcome):
     project = Path(__file__).resolve().parents[1]

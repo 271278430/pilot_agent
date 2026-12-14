@@ -21,7 +21,7 @@ Python 测试脚本：148；Node 测试脚本：24；辅助脚本：11。
 - [test_atomic_json.py](test_atomic_json.py)：4 个测试定义
 - [test_budget_reservations.py](test_budget_reservations.py)：2 个测试定义
 - [test_build_validation.py](test_build_validation.py)：9 个测试定义；False success, candidate changes and cleanup have separate outcome semantics.
-- [test_build_workbench.py](test_build_workbench.py)：25 个测试定义；Safety and recovery behavior; real S5000 builds have separate evidence.
+- [test_build_workbench.py](test_build_workbench.py)：29 个测试定义；Safety and recovery behavior; real S5000 builds have separate evidence.
 - [test_business_intent.py](test_business_intent.py)：1 个测试定义；Read-only capability hints shared with the semantic route; no secret paths.
 - [test_capacity_calibration.py](test_capacity_calibration.py)：20 个测试定义；Exercise approved fixed calibration Jobs from planning through cleanup and scoped reuse.
 - [test_cli.py](test_cli.py)：2 个测试定义
@@ -51,8 +51,8 @@ Python 测试脚本：148；Node 测试脚本：24；辅助脚本：11。
 - [test_execution_sandbox.py](test_execution_sandbox.py)：11 个测试定义；Broker contracts and filesystem attacks; real Docker evidence is separate.
 - [test_expert_routing.py](test_expert_routing.py)：7 个测试定义；Routing and model projections; these are mechanism checks, not model scores.
 - [test_failed_engine_logs.py](test_failed_engine_logs.py)：7 个测试定义
-- [test_fleet_assets.py](test_fleet_assets.py)：46 个测试定义；Registration never implies execution; node operations retain exact ownership.
-- [test_fleet_worker.py](test_fleet_worker.py)：35 个测试定义；Portable journal/manifest behavior, no actual GPU claims.
+- [test_fleet_assets.py](test_fleet_assets.py)：47 个测试定义；Registration never implies execution; node operations retain exact ownership.
+- [test_fleet_worker.py](test_fleet_worker.py)：36 个测试定义；Portable journal/manifest behavior, no actual GPU claims.
 - [test_full_project_check.py](test_full_project_check.py)：18 个测试定义；The complete test entry discovers new scripts and detects a stale catalogue.
 - [test_git_environment.py](test_git_environment.py)：1 个测试定义；Inherited Git config must remain valid after MCP secret filtering.
 - [test_goal_applications.py](test_goal_applications.py)：8 个测试定义
@@ -61,10 +61,10 @@ Python 测试脚本：148；Node 测试脚本：24；辅助脚本：11。
 - [test_harness_integration.py](test_harness_integration.py)：6 个测试定义
 - [test_host_settings.py](test_host_settings.py)：2 个测试定义；Actual installed Host registry, blank Sessions, CLI and cold restoration.
 - [test_host_settings_contract.py](test_host_settings_contract.py)：10 个测试定义；Applied settings bridge, native profile layering and Owner preflight.
-- [test_inference_controls.py](test_inference_controls.py)：12 个测试定义
+- [test_inference_controls.py](test_inference_controls.py)：14 个测试定义
 - [test_inference_metrics.py](test_inference_metrics.py)：20 个测试定义
-- [test_inference_optimization.py](test_inference_optimization.py)：13 个测试定义
-- [test_inference_rollout_scenario.py](test_inference_rollout_scenario.py)：1 个测试定义
+- [test_inference_optimization.py](test_inference_optimization.py)：16 个测试定义
+- [test_inference_rollout_scenario.py](test_inference_rollout_scenario.py)：2 个测试定义
 - [test_infra.py](test_infra.py)：10 个测试定义
 - [test_infra_benchmark.py](test_infra_benchmark.py)：2 个测试定义
 - [test_infra_download.py](test_infra_download.py)：6 个测试定义
@@ -84,7 +84,7 @@ Python 测试脚本：148；Node 测试脚本：24；辅助脚本：11。
 - [test_node_business_management.py](test_node_business_management.py)：13 个测试定义；Permission, frozen checks and recovery failures cannot become business success.
 - [test_node_registration.py](test_node_registration.py)：15 个测试定义；Node storage and remote adapter boundaries, without GPU or real Docker.
 - [test_operator_experiment.py](test_operator_experiment.py)：10 个测试定义
-- [test_parallel_layout.py](test_parallel_layout.py)：13 个测试定义
+- [test_parallel_layout.py](test_parallel_layout.py)：16 个测试定义
 - [test_pd_baseline_report.py](test_pd_baseline_report.py)：11 个测试定义；Authenticated single-node A/B reports, draft ownership, launch timing and weight continuity.
 - [test_pd_batch_comparison.py](test_pd_batch_comparison.py)：6 个测试定义
 - [test_pd_container.py](test_pd_container.py)：22 个测试定义；Exercise the real subprocess and HTTP boundary using CPU fixture packages in place of SGLang.
@@ -150,13 +150,13 @@ Python 测试脚本：148；Node 测试脚本：24；辅助脚本：11。
 - [test_resource_probe_stream.py](test_resource_probe_stream.py)：1 个测试定义；A remote exit status is not a promise that stdout has reached EOF.
 - [test_retrieval.py](test_retrieval.py)：4 个测试定义
 - [test_runtime_python.py](test_runtime_python.py)：2 个测试定义
-- [test_serving_comparison.py](test_serving_comparison.py)：20 个测试定义
+- [test_serving_comparison.py](test_serving_comparison.py)：21 个测试定义
 - [test_serving_control.py](test_serving_control.py)：19 个测试定义
 - [test_ssh_setup_recovery.py](test_ssh_setup_recovery.py)：9 个测试定义；Retry only a transient failure before yielding the registered SSH connection.
 - [test_storage.py](test_storage.py)：5 个测试定义
 - [test_tools.py](test_tools.py)：8 个测试定义
 - [test_usage_guide.py](test_usage_guide.py)：9 个测试定义；Guide availability is a read projection, not execution or a grant.
-- [test_vllm_image_compat.py](test_vllm_image_compat.py)：1 个测试定义
+- [test_vllm_image_compat.py](test_vllm_image_compat.py)：6 个测试定义
 - [test_wheel_abi.py](test_wheel_abi.py)：5 个测试定义；Static wheel requirements compared with the Owner's recorded target-image inventory.
 - [test_wheel_cache.py](test_wheel_cache.py)：8 个测试定义；Owner wheel acquisition verifies the exact release, local content and private receipt.
 - [test_workbench_profiling.py](test_workbench_profiling.py)：6 个测试定义；GPU profile admission, candidate binding and device event interpretation.

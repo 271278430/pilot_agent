@@ -23,11 +23,28 @@ NODE_PATTERNS = ("*.test.mjs", "*.test.js", "*.test.cjs")
 SOURCE_SUFFIXES = {".py", ".mjs", ".js", ".cjs"}
 SUPPLEMENTAL_SUITES = ("agent_checks", "model_tests")
 SCENARIO_WORKFLOWS = {
-    "resource_selection": ("browser_calibration_delivery", "measured_placement_archive", "fleet_pd_adoption"),
-    "cross_node": ("pd_request_restore", "unequal_tp_restore", "managed_rdma_restore", "pd_online_retirement", "ray_worker_restore"),
-    "online_optimization": ("tuning_canary_rollback", "ordinary_pd_rollout", "operator_fallback", "pd_cold_standby",
-                            "ray_cold_standby", "ray_failed_admission", "three_topology_archive", "retired_lifecycle_cost"),
+    "resource_selection": {
+        "agent_scope": (9,), "session_model": (10,), "history_restore": (11, 12),
+        "mcp_approval": (13,), "expert_delegation": (13,), "sandbox_ownership": (15,),
+        "asset_lifecycle": (18, 24), "knowledge_revalidation": (31,),
+        "browser_calibration_delivery": (12, 16, 17, 19, 20, 30),
+        "measured_placement_archive": (1, 20, 30), "fleet_pd_adoption": (5, 17, 30),
+        "pipeline_capacity_admission": (2, 17, 30), "hybrid_rank_evidence": (1, 2, 3, 6, 7),
+    },
+    "cross_node": {
+        "pd_request_restore": (5, 24), "unequal_tp_restore": (1, 5, 6), "managed_rdma_restore": (5, 6, 24),
+        "pd_online_retirement": (5, 25, 26), "ray_worker_restore": (8, 24), "disconnected_recovery": (14, 24),
+        "internal_dp_request": (4,),
+    },
+    "online_optimization": {
+        "tuning_canary_rollback": (19, 21, 22, 28), "ordinary_pd_rollout": (25, 26, 28),
+        "operator_fallback": (23,), "pd_cold_standby": (4, 27), "ray_cold_standby": (8, 27),
+        "ray_failed_admission": (8, 24, 27), "three_topology_archive": (20, 25, 29, 30),
+        "retired_lifecycle_cost": (24, 29), "frozen_business_quality": (20, 21, 22),
+        "dispatch_overlap_requirement": (20, 26, 29, 30), "browser_business_quality": (16, 20),
+    },
 }
+PLAN = ROOT / "docs" / "PLAN.md"
 
 
 def discover(test_root: Path) -> dict[str, list[Path]]:
@@ -184,6 +201,7 @@ def scenario_summary(report: Path) -> dict:
     group_counts = {name: counts.copy() for name in SCENARIO_WORKFLOWS}
     workflows = {group: {flow: set() for flow in flows} for group, flows in SCENARIO_WORKFLOWS.items()}
     invalid = []
+    unsuccessful = set()
     xml = report / "pytest.xml"
     if xml.is_file():
         for case in ET.parse(xml).iter("testcase"):
@@ -207,12 +225,26 @@ def scenario_summary(report: Path) -> dict:
                     invalid.append(source)
                 elif status == "passed":
                     workflows[group_name][flow].add(source)
+                else:
+                    unsuccessful.add((group_name, flow))
     groups = {name: group["tests"] for name, group in group_counts.items()}
     covered = {g: {f: sorted(cases) for f, cases in flows.items()} for g, flows in workflows.items()}
     missing = [f"{g}.{f}" for g, flows in covered.items() for f, cases in flows.items() if not cases]
+    titles = dict(re.findall(r"^\| (\d{2}) \| ([^|\n]+?) \|", PLAN.read_text(encoding="utf-8"), flags=re.M))
+    features = {key: {"title": title, "workflows": [], "unverified": []} for key, title in titles.items()}
+    for group, flows in SCENARIO_WORKFLOWS.items():
+        for flow, numbers in flows.items():
+            for number in numbers:
+                feature = features[f"{number:02}"]
+                feature["workflows"].append(f"{group}.{flow}")
+                if not covered[group][flow] or (group, flow) in unsuccessful:
+                    feature["unverified"].append(f"{group}.{flow}")
+    for feature in features.values():
+        feature["passed"] = bool(feature["workflows"]) and not feature["unverified"]
     return {"groups": groups, "group_counts": group_counts, "counts": counts, "scope": "local_host_browser_and_simulated_accelerators",
-            "workflow_sources": covered, "missing_workflows": missing, "invalid_workflow_cases": sorted(set(invalid)),
-            "passed": not (missing or invalid) and sum(groups.values()) == counts["tests"] == counts["passed"]}
+            "workflow_sources": covered, "plan_features": features, "missing_workflows": missing, "invalid_workflow_cases": sorted(set(invalid)),
+            "passed": bool(features) and all(f["passed"] for f in features.values()) and not (missing or invalid)
+                      and sum(groups.values()) == counts["tests"] == counts["passed"]}
 
 
 def source_revision(root: Path, report: Path | None = None) -> dict | None:

@@ -110,9 +110,11 @@ def record_browser_pd_runs(root, monkeypatch):
 
 @pytest.mark.parametrize(
     "repo_repair,chat_plan",
-    [(False, False), (True, False), ("both", False), (False, True), (False, "workbench"),
+    [(False, False), (True, False), pytest.param("both", False, marks=pytest.mark.pilot_scenario("resource_selection", workflow="expert_delegation")),
+     (False, True), (False, "workbench"),
+     pytest.param(False, "owner-optimization", marks=pytest.mark.pilot_scenario("online_optimization", workflow="tuning_canary_rollback")),
      pytest.param(False, "distributed", marks=pytest.mark.pilot_scenario("cross_node")),
-     pytest.param(False, "current-service", marks=pytest.mark.pilot_scenario("online_optimization")),
+     pytest.param(False, "current-service", marks=pytest.mark.pilot_scenario("online_optimization", workflow="browser_business_quality")),
      pytest.param(False, "calibration", marks=pytest.mark.pilot_scenario("resource_selection", workflow="browser_calibration_delivery"))],
 )
 def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_repair, chat_plan, monkeypatch):
@@ -276,6 +278,23 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
             assert html is not None and html.status_code == 200, "The isolated Pilot Host did not serve its entry within 90 seconds"
             assert "@pilot/infra-domain" in html.text
             assert "@deepseek-ai/dsh-client-hmr" not in html.text
+            if chat_plan == "owner-optimization":
+                from pilot_infra.contracts import IDLE_PAUSE_REASON
+
+                root = rpc(client, "create", {"request_id": "owner-settlement", "plan": plan()}, "pilot-infra-api")
+                session, tid = root["sessionId"], root["task"]["id"]
+                experiment = "f" * 32
+                service.store.update(tid, status="running", phase="optimization", deadline_epoch=time.time() + 240,
+                                     execution_mode="manual", owner_optimization_id=experiment)
+                control = rpc(client, "create", {"request_id": "agent-settlement", "plan": plan(title="Settlement control")}, "pilot-infra-api")
+                service.store.update(control["task"]["id"], status="running", phase="inspect", deadline_epoch=time.time() + 240, execution_mode="agent")
+                deadline = time.monotonic() + 50
+                while service.store.get(control["task"]["id"])["state"]["status"] != "paused" and time.monotonic() < deadline:
+                    time.sleep(0.2)
+                assert service.store.get(control["task"]["id"])["state"]["error"] == IDLE_PAUSE_REASON
+                state = rpc(client, "view", {"session_id": session, "verify_service": False}, "pilot-infra-api")["task"]["state"]
+                assert state["status"] == "running" and state["owner_optimization_id"] == experiment and not seen
+                return
             if chat_plan == "calibration":
                 from pilot_infra.worker import run
                 from tests.test_capacity_calibration import (
@@ -358,6 +377,12 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
                 from pilot_infra.worker import run
                 from tests.test_pilot_infra import FakeEngine, start
 
+                entry = json.loads((home / "entry.json").read_text())["url"]
+                subprocess.run(["node", str(project / "tests/calibration_browser.mjs")],
+                               input=json.dumps({"url": entry, "businessQuality": True}), text=True, check=True, timeout=210)
+                quality_task, = service.store.list()
+                assert quality_task["plan"]["title"] == "Browser quality acceptance" and quality_task["state"]["status"] == "draft"
+                assert "quality_cases" not in quality_task["plan"]["workload"] and not service.store.operations(quality_task["id"])
                 title = "Browser service acceptance"
                 created = rpc(client, "create", {"request_id": "browser-service", "plan": plan(title=title)}, "pilot-infra-api")
                 task, session = created["task"], created["sessionId"]
@@ -395,7 +420,7 @@ def test_native_machine_task_and_optional_expert_keep_one_root(tmp_path, repo_re
                 assert receipt["verification"] == "recorded" and receipt["job_id"] == recorded
                 subprocess.run(["node", str(project / "tests/current_service_browser.mjs")],
                                input=json.dumps({"url": json.loads((home / "entry.json").read_text())["url"], "title": title, "recordedJob": recorded}),
-                               text=True, check=True, timeout=100)
+                               text=True, check=True, timeout=210)
                 assert not seen
                 return
             if chat_plan:

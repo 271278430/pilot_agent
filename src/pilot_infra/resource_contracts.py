@@ -8,6 +8,8 @@ from pydantic import Field, model_serializer, model_validator
 from .contracts import Contract, InfraPlan
 
 PidLimit = Annotated[int, Field(strict=True, ge=64, le=1024)]
+PROPOSAL_SCOPE_FIELDS = ("plan", "limits", "server_id", "server_revision", "policy_revision", "observation_id",
+                         "observation_digest", "assets", "root_session", "capacity_rule", "recommendation_evidence", "pipeline_memory")
 
 
 class Endpoint(Contract):

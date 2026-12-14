@@ -224,6 +224,8 @@ class RemoteEngine(SGLangEngine):
                 raise ValueError("Calibrated trial node restarted before launch")
             request["trial_devices"] = reviewed
         if action in {"launch", "calibrate"}:
+            if action == "launch" and self.image.get("engine") == "vllm" and self.image.get("platform") == "cuda":
+                request["vllm_uuid_compat"] = Path(__file__).with_name("vllm_compat.py").read_text(encoding="utf-8")
             mode = self.candidate.get("serving", {}).get("weight_load_mode")
             if mode != self.task["plan"].get("serving", {}).get("weight_load_mode"):
                 raise ValueError("Weight loading mode differs from the reviewed task")

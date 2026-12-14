@@ -1,9 +1,17 @@
 """Domain requests, independent of the official Session/turn lifecycle."""
 
+import hashlib
 import re
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    model_serializer,
+    model_validator,
+)
 
 
 class Contract(BaseModel):
@@ -11,6 +19,7 @@ class Contract(BaseModel):
 
 
 Degree = Annotated[int, Field(strict=True, ge=1, le=16)]
+IDLE_PAUSE_REASON = "本轮结束但尚未交付；已保留证据，可继续。"
 
 
 class ParallelLayout(Contract):
@@ -53,6 +62,38 @@ class ServingConfig(Contract):
         return fields
 
 
+QualityText = Annotated[str, Field(min_length=1, max_length=2048, strict=True)]
+
+
+class QualityCase(Contract):
+    prompt: QualityText
+    expected_sha256: str = Field(pattern=r"^[a-f0-9]{64}$", strict=True)
+
+    @model_validator(mode="after")
+    def valid_text(self):
+        if not self.prompt.strip() or self.expected_sha256 == hashlib.sha256(b"").hexdigest():
+            raise ValueError("Quality cases require a nonempty prompt and answer")
+        self.prompt.encode("utf-8")
+        return self
+
+
+class QualityReference(Contract):
+    prompt: QualityText
+    expected_output: QualityText
+
+
+def freeze_quality_reference(value):
+    if isinstance(value, dict) and "expected_output" in value:
+        reference = QualityReference.model_validate(value)
+        if not reference.expected_output.strip():
+            raise ValueError("Quality cases require a nonempty answer")
+        return {"prompt": reference.prompt, "expected_sha256": hashlib.sha256(reference.expected_output.encode()).hexdigest()}
+    return value
+
+
+QualityInput = Annotated[QualityCase, BeforeValidator(freeze_quality_reference, json_schema_input_type=QualityReference | QualityCase)]
+
+
 class Workload(Contract):
     cache_mode: Literal["cold", "warm_prefix"] = "cold"
     seed: int = Field(default=17, ge=0, le=4294967295)
@@ -65,6 +106,7 @@ class Workload(Contract):
     timeout_seconds: int = Field(default=90, ge=5, le=300)
     burst_interval_ms: int | None = Field(default=None, strict=True, ge=10, le=2000)
     operator_profile: bool = Field(default=False, strict=True)
+    quality_cases: list[QualityInput] | None = Field(default=None, min_length=1, max_length=16)
 
     @model_serializer(mode="wrap")
     def serialize(self, handler):
@@ -73,10 +115,14 @@ class Workload(Contract):
             fields.pop("burst_interval_ms", None)
         if not self.operator_profile:
             fields.pop("operator_profile", None)
+        if self.quality_cases is None:
+            fields.pop("quality_cases", None)
         return fields
 
     @model_validator(mode="after")
     def limits(self):
+        if self.quality_cases and len({case.prompt for case in self.quality_cases}) != len(self.quality_cases):
+            raise ValueError("Duplicate quality prompts")
         if self.burst_interval_ms is not None and self.requests_per_case <= max(self.concurrency):
             raise ValueError("Burst replay requires at least two waves at every concurrency")
         if any(n < 16 or n > 16384 for n in self.input_lengths):

@@ -1,9 +1,7 @@
-import ctypes
 import json
 import os
 import re
 import time
-import uuid
 from pathlib import Path
 
 import ray
@@ -12,11 +10,9 @@ from vllm.v1.worker.gpu_worker import Worker
 
 
 def device_uuid():
-    library = ctypes.CDLL("libcudart.so.12")
-    raw = (ctypes.c_ubyte * 16)()
-    if library.cudaDeviceGetUuid(ctypes.byref(raw), torch.cuda.current_device()) != 0:
-        raise RuntimeError("CUDA device UUID unavailable")
-    return "GPU-" + str(uuid.UUID(bytes=bytes(raw)))
+    from pilot_cuda_identity import device_uuid as physical_uuid
+
+    return physical_uuid(torch.cuda.current_device())
 
 
 class PilotWorker(Worker):

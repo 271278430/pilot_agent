@@ -21,6 +21,7 @@ from .resource_assessment import (
     hybrid_capacity,
 )
 from .resource_contracts import (
+    PROPOSAL_SCOPE_FIELDS,
     AssessRequest,
     ObserveRequest,
     ProposalTarget,
@@ -494,10 +495,11 @@ class ResourceService:
             if changed:
                 raise ValueError("推荐依据已变化，请重新生成部署建议：" + "、".join(changed))
         trial = (evidence or {}).get("calibration")
+        pipeline_memory = None
         if plan["kind"] == "capacity_calibration" or trial:
             self.calibration_review(server, plan, limits, frozen, observation, evidence, owner=owner, session_id=session_id)
         else:
-            self.check_deployment_capacity(server, observation, plan, limits, frozen)
+            pipeline_memory = self.check_deployment_capacity(server, observation, plan, limits, frozen)
         scope = {
             "plan": plan,
             "limits": limits,
@@ -511,6 +513,8 @@ class ResourceService:
         }
         if evidence:
             scope["recommendation_evidence"] = evidence
+        if pipeline_memory is not None:
+            scope["pipeline_memory"] = pipeline_memory
         scope["capacity_rule"] = capacity_rule(plan["kind"], trial, frozen["image"].get("engine", "sglang"))
         value = {
             "id": uuid.uuid4().hex,
@@ -584,7 +588,7 @@ class ResourceService:
             root = executor["root"]
         check_gpu_occupancy(observation, plan["gpu_ids"], allow_shared=server["policy"].get("gpu_sharing") == "shared")
         check_selected_devices(observation, plan["gpu_ids"], assets["image"])
-        check_capacity(observation, plan, limits, assets["model"], root, assets["image"].get("engine", "sglang"))
+        return check_capacity(observation, plan, limits, assets["model"], root, assets["image"].get("engine", "sglang")).get("pipeline_memory")
 
     def recheck(self, value):
         server = self.registry.get(value["server_id"])
@@ -593,9 +597,7 @@ class ResourceService:
         engine = value["assets"]["image"].get("engine", "sglang")
         if value.get("capacity_rule") != capacity_rule(value["plan"]["kind"], trial, engine):
             raise ValueError("容量预检规则已变化，请重新观测和制定方案")
-        fields = ("plan", "limits", "server_id", "server_revision", "policy_revision", "observation_id",
-                  "observation_digest", "assets", "root_session", "recommendation_evidence", "capacity_rule")
-        if digest({k: value[k] for k in fields if k in value}) != value["digest"]:
+        if digest({k: value[k] for k in PROPOSAL_SCOPE_FIELDS if k in value}) != value["digest"]:
             raise ValueError("资源方案摘要不符，请重新审阅配额")
         if (
             server["revision"] != value["server_revision"]
@@ -625,7 +627,9 @@ class ResourceService:
                              if card["index"] in devices})
                 if digest({k: v for k, v in original.items() if k != "digest"}) != value["observation_digest"] or placement(original) != placement(current):
                     raise ValueError("节点或所选物理设备已变化，请重新制定资源方案")
-            self.check_deployment_capacity(server, current, value["plan"], value["limits"], value["assets"])
+            pipeline_memory = self.check_deployment_capacity(server, current, value["plan"], value["limits"], value["assets"])
+            if "pipeline_memory" in value and value["pipeline_memory"] != pipeline_memory:
+                raise ValueError("流水线分段显存预算发生变化，请重新审阅方案")
         return server
 
     def decide(self, args, session_id="", owner=False, source="owner-web"):

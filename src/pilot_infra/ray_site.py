@@ -18,7 +18,7 @@ def source(name):
 
 
 def source_digests(*, online=False):
-    names = ["ray_node", "ray_bootstrap", "ray_worker_probe", "ray_site"]
+    names = ["ray_node", "ray_bootstrap", "ray_worker_probe", "ray_site", "vllm_compat"]
     if online:
         names.extend(["ray_online", "inference_stream"])
     return {name: hashlib.sha256(source(name).encode()).hexdigest() for name in names}
@@ -128,7 +128,7 @@ class RaySiteAdapter(DistributedRecoveryAdapter):
                                 "max_tokens": plan["max_new_tokens"], "max_concurrency": plan["max_concurrency"],
                                 "deadline": task["deadline"], "run_id": task["run_id"]}
             config["online_sources"] = {name: source(name) for name in ("ray_online", "inference_stream")}
-        return self.call(task, node, "launch", bootstrap=source("ray_bootstrap"), config=config)
+        return self.call(task, node, "launch", bootstrap=source("ray_bootstrap"), vllm_uuid_compat=source("vllm_compat"), config=config)
 
     def verify(self, task):
         nodes = task["plan"]["nodes"]

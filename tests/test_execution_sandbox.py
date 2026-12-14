@@ -74,6 +74,7 @@ def test_container_argv_has_no_host_writes_credentials_gpu_or_network(tmp_path):
     assert "--memory-swap" in args and "size=128m" in " ".join(args)
 
 
+@pytest.mark.pilot_scenario("resource_selection", workflow="sandbox_ownership")
 def test_policy_corruption_and_cleanup_cannot_adopt_foreign_container(tmp_path, monkeypatch):
     monkeypatch.setattr(sandbox, "lock", lambda _: nullcontext())
     directory = sandbox.base(tmp_path) / ("a" * 32)

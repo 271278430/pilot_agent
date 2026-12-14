@@ -19,6 +19,15 @@ from tests.test_serving_control import route_ids
 
 @pytest.mark.pilot_scenario("online_optimization", workflow="tuning_canary_rollback")
 def test_authorized_tuning_http_traffic_canary_recovery_and_retirement(tmp_path, monkeypatch):
+    run_tuning_scenario(tmp_path, monkeypatch, business_quality=False)
+
+
+@pytest.mark.pilot_scenario("online_optimization", workflow="frozen_business_quality")
+def test_approved_business_quality_replays_in_independent_tuning_and_rollout(tmp_path, monkeypatch):
+    run_tuning_scenario(tmp_path, monkeypatch, business_quality=True)
+
+
+def run_tuning_scenario(tmp_path, monkeypatch, *, business_quality):
     infra, resources, observation = fixture(tmp_path)
     for card in observation["gpus"]:
         card.update(uuid="GPU-" + str(card["index"]), driver="1.0")
@@ -30,6 +39,9 @@ def test_authorized_tuning_http_traffic_canary_recovery_and_retirement(tmp_path,
     live, failures, received = {}, {}, []
     outstanding, release = threading.Event(), threading.Event()
     answers = dict(zip((q[0] for q in QUALITY), ["A", "4", "猫", '{"ok":true}'], strict=True))
+    if business_quality:
+        answers = {"只输出工单路由代码，问题是账单金额有误": "FIN-账单", "Return only the status for a delivered order.": "DELIVERED"}
+    quality_cases = [{"prompt": prompt, "expected_sha256": hashlib.sha256(answer.encode()).hexdigest()} for prompt, answer in answers.items()]
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -57,6 +69,9 @@ def test_authorized_tuning_http_traffic_canary_recovery_and_retirement(tmp_path,
                            "cached_tokens": 0, "finish_reason": {"type": "length"}}}]
             else:
                 prompt = body["messages"][0]["content"]
+                if business_quality and prompt in answers:
+                    assert body["messages"] == [{"role": "user", "content": prompt}]
+                    assert "expected_sha256" not in body and body["temperature"] == 0
                 output = failures.get(task, {}).get(prompt, answers.get(prompt, "ok"))
                 chunks = [{"id": rid, "model": body["model"], "choices": [{"delta": {"content": output}}]},
                           {"id": rid, "model": body["model"], "choices": [{"finish_reason": "stop"}],
@@ -106,15 +121,19 @@ def test_authorized_tuning_http_traffic_canary_recovery_and_retirement(tmp_path,
             return infra.dispatch("infra-optimization-" + action, "", "owner", args)
         def deploy(gpu, diagnose=False):
             load = {"concurrency": [1], "input_lengths": [16], "requests_per_case": 2, "max_new_tokens": 8, "burst_interval_ms": 20}
+            if business_quality:
+                load["quality_cases"] = quality_cases
             task = start(infra, approved(resources, proposal(resources, "session-" + str(gpu), plan=plan(
                 gpu_ids=[gpu], workload=load, serving={"max_running_requests": 8}))))
             tid = task["id"]
             c = infra.candidate(task, {"request_id": uuid.uuid4().hex, "serving": task["plan"]["serving"], "reason": "supervised base release"})
             settle(infra.submit(task, "launch", c["id"])["job_id"])
             if diagnose:
-                failures[tid] = {QUALITY[0][0]: "incorrect"}
+                failures[tid] = {next(iter(answers)): "incorrect"}
                 fail = infra.submit(task, "test", c["id"])["job_id"]
                 assert not settle(fail)["passed"]
+                if business_quality:
+                    assert [row["passed"] for row in stored_result(tid, fail)["quality"]] == [False, True]
                 evidence = optimize("inspect", task_id=tid)["diagnostics"][0]
                 assert evidence["job_id"] == fail and evidence["finding"] == "quality"
                 failures[tid].clear()
@@ -131,13 +150,28 @@ def test_authorized_tuning_http_traffic_canary_recovery_and_retirement(tmp_path,
             original, _ = deploy(1)
             serving("create", task_id=original)
             target, baseline = deploy(2, diagnose=True)
+            assert infra.finish(infra.store.get(target))["passed"]
             experiment = optimize("prepare", task_id=target, baseline_job_id=baseline, request_id="review-scheduler",
                                   factor="max_running_requests", value=4, objective="ttft_p95_ms", minimum_gain_pct=1.0,
                                   maximum_rollback_regression_pct=10.)
             ref = {"task_id": target, "experiment_id": experiment["experiment_id"]}
+            scope = {"experiment_id": ref["experiment_id"]}
+            infra.store.bind("session-2", target)
+            assert experiment["initiator"] == "owner"
+            assert infra.dispatch("infra-idle", "session-2", "owner", {})["task"]["state"]["owner_optimization_id"] == ref["experiment_id"]
+            paused = infra.control(target, "pause", {"request_id": "pause-experiment", "expected_revision": infra.store.get(target)["revision"]})["task"]
+            assert paused["state"]["status"] == "paused"
+            with pytest.raises(ValueError, match="stopped"):
+                optimize("advance", **ref)
+            resumed = infra.control(target, "resume", {"request_id": "resume-experiment", "expected_revision": paused["revision"]})["task"]
+            assert resumed["state"]["execution_mode"] == "manual" and resumed["state"]["owner_optimization_id"] == ref["experiment_id"]
+            with pytest.raises(ValueError, match="independent confirmation"):
+                infra.dispatch("infra-engine-finish", "session-2", "owner", scope)
             def advance_stage(stage):
                 current = optimize("advance", **ref)
                 assert current["status"] == stage + "_pending"
+                with pytest.raises(ValueError, match="Idle manual"):
+                    infra.dispatch("infra-engine-agent", "session-2", "owner", scope)
                 settle(current["jobs"][stage])
                 return current["jobs"][stage]
             advance_stage("launch")
@@ -158,6 +192,15 @@ def test_authorized_tuning_http_traffic_canary_recovery_and_retirement(tmp_path,
                     break
                 assert report["status"] == ("confirm_required" if stage == "test" else "accepted")
             measured = optimize("inspect", **ref)
+            if business_quality:
+                for job in (baseline, *(measured["jobs"][stage] for stage in ("test", "confirm") if stage in measured["jobs"])):
+                    raw = stored_result(target, job)
+                    assert raw["quality_set"] == {"quality_scope": "frozen_exact_chat_v1", "quality_set_sha256": digest(quality_cases), "quality_case_count": 2}
+                    assert [row["output"] for row in raw["quality"]] == list(answers.values())
+                    compact = infra.store.operation(job)["data"]["result"]["quality"]
+                    assert len(compact) == 2 and all(row["passed"] for row in compact)
+                    assert all("output" not in row and "prompt" not in row and "events" not in row for row in compact)
+                assert measured["initial_assessment"]["quality_set_sha256"] == digest(quality_cases)
             if measured["status"] == "accepted":
                 assert measured["capacity_validation"]["holdout_job_id"] == measured["jobs"]["confirm"]
                 expected = measured["candidate_id"]
@@ -165,6 +208,8 @@ def test_authorized_tuning_http_traffic_canary_recovery_and_retirement(tmp_path,
                 assert measured["status"] == "restored"
                 expected = measured["baseline_candidate"]
             assert infra.store.get(target)["state"]["service_candidate"] == expected
+            assert infra.dispatch("infra-engine-finish", "session-2", "owner", scope)["passed"]
+            assert not infra.store.get(target)["state"].get("owner_optimization_id")
             assert [m["task_id"] for m in serving("view")["members"]] == [original]
             serving("release", expected_revision=1, request_id="canary-release", candidate_task_id=target, steps=[50, 100],
                     min_samples=1, min_quality_rate=1.0, max_p95_ms=20000)

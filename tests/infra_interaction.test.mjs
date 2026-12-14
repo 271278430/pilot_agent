@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import {randomUUID} from 'node:crypto'
+import {createHash,webcrypto} from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import vm from 'node:vm'
@@ -41,19 +41,49 @@ test('opening a task resolves only its own workspace and root',async()=>{
   assert.deepEqual(calls,['infra-operation-session','infra-bind','infra-operation-session','infra-operation-session'])
 })
 
+test('creating and retrying a manual plan returns its bound Owner view',async()=>{
+  let bound=null,roots=0,reads=0,mismatch=false
+  const task={id:'draft',state:{status:'draft',session_id:null}}
+  const view=()=>({task:{...task,state:{...task.state,session_id:mismatch?'wrong':bound}},actions:['start','edit']})
+  const rpc=rpcFixture(async(op,id)=>{
+    if(op==='infra-create')return {task,requires_start:true}
+    if(op==='infra-operation-session')return {task_id:task.id,session_id:bound,cwd:'fixture-workspace',title:'Quality draft'}
+    if(op==='infra-bind'){bound=id;return view()}
+    if(op==='infra-view'){reads++;return view()}
+  },{workspaceRegistry:{create:async()=>({id:'w'})},sessionController:{create:async()=>{roots++;return {sessionId:'original'}},
+    rename:async()=>{},resolveAgent:async()=>({agent:{id:'original'}})},agents:{get:()=>({id:'original',session:{},status:'idle'})},
+    sandboxPolicy:{resolve:()=>({mode:'read-only'})}})
+  for(let i=0;i<2;i++){
+    const result=await rpc('create','',{request_id:'same-plan',plan:{}})
+    assert.equal(result.ok,true)
+    assert.equal(result.value.task.state.session_id,result.value.sessionId)
+    assert.equal(result.value.requires_start,true)
+    assert.deepEqual([...result.value.actions],['edit'])
+  }
+  assert.equal(roots,1)
+  assert.equal(reads,1)
+  mismatch=true
+  assert.equal((await rpc('create','',{request_id:'same-plan',plan:{}})).ok,false)
+  assert.equal(roots,1)
+})
+
 test('current service checks admit only an idle reviewed Owner root and the exact launch',async()=>{
   const root={id:'root',ctx:{},status:'idle',session:{header:{}}},child={id:'child',status:'idle'}
-  let permission='review',mode='workspace-write',preset='infra-lead',release,submissions=0,prompts=0
+  let permission='review',mode='workspace-write',preset='infra-lead',release,submissions=0,prompts=0,optimizationActions=0
   const args={candidate_id:'c1',launch_job_id:'a'.repeat(32)}
   const rpc=rpcFixture(async(op,id,role,payload)=>{
     if(op==='infra-asset-monitor')return []
-    if(op==='infra-view')return {task:{state:{status:'paused'}},actions:['test-current-service']}
+    if(op==='infra-view')return {task:{state:{status:'paused',phase:'optimization'}},actions:['test-current-service']}
+    if(['infra-engine-finish','infra-engine-agent'].includes(op)){optimizationActions++;return {}}
     assert.equal(op,'infra-test-current-service');assert.equal(id,'root');assert.equal(role,'owner')
     assert.deepEqual({...payload},args);submissions++
     await new Promise(done=>{release=done})
     return {job_id:'original-job'}
   },{
-    sessionController:{resolveAgent:async()=>({agent:root}),prompt:async()=>{prompts++}},
+    sessionController:{resolveAgent:async()=>({agent:root}),prompt:async payload=>{
+      prompts++;assert.match(payload.content[0].text,/Inspect that experiment/);assert.ok(payload.content[0].text.includes('b'.repeat(32)))
+      assert.equal(payload.requestId,'infra-manual-agent-'+'b'.repeat(32))
+    }},
     agents:{get:id=>id==='child'?child:root},subagents:{listChildren:async()=>[child]},
     agentPresets:{composedPreset:()=>preset},permissionPresets:{current:()=>permission},sandboxPolicy:{resolve:()=>({mode})},
   })
@@ -69,10 +99,16 @@ test('current service checks admit only an idle reviewed Owner root and the exac
   ]){
     set()
     assert.equal((await rpc(endpoint,'root',args)).ok,false)
-    assert.equal((await rpc('view','root')).value.actions.includes(endpoint),false)
+    const view=(await rpc('view','root')).value
+    assert.equal(view.actions.includes(endpoint),false);assert.equal(view.owner_optimization_ready,false)
+    for(const change of ['engine-agent','engine-finish'])assert.equal((await rpc(change,'root',{experiment_id:'frozen'})).ok,false)
     reset()
   }
   assert.equal(submissions,0)
+  assert.equal(optimizationActions,0)
+  assert.equal((await rpc('view','root')).value.owner_optimization_ready,true)
+  assert.equal((await rpc('engine-finish','root',{experiment_id:'frozen'})).ok,true)
+  assert.equal(optimizationActions,1)
   assert.ok((await rpc('view','root')).value.actions.includes(endpoint))
   const pending=rpc(endpoint,'root',args)
   await new Promise(setImmediate)
@@ -80,6 +116,8 @@ test('current service checks admit only an idle reviewed Owner root and the exac
   release()
   assert.equal((await pending).value.job_id,'original-job')
   assert.equal(submissions,1);assert.equal(prompts,0)
+  assert.equal((await rpc('engine-agent','root',{experiment_id:'b'.repeat(32)})).ok,true)
+  assert.equal(prompts,1)
 })
 
 test('service and optimization controls enforce the actual task Sessions and preserve request concurrency',async()=>{
@@ -417,6 +455,9 @@ test('Owner start and resume direct the bound root to its current deployment can
     assert.equal((await rpc('resume','root',{request_id:'resume-other',expected_revision:2})).ok,true)
     assert.doesNotMatch(prompts.pop().content[0].text,/baseline_candidate/)
   }
+  task.state.execution_mode='manual'
+  assert.equal((await rpc('resume','root',{request_id:'owner-resume',expected_revision:3})).ok,true)
+  assert.equal(prompts.length,0)
 })
 
 test('native settlement notification contains only a Job reference and preserves raw evidence', async () => {
@@ -654,7 +695,7 @@ function receiptFixture({ handler, selected = null, navigation = new AbortContro
     },
   }
   vm.runInNewContext(readFileSync(new URL('../harness/runtime/plugins/infra-domain/client.js', import.meta.url), 'utf8'), {
-    crypto:{randomUUID},
+    crypto:webcrypto,TextEncoder,
     window: { __pilotEnglish:english, __ModuleLoader__: { load: value => { plugin = value } } },
     document: { createElement: () => ({ remove() {} }), head: { append() {} },
       addEventListener: (name, fn) => listeners.set(name, fn), removeEventListener: name => listeners.delete(name) },
@@ -799,6 +840,28 @@ test('rapid task selections keep the latest verified detail without a second cat
   assert.equal(ui.requests.filter(r=>r.method==='catalog').length,1)
   assert.equal(ui.requests.filter(r=>r.method==='open').length,2)
   assert.equal(ui.requests.filter(r=>r.method==='view').length,3)
+})
+
+test('an unconfirmed manual save keeps the draft and retries the same request',async()=>{
+  const ids=[],saved={sessionId:'bound-root',task:{...task,state:{status:'draft',session_id:'bound-root'}}}
+  const ui=receiptFixture({handler:async(method,payload)=>{
+    if(method==='catalog')return {assets:{ready:true},tasks:[]}
+    assert.equal(method,'create')
+    ids.push(payload.request_id)
+    return ids.length===1?{...saved,sessionId:'wrong-root'}:saved
+  }})
+  const body=ui.mount(ui.main())
+  await settleUi()
+  nodes(body.render()).find(n=>n.type==='button'&&text(n)==='手动填写方案').props.onClick()
+  const editor=()=>nodes(body.render()).find(n=>n.type?.name==='Editor')
+  await editor().props.onSave(task.plan)
+  assert.match(text(body.render()),/返回的任务与当前选择不一致/)
+  await editor().props.onSave(task.plan)
+  const detail=nodes(body.render()).find(n=>n.type?.name==='Task')
+  assert.equal(detail.props.view.task.id,task.id)
+  assert.equal(detail.props.sessionId,'bound-root')
+  assert.equal(ids.length,2)
+  assert.ok(ids[0]&&ids[0]===ids[1])
 })
 test('deployment operations load on demand, retry the original experiment and use the selected baseline',async()=>{
   for(const language of ['zh','en']){
@@ -988,6 +1051,52 @@ test('source deployment can review its captured service trace and bind the selec
   await nodes(sample.render()).find(n=>n.type==='button').props.onClick()
   assert.match(text(sample.render()),/profile-sample/)
 })
+test('only the original idle-paused experiment can advance and only its matching acceptance can finish',async()=>{
+ for(const language of ['zh','en']){
+  const session='owner-root',tid='a'.repeat(32),experiment='b'.repeat(32),finalJob='c'.repeat(32)
+  const row={experiment_id:experiment,factor:'chunked_prefill_size',value:256,status:'prepared',jobs:{}}
+  const last={candidate_id:'c1',job_id:finalJob,passed:true,gates:{identity:true},cases:[]}
+  const state={status:'paused',session_id:session,experiments:[last],hypotheses:[],strategy:{mode:'single'},strategy_history:[]}
+  const view={task:{...task,id:tid,plan:{...task.plan,kind:'deploy_verify',gpu_ids:[0],serving:{context_length:512},workload:{input_lengths:[16],concurrency:[1]}},state},
+   owner_optimization_ready:true,actions:[],service_candidate:'c1',current_acceptance:{passed:true,job_id:finalJob},candidates:[],events:[],budget:{used_tokens:0,requests:0}}
+  const ui=receiptFixture({selected:session,locale:{getSnapshot:()=>({active:language})},handler:async(method,args)=>{
+   if(method==='catalog')return {assets:{ready:true},tasks:[view]}
+   if(method==='view')return view
+   if(method==='optimization-inspect')return {task_id:tid,experiments:[row]}
+   if(method==='serving-view')return {services:[]}
+   assert.equal(args.session_id,session);assert.equal(args.experiment_id,experiment)
+   if(method==='optimization-advance')assert.equal(args.task_id,tid)
+   return {}
+  }})
+  const body=ui.mount(ui.main());await settleUi()
+  const panel=ui.mount(nodes(body.render()).find(n=>n.type?.name==='Task'))
+  const ops=ui.mount(nodes(panel.render()).find(n=>n.type?.name==='DeploymentOperations'))
+  ops.tree().props.onToggle({currentTarget:{open:true}});await settleUi()
+  const button=k=>nodes(ops.render()).find(n=>n.type==='button'&&text(n)===(language==='en'?english[k]:k))
+  assert.ok(button('推进原实验').props.disabled)
+  row.owner_idle_recovery=true;view.owner_optimization_ready=false
+  assert.ok(button('推进原实验').props.disabled)
+  view.owner_optimization_ready=true
+  assert.equal(Boolean(button('推进原实验').props.disabled),false)
+  await button('推进原实验').props.onClick()
+  state.status='running';state.execution_mode='manual';state.owner_optimization_id='other'
+  assert.ok(!button('交回智能体执行'))
+  state.owner_optimization_id=experiment;row.status='accepted';row.jobs.confirm=finalJob
+  assert.ok(button('交回智能体执行')&&button('确认当前验收并交付'))
+  view.current_acceptance.job_id='stale'
+  assert.ok(!button('确认当前验收并交付'))
+  view.current_acceptance.job_id=finalJob
+  row.status='restoration_failed';assert.ok(!button('确认当前验收并交付'))
+  row.status='restored';row.jobs.rollback_test=finalJob
+  state.active_job='pending';assert.ok(!button('交回智能体执行')&&!button('确认当前验收并交付'))
+  state.active_job=null
+  const finish=button('确认当前验收并交付').props.onClick
+  await Promise.all([finish(),finish()])
+  await button('交回智能体执行').props.onClick()
+  assert.deepEqual(ui.requests.filter(r=>['optimization-advance','engine-agent','engine-finish'].includes(r.method)).map(r=>r.method),['optimization-advance','engine-finish','engine-agent'])
+ }
+})
+
 test('an explicit service verification follows the selected receipt and discards stale answers',async()=>{
   for(const language of ['zh','en']){
     const session='selected-root',candidate='c1',job='test-job',launch='launch-job'
@@ -1209,19 +1318,63 @@ test('matrix fields accept Chinese commas and submit current values without rely
   assert.equal(field().props.value,'128,')
 })
 
-async function mountNewEditor(assets,language='zh') {
+async function mountNewEditor(assets,language='zh',initial) {
   const ui=receiptFixture({locale:{getSnapshot:()=>({active:language})},handler:async()=>({assets:{...assets,ready:true},tasks:[]})})
   const body=ui.mount(ui.main())
   await settleUi()
   nodes(body.render()).find(n=>n.type==='button'&&text(n)===(language==='zh'?'手动填写方案':'Manually fill in the plan')).props.onClick()
   const element=nodes(body.render()).find(n=>n.type?.name==='Editor')
   const saved=[]
-  const editor=ui.mount({...element,props:{...element.props,onSave:plan=>saved.push(plan)}})
+  const editor=ui.mount({...element,props:{...element.props,initial,onSave:plan=>saved.push(plan)}})
   const field=(label,type='select')=>nodes(nodes(editor.tree()).find(n=>n.type==='label'&&n.children[0]===label)).find(n=>n.type===type)
   const change=(label,value)=>{field(label).props.onChange({target:{value}});editor.render()}
   const submit=()=>editor.tree().props.onSubmit({preventDefault(){}})
   return {editor,field,change,saved,submit}
 }
+
+test('quality cases survive editing, preserve exact Unicode answers and require a complete input pair',async()=>{
+  const assets={machines:[{id:'fixture',transport:'local',allowed_gpu_ids:[0]}],models:[{id:'model'}],images:[{id:'engine',engine:'sglang'}]}
+  for(const language of ['zh','en']){
+    const [question,answer,add,remove]=language==='en'?['Workload question','Expected full response','Add acceptance case','Remove case']
+      :['业务问题','期望的完整回复','添加验收样本','移除样本']
+    const {editor,field,saved,submit}=await mountNewEditor(assets,language)
+    const set=(label,value)=>{field(label,'textarea').props.onChange({target:{value}});editor.render()}
+    const button=(view,label)=>nodes(view.tree()).find(n=>n.type==='button'&&text(n)===label)
+    const prompt='请输出部署标签',reference=' 模型😀\n'
+    set(question,prompt)
+    submit()
+    assert.equal(saved.length,0)
+    assert.ok(button(editor,add).props.disabled)
+    set(answer,'😀'.repeat(2048))
+    assert.equal(Boolean(button(editor,add).props.disabled),false)
+    set(answer,'😀'.repeat(2049))
+    assert.ok(button(editor,add).props.disabled)
+    submit()
+    assert.equal(saved.length,0)
+    set(answer,reference)
+    const pending=button(editor,add).props.onClick()
+    await Promise.all([pending,button(editor,add).props.onClick()])
+    editor.render()
+    submit()
+    const frozen=saved[0]
+    assert.deepEqual(Array.from(frozen.workload.quality_cases,row=>({...row})),[
+      {prompt,expected_sha256:createHash('sha256').update(reference,'utf8').digest('hex')},
+    ])
+    assert.equal(field(answer,'textarea').props.value,'')
+    set(question,prompt)
+    set(answer,'other')
+    assert.ok(button(editor,add).props.disabled)
+    submit()
+    assert.equal(saved.length,1)
+    const reopened=await mountNewEditor(assets,language,frozen)
+    assert.ok(text(reopened.editor.tree()).includes(prompt))
+    button(reopened.editor,remove).props.onClick()
+    reopened.editor.render()
+    reopened.submit()
+    assert.ok(!('quality_cases' in reopened.saved[0].workload))
+    assert.equal(frozen.workload.quality_cases.length,1)
+  }
+})
 
 test('deployment editor can set and clear the optional JIT compile jobs in either language',async()=>{
   const assets={machines:[{id:'fixture',transport:'local',allowed_gpu_ids:[0]}],models:[{id:'model'}],images:[{id:'engine',engine:'sglang'}]}

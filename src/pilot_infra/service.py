@@ -15,7 +15,9 @@ from pathlib import Path
 from repopilot.environment import process_running
 from repopilot.storage import atomic_json, now
 
+from . import benchmark
 from .contracts import (
+    IDLE_PAUSE_REASON,
     AdapterEdit,
     BudgetUpdate,
     CandidateRequest,
@@ -45,9 +47,10 @@ def result_summary(result):
                 installed_file_count=len(artifact["runtime_files"]),
                 installed_manifest_sha256=digest(artifact["runtime_files"]),
             )
-    for key, omitted in [("quality", {"events"}), ("cases", {"rows", "warmup"})]:
-        if key in value:
-            value[key] = [{k: v for k, v in row.items() if k not in omitted} for row in value[key]]
+    if "quality" in value:
+        value["quality"] = benchmark.quality_summary(value)
+    if "cases" in value:
+        value["cases"] = [{k: v for k, v in row.items() if k not in {"rows", "warmup"}} for row in value["cases"]]
     return value
 
 
@@ -674,19 +677,24 @@ class InfraService:
                         db.execute(
                             "INSERT OR IGNORE INTO locks VALUES(?,?)", (resource, owner["id"])
                         )
+                    manual_experiment = action == "resume" and task["state"].get("owner_optimization_id")
                     task["state"].update(
                         status="running",
-                        phase="inspect",
+                        phase="optimization" if manual_experiment else "inspect",
                         error=None,
-                        execution_mode="agent",
+                        execution_mode="manual" if manual_experiment else "agent",
                         deadline_epoch=time.time() + task["plan"]["deadline_seconds"],
                     )
+                    if manual_experiment and grant:
+                        task["state"]["deadline_epoch"] = min(task["state"]["deadline_epoch"], grant["expires_at"])
                     if task["plan"]["kind"] == "capacity_calibration":
                         operation = self.claim_calibration(db, task, grant)
                 elif action in {"pause", "cancel"}:
                     task["state"].update(
                         status="paused" if action == "pause" else "cancelled", phase=action
                     )
+                    if action == "cancel":
+                        task["state"].pop("owner_optimization_id", None)
                     if action == "cancel" and task["plan"]["kind"] == "capacity_calibration":
                         task["state"]["cancel_requested"] = True
                 db.execute(
@@ -1440,6 +1448,8 @@ class InfraService:
         from .process_engine import engine_for
 
         candidate = next(c for c in owner["state"]["candidates"] if c["id"] == current)
+        if task["plan"]["workload"].get("quality_cases"):
+            benchmark.verify_quality_set(json.loads(evidence), task["plan"]["workload"], owner["plan"]["model_asset"], candidate["serving"])
         if candidate["serving"].get("speculative_algorithm") == "NGRAM":
             from .speculative_decoding import review_ngram
 
@@ -1467,14 +1477,24 @@ class InfraService:
             raise ValueError("Service restarted or changed after acceptance; retest")
         return owner, current, result, candidate, engine
 
-    def finish(self, task):
+    def finish(self, task, *, experiment=None):
         task = self.store.get(task["id"])
         self.running(task)
+        if experiment is not None:
+            from .inference_optimization import OptimizationService
+
+            if task["state"].get("owner_optimization_id") != experiment or task["state"].get("execution_mode") != "manual":
+                raise ValueError("Current Owner optimization experiment required")
+            with self.store.db() as db:
+                reviewed = OptimizationService(self).review(db, task, experiment)
+            if reviewed["status"] not in {"accepted", "restored"}:
+                raise ValueError("Optimization requires independent confirmation or verified recovery")
         owner, current, result, candidate, engine = self.verified_acceptance(task)
+        if experiment is not None and result["job_id"] != reviewed["jobs"]["confirm" if reviewed["status"] == "accepted" else "rollback_test"]:
+            raise ValueError("Current acceptance belongs to a different optimization experiment")
         results = task["state"]["experiments"]
         comparison = None
         if task["plan"]["kind"] == "compare":
-            from . import benchmark
             from .metrics import compare_measurements
 
             ids = task["plan"]["candidate_ids"]
@@ -1504,8 +1524,14 @@ class InfraService:
                     raise ValueError("Both comparison candidates need complete latest measurements of the frozen version")
                 if "cache_mode" in workload and measured.get("protocol_digest") != benchmark.identity(workload):
                     raise ValueError("Comparison measurement protocols differ; retest both candidates")
+                if workload.get("quality_cases") and gates.get("quality") is True:
+                    serving = next(c["serving"] for c in owner["state"]["candidates"] if c["id"] == cid)
+                    benchmark.verify_quality_set(measured, workload, owner["plan"]["model_asset"], serving)
                 measurements.append(measured)
-            comparison = {"candidate_ids": ids, "workload": workload,
+            displayed = {k: v for k, v in workload.items() if k != "quality_cases"}
+            if workload.get("quality_cases"):
+                displayed.update(benchmark.quality_scope(workload))
+            comparison = {"candidate_ids": ids, "workload": displayed,
                           **compare_measurements(*measurements, workload, ttft_slo_ms=task["plan"].get("ttft_slo_ms"),
                                                  gpu_ids=owner["plan"].get("gpu_ids")),
                           "policy": "Sequential paired observations on a shared machine; short samples do not establish significance"}
@@ -1549,8 +1575,19 @@ class InfraService:
             "outcome_history": task["state"].get("outcome_history", []),
             "comparison": comparison,
         }
-        atomic_json(self.store.path(task["id"], "report.json"), report)
-        self.store.update(task["id"], status="completed", phase="done", outcome=report)
+        with self.store.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            state = json.loads(db.execute("SELECT state FROM tasks WHERE id=?", (task["id"],)).fetchone()[0])
+            if (state["status"] != "running" or state.get("active_job") or state.get("authority_stop_reason")
+                    or state.get("deadline_epoch", 0) <= time.time() or state.get("execution_mode") != task["state"].get("execution_mode")
+                    or state.get("owner_optimization_id") != task["state"].get("owner_optimization_id")
+                    or state["experiments"] != results or state.get("service_candidate") != task["state"].get("service_candidate")):
+                raise ValueError("Task changed during acceptance")
+            state.pop("owner_optimization_id", None)
+            state.update(status="completed", phase="done", outcome=report)
+            atomic_json(self.store.path(task["id"], "report.json"), report)
+            db.execute("UPDATE tasks SET state=? WHERE id=?", (json.dumps(state), task["id"]))
+        self.store.sync(task)
         self.store.event(task["id"], "completed", {"passed": True, "candidate_id": current})
         # Native tool/UI receipt needs identity and acceptance, not every source
         # manifest and historical stream. Full evidence remains on disk/Web.
@@ -1917,15 +1954,29 @@ class InfraService:
                     task["id"], "execution_mode", {"mode": "manual", "source": "owner-web"}
                 )
                 return self.view(self.store.get(task["id"]))
-            if endpoint == "engine-finish":
-                return self.finish(task)
-            if endpoint == "engine-agent":
-                if task["state"].get("execution_mode") != "manual" or task["state"].get(
-                    "active_job"
-                ):
-                    raise ValueError("Idle manual task required before returning to Agent")
+            if endpoint in {"engine-finish", "engine-agent"}:
+                experiment = args.get("experiment_id")
+                if args and (set(args) != {"experiment_id"} or not isinstance(experiment, str) or not re.fullmatch("[a-f0-9]{32}", experiment)):
+                    raise ValueError("Invalid optimization experiment")
+                if experiment != task["state"].get("owner_optimization_id"):
+                    raise ValueError("Current Owner optimization experiment required")
+                if endpoint == "engine-finish":
+                    return self.finish(task, experiment=experiment)
                 self.running(task)
-                self.store.update(task["id"], execution_mode="agent")
+                with self.store.db() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    state = json.loads(db.execute("SELECT state FROM tasks WHERE id=?", (task["id"],)).fetchone()[0])
+                    if (state["status"] != "running" or state.get("execution_mode") != "manual" or state.get("active_job")
+                            or state.get("authority_stop_reason") or state.get("deadline_epoch", 0) <= time.time()
+                            or state.get("owner_optimization_id") != experiment
+                            or db.execute("SELECT 1 FROM operations WHERE task_id=? AND status IN ('submitted','running','unknown')", (task["id"],)).fetchone()):
+                        raise ValueError("Idle manual task required before returning to Agent")
+                    state.pop("owner_optimization_id", None)
+                    state["execution_mode"] = "agent"
+                    db.execute("UPDATE tasks SET state=? WHERE id=?", (json.dumps(state), task["id"]))
+                    db.execute("INSERT INTO events(task_id,kind,data,created) VALUES(?,?,?,?)",
+                               (task["id"], "execution_mode", json.dumps({"mode": "agent", "source": "owner-web", "experiment_id": experiment}), now()))
+                self.store.sync(task)
                 return self.view(self.store.get(task["id"]))
             if endpoint == "engine-decision":
                 from .engine_source import EngineSource
@@ -1961,6 +2012,8 @@ class InfraService:
                 return builds.catalog()
             if action == "save-profile":
                 return builds.save_profile(args)
+            if action == "retire-profile":
+                return builds.retire_profile(args)
             if action in {"source-export", "source-download"}:
                 return builds.export_source(args, downloading=action == "source-download")
             if action == "recommend":
@@ -2135,7 +2188,7 @@ class InfraService:
                 if ((expected is None or row["revision"] == expected) and state["status"] == "running"
                         and state.get("execution_mode") != "manual" and not state.get("active_job")
                         and not unreported):
-                    state.update(status="paused", error="本轮结束但尚未交付；已保留证据，可继续。")
+                    state.update(status="paused", error=IDLE_PAUSE_REASON)
                     db.execute("UPDATE tasks SET state=? WHERE id=?", (json.dumps(state), task["id"]))
                     changed = True
             if changed:

@@ -205,6 +205,7 @@ def run(parser, argv):
             "source-export": service.export_source,
             "source-download": lambda value: service.export_source(value, downloading=True),
             "save-profile": service.save_profile,
+            "retire-profile": service.retire_profile,
             "create": service.create,
             "read": service.read,
             "write": service.edit,

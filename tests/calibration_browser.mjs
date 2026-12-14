@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
+import {createHash} from 'node:crypto'
 import {readFileSync} from 'node:fs'
 import {createRequire} from 'node:module'
 
-const {url,measurement,decision}=JSON.parse(readFileSync(0,'utf8'))
+const {url,measurement,decision,businessQuality}=JSON.parse(readFileSync(0,'utf8'))
 const {chromium}=createRequire(import.meta.url)(process.env.PILOT_TEST_PLAYWRIGHT)
 const browser=await chromium.launch({headless:true,executablePath:process.env.PILOT_TEST_CHROME})
 let page
@@ -77,7 +78,61 @@ try{
   assert.equal(await section.evaluate(el=>el.scrollWidth<=el.clientWidth+1),true)
  }
  await page.setViewportSize({width:390,height:844})
- if(decision){
+ if(businessQuality){
+  await (await button('手动填写方案')).click()
+  await selectLanguage('English')
+  const editor=page.locator('form.infra-editor')
+  const title='Browser quality acceptance',prompt='订单状态只返回编码',answer=' 交付成功\nOK '
+  const hash=createHash('sha256').update(answer,'utf8').digest('hex')
+  const innerButton=async (area,key)=>area.getByRole('button',{name:await label(key),exact:true})
+  const openSamples=async()=>{
+    const summary=editor.locator('summary').filter({hasText:await label('质量验收样本')})
+    if(!await summary.locator('..').evaluate(el=>el.open))await summary.click()
+  }
+  await editor.getByLabel(await label('任务名称'),{exact:true}).fill(title)
+  await editor.getByLabel(await label('业务目标'),{exact:true}).fill('Verify the approved quality cases')
+  await openSamples()
+  const question=editor.getByLabel(await label('业务问题'),{exact:true})
+  const reference=editor.getByLabel(await label('期望的完整回复'),{exact:true})
+  const add=await innerButton(editor,'添加验收样本'), save=await innerButton(editor,'保存方案')
+  await question.fill(prompt)
+  await reference.fill('   ')
+  assert.ok(await add.isDisabled()&&await save.isDisabled())
+  await reference.fill(answer)
+  await add.click()
+  await editor.getByText(prompt,{exact:true}).waitFor()
+  assert.equal(await reference.inputValue(),'')
+  await question.fill(prompt)
+  await reference.fill(answer)
+  await editor.getByRole('alert').filter({hasText:await label('该问题已在样本集中。')}).waitFor()
+  assert.ok(await add.isDisabled()&&await save.isDisabled())
+  await question.fill('')
+  await reference.fill('')
+  await save.click()
+  const readPlan=async()=>{
+    await main.getByRole('heading',{name:title,exact:true}).waitFor()
+    const details=main.getByText(await label('完整方案参数与授权'),{exact:true}).locator('..')
+    if(!await details.evaluate(el=>el.open))await details.locator('summary').click()
+    return JSON.parse(await details.locator('pre').innerText())
+  }
+  const expected=[{prompt,expected_sha256:hash}]
+  assert.deepEqual((await readPlan()).workload.quality_cases,expected)
+  await page.reload()
+  await page.getByRole('button',{name:'Open sidebar',exact:true}).click()
+  await page.getByRole('button',{name:/^(Inference tasks|推理任务)$/}).click()
+  await selectLanguage('中文')
+  assert.deepEqual((await readPlan()).workload.quality_cases,expected)
+  await (await innerButton(main,'编辑方案')).click()
+  await openSamples()
+  await editor.getByText(prompt,{exact:true}).waitFor()
+  assert.equal(await editor.getByLabel('期望的完整回复',{exact:true}).inputValue(),'')
+  await (await innerButton(editor,'移除样本')).click()
+  await editor.locator('summary').filter({hasText:'默认四题'}).waitFor()
+  await (await innerButton(editor,'保存方案')).click()
+  assert.equal(Object.hasOwn((await readPlan()).workload,'quality_cases'),false)
+  console.log(JSON.stringify({scenario:'browser_business_quality',browser:browser.version(),languages:['en','zh-CN'],
+    attempted_duplicate_blocked:true,blank_reference_blocked:true,reloaded_answer_sha256:hash,removed_to_default:true}))
+ }else if(decision){
   await selectLanguage('English')
   const advice=await compare()
   const panel=advice.getByRole('region',{name:await label('同负载布局比较'),exact:true})

@@ -10,6 +10,7 @@ import httpx
 
 from .fleet_worker import validate_adapter_options
 from .inference_stream import GenerationStream
+from .store import digest
 
 MEASUREMENT_STREAM_BYTES = 8 << 20
 MAX_STREAM_FRAMES = 4096
@@ -99,6 +100,7 @@ async def _stream(url, payload, sglang_native, timeout, guard, client_request_id
     first, last_content, content_chunks = None, None, 0
     stream = GenerationStream(sglang_native, payload.get("model"))
     events, ended = [], False
+    request_proof = {}
 
     async def consume():
         nonlocal first, last_content, content_chunks, ended
@@ -107,6 +109,7 @@ async def _stream(url, payload, sglang_native, timeout, guard, client_request_id
             # SGLang routers can drop headers but forward the OpenAI user field.
             if not sglang_native and httpx.URL(url).path.endswith("/chat/completions"):
                 body.setdefault("user", client_request_id)
+                request_proof["request_payload_sha256"] = digest(body)
             headers = {"X-Request-ID": client_request_id, "Accept-Encoding": "identity"}
             async with client.stream("POST", url, json=body, headers=headers) as response:
                 response.raise_for_status()
@@ -157,6 +160,7 @@ async def _stream(url, payload, sglang_native, timeout, guard, client_request_id
             "tpot_estimate_ms": (last_content - first) * 1000 / (tokens - 1)
             if complete and tokens > 1 and content_chunks > 1 else None,
             "content_chunks": content_chunks,
+            **({"sse_done": ended, **request_proof} if request_proof else {}),
             "timing_scope": "client_stream_chunks; usage and DONE trailers excluded from TPOT estimate",
             "events": events,
             "error": None if complete else "Incomplete stream, empty output or missing actual token usage",

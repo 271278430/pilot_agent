@@ -1,6 +1,7 @@
 import copy
 import importlib.util
 import json
+import math
 import sys
 import uuid
 from contextlib import ExitStack, contextmanager
@@ -22,6 +23,136 @@ from pilot_infra.store import digest
 from tests.test_distributed_planning import evidence_task, plan, simulated_evidence
 from tests.test_pilot_infra import plan as single_plan
 from tests.test_resource_authority import approved, fixture, proposal
+
+
+def pipeline_checkpoint(root, *, tied=False):
+    from pilot_infra.fleet_worker import model_manifest
+
+    root.mkdir()
+    config = {"model_type": "llama", "architectures": ["LlamaForCausalLM"], "num_hidden_layers": 3,
+              "hidden_size": 256, "intermediate_size": 2048, "vocab_size": 4096, "num_key_value_heads": 2,
+              "num_attention_heads": 8, "tie_word_embeddings": tied, "torch_dtype": "bfloat16"}
+    (root / "config.json").write_text(json.dumps(config))
+    (root / "tokenizer.json").write_text("{}")
+    shapes = {"model.embed_tokens.weight": [4096, 256], "model.norm.weight": [256]}
+    if not tied:
+        shapes["lm_head.weight"] = [4096, 256]
+    for i in range(3):
+        fields = {"self_attn.q_proj": [256, 256], "self_attn.k_proj": [64, 256], "self_attn.v_proj": [64, 256],
+                  "self_attn.o_proj": [256, 256], "mlp.up_proj": [2048, 256], "mlp.gate_proj": [2048, 256],
+                  "mlp.down_proj": [256, 2048], "input_layernorm": [256], "post_attention_layernorm": [256]}
+        shapes.update({f"model.layers.{i}.{field}.weight": shape for field, shape in fields.items()})
+    header, offset = {}, 0
+    for name, shape in shapes.items():
+        size = 2 * math.prod(shape)
+        header[name] = {"dtype": "BF16", "shape": shape, "data_offsets": [offset, offset + size]}
+        offset += size
+    data = json.dumps(header).encode()
+    data += b" " * (-len(data) % 8)
+    with (root / "model.safetensors").open("wb") as file:
+        file.write(len(data).to_bytes(8, "little") + data)
+        file.truncate(file.tell() + offset)
+    return model_manifest(root)
+
+
+@pytest.mark.pilot_scenario("resource_selection", workflow="pipeline_capacity_admission")
+def test_pipeline_recommendation_binds_rank_budgets_to_cards_and_rechecks_before_approval(tmp_path, monkeypatch):
+    from pilot_infra.resource_assessment import check_capacity
+    from tests.test_deployment_advice import calibration_fleet
+
+    domain, _, observation, model, engine, resources = calibration_fleet(tmp_path, monkeypatch, [1, 3], platform="cuda")
+    manifest = pipeline_checkpoint(tmp_path / "checkpoint")
+    with domain.registry.db() as db:
+        stack = engine["stack_recipe"]
+        stack.update(engine="vllm", platform="cuda", model_types=["llama"], capabilities=["chat", "completions", "tensor_parallel"],
+                     image_probe_profile="vllm_parallel", minimum_driver="1.0", runtime_versions=[])
+        db.execute("UPDATE fleet_stacks SET data=?", (json.dumps({"recipe": stack}),))
+        for asset_id, key, value in ((model["id"], "manifest", manifest),
+                                      (engine["id"], "environment", {**image()["environment"], "python_path": stack["python_path"],
+                                                                     "modules": {"vllm": True}, "packages": {"vllm": "0.10.2"}})):
+            asset = json.loads(db.execute("SELECT data FROM fleet_assets WHERE id=?", (asset_id,)).fetchone()[0])
+            asset["prepared"][key] = value
+            db.execute("UPDATE fleet_assets SET data=? WHERE id=?", (json.dumps(asset), asset_id))
+    for gpu, mib in zip(observation["gpus"], [3429, 3432], strict=True):
+        gpu.update(total_mib=mib, free_mib=mib, driver="550", uuid="GPU-" + str(uuid.UUID(int=gpu["index"] + 1)))
+    resources.observe({"server_id": "node-0"})
+    query = {"model_asset": model["id"], "server_ids": ["node-0"], "context_length": 512, "concurrency": 1}
+    advice = domain.readiness(query, owner=True)["deployment_advice"]
+    options = [o for o in (advice["preferred"], *advice["alternatives"]) if o]
+    assert not any(o["topology"] == "single_gpu" for o in options)
+    candidate, = [o for o in options if o["topology"] == "single_node_pp"]
+    memory = candidate["pipeline_memory"]
+    assert memory["basis"] == "dense_safetensors_v1" and memory["profile_sha256"] == manifest["pipeline_weights"]["sha256"]
+    template = candidate["proposal_template"]
+    plan = template["plan"]
+    assert plan["gpu_ids"][memory["static_mib_by_rank"].index(max(memory["static_mib_by_rank"]))] == 3
+    assert sorted(plan["serving"]["parallel"]["pipeline_layers"]) == [1, 2]
+    item = resources.propose({"request_id": "select-pipeline", **template}, "pipeline-session")
+    assert item["pipeline_memory"] == memory
+    with pytest.raises(ValueError, match="摘要不符"):
+        resources.recheck({**item, "pipeline_memory": {**memory, "static_mib_by_rank": memory["static_mib_by_rank"][::-1]}})
+    args = {"proposal_id": item["id"], "expected_digest": item["digest"]}
+    def verify(target):
+        return check_capacity(observation, target, template["limits"], item["assets"]["model"],
+                              domain.assets.executor("node-0")["root"], "vllm")
+    assert verify(plan)["pipeline_memory"] == memory
+    with pytest.raises(ValueError, match="预算不足"):
+        verify({**plan, "gpu_ids": plan["gpu_ids"][::-1]})
+    observation["gpus"][1]["free_mib"] = 2049
+    resources.observe({"server_id": "node-0"})
+    with pytest.raises(ValueError, match="可用显存不足"):
+        resources.decide({**args, "decision": "allowed-once"}, owner=True)
+    observation["gpus"][1]["free_mib"] = observation["gpus"][1]["total_mib"]
+    resources.observe({"server_id": "node-0"})
+    resources.decide({**args, "decision": "allowed-once"}, owner=True)
+    task = resources.activate(args, owner=True)["task"]
+    assert task["plan"]["gpu_ids"] == plan["gpu_ids"] and task["plan"]["serving"]["parallel"] == plan["serving"]["parallel"]
+
+
+@pytest.mark.parametrize("issue", ["legacy", "digest", "config", "scope", "bad_header", "source_profile"])
+def test_pipeline_unknown_uses_whole_model_without_inventing_equal_layers(tmp_path, issue):
+    from pilot_infra.fleet_worker import model_manifest
+    from pilot_infra.resource_assessment import layout_memory, model_requirements, rank_static_mib
+
+    root = tmp_path / "weights"
+    manifest = pipeline_checkpoint(root)
+    if issue == "legacy":
+        manifest.pop("pipeline_weights")
+    elif issue == "digest":
+        manifest["files"][0]["sha256"] = "1" * 64
+    elif issue == "config":
+        manifest["config"]["tie_word_embeddings"] = True
+    elif issue == "scope":
+        config = manifest["config"] | {"model_type": "other"}
+        (root / "config.json").write_text(json.dumps(config))
+        manifest = model_manifest(root)
+    elif issue == "bad_header":
+        with (root / "model.safetensors").open("r+b") as file:
+            file.write((2**50).to_bytes(8, "little"))
+        manifest = model_manifest(root)
+    else:
+        manifest["pipeline_weights"]["weights_by_tp"][0][1] = 1
+    result = model_requirements({"server_id": "node", "manifest": manifest}, 512, 1, pipeline=True)
+    needs, source = layout_memory(result, 2, {"tensor_parallel_size": 1, "pipeline_parallel_size": 2, "pipeline_layers": [1, 2]})
+    assert source["basis"] == "whole_model_fallback" and needs == [rank_static_mib(result, 1)] * 2
+
+
+def test_tensor_pipeline_budget_preserves_tied_weights_norms_and_replicated_kv_heads(tmp_path):
+    from pilot_infra.resource_assessment import layout_memory, model_requirements
+
+    root = tmp_path / "weights"
+    manifest = pipeline_checkpoint(root, tied=True)
+    model = {"server_id": "node", "manifest": manifest}
+    loaded = model_requirements(model, 512, 3, pipeline=True)
+    local = model_requirements({"path": str(root), "manifest_digest": manifest["digest"]}, 512, 3, pipeline=True)
+    assert local == loaded
+    needs, source = layout_memory(loaded, 8, {"tensor_parallel_size": 4, "pipeline_parallel_size": 2, "pipeline_layers": [1, 2]})
+    assert needs[:4] == [needs[0]] * 4 and needs[4:] == [needs[4]] * 4 and needs[4] > needs[0]
+    embedding, layer, *_ = manifest["pipeline_weights"]["weights_by_tp"][3]
+    assert layer == (256 * 256 * 2 * 2 + 256 * 2048 * 2 * 3) // 4 + 64 * 256 * 2 * 2 // 2 + 256 * 2 * 2
+    first = (embedding + layer + 64 * 256 * 2 + loaded["kv_bytes"] / 2 / 3) * 1.1 / 1024**2
+    last = (embedding + 256 * 2 + 2 * layer + 64 * 256 * 2 + loaded["kv_bytes"] / 2 * 2 / 3) * 1.1 / 1024**2
+    assert needs[0] == pytest.approx(first) and needs[-1] == pytest.approx(last) and source["basis"] == "dense_safetensors_v1"
 
 
 def image():
@@ -201,6 +332,7 @@ def record_layout_probe(plan, geometry, result, launch):
     return result["parallel_measurement"]
 
 
+@pytest.mark.pilot_scenario("resource_selection", workflow="hybrid_rank_evidence")
 def test_test_job_uses_separate_forward_after_matrix_and_suggests_new_review(monkeypatch):
     value, model, asset, geometry = ordinary_scope()
     candidate = {"id": "c1", "digest": "f" * 64, "serving": value["serving"]}

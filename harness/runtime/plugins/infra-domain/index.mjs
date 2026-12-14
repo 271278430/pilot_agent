@@ -30,14 +30,32 @@ export function apply(ctx) {
     if (entry?.task_id !== taskId) throw new Error('Unknown Infra task')
     if (entry.session_id) {
       await resolveAgent(entry.session_id)
-      return entry.session_id
+      return {sessionId:entry.session_id}
     }
     const workspace = await ctx.workspaceRegistry.create(entry.cwd, entry.title)
     const created = await ctx.sessionController.create({ workspaceId: workspace.id, agentPreset: 'infra-lead' })
     const id = String(created.sessionId)
-    await bridge('bind', id, {task_id:taskId}, signal)
+    const view = await bridge('bind', id, {task_id:taskId}, signal)
     await ctx.sessionController.rename({sessionId:created.sessionId, title:entry.title})
-    return id
+    return {sessionId:id,view}
+  }
+  async function ownerView(id,view,signal) {
+    const agent=ctx.agents.get(SessionId(id))
+    if(agent){const routing=ctx.pilotWorkspace.routing?.(agent);if(routing)view.request_routing=routing}
+    const state=view.task?.state
+    const optimization=state?.phase==='optimization'||Boolean(state?.owner_optimization_id)
+    if (optimization||view.actions?.includes('test-current-service')) {
+      const root=agent??(await ctx.sessionController.resolveAgent(SessionId(id))).agent
+      const allowed=await canTestCurrentService(root,signal)
+      if (optimization) view.owner_optimization_ready=Boolean(allowed)
+      if (!allowed&&view.actions?.includes('test-current-service')) view.actions=view.actions.filter(action=>action!=='test-current-service')
+    }
+    if (view.task && agent && ctx.sandboxPolicy.resolve({session:agent.session}).mode === 'read-only') {
+      view.actions = view.actions.filter(a => !['start','resume'].includes(a))
+      view.session_permission = 'observe'
+    }
+    if (view.engine_source) view.engine_source.manual_mutation=Boolean(agent && agent.status==='idle' && ctx.sandboxPolicy.resolve({session:agent.session}).mode!=='read-only')
+    return view
   }
   async function work(endpoint, payload, signal) {
     let { session_id: id = '', ...args } = payload
@@ -91,7 +109,7 @@ export function apply(ctx) {
       const run=()=>bridge(endpoint,'',args,signal)
       return ['resource-executor','asset-executor-cleanup','asset-prepare'].includes(endpoint)?ctx.pilotHostSettings.withResourceOperation(run):run()
     }
-    if (endpoint==='workbench-save-profile') return bridge(endpoint,'',args,signal)
+    if (['workbench-save-profile','workbench-retire-profile'].includes(endpoint)) return bridge(endpoint,'',args,signal)
     if (endpoint==='distributed-start'||endpoint==='distributed-probe-site-lane'){
       return ctx.pilotHostSettings.withResourceOperation(async()=>{
         const task=await bridge('distributed-view','',{task_id:args.task_id},signal)
@@ -156,13 +174,20 @@ export function apply(ctx) {
     if (endpoint.startsWith('engine-') || ['candidate','launch','test','adapter_check'].includes(endpoint)) {
       if (endpoint === 'engine-native-decision') throw new Error('Native approval decisions cannot be submitted by a Web client')
       const agent=await resolveAgent(id)
+      if (['engine-agent','engine-finish'].includes(endpoint)&&Object.hasOwn(args,'experiment_id')&&!await canTestCurrentService(agent,signal))
+        throw new Error('Optimization changes require an idle reviewed Pilot root Session')
       const readonly=['engine-source-status','engine-source-read','engine-source-search'].includes(endpoint)
       if (!readonly && (ctx.sandboxPolicy.resolve({session:agent.session}).mode==='read-only' || agent.status!=='idle'))
         throw new Error('Manual engine operations require an idle root Session with reviewed execution permission')
       if (!readonly) await requireIdleTree(agent, signal)
       if (ctx.agentPresets.composedPreset(agent.ctx)!=='infra-lead') throw new Error('Pilot root Session required')
       const value=await bridge(endpoint,id,args,signal)
-      if(endpoint==='engine-agent') await ctx.sessionController.prompt({sessionId:SessionId(id),requestId:'infra-manual-agent-'+crypto.randomUUID(),mode:'queue',content:[{type:'text',text:'Owner returned the current task from manual execution. Continue from the existing engine candidates, approvals and Job evidence. Do not replay unknown operations.'}]},signal)
+      if(endpoint==='engine-agent') {
+        const experiment=args.experiment_id
+        const text=experiment?`Owner handed back optimization experiment ${experiment}. Inspect that experiment and its Jobs, then continue from its frozen candidate, approvals and measurements.`:
+          'Owner returned the current task from manual execution. Continue from the existing engine candidates, approvals and Job evidence. Do not replay unknown operations.'
+        await ctx.sessionController.prompt({sessionId:SessionId(id),requestId:'infra-manual-agent-'+(experiment??crypto.randomUUID()),mode:'queue',content:[{type:'text',text}]},signal)
+      }
       return value
     }
     if (endpoint.startsWith('resource-')) {
@@ -247,9 +272,12 @@ export function apply(ctx) {
     }
     if (endpoint === 'create') {
       const view = await bridge(endpoint, '', args, signal)
-      return { ...view, sessionId: await open(view.task.id, signal) }
+      const bound=await open(view.task.id, signal)
+      const current=bound.view??await bridge('view',bound.sessionId,{verify_service:false},signal)
+      if(current?.task?.id!==view.task.id||current.task.state?.session_id!==bound.sessionId)throw new Error('Task binding changed')
+      return {...await ownerView(bound.sessionId,current,signal),sessionId:bound.sessionId,requires_start:current.task.state.status==='draft'}
     }
-    if (endpoint === 'open') return { sessionId: await open(args.task_id, signal) }
+    if (endpoint === 'open') return { sessionId: (await open(args.task_id, signal)).sessionId }
     if (endpoint === 'view') {
       const agent = ctx.agents.get(SessionId(id))
       // Settling a native child can take longer than a read request. Keep the
@@ -258,23 +286,12 @@ export function apply(ctx) {
         if (!abort.signal.aborted) ctx.logger.warn('Infra settlement check: ' + String(error.message).slice(0,200))
       })
       const view = await bridge(endpoint, id, args, signal)
-      if(agent){const routing=ctx.pilotWorkspace.routing?.(agent);if(routing)view.request_routing=routing}
-      if (view.actions?.includes('test-current-service')) {
-        const root=agent??(await ctx.sessionController.resolveAgent(SessionId(id))).agent
-        if (!await canTestCurrentService(root,signal)) view.actions=view.actions.filter(action=>action!=='test-current-service')
-      }
-      if (view.task && agent && ctx.sandboxPolicy.resolve({session:agent.session}).mode === 'read-only') {
-        view.actions = view.actions.filter(a => !['start','resume'].includes(a))
-        view.session_permission = 'observe'
-        if (view.engine_source) view.engine_source.manual_mutation=false
-      }
-      if (view.engine_source) view.engine_source.manual_mutation=Boolean(agent && agent.status==='idle' && ctx.sandboxPolicy.resolve({session:agent.session}).mode!=='read-only')
-      return view
+      return ownerView(id,view,signal)
     }
     if (endpoint === 'revise') {
       const view = await bridge(endpoint, id, args, signal)
       await ctx.sessionController.rename({ sessionId: SessionId(id), title: view.task.plan.title })
-      return view
+      return ownerView(id,view,signal)
     }
     if (['budget', 'evidence', 'evidence-download', 'report'].includes(endpoint)) return bridge(endpoint, id, args, signal)
     if (['start', 'resume', 'pause', 'cancel', 'stop_service', 'recover'].includes(endpoint)) {
@@ -287,7 +304,7 @@ export function apply(ctx) {
       }
       const view = await bridge(endpoint, id, args, signal)
       if (view.task?.plan?.kind === 'capacity_calibration') return { ...view, sessionId: id }
-      if (['start', 'resume'].includes(endpoint)) {
+      if (['start', 'resume'].includes(endpoint)&&view.task?.state?.execution_mode!=='manual') {
         const workflow = view.task?.plan?.kind === 'deploy_verify' && !view.task.plan.engine_source_profile
           ? 'When current facts supply baseline_candidate, its model and image match the grant. Pass it unchanged to pilot_infra_candidate. For a saved candidate, inspect its last Job and evidence. Use pilot_infra_launch for an untried candidate, then pilot_infra_test for the running service when independent testing is due. Diagnose a failed Job from its evidence and reconcile an unknown result before retrying.'
           : 'Continue from the registered candidates and evidence for the current task kind.'

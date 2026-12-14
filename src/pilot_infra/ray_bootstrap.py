@@ -20,7 +20,8 @@ def main():
         (runtime / "online.json").write_text(json.dumps(config["online"]))
         for name in ("ray_online", "inference_stream"):
             (runtime / (name + ".py")).write_text(config["online_sources"][name])
-    env = {**os.environ, "PYTHONPATH": "/runtime", "HOME": "/tmp", "VLLM_USE_V1": "1", "RAY_ADDRESS": config["gcs"],
+    python_path = os.pathsep.join(part for part in ("/runtime", os.environ.get("PYTHONPATH")) if part)
+    env = {**os.environ, "PYTHONPATH": python_path, "HOME": "/tmp", "VLLM_USE_V1": "1", "RAY_ADDRESS": config["gcs"],
            "VLLM_HOST_IP": config["address"], "GLOO_SOCKET_IFNAME": "eth0", "NCCL_SOCKET_IFNAME": "eth0",
            "NCCL_IB_DISABLE": "1", "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
     cluster_env = {key: value for key, value in env.items() if key != "RAY_ADDRESS"}

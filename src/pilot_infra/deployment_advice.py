@@ -11,6 +11,7 @@ from .parallel_layout import candidate_layouts, layout_reference, single_layout
 from .resource_assessment import (
     check_capacity,
     hybrid_capacity,
+    layout_memory,
     model_requirements,
     rank_static_mib,
     suggested_fraction_bounds,
@@ -71,35 +72,64 @@ def advice_result(request, candidates=(), checks=(), exploratory=(), *, hybrid_c
     }
 
 
-def _gpu_group(image, devices, requirements, ranks, tensor_ranks=None):
+def _gpu_group(image, devices, statics):
     """Find a group that can share one engine memory setting on every rank."""
-    try:
-        static = rank_static_mib(requirements, tensor_ranks or ranks)
-    except ValueError:
-        return None
     engine = image["engine"]
-    ranges = []
+    ranges = {}
     for gpu in devices:
         free, total = gpu.get("free_mib"), gpu.get("total_mib")
         if not all(type(v) in (float, int) and math.isfinite(v) for v in (free, total)) or not 2048 < free <= total:
             continue
-        bounds = suggested_fraction_bounds(engine, static, free, total)
-        if bounds:
-            ranges.append((*bounds, gpu))
-    # GPUs need one common value. Pick the group with the most free memory at
-    # its weakest rank, then the lowest sufficient fraction and stable card IDs.
+        ranges[gpu["index"]] = {static: bounds for static in set(statics)
+                                if (bounds := suggested_fraction_bounds(engine, static, free, total))}
+    rank_order = sorted(range(len(statics)), key=lambda rank: -statics[rank])
+    fractions = sorted({lo for card in ranges.values() for lo, _ in card.values()})
     best = None
-    for fraction in sorted({lo for lo, _, _ in ranges}):
-        compatible = [gpu for lo, hi, gpu in ranges if lo <= fraction <= hi]
+    for fraction in fractions:
+        compatible = [gpu for gpu in devices if any(lo <= fraction <= hi for lo, hi in ranges.get(gpu["index"], {}).values())]
         for priority, group in device_groups(compatible):
-            if len(group) < ranks:
+            if len(group) < len(statics):
                 continue
-            chosen = sorted(group, key=lambda g: (-g["free_mib"], g["index"]))[:ranks]
-            ids = sorted(g["index"] for g in chosen)
-            comparison = (priority if ranks > 1 else 0, -chosen[-1]["free_mib"], fraction, ids)
+            remaining = sorted(group, key=lambda g: (-g["free_mib"], g["index"]))
+            ids = [None] * len(statics)
+            for rank in rank_order:
+                selected = next((g for g in remaining if (bounds := ranges[g["index"]].get(statics[rank])) and bounds[0] <= fraction <= bounds[1]), None)
+                if selected is None:
+                    break
+                ids[rank] = selected["index"]
+                remaining.remove(selected)
+            if None in ids:
+                continue
+            for static in set(statics):
+                ranks = [index for index, value in enumerate(statics) if value == static]
+                for rank, device in zip(ranks, sorted(ids[i] for i in ranks), strict=True):
+                    ids[rank] = device
+            weakest = min(g["free_mib"] for g in group if g["index"] in ids)
+            comparison = (priority if len(statics) > 1 else 0, -weakest, fraction, ids)
             if best is None or comparison < best:
                 best = comparison
     return (-best[1], best[2], best[3]) if best else None
+
+
+def _placement_for_layout(image, devices, requirements, ranks, layout):
+    layouts = [layout]
+    if layout and layout.get("pipeline_parallel_size") == 2 and requirements.get("pipeline_weights"):
+        layers = requirements["layer_count"]
+        layouts = ({**layout, "pipeline_layers": [cut, layers - cut]} for cut in range(1, layers))
+    best = None
+    for choice in layouts:
+        try:
+            statics, pipeline = layout_memory(requirements, ranks, choice)
+        except ValueError:
+            continue
+        group = _gpu_group(image, devices, statics)
+        if not group:
+            continue
+        free, fraction, ids = group
+        priority = (fraction, max(statics), -free, ids)
+        if best is None or priority < best[0]:
+            best = priority, choice, pipeline, group
+    return best[1:] if best else None
 
 
 def _compatible_image(image, observation, config, manifest_digest):
@@ -279,7 +309,9 @@ def single_node_candidates(request, server, row, observation, executor, matches,
     context, concurrency = request.effective_context, request.concurrency or 1
     if context > 32768:
         return [], {"check_context_limit"}, []
-    requirements = model_requirements(model, context, concurrency)
+    requirements = model_requirements(model, context, concurrency, pipeline=True)
+    if observation["accelerator_platform"] != "cuda":
+        requirements.pop("pipeline_weights", None)
     capacity = hybrid_capacity(model, context, concurrency) if requirements.get("attention_geometry") else None
     if not requirements["known"] and not capacity:
         return [], {requirements.get("check") or ("measure_state_pool" if requirements.get("attention_geometry") else "inspect_cache_layout")}, []
@@ -328,9 +360,10 @@ def single_node_candidates(request, server, row, observation, executor, matches,
                    if layout is None or (image["engine"] == "vllm" and image.get("environment", {}).get("cli_checks", {}).get("vllm_server_help") is True))
         for ranks, topology, layout in layouts:
             tensor_ranks = layout["tensor_parallel_size"] if layout else ranks
-            group = _gpu_group(image, devices, requirements, ranks, tensor_ranks)
-            if not group:
+            selection = _placement_for_layout(image, devices, requirements, ranks, layout)
+            if not selection:
                 continue
+            layout, pipeline, group = selection
             min_free, fraction, ids = group
             plan = {
                 "title": "Inference baseline", "goal": "Measure quality, latency and throughput at the selected load.",
@@ -361,6 +394,8 @@ def single_node_candidates(request, server, row, observation, executor, matches,
                 reference = layout_reference(plan["serving"]["parallel"], geometry)
                 plan["serving"]["parallel"] = reference["parallel"]
                 reference.update(parallel_layout=geometry, rank_capture_available=observe_ranks and reference["parallel"]["prefill_context_parallel_size"] == 1)
+            if pipeline:
+                reference["pipeline_memory"] = pipeline
             try:
                 check_capacity(observation, plan, limits, model, root, image["engine"])
             except ValueError:

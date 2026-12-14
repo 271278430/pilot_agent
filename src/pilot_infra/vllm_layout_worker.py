@@ -1,10 +1,8 @@
-import ctypes
 import hashlib
 import json
 import os
 import re
 import time
-import uuid
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -17,10 +15,9 @@ MAX_CUDA_INTERVALS = 2048
 
 
 def device_uuid(device):
-    raw = (ctypes.c_ubyte * 16)()
-    if ctypes.CDLL("libcudart.so.12").cudaDeviceGetUuid(ctypes.byref(raw), device) != 0:
-        raise ValueError("CUDA device identity unavailable")
-    return "GPU-" + str(uuid.UUID(bytes=bytes(raw)))
+    from pilot_cuda_identity import device_uuid as physical_uuid
+
+    return physical_uuid(device)
 
 
 def cuda_activity(events, device, gpu_uuid):

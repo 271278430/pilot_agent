@@ -10,6 +10,7 @@ import uuid
 from pathlib import Path
 
 import httpx
+import pytest
 
 from pilot_host.cli import composition, prepare_profile
 from pilot_infra.presets import ROLE_PROMPTS
@@ -19,6 +20,7 @@ from tests.test_multimodal_host import png
 from tests.test_pilot_infra import setup
 
 
+@pytest.mark.pilot_scenario("resource_selection", workflow="agent_scope")
 def test_native_scope_replies_locally_and_keeps_business_followups(tmp_path):
     project = Path(__file__).resolve().parents[1]
     service = setup(tmp_path)

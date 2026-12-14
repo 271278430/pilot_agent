@@ -666,13 +666,16 @@ def test_unconfirmed_timed_dispatch_does_not_count_as_a_reference_check(pair, mo
     assert comp.call("compare-step", {**key, "step": 2}, allowed) == report and len(single) == 1
 
 
-@pytest.mark.pilot_scenario("online_optimization")
+@pytest.mark.pilot_scenario("online_optimization", workflow="dispatch_overlap_requirement")
 @pytest.mark.parametrize("pair", [{"per_replica": 1}], indirect=True)
-def test_closed_loop_batch_replays_routing_overlap_and_wall_rates(pair, monkeypatch):
+@pytest.mark.parametrize("sustained", [False, True])
+def test_closed_loop_batch_replays_routing_overlap_and_wall_rates(pair, monkeypatch, sustained):
     from pilot_infra import serving_transport
 
     comp, args, _, _, _, single, pd = pair
     args = {**args, "concurrency": 2, "timed_calls_per_service": 5, "first_content_slo_ms": 5000}
+    if sustained:
+        args["min_sustained_dispatch_ms"] = 1
     key = {"comparison_id": args["comparison_id"]}
     allowed = comp.scope("compare", args)
     report = comp.call("compare", args, allowed)
@@ -715,13 +718,30 @@ def test_closed_loop_batch_replays_routing_overlap_and_wall_rates(pair, monkeypa
     assert report["summary"]["single"]["batch"]["dispatch_peak"] == 2
     assert report["summary"]["single"]["batch"]["delivery"] == "dispatch_overlap"
     assert report["summary"]["pd"]["batch"]["routing_limit"] == 1 and report["summary"]["pd"]["batch"]["delivery"] == "router_serialized"
-    assert report["load_comparable"] is True and all(s["timed_evidence"]["delta_vs_single_ms"] is not None for s in report["summary"].values())
+    assert report["load_comparable"] is (not sustained)
+    assert all((s["timed_evidence"]["delta_vs_single_ms"] is None) == sustained for s in report["summary"].values())
+    if sustained:
+        assert report["workload"]["min_sustained_dispatch_ms"] == 1
+        assert report["summary"]["pd"]["batch"]["longest_dispatch_overlap_ns"] == 0
     assert len(single) == sum(op == "serving_begin" for op, _, _ in pd) == 6
     assert comp.call("compare-get", key, allowed) == comp.call("compare-step", {**key, "step": 7}, allowed) == report
     with comp.store.db() as db:
         db.execute("UPDATE serving_requests SET evidence=json_set(evidence,'$.host_forward_finished_ns',0) WHERE request_id=?", (report["rows"][2]["request_id"],))
     corrupt = comp.call("compare-get", key, allowed)
     assert corrupt["reason"] == "receipt_changed" and all(s["batch"] is None for s in corrupt["summary"].values())
+
+
+def test_sustained_dispatch_measures_one_unbroken_interval_and_keeps_the_reviewed_budget():
+    from pilot_infra.serving_comparison import Prepare, target_overlap
+
+    assert target_overlap([(0, 12), (1, 4), (4, 7), (8, 10)], 2) == (8, 6)
+    args = dict(comparison_id="a"*32, single_service_id="a", single_revision=1, pd_service_id="b", pd_revision=1,
+                prompt="Q", expected_output="A", max_tokens=4, timeout_seconds=2, concurrency=2, timed_calls_per_service=4)
+    assert Prepare(**args, min_sustained_dispatch_ms=4000).min_sustained_dispatch_ms == 4000
+    for invalid in ({"min_sustained_dispatch_ms": 4001}, {"min_sustained_dispatch_ms": True},
+                    {"concurrency": 1, "min_sustained_dispatch_ms": 1}):
+        with pytest.raises(ValueError):
+            Prepare.model_validate(args | invalid)
 
 
 def test_an_underfilled_host_batch_preserves_each_service_but_withdraws_all_latency_deltas(pair, monkeypatch):

@@ -50,6 +50,8 @@ def container_args(data, name, uuid, labels, config, worker):
     memory = limits["memory_gib"]
     if memory < 4 or limits["cpu_cores"] < 2:
         raise ValueError("Ray nodes require at least 4 GiB RAM and 2 CPU cores")
+    command = worker.vllm_uuid_command(["python3", "-B", "-c", data["bootstrap"], json.dumps(config, separators=(",", ":"))],
+                                       data.get("vllm_uuid_compat"))
     return ["create", "--rm", "--name", name, "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--user", "65534:65534", "--pids-limit", "512", "--cpu-quota", str(limits["cpu_cores"] * 100000),
             "--memory", str(int(memory * 1024**3)), "--memory-swap", str(int(memory * 1024**3)), "--shm-size", "256m",
@@ -58,8 +60,7 @@ def container_args(data, name, uuid, labels, config, worker):
             "--tmpfs", "/tmp:rw,nosuid,nodev,size=512m,mode=1777", "--tmpfs", "/runtime:rw,nosuid,nodev,size=512m,mode=1777",
             *[item for key, val in labels.items() for item in ("--label", key + "=" + val)],
             "-e", "CUDA_VISIBLE_DEVICES=" + uuid, "-e", "PYTHONDONTWRITEBYTECODE=1", "--entrypoint", "python3",
-            data["image_digest"], "-B", "-c", worker.LEASE_SUPERVISOR, str(data["deadline"]), "python3", "-B", "-c",
-            data["bootstrap"], json.dumps(config, separators=(",", ":"))]
+            data["image_digest"], "-B", "-c", worker.LEASE_SUPERVISOR, str(data["deadline"]), *command]
 
 
 def verify_process(worker, container, record, *, online=False):

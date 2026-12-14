@@ -176,7 +176,7 @@
 | [swiglu_bf16_check.py](swiglu_bf16_check.py) | 在原生支持 BF16 的 CUDA 卡上，将 SwiGLU 候选及 SGLang 原算子对照 FP64 参考，再对二者交替计时。 |
 | [usage_guide.json](usage_guide.json) | 业务入口、步骤和权限说明的同源目录。 |
 | [usage_guide.py](usage_guide.py) | One business guide shared by the settings page and generated Markdown. |
-| [vllm_compat.py](vllm_compat.py) | Owner image-build compatibility for vLLM 0.8.5's numeric-only NVML helper. |
+| [vllm_compat.py](vllm_compat.py) | Verify CUDA device UUIDs and adapt versioned vLLM NVML lookups. |
 | [vllm_layout_worker.py](vllm_layout_worker.py) | 在固定版本的 vLLM worker 上记录前向、层、上下文及专家事件。 |
 | [wheel_abi.py](wheel_abi.py) | 静态读取缓存 wheel 中指定 ELF 的依赖，按目标镜像已观测到的动态库名称逐项比对。 |
 | [wheel_cache.py](wheel_cache.py) | 按明确版本、Python ABI 和平台从 PyPI 获取 wheel，核对字节数和摘要，保留来源回执。 |

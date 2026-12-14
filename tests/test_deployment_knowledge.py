@@ -145,6 +145,7 @@ def test_completed_probe_records_are_read_only_bounded_and_cite_the_original_wit
     assert find(db, image) == result
 
 
+@pytest.mark.pilot_scenario("resource_selection", workflow="knowledge_revalidation")
 def test_latest_counterexample_replaces_the_current_fact_and_preserves_the_previous_receipt(db):
     settle(db)
     passed = settle(db, ordinal=2, ok=True)

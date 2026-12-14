@@ -10,6 +10,7 @@ from contextlib import suppress
 from pilot_core.docker import docker
 from repopilot.storage import atomic_json, atomic_temp_path, replace_with_retry
 
+from .benchmark import quality_summary
 from .engine import machine_probe
 from .fleet_worker import ADAPTER_RUNNER, validate_adapter_options
 from .process_engine import engine_for
@@ -27,7 +28,7 @@ def compact(result):
     if "artifact" in value:
         value["artifact"] = {k: v for k, v in value["artifact"].items() if k != "runtime_files"}
     if "quality" in value:
-        value["quality"] = [{k: v for k, v in q.items() if k != "events"} for q in value["quality"]]
+        value["quality"] = quality_summary(value)
     if "cases" in value:
         value["cases"] = [
             {k: v for k, v in c.items() if k not in {"rows", "warmup"}} for c in value["cases"]

@@ -115,3 +115,8 @@ class SoftwareRecipe(Contract):
 class RecipeSave(Contract):
     expected_revision: int = Field(default=0, ge=0)
     recipe: SoftwareRecipe
+
+
+class RecipeRetire(SoftwareRecommend):
+    expected_revision: int = Field(strict=True, ge=0)
+    expected_digest: str = Field(pattern=r"^[a-f0-9]{64}$")

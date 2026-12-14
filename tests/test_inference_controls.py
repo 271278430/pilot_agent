@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import hashlib
 import json
 import threading
 import time
@@ -8,10 +9,85 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
+from pilot_infra import benchmark
 from pilot_infra.benchmark import input_tokens
+from pilot_infra.contracts import Workload
 from pilot_infra.inference_http import RequestGuard, chat_payload, request
 from pilot_infra.store import digest
 from tests.test_pilot_infra import SGLangEngine, create, plan, setup, start
+
+
+@pytest.mark.parametrize("defect", ["none", "order", "reference", "content", "truncated", "missing_finish", "usage", "model",
+                                    "request", "old_receipt", "failed", "missing_done", "reused_engine_id", "reused_client_id", "spaces"])
+def test_custom_quality_rechecks_frozen_inputs_and_stream(defect):
+    answers = [" 已送达", "待处理"]
+    prompts = ["查订单 A", "查订单 B"]
+    if defect == "spaces":
+        answers[0] = "   "
+    quality = [{"prompt": p, "expected_sha256": hashlib.sha256(a.encode()).hexdigest()} for p, a in zip(prompts, answers, strict=True)]
+    workload = Workload(quality_cases=quality).model_dump()
+    serving = {"max_new_tokens": 8, "stop": []}
+    raw = {"protocol": benchmark.quality_protocol(workload, "vllm"), "quality_set": benchmark.quality_scope(workload),
+           "protocol_digest": benchmark.identity(workload), "chat_generation": {"model": "test", "adapter_options": {}},
+           "adapter_digest": digest({}), "quality": [], "gates": {"quality": True}, "identity": {"engine": "vllm"}}
+    for i, (prompt, answer) in enumerate(zip(prompts, answers, strict=True)):
+        payload = chat_payload("test", serving, {}, prompt)
+        event = {"model": "test", "id": f"request-{i}", "choices": [{"delta": {"content": answer}, "finish_reason": "stop"}],
+                 "usage": {"prompt_tokens": 2, "completion_tokens": 2}}
+        client_id = f"{i:032x}"
+        raw["quality"].append({"client_request_id": client_id, "request_payload_sha256": digest({**payload, "stream": True, "user": client_id}),
+                               "sse_done": True, "events": [event],
+                               "ok": True, "passed": True, "input_tokens": 2, "output_tokens": 2, "output": answer})
+    row = raw["quality"][0]
+    event, = row["events"]
+    if defect == "order":
+        raw["quality"].reverse()
+    elif defect == "reference":
+        workload["quality_cases"][0]["expected_sha256"] = quality[1]["expected_sha256"]
+        raw.update(quality_set=benchmark.quality_scope(workload), protocol_digest=benchmark.identity(workload))
+    elif defect == "content":
+        event["choices"][0]["delta"]["content"] = "已送达"
+    elif defect in {"truncated", "missing_finish"}:
+        event["choices"][0]["finish_reason"] = "length" if defect == "truncated" else None
+    elif defect == "usage":
+        event["usage"]["completion_tokens"] = row["output_tokens"] = 9
+    elif defect == "model":
+        event["model"] = "different"
+    elif defect == "request":
+        row["request_payload_sha256"] = digest(chat_payload("test", serving, {}, prompts[1]))
+    elif defect == "old_receipt":
+        raw.pop("quality_set")
+    elif defect == "failed":
+        row["ok"] = False
+    elif defect == "missing_done":
+        row["sse_done"] = False
+    elif defect == "reused_engine_id":
+        event["id"] = "request-1"
+    elif defect == "reused_client_id":
+        row["client_request_id"] = raw["quality"][1]["client_request_id"]
+    if defect == "none":
+        benchmark.verify_quality_set(raw, workload, "test", serving)
+        assert benchmark.quality_summary(raw)[0] == {key: row[key] for key in ("client_request_id", "request_payload_sha256", "ok", "passed")}
+    else:
+        with pytest.raises(ValueError, match="quality_failed"):
+            benchmark.verify_quality_set(raw, workload, "test", serving)
+
+
+def test_quality_case_validation_and_legacy_workload_identity():
+    case = {"prompt": "检查状态", "expected_sha256": hashlib.sha256("完成".encode()).hexdigest()}
+    legacy = Workload().model_dump()
+    assert "quality_cases" not in legacy
+    assert benchmark.identity(legacy) == benchmark.identity(Workload(quality_cases=None).model_dump())
+    for invalid in ([], [case] * 2, [case] * 17, [{**case, "prompt": "  "}], [{**case, "expected_sha256": hashlib.sha256(b"").hexdigest()}],
+                    [{**case, "expected_output": "private answer"}], [{**case, "expected_sha256": "not-a-digest"}]):
+        with pytest.raises(ValidationError):
+            Workload(quality_cases=invalid)
+    approved = Workload(quality_cases=[case]).model_dump()
+    assert Workload(quality_cases=[{"prompt": case["prompt"], "expected_output": "完成"}]).model_dump() == approved
+    with pytest.raises(ValidationError):
+        Workload(quality_cases=[{"prompt": case["prompt"], "expected_output": "  "}])
+    assert benchmark.identity(approved) != benchmark.identity(legacy)
+    assert benchmark.quality_protocol(legacy, "sglang") == "pilot-quality-smoke-v2+sglang-native-matrix-v2"
 
 
 def transport(monkeypatch):

@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 
 import httpx
+import pytest
 
 from pilot_host.cli import composition
 from repopilot.harness import dsh_executable
@@ -32,6 +33,7 @@ def conversation(records):
     return messages
 
 
+@pytest.mark.pilot_scenario("resource_selection", workflow="history_restore")
 def test_native_roots_skill_compaction_and_cold_restore(tmp_path):
     project = Path(__file__).resolve().parents[1]
     setup(tmp_path)

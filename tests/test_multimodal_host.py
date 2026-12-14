@@ -12,6 +12,7 @@ import zlib
 from pathlib import Path
 
 import httpx
+import pytest
 
 from pilot_host.cli import composition, prepare_profile
 from repopilot.harness import dsh_executable
@@ -36,6 +37,7 @@ def png():
     ).decode()
 
 
+@pytest.mark.pilot_scenario("resource_selection", workflow="session_model")
 def test_native_multimodal_model_choice_isolation_restart_and_resource_settings(tmp_path):
     project = Path(__file__).resolve().parents[1]
     service = setup(tmp_path)

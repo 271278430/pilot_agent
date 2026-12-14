@@ -336,6 +336,8 @@ def test_owner_reopens_delivered_deployment_and_online_fence(tmp_path, monkeypat
         assert calls[1].result() == proposal
     task = service.store.get(task["id"])
     assert task["state"]["status"] == "running" and task["state"]["outcome_history"] == [saved]
+    assert task["state"]["execution_mode"] == "manual" and task["state"]["owner_optimization_id"] == proposal["experiment_id"]
+    assert proposal["initiator"] == "owner"
     with service.store.db() as db:
         db.execute("CREATE TABLE serving_members(task_id TEXT,phase TEXT)")
         db.execute("INSERT INTO serving_members VALUES(?,'draining')", (task["id"],))
@@ -344,6 +346,96 @@ def test_owner_reopens_delivered_deployment_and_online_fence(tmp_path, monkeypat
     with pytest.raises(ValueError):
         domain.dispatch("advance", {"task_id": task["id"], "experiment_id": proposal["experiment_id"]}, owner=True)
     assert len(service.store.operations(task["id"])) == 2
+
+
+@pytest.mark.pilot_scenario("online_optimization", workflow="tuning_canary_rollback")
+@pytest.mark.parametrize("defect", [None, "pause", "cancel", "expired", "revoked", "deadline", "unlocked", "online", "pending", "foreign", "stopped"])
+def test_legacy_owner_idle_recovery_uses_original_experiment_and_lease(tmp_path, monkeypatch, defect):
+    from pilot_infra.contracts import IDLE_PAUSE_REASON
+
+    service, req = prepare_lab(tmp_path, monkeypatch)
+    domain = OptimizationService(service)
+    tid = req["task_id"]
+    report = domain.dispatch("prepare", req, owner=True)
+    ref = {k: report[k] for k in ("task_id", "experiment_id")}
+    task = service.store.get(tid)
+    service.store.acquire(task)
+    state = {"phase": "optimization", "status": "paused", "error": IDLE_PAUSE_REASON, "execution_mode": "agent", "owner_optimization_id": None,
+             "outcome_history": [{"passed": True, "current_candidate": "c1"}]}
+    if defect in {"pause", "cancel"}:
+        state.update(phase=defect, status="cancelled" if defect == "cancel" else "paused")
+    if defect == "deadline":
+        state["deadline_epoch"] = time.time() - 1
+    if defect == "stopped":
+        state["authority_stop_reason"] = "expired"
+    service.store.update(tid, **state)
+    with service.store.db() as db:
+        db.execute("UPDATE optimization_experiments SET state=json_remove(state,'$.initiator') WHERE id=?", (ref["experiment_id"],))
+        grant = json.loads(db.execute("SELECT data FROM resource_grants WHERE task_id=?", (tid,)).fetchone()[0])
+        grant.update(expires_at=time.time() + (-1 if defect == "expired" else 300), revoked=defect == "revoked")
+        db.execute("UPDATE resource_grants SET data=? WHERE task_id=?", (json.dumps(grant), tid))
+        if defect == "unlocked":
+            db.execute("DELETE FROM locks WHERE task_id=?", (tid,))
+        elif defect == "online":
+            db.execute("CREATE TABLE serving_members(task_id TEXT,phase TEXT)")
+            db.execute("INSERT INTO serving_members VALUES(?,'draining')", (tid,))
+        elif defect == "pending":
+            db.execute("INSERT INTO operations VALUES(?,?,'test','unknown','{}')", (uuid.uuid4().hex, tid))
+        elif defect == "foreign":
+            db.execute("INSERT INTO optimization_experiments SELECT ?,task_id,?,config,state FROM optimization_experiments WHERE id=?",
+                       (uuid.uuid4().hex, "other", ref["experiment_id"]))
+    monkeypatch.setattr(service.resources, "check_task", lambda *args, **kwargs: grant)
+    assert bool(domain.dispatch("inspect", ref, owner=True).get("owner_idle_recovery")) == (defect is None)
+    assert not service.store.get(tid)["state"].get("owner_optimization_id")
+    if defect:
+        with pytest.raises(ValueError):
+            domain.dispatch("advance", ref, owner=True)
+        assert not service.store.get(tid)["state"].get("owner_optimization_id")
+    else:
+        with ThreadPoolExecutor(2) as pool:
+            calls = [pool.submit(domain.dispatch, "advance", ref, owner=True) for _ in range(2)]
+            jobs = [call.result()["jobs"] for call in calls]
+        assert jobs[0] == jobs[1] and list(jobs[0]) == ["launch"]
+        assert len([e for e in service.store.events(tid) if e["kind"] == "owner_optimization_recovered"]) == 1
+        assert domain.dispatch("inspect", ref, owner=True)["initiator"] == "owner"
+        assert service.store.get(tid)["state"]["owner_optimization_id"] == ref["experiment_id"]
+
+
+def test_owner_handoff_preserves_experiment_initiator_and_prevents_parallel_mutation(tmp_path, monkeypatch):
+    service, req = prepare_lab(tmp_path, monkeypatch)
+    tid = req["task_id"]
+    session = "session-lab"
+    domain = OptimizationService(service)
+    monkeypatch.setattr(service, "view", lambda task, **_: {"task": task})
+    prepared = domain.dispatch("prepare", req, owner=True)
+    eid = prepared["experiment_id"]
+    scope, ref = {"experiment_id": eid}, {"task_id": tid, "experiment_id": eid}
+    with pytest.raises(ValueError, match="Current Owner"):
+        service.dispatch("infra-engine-agent", session, "owner", {"experiment_id": "f" * 32})
+    with pytest.raises(ValueError, match="manual_control"):
+        domain.dispatch("advance", ref, session_id=session)
+    transferred = service.dispatch("infra-engine-agent", session, "owner", scope)["task"]["state"]
+    assert transferred["execution_mode"] == "agent" and "owner_optimization_id" not in transferred
+    assert domain.dispatch("prepare", req, session_id=session)["initiator"] == "owner"
+    with pytest.raises(ValueError, match="existing_experiment"):
+        domain.dispatch("prepare", {**req, "request_id": "competing-trial"}, owner=True)
+    assert domain.dispatch("advance", ref, owner=True)["status"] == "launch_pending"
+    assert service.store.get(tid)["state"]["execution_mode"] == "agent"
+
+
+def test_owner_inspecting_or_advancing_agents_experiment_keeps_agent_control(tmp_path, monkeypatch):
+    service, req = prepare_lab(tmp_path, monkeypatch)
+    service.store.update(req["task_id"], execution_mode="agent", phase="optimization", outcome_history=[{"passed": True}])
+    domain = OptimizationService(service)
+    report = domain.dispatch("prepare", req, session_id="session-lab")
+    ref = {k: report[k] for k in ("task_id", "experiment_id")}
+    assert domain.dispatch("prepare", req, owner=True)["initiator"] == "agent"
+    assert not domain.dispatch("inspect", ref, owner=True).get("owner_idle_recovery")
+    launch = domain.dispatch("advance", ref, owner=True)
+    assert launch["status"] == "launch_pending" and launch["initiator"] == "agent"
+    assert domain.dispatch("advance", ref, session_id="session-lab")["jobs"] == launch["jobs"]
+    state = service.store.get(req["task_id"])["state"]
+    assert state["execution_mode"] == "agent" and not state.get("owner_optimization_id")
 
 
 def test_scheduler_flags_and_burst_limits():

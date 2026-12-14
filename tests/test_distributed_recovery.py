@@ -199,6 +199,7 @@ def test_coordinator_fences_both_nodes_before_settlement(tmp_path, monkeypatch, 
         assert result["status"] == "stopped" and result["restored"] and lock_count(service) == 0
 
 
+@pytest.mark.pilot_scenario("cross_node", workflow="disconnected_recovery")
 @pytest.mark.parametrize("crash", [False, True], ids=["link-loss", "host-exit"])
 def test_new_host_settles_nodes_that_are_never_online_together(tmp_path, monkeypatch, crash):
     from pilot_infra.distributed_service import DistributedService

@@ -8,10 +8,74 @@ import re
 from collections import Counter
 from pathlib import Path
 
+from .inference_stream import GenerationStream
 from .store import digest
 
 PRECISE_METRICS = "pilot-client-inference-metrics-v4"
 LEGACY_METRICS = "pilot-client-inference-metrics-v3"
+
+
+def quality_scope(workload):
+    cases = workload.get("quality_cases")
+    if cases is None:
+        return {"quality_scope": "four_smoke_prompts"}
+    return {"quality_scope": "frozen_exact_chat_v1", "quality_set_sha256": digest(cases), "quality_case_count": len(cases)}
+
+
+def quality_protocol(workload, engine):
+    quality = "pilot-quality-exact-v1" if workload.get("quality_cases") else "pilot-quality-smoke-v2"
+    return quality + "+" + ("vllm-completions-matrix-v2" if engine == "vllm" else "sglang-native-matrix-v2")
+
+
+def exact_chat_passed(row, payload, expected):
+    sent = {**payload, "stream": True, "user": row.get("client_request_id")}
+    if row.get("ok") is not True or row.get("sse_done") is not True or row.get("request_payload_sha256") != digest(sent):
+        return False
+    reply = GenerationStream(model=payload["model"])
+    try:
+        for event in row["events"]:
+            if event.get("model") != payload["model"] or not event.get("id"):
+                return False
+            reply.accept_chat(event)
+        return bool(reply.output.strip() and reply.response_id and reply.finish == "stop" and reply.completed_chat_usage(payload["max_tokens"])
+                    and reply.output == row.get("output") and all(type(row.get(k)) is int for k in ("input_tokens", "output_tokens"))
+                    and row.get("input_tokens") == reply.usage["prompt_tokens"]
+                    and row.get("output_tokens") == reply.usage["completion_tokens"]
+                    and hashlib.sha256(reply.output.encode()).hexdigest() == expected)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
+def verify_quality_set(result, workload, model, serving):
+    from .inference_http import chat_payload
+
+    cases, rows = workload["quality_cases"], result.get("quality") or []
+    settings = result.get("chat_generation") or {}
+    adapter = settings.get("adapter_options")
+    engine = (result.get("identity") or {}).get("engine")
+    if (result.get("protocol_digest") != identity(workload) or result.get("quality_set") != quality_scope(workload)
+            or engine not in {"sglang", "vllm"} or result.get("protocol") != quality_protocol(workload, engine)
+            or not isinstance(adapter, dict) or settings.get("model") != model or digest(adapter) != result.get("adapter_digest")
+            or len(rows) != len(cases) or result.get("gates", {}).get("quality") is not True):
+        raise ValueError("quality_failed")
+    client_ids, engine_ids = set(), set()
+    for row, case in zip(rows, cases, strict=True):
+        payload = chat_payload(model, serving, adapter, case["prompt"])
+        if row.get("passed") is not True or not exact_chat_passed(row, payload, case["expected_sha256"]):
+            raise ValueError("quality_failed")
+        client_id, engine_id = row.get("client_request_id"), row["events"][0]["id"]
+        if (not isinstance(client_id, str) or not re.fullmatch("[a-f0-9]{32}", client_id)
+                or client_id in client_ids or engine_id in engine_ids):
+            raise ValueError("quality_failed")
+        client_ids.add(client_id)
+        engine_ids.add(engine_id)
+
+
+def quality_summary(result):
+    if result.get("quality_set"):
+        return [{key: row[key] for key in ("client_request_id", "request_payload_sha256", "ok", "passed") if key in row}
+                for row in result["quality"]]
+    return [{key: value for key, value in row.items() if key != "events"} for row in result["quality"]]
 
 
 def check_timing(condition, reason="incomplete_measurements"):

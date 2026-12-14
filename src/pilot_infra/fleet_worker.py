@@ -2,6 +2,7 @@
 
 import base64
 import csv
+import email.utils
 import hashlib
 import http.client
 import io
@@ -19,6 +20,7 @@ import tempfile
 import textwrap
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -2000,6 +2002,96 @@ def model_tree_snapshot(base, *, max_entries=None):
     return result
 
 
+def pipeline_weight_profile(base, config, files, manifest_digest):
+    architectures = {"llama": "LlamaForCausalLM", "qwen2": "Qwen2ForCausalLM", "qwen3": "Qwen3ForCausalLM"}
+    if (not isinstance(config, dict) or not isinstance(config.get("model_type"), str)
+            or config.get("model_type") not in architectures
+            or config.get("architectures") != [architectures[config["model_type"]]]
+            or any(config.get(key) is not None for key in ("quantization_config", "text_config", "auto_map"))):
+        return None
+    layers, hidden, heads = (config.get(key) for key in ("num_hidden_layers", "hidden_size", "num_key_value_heads"))
+    if not all(type(n) is int and n > 0 for n in (layers, hidden, heads)) or layers > 512:
+        return None
+    sizes = [[0] * (layers + 2) for _ in range(8)]
+    names = set()
+    header_bytes = 0
+    def unique_pairs(pairs):
+        items = dict(pairs)
+        if len(items) != len(pairs):
+            raise ValueError("Duplicate tensor header key")
+        return items
+    try:
+        for entry in files:
+            if not entry["path"].endswith(".safetensors"):
+                continue
+            path = base / entry["path"]
+            before = path.lstat()
+            if not stat.S_ISREG(before.st_mode) or before.st_size != entry["bytes"] or not path.resolve().is_relative_to(base):
+                return None
+            with path.open("rb") as stream:
+                length = int.from_bytes(stream.read(8), "little")
+                header_bytes += 8 + length
+                if not 2 <= length <= min(8 * 1024**2, before.st_size - 8) or header_bytes > 32 * 1024**2:
+                    return None
+                entries = json.loads(stream.read(length), object_pairs_hook=unique_pairs)
+            if not isinstance(entries, dict) or model_file_signature(before) != model_file_signature(path.lstat()):
+                return None
+            entries.pop("__metadata__", None)
+            intervals = []
+            for name, tensor in entries.items():
+                if name in names or len(names) >= 100000 or type(tensor) is not dict or tensor.get("dtype") not in ("BF16", "F16"):
+                    return None
+                names.add(name)
+                shape, offsets = tensor.get("shape"), tensor.get("data_offsets")
+                if (not isinstance(shape, list) or not 1 <= len(shape) <= 4 or not all(type(n) is int and 0 < n <= 2**32 for n in shape)
+                        or not isinstance(offsets, list) or len(offsets) != 2 or not all(type(n) is int for n in offsets)):
+                    return None
+                start, end = offsets
+                size = 2 * math.prod(shape)
+                if not 0 <= start < end <= before.st_size - 8 - length or end - start != size:
+                    return None
+                intervals.append((start, end))
+                axis, kv = None, False
+                if name == "model.embed_tokens.weight":
+                    slot = 0
+                elif name in ("model.norm.weight", "lm_head.weight"):
+                    slot = layers + 1
+                else:
+                    match = re.fullmatch(r"model\.layers\.([0-9]{1,3})\.(.+)", name)
+                    if not match or not 0 <= int(match[1]) < layers:
+                        return None
+                    slot = 1 + int(match[1])
+                    field = match[2]
+                    if re.fullmatch(r"(self_attn\.[qkv]_proj|mlp\.(up|gate)_proj)\.(weight|bias)", field):
+                        axis = 0
+                        kv = field.startswith(("self_attn.k_proj.", "self_attn.v_proj."))
+                    elif field in ("self_attn.o_proj.weight", "mlp.down_proj.weight") and len(shape) == 2:
+                        axis = 1
+                for tp, row in enumerate(sizes, 1):
+                    shards = min(tp, heads) if kv else tp
+                    row[slot] += size // shards if axis is not None and shape[axis] % shards == 0 else size
+            cursor = 0
+            for start, end in sorted(intervals):
+                if start != cursor:
+                    return None
+                cursor = end
+            if cursor != before.st_size - 8 - length:
+                return None
+    except (OSError, ValueError, OverflowError, RecursionError):
+        return None
+    tied = config.get("tie_word_embeddings")
+    if (type(tied) is not bool or not {"model.embed_tokens.weight", "model.norm.weight"} <= names
+            or not tied and "lm_head.weight" not in names or not all(sizes[0])):
+        return None
+    required = ("self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight", "self_attn.o_proj.weight",
+                "mlp.up_proj.weight", "mlp.gate_proj.weight", "mlp.down_proj.weight", "input_layernorm.weight", "post_attention_layernorm.weight")
+    if any(f"model.layers.{i}.{field}" not in names for i in range(layers) for field in required):
+        return None
+    profile = {"source": "dense_safetensors_v1", "manifest_sha256": manifest_digest, "config_sha256": digest(config),
+               "weights_by_tp": sizes, "header_bytes": header_bytes, "tied_embeddings": tied}
+    return {**profile, "sha256": digest(profile)}
+
+
 def model_manifest(directory, *, max_bytes=None, check_cancelled=None, on_progress=None):
     base = Path(directory)
     if base.is_symlink() or not base.is_dir():
@@ -2044,15 +2136,18 @@ def model_manifest(directory, *, max_bytes=None, check_cancelled=None, on_progre
             raise ValueError("Indexed model shards are missing")
     if not (base / "tokenizer.json").is_file() and not any(base.glob("*.model")):
         raise ValueError("Tokenizer missing")
+    manifest_digest = digest(files)
+    pipeline_weights = pipeline_weight_profile(base, config, files, manifest_digest)
     if model_tree_snapshot(base) != initial:
         raise ValueError("Model changed while computing its manifest")
     if check_cancelled and check_cancelled():
         raise InterruptedError("Model manifest cancelled or expired")
     return {
         "files": files,
-        "digest": digest(files),
+        "digest": manifest_digest,
         "config": config,
         "bytes": sum(f["bytes"] for f in files),
+        **({"pipeline_weights": pipeline_weights} if pipeline_weights else {}),
     }
 
 
@@ -2070,6 +2165,28 @@ def https_bytes(url):
 
 def https_json(url):
     return json.loads(https_bytes(url))
+
+
+def model_source_retry(error, observed_at):
+    if not isinstance(error, urllib.error.HTTPError) or error.code not in (429, 503):
+        return None
+    hint = {"http_status": error.code}
+    header = (error.headers or {}).get("Retry-After", "").strip()
+    if not header or len(header) > 128:
+        return hint
+    if re.fullmatch(r"[0-9]{1,12}", header):
+        when = math.ceil(observed_at) + int(header)
+    else:
+        try:
+            date = email.utils.parsedate_to_datetime(header)
+            if date.tzinfo is None:
+                return hint
+            when = math.ceil(date.timestamp())
+        except (TypeError, ValueError, OverflowError, OSError):
+            return hint
+    if 0 <= when <= 253402300799:
+        hint["not_before_epoch"] = when
+    return hint
 
 
 def resolve_model(endpoint, repo, revision):
@@ -3361,7 +3478,7 @@ def archive_startup_cgroup(root, obj, receipt):
         return
 
 
-LAYOUT_WORKER_SHA256 = "76f4e785045f8ae1bc80ea6ec7b0e0b04b9e3fbeedab8e29ef3213c74bf40548"
+LAYOUT_WORKER_SHA256 = "84d5ef704077759d0c0f4bf03a60549b4dd2c659c871a103d5c6d39a3d2d6691"
 LAYOUT_BOOT = """import os,runpy,sys,tempfile
 from pathlib import Path
 path=Path(tempfile.mkdtemp(prefix="pilot-layout-"))
@@ -3389,6 +3506,15 @@ def layout_observer_available(image, serving):
     return bool(serving.get("parallel") and serving.get("disable_cuda_graph") is True and image.get("engine") == "vllm"
                 and image.get("platform") == "cuda" and (environment.get("packages") or {}).get("vllm") == "0.10.2"
                 and "--worker-cls" in (environment.get("cli_diagnostics", {}).get("vllm_server_help", {}).get("available_flags") or []))
+
+
+VLLM_UUID_COMPAT_SHA256 = "bbd7848acaf5c3586af05b05c299f535d475723155b00e8ffccd822647ccd8aa"
+
+
+def vllm_uuid_command(command, source):
+    if not isinstance(source, str) or hashlib.sha256(source.encode()).hexdigest() != VLLM_UUID_COMPAT_SHA256:
+        raise ValueError("CUDA vLLM needs the reviewed UUID compatibility adapter")
+    return ["python3", "-B", "-c", source, *command]
 
 
 def observed_layout_command(command, candidate, image, source):
@@ -4020,6 +4146,8 @@ def launch(root, request, operation_id):
             raise ValueError("Node device reserved; reconcile original task")
     cmd = node_engine_command(request, operation_id, page_size)
     cmd = observed_layout_command(cmd, candidate, request["image"], request.get("layout_observer"))
+    if recipe["engine"] == "vllm" and platform == "cuda":
+        cmd = vllm_uuid_command(cmd, request.get("vllm_uuid_compat"))
     limits = request["limits"]
     memory = int(limits["memory_gib"] * 1024**3)
     cpu = int(limits["cpu_cores"] * 1e9)
@@ -4682,6 +4810,9 @@ def run_operation(root, operation_id):
             error_type=type(exc).__name__,
             error=error,
         )
+        if request["action"] == "asset_prepare" and request.get("kind") == "model" and request.get("source", {}).get("kind") == "huggingface":
+            if retry := model_source_retry(exc, time.time()):
+                row["source_retry"] = retry
         if request["action"] == "launch":
             try:
                 intent = state_path(root, request["task_id"])

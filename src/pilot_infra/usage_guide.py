@@ -93,6 +93,7 @@ def _current_guide(root, locale, read_assets):
                 if db.execute("SELECT 1 FROM sqlite_master WHERE name='software_recipes'").fetchone():
                     saved = [json.loads(row[0]) for row in db.execute("SELECT data FROM software_recipes")]
                     builds.update(recipe_ids(saved))
+                    builds.difference_update(row["id"] for row in saved if row.get("retired"))
     except CONFIGURATION_ERRORS:
         if build_warning not in warnings:
             warnings.append(build_warning)

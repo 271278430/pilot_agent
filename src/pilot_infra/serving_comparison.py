@@ -28,6 +28,7 @@ MAX_TIMED_CALLS = 20
 SAMPLE_FIELDS = {"status": str, "attempt_id": str, "prompt_tokens": int, "completion_tokens": int,
                  "finish_reason": str, "quality_passed": bool}
 WORKLOAD_FIELDS = ("prompt_sha256", "expected_sha256", "max_tokens", "timeout_seconds")
+COMPARISON_OPTIONS = ("first_content_slo_ms", "timed_calls_per_service", "concurrency", "lifecycle_skew_seconds", "min_sustained_dispatch_ms")
 RANK_FIELDS = ("server_id", "rank", "gpu_id", "bundle_index")
 COMPARISON_REASONS = {"batch_stopped", "concurrent_traffic", "dispatch_unknown", "finish_mismatch", "protocol_mismatch",
                       "quality_mismatch", "receipt_changed", "request_incomplete", "service_changed", "timing_unavailable", "token_mismatch"}
@@ -52,6 +53,7 @@ class Prepare(Selection):
     concurrency: int | None = Field(default=None, ge=1, le=4)
     first_content_slo_ms: int | None = Field(default=None, ge=1, le=20000)
     lifecycle_skew_seconds: int | None = Field(default=None, ge=0, le=14400)
+    min_sustained_dispatch_ms: int | None = Field(default=None, ge=1, le=200000)
 
     @model_validator(mode="after")
     def selected_services(self):
@@ -66,6 +68,9 @@ class Prepare(Selection):
             raise ValueError("The first-content target exceeds the request timeout")
         if (self.concurrency or 1) > (self.timed_calls_per_service or 2):
             raise ValueError("Comparison concurrency exceeds the number of timed calls per service")
+        if self.min_sustained_dispatch_ms is not None and ((self.concurrency or 1) < 2 or
+                self.min_sustained_dispatch_ms * self.concurrency > (self.timed_calls_per_service or 2) * self.timeout_seconds * 1000):
+            raise ValueError("The sustained dispatch target exceeds the concurrent request budget")
         return self
 
     def services(self):
@@ -102,17 +107,21 @@ def forward_interval(receipt, start, end):
         return [start, end, sent, finished]
 
 
-def target_fraction(spans, requested, duration):
+def target_overlap(spans, requested):
     events = sorted((t, change) for start, end in spans for t, change in ((start, 1), (end, -1)))
-    active = previous = at_target = 0
+    active = previous = at_target = streak = longest = 0
     for stamp, change in events:
         if active == requested:
             at_target += stamp - previous
+            streak += stamp - previous
+            longest = max(longest, streak)
+        elif stamp > previous:
+            streak = 0
         previous, active = stamp, active + change
-    return at_target / duration
+    return at_target, longest
 
 
-def batch_metrics(rows, requested, limit):
+def batch_metrics(rows, requested, limit, *, sustained=False):
     host, forward = [], []
     for row in rows:
         start, end, sent, finished = row["batch_interval_ns"]
@@ -121,11 +130,14 @@ def batch_metrics(rows, requested, limit):
     duration = max(end for _, end in host)
     seconds = duration / 1e9
     client_peak, dispatch_peak = peak_concurrency(host), peak_concurrency(forward)
+    client_time, _ = target_overlap(host, requested)
+    dispatch_time, longest = target_overlap(forward, requested)
     delivery = ("host_below_target" if client_peak < requested else "dispatch_overlap" if dispatch_peak == requested else
                 "router_serialized" if limit == 1 and dispatch_peak == 1 else "dispatch_below_target")
     return {"requested": requested, "routing_limit": limit, "window_seconds": seconds, "client_peak": client_peak,
-            "dispatch_peak": dispatch_peak, "client_target_fraction": target_fraction(host, requested, duration),
-            "dispatch_target_fraction": target_fraction(forward, requested, duration), "delivery": delivery,
+            "dispatch_peak": dispatch_peak, "client_target_fraction": client_time / duration,
+            "dispatch_target_fraction": dispatch_time / duration, "delivery": delivery,
+            **({"longest_dispatch_overlap_ns": longest} if sustained else {}),
             "requests_per_second": len(rows) / seconds, "completion_tokens_per_second": sum(r["completion_tokens"] for r in rows) / seconds}
 
 
@@ -211,7 +223,7 @@ def step_order(pins, workload):
 
 def definition_sha(key, fingerprint, pins, workload):
     fields = {k: workload[k] for k in (*WORKLOAD_FIELDS, "client_sha256")}
-    fields.update({k: workload[k] for k in ("first_content_scope", "first_content_slo_ms", "timed_calls_per_service", "concurrency", "lifecycle_skew_seconds") if k in workload})
+    fields.update({k: workload[k] for k in ("first_content_scope", *COMPARISON_OPTIONS) if k in workload})
     return digest([key, fingerprint, pins, fields, step_order(pins, workload)])
 
 
@@ -223,6 +235,9 @@ def read_definition(saved):
                 and ("ray" not in pins or "first_content_scope" in workload)
                 and type(workload.get("timed_calls_per_service", 2)) is int and 2 <= workload.get("timed_calls_per_service", 2) <= MAX_TIMED_CALLS
                 and type(workload.get("concurrency", 1)) is int and 1 <= workload.get("concurrency", 1) <= min(4, workload.get("timed_calls_per_service", 2))
+                and ("min_sustained_dispatch_ms" not in workload or type(workload["min_sustained_dispatch_ms"]) is int
+                     and workload.get("concurrency", 1) >= 2 and type(workload.get("timeout_seconds")) is int
+                     and 1 <= workload["min_sustained_dispatch_ms"] <= min(200000, workload.get("timed_calls_per_service", 2) * workload["timeout_seconds"] * 1000 // workload["concurrency"]))
                 and ("lifecycle_skew_seconds" not in workload or type(workload["lifecycle_skew_seconds"]) is int
                      and 0 <= workload["lifecycle_skew_seconds"] <= 14400)
                 and ("first_content_slo_ms" not in workload or "first_content_scope" in workload
@@ -246,8 +261,7 @@ def inputs_match(saved, pins, workload):
         selection = {s + "_" + k: p[k] for s, p in pins.items() for k in ("service_id", "revision")}
         spec = Prepare(comparison_id=saved["id"], **selection, prompt=prompt, expected_output=expected,
                        max_tokens=workload["max_tokens"], timeout_seconds=workload["timeout_seconds"],
-                       first_content_slo_ms=workload.get("first_content_slo_ms"), timed_calls_per_service=workload.get("timed_calls_per_service"),
-                       concurrency=workload.get("concurrency"), lifecycle_skew_seconds=workload.get("lifecycle_skew_seconds"))
+                       **{k: workload[k] for k in COMPARISON_OPTIONS if k in workload})
         return (digest(spec.model_dump(exclude_none=True)) == saved["fingerprint"] and sha(prompt) == workload["prompt_sha256"]
                 and sha(expected) == workload["expected_sha256"])
     except (KeyError, TypeError, ValueError):
@@ -441,14 +455,7 @@ class ServingComparison:
             raise ValueError("The accepted model manifests differ")
         workload = {"prompt_sha256": sha(spec.prompt), "expected_sha256": sha(spec.expected_output),
                     "max_tokens": spec.max_tokens, "timeout_seconds": spec.timeout_seconds, "first_content_scope": FIRST_CONTENT_SCOPE}
-        if spec.first_content_slo_ms is not None:
-            workload["first_content_slo_ms"] = spec.first_content_slo_ms
-        if spec.timed_calls_per_service is not None:
-            workload["timed_calls_per_service"] = spec.timed_calls_per_service
-        if spec.concurrency is not None:
-            workload["concurrency"] = spec.concurrency
-        if spec.lifecycle_skew_seconds is not None:
-            workload["lifecycle_skew_seconds"] = spec.lifecycle_skew_seconds
+        workload.update(spec.model_dump(include=set(COMPARISON_OPTIONS), exclude_none=True))
         origin = timing_origin(self.store.root, "local")
         if not origin:
             raise ValueError("The comparison timing host could not be verified")
@@ -752,7 +759,8 @@ class ServingComparison:
             if has_first:
                 summary[side]["first_content_ms_mean"] = sum(r["first_content_ms"] for r in successful) / len(successful) if status == "measured" else None
             if concurrency > 1:
-                summary[side]["batch"] = batch_metrics(timed, concurrency, pins[side]["routing_limit"]) if status == "measured" else None
+                summary[side]["batch"] = batch_metrics(timed, concurrency, pins[side]["routing_limit"],
+                                                        sustained="min_sustained_dispatch_ms" in workload) if status == "measured" else None
             if include_allocation:
                 reservations = self.task_reservations(db, pins[side]) if verified and reason != "receipt_changed" else None
                 allocations[side] = reservations
@@ -769,7 +777,12 @@ class ServingComparison:
                         "target_ms": target, "met": met, "measured": len(timed), "active_seconds": seconds,
                         "requests_per_second": met / seconds,
                     }
-        load_comparable = all(s["batch"]["client_peak"] == concurrency for s in summary.values()) if concurrency > 1 and status == "measured" else None
+        load_comparable = None
+        if concurrency > 1 and status == "measured":
+            load_comparable = all(s["batch"]["client_peak"] == concurrency for s in summary.values())
+            if "min_sustained_dispatch_ms" in workload:
+                load_comparable = load_comparable and all(s["batch"]["longest_dispatch_overlap_ns"] >= workload["min_sustained_dispatch_ms"] * 1000000
+                                                          for s in summary.values())
         if status == "measured" and load_comparable is not False:
             baseline = summary[baseline_side]["timed_evidence"]["host_e2e_p95_ms"]
             for side in pins:
@@ -783,7 +796,7 @@ class ServingComparison:
                 **({"first_content_scope": FIRST_CONTENT_SCOPE} if has_first else {}),
                 "model_manifest_sha256": pins[baseline_side]["model"], "services": {s: {k: pins[s][k] for k in (
                     "service_id", "revision", "task_id", "launch_id", "test_id", "acceptance_sha256", "routing_limit") if k in pins[s]} for s in pins},
-                "workload": {k: workload[k] for k in (*WORKLOAD_FIELDS, "first_content_slo_ms", "timed_calls_per_service", "concurrency", "lifecycle_skew_seconds") if k in workload},
+                "workload": {k: workload[k] for k in (*WORKLOAD_FIELDS, *COMPARISON_OPTIONS) if k in workload},
                 "rows": rows, "summary": summary, "other_requests": others}
 
     def task_reservations(self, db, pin):

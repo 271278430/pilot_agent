@@ -143,6 +143,9 @@ def compare_measurements(baseline, candidate, workload, *, ttft_slo_ms=None, gpu
     gpu_counts = [allocated_gpu_count(item.get("identity"), gpu_ids) if item["gates"].get("identity") is True else None for item in pair]
     if any(item["gates"].get("quality") is not True for item in pair):
         return {**result, "reason": "quality_gate_failed"}
+    quality = benchmark.quality_scope(workload) if workload.get("quality_cases") else None
+    if any(item.get("quality_set") != quality for item in pair):
+        return {**result, "reason": "quality_set_mismatch"}
     if baseline.get("metrics_protocol") != candidate.get("metrics_protocol"):
         return {**result, "reason": "metrics_protocol_mismatch"}
     precise = baseline.get("metrics_protocol") == benchmark.PRECISE_METRICS

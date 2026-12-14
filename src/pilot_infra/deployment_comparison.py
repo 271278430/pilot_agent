@@ -15,7 +15,7 @@ from .inference_http import GenerationStream, cached_input_tokens
 from .metrics import allocated_gpu_count, gpu_seconds_per_success, summarize
 from .parallel_layout import layout_reference, single_layout
 from .parallel_measurement import verify_layout
-from .resource_contracts import check_cpu_affinity
+from .resource_contracts import PROPOSAL_SCOPE_FIELDS, check_cpu_affinity
 from .store import digest
 
 
@@ -59,11 +59,9 @@ def approved_environment(db, task_id, plan, observed):
     ).fetchone()
     require(row, "approval_mismatch")
     grant, proposal, observation = map(json.loads, row)
-    scope_keys = ("plan", "limits", "server_id", "server_revision", "policy_revision", "observation_id",
-                  "observation_digest", "assets", "root_session", "capacity_rule", "recommendation_evidence")
     assets = proposal["assets"]
     require(proposal["decision"] == "allowed-once" and proposal["status"] == "activated"
-            and proposal["digest"] == digest({k: proposal[k] for k in scope_keys if k in proposal})
+            and proposal["digest"] == digest({k: proposal[k] for k in PROPOSAL_SCOPE_FIELDS if k in proposal})
             and grant["plan_digest"] == digest(proposal["plan"]) and proposal["plan"] == {**plan, "authorization_id": None}
             and grant["assets_digest"] == digest(assets) and digest(grant["limits"]) == digest(proposal["limits"])
             and grant["task_id"] == proposal["task_id"] == task_id
@@ -164,8 +162,7 @@ def frozen_conditions(assets, limits, plan, candidate, result, *, placement=Fals
     except ValueError as exc:
         raise Incomparable("approval_mismatch") from exc
     require(verified_pids, "configuration_mismatch")
-    protocol = "vllm-completions-matrix-v2" if engine == "vllm" else "sglang-native-matrix-v2"
-    require(result["protocol"] == "pilot-quality-smoke-v2+" + protocol
+    require(result["protocol"] == benchmark.quality_protocol(plan["workload"], engine)
             and result["metrics_protocol"] in {benchmark.LEGACY_METRICS, benchmark.PRECISE_METRICS}
             and result["protocol_digest"] == benchmark.identity(plan["workload"])
             and result["cache_policy"].get("mode") == plan["workload"]["cache_mode"]
@@ -191,14 +188,15 @@ def peak_client_concurrency(rows):
     return benchmark.peak_concurrency(benchmark.request_interval(row, clock, batch) for row in rows)
 
 
-def measured_cases(result, plan, model, gpu_count, started):
-    try:
-        peaks = benchmark.batch_concurrency(result, plan["workload"])
-    except (KeyError, TypeError, ValueError, OverflowError) as exc:
-        reason = str(exc) if isinstance(exc, ValueError) else "incomplete_measurements"
-        raise Incomparable(reason) from exc
+def verify_quality(result, plan):
+    if plan["workload"].get("quality_cases"):
+        try:
+            benchmark.verify_quality_set(result, plan["workload"], plan["model_asset"], plan["serving"])
+        except (TypeError, ValueError, KeyError) as exc:
+            raise Incomparable("quality_failed") from exc
+        return
     quality = result["quality"]
-    require(len(quality) == len(QUALITY), "quality_failed")
+    require("quality_set" not in result and len(quality) == len(QUALITY), "quality_failed")
     for row, (prompt, check) in zip(quality, QUALITY, strict=True):
         replay = GenerationStream(model=plan["model_asset"])
         try:
@@ -209,12 +207,21 @@ def measured_cases(result, plan, model, gpu_count, started):
             raise Incomparable("quality_failed") from exc
         require(row["ok"] is True and row["passed"] is True and row["prompt"] == prompt
                 and row["output"] == replay.output and check(replay.output), "quality_failed")
+
+
+def measured_cases(result, plan, model, gpu_count, started):
+    try:
+        peaks = benchmark.batch_concurrency(result, plan["workload"])
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        reason = str(exc) if isinstance(exc, ValueError) else "incomplete_measurements"
+        raise Incomparable(reason) from exc
+    verify_quality(result, plan)
     require(result["gates"]["quality"] is True and result["gates"]["test_complete"] is True, "incomplete_measurements")
     workload = plan["workload"]
     matrix = {(length, concurrency) for length in workload["input_lengths"] for concurrency in workload["concurrency"]}
     output = {}
-    samples = list(quality)
-    vllm = result.get("protocol") == "pilot-quality-smoke-v2+vllm-completions-matrix-v2"
+    samples = list(result["quality"])
+    vllm = result.get("protocol") == benchmark.quality_protocol(workload, "vllm")
     for case in result["cases"]:
         length, concurrency = key = case["input_length"], case["concurrency"]
         require(key in matrix and key not in output, "workload_mismatch")
@@ -369,7 +376,7 @@ def load_run(service, db, summary, *, max_bytes=None, optimization=None, operato
     summary.update(launch_job_id=change["id"], gpu_count=len(devices), tp_size=layout["tensor_parallel_size"] if layout else len(devices),
                    ttft_slo_ms=slo, ttft_target_met=target,
                    evidence_sha256=data["result"]["evidence_sha256"], launch_evidence_sha256=launch["result"]["evidence_sha256"],
-                   quality={"attempted": len(QUALITY), "passed": len(QUALITY)})
+                   quality={"attempted": len(result["quality"]), "passed": len(result["quality"]), **result.get("quality_set", {})})
     return conditions, devices, cases, requests, identity["container_id"]
 
 
@@ -460,5 +467,5 @@ def compare_runs(service, args):
             "timing_scope": "client_stream", "allocation_scope": "timed_batch",
             "rank_execution_verified": all(result[key].get("rank_evidence_sha256") for key in ("baseline", "candidate")),
             **({"rank_execution_scope": "dedicated_forward_probe"} if result["baseline"].get("rank_evidence_sha256") else {}),
-            "quality_scope": "four_smoke_prompts", "numeric_error_measured": False,
+            **benchmark.quality_scope(a["settings"][1]), "numeric_error_measured": False,
             "statistical_significance_established": False}

@@ -21,6 +21,7 @@ from .build_contracts import (
     BuildRead,
     BuildRun,
     BuildTarget,
+    RecipeRetire,
     RecipeSave,
 )
 from .build_validation import with_validation
@@ -49,16 +50,55 @@ class BuildService:
             CREATE TABLE IF NOT EXISTS software_recipes(id TEXT PRIMARY KEY,revision INTEGER,data TEXT);
             """)
 
-    def profiles(self):
+    def legacy_profiles(self):
         path = self.root / ".local/workbench-profiles.json"
-        old = json.loads(path.read_text(encoding="utf-8"))["profiles"] if path.is_file() else []
+        return json.loads(path.read_text(encoding="utf-8"))["profiles"] if path.is_file() else []
+
+    def profiles(self):
+        old = self.legacy_profiles()
         with self.store.db() as db:
             rows = [
                 {**json.loads(r[2]), "revision": r[1]}
                 for r in db.execute("SELECT * FROM software_recipes")
             ]
         keys = {r["id"] for r in rows}
-        return [r for r in old if r["id"] not in keys] + rows
+        return [r for r in old if r["id"] not in keys] + [r for r in rows if not r.get("retired")]
+
+    def retire_profile(self, args):
+        request = RecipeRetire.model_validate(args)
+        with self.store.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT revision,data FROM software_recipes WHERE id=?", (request.profile_id,)).fetchone()
+            if row:
+                profile = {**json.loads(row["data"]), "revision": row["revision"]}
+                if profile.get("retired"):
+                    if (profile["expected_revision"], profile["expected_digest"]) == (request.expected_revision, request.expected_digest):
+                        return profile
+                    raise ValueError("软件配方版本或摘要已变化，请重新读取登记")
+            else:
+                profile = next((p for p in self.legacy_profiles() if p["id"] == request.profile_id), None)
+            if (not profile or profile["id"] != request.profile_id or profile.get("revision", 0) != request.expected_revision
+                    or digest(profile) != request.expected_digest):
+                raise ValueError("软件配方版本或摘要已变化，请重新读取登记")
+            tasks = db.execute("""SELECT data FROM build_tasks WHERE json_extract(data,'$.plan.profile_id')=?
+                AND (json_extract(data,'$.profile_digest')=? OR json_extract(data,'$.profile_digest') IS NULL)""",
+                               (request.profile_id, request.expected_digest))
+            for task_row in tasks:
+                task = json.loads(task_row["data"])
+                if (task.get("status") != "restored" or task.get("restored") is not True or task.get("active_operation")
+                        or db.execute("SELECT 1 FROM locks WHERE task_id=?", (task["id"],)).fetchone()):
+                    raise ValueError("请先清理并复核使用该配方的工作区任务")
+                snapshot = self.execution_snapshot(task)
+                if (digest(snapshot.get("profile")) != task.get("profile_digest") or "materials" not in snapshot
+                        or digest(snapshot["materials"]) != task.get("materials_digest")
+                        or task.get("node_scope_digest") and digest(snapshot.get("node_scope")) != task["node_scope_digest"]):
+                    raise ValueError("工作区任务的冻结材料尚未核实")
+            receipt = {"id": request.profile_id, "retired": True, "expected_revision": request.expected_revision,
+                       "expected_digest": request.expected_digest, "retired_at": now()}
+            revision = request.expected_revision + 1
+            db.execute("INSERT OR REPLACE INTO software_recipes VALUES(?,?,?)",
+                       (request.profile_id, revision, json.dumps(receipt)))
+            return {**receipt, "revision": revision}
 
     def save_profile(self, args):
         from .resource_registry import ResourceRegistry
@@ -213,6 +253,7 @@ class BuildService:
                 "platform": p.get("platform", "cpu"),
                 **({"benchmark_shape": p["benchmark_shape"]} if p.get("template") in SHAPED_OPERATORS and p.get("benchmark_shape") else {}),
                 "revision": p.get("revision", 0),
+                "profile_digest": digest(p),
             }
             for p in recipes
         ]
@@ -250,6 +291,14 @@ class BuildService:
             db.execute("UPDATE build_tasks SET data=? WHERE id=?", (json.dumps(task), task_id))
         return self.present(task)
 
+    def previous_build(self, db, request, session_id):
+        old = db.execute("SELECT data,session_id FROM build_tasks WHERE request_id=?", (request.request_id,)).fetchone()
+        if old:
+            task = json.loads(old["data"])
+            if task["plan"] != request.model_dump() or session_id not in (old["session_id"], task.get("request_session_id", old["session_id"])):
+                raise ValueError("Build request identity changed")
+            return self.present(task)
+
     def create(self, args, session_id=None):
         request = BuildPlan.model_validate(args)
         if session_id:
@@ -259,6 +308,9 @@ class BuildService:
                 raise ValueError("Use a new Session; this root belongs to a network task")
         if session_id and self.store.binding(session_id):
             raise ValueError("Use a new Session; this root belongs to a serving task")
+        with self.store.db() as db:
+            if previous := self.previous_build(db, request, session_id):
+                return previous
         profile = self.profile(request.profile_id)
         from .asset_service import AssetService
         from .resource_registry import ResourceRegistry
@@ -289,14 +341,10 @@ class BuildService:
             raise ValueError("Image must be immutable")
         with self.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            old = db.execute(
-                "SELECT data,session_id FROM build_tasks WHERE request_id=?", (request.request_id,)
-            ).fetchone()
-            if old:
-                task = json.loads(old[0])
-                if task["plan"] != request.model_dump() or old[1] != session_id:
-                    raise ValueError("Build request identity changed")
-                return self.present(task)
+            if previous := self.previous_build(db, request, session_id):
+                return previous
+            if self.profile(request.profile_id) != profile:
+                raise ValueError("软件配方版本或摘要已变化，请重新读取登记")
             if profile.get('template') in OPERATOR_TEMPLATES and len(request.gpu_ids) != 1:
                 name = "SwiGLU" if profile["template"] == SWIGLU else "RMSNorm"
                 raise ValueError(f"{name} 基准需要选择一张卡")
@@ -370,6 +418,7 @@ class BuildService:
         if self.store.binding(session_id):
             raise ValueError("Use a new Session; this root belongs to a serving task")
         with self.store.db() as db:
+            db.execute("BEGIN IMMEDIATE")
             old = db.execute(
                 "SELECT session_id FROM build_tasks WHERE id=?", (task_id,)
             ).fetchone()[0]
@@ -378,6 +427,7 @@ class BuildService:
             data = json.loads(
                 db.execute("SELECT data FROM build_tasks WHERE id=?", (task_id,)).fetchone()[0]
             )
+            data.setdefault("request_session_id", old)
             data["session_id"] = session_id
             db.execute(
                 "UPDATE build_tasks SET session_id=?,data=? WHERE id=?",

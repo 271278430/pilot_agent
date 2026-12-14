@@ -34,20 +34,20 @@ try{
     assert.equal(await receipt.locator('time').count(),1)
     const controls=main.locator('details').filter({has:page.locator('summary').filter({hasText:/^(在线服务与优化实验|Online serving and optimization experiments)$/})}).first()
     await controls.locator('summary').first().click()
-    await controls.getByText(/^(诊断与占卡时间|Diagnostics and GPU allocation time)$/).waitFor()
-    assert.equal(await controls.getByRole('alert').count(),0)
+    await controls.getByText(/^(诊断与占卡时间|Diagnostics and GPU allocation time)$/).or(controls.getByRole('alert')).first().waitFor({timeout:75000})
+    assert.deepEqual(await controls.getByRole('alert').allTextContents(),[])
     await receipt.getByRole('button',{name:/^(核验当前实例|Verify running instance)$/}).click()
     await receipt.getByRole('alert').filter({hasText:/当前实例身份未核验通过|The running instance could not be verified/}).waitFor()
     assert.equal(await receipt.locator('time').count(),1)
   }else{
     const test=main.getByRole('button',{name:/^(验收当前服务|Test current service)$/})
     await test.click()
-    await test.waitFor({state:'detached'})
+    await test.waitFor({state:'detached',timeout:75000})
   }
   await main.getByRole('heading',{name:input.title,exact:true}).waitFor()
   if(input.recordedJob){
     await page.getByRole('button',{name:/^(手动填写方案|Manually fill in the plan)$/}).click()
-    for(const [language,label] of [['English','JIT compile jobs (1–4, optional)'],['中文','JIT 编译并发（1–4，可留空）']]){
+    async function chooseLanguage(language){
       await page.getByRole('button',{name:/^(Settings|设置)$/}).click()
       const settings=page.locator('[data-shortcut-modal="settings"]')
       await settings.getByRole('button',{name:/^(General|通用设置)$/}).click()
@@ -58,6 +58,10 @@ try{
       }
       await page.keyboard.press('Escape')
       await settings.waitFor({state:'hidden'})
+      await page.locator(language==='中文'?'html[lang="zh-CN"]':'html[lang="en"]').waitFor({state:'attached'})
+    }
+    for(const [language,label] of [['English','JIT compile jobs (1–4, optional)'],['中文','JIT 编译并发（1–4，可留空）']]){
+      await chooseLanguage(language)
       const editor=page.locator('form.infra-editor'),field=page.getByLabel(label,{exact:true})
       const section=editor.locator('details').filter({has:field})
       if(!await section.evaluate(element=>element.open))await section.locator('summary').click()
@@ -83,6 +87,7 @@ try{
     await page.getByRole('button',{name:'历史记录',exact:true}).click()
     await page.locator('[data-pilot-history]').waitFor()
     assert.equal(await page.locator('form.infra-editor').count(),0)
+
   }
   assert.deepEqual(errors,[])
 }finally{await browser.close()}

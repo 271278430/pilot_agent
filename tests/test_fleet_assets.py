@@ -641,6 +641,32 @@ def test_lost_response_is_unknown_and_cannot_create_a_second_download(tmp_path):
     assert service.refresh(current["operation_id"])["status"] == "running"
 
 
+@pytest.mark.parametrize(("code", "header", "expected"), [(503, "Thu, 01 Jan 2026 00:00:00 GMT", 1767225600),
+    (429, "invalid", None), (429, "999999999999", None), (429, None, None), (404, "15", None)])
+def test_terminal_download_exposes_only_the_source_retry_time(tmp_path, code, header, expected):
+    from urllib.error import HTTPError
+
+    from pilot_infra.fleet_worker import model_source_retry
+
+    service, transport, server = fleet(tmp_path)
+    asset = service.save(model_request(server["id"]))
+    op = service.prepare(dict(asset_id=asset["asset_id"], expected_revision=1, request_id=uuid.uuid4().hex))
+    exc = HTTPError("https://example.invalid/pinned", code, "source unavailable", {"Retry-After": header} if header else {}, None)
+    retry = model_source_retry(exc, 1000)
+    hint = {"http_status": code, **({"not_before_epoch": expected} if expected else {})} if code in {429, 503} else None
+    assert retry == hint
+    node = {"error_type": "HTTPError", "error": str(exc), "status": "failed"}
+    if retry and header:
+        node["source_retry"] = {**retry, "private_header": "private"}
+    transport.jobs[op["id"]] = node
+    saved = service.refresh(op["id"])
+    assert saved["status"] == "failed" and saved["node"].get("source_retry") == hint
+    assert service.agent_operation(saved)["node"].get("source_retry") == hint
+    assert service.catalog()["operations"][0]["node"].get("source_retry") == hint
+    assert "source_retry" not in service.agent_operation({**saved, "node": {**saved["node"], "error_type": "AssetIntegrityError"}})["node"]
+    assert service.refresh(op["id"]) == saved and sum(c[0] == "submit" for c in transport.calls) == 1
+
+
 def test_policy_revocation_still_permits_original_node_cancel(tmp_path):
     service, transport, server = fleet(tmp_path)
     asset = service.save(model_request(server["id"]))
@@ -913,6 +939,7 @@ def test_open_experiment_stays_visible_and_cannot_be_reclassified_or_replayed(tm
         service.propose("asset", {**model, "request_id": uuid.uuid4().hex}, "another-session")
 
 
+@pytest.mark.pilot_scenario("resource_selection", workflow="asset_lifecycle")
 @pytest.mark.parametrize("image_scope", ["owner_experiment", "foreign_session", "shared_image"])
 def test_owner_prepare_cleanup_retire_preserves_owner_authority_and_traces_model_probe(tmp_path, monkeypatch, image_scope):
     from pilot_infra.service import InfraService

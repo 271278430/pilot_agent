@@ -36,6 +36,21 @@ def validated_runtime_fingerprint(value, image_digest):
     return {"schema_version": 1, "image_digest": image_digest, "runtime_sha256": value["runtime_sha256"]}
 
 
+def model_retry_hint(node):
+    if not isinstance(node, dict) or node.get("error_type") != "HTTPError":
+        return None
+    hint = node.get("source_retry")
+    if hint is None and isinstance(node.get("error"), str):
+        status = re.match(r"HTTP Error (429|503):", node["error"])
+        if status:
+            return {"http_status": int(status[1])}
+    if not isinstance(hint, dict) or type(hint.get("http_status")) is not int or hint["http_status"] not in (429, 503):
+        return None
+    when = hint.get("not_before_epoch")
+    timing = {"not_before_epoch": when} if type(when) is int and 0 <= when <= 253402300799 else {}
+    return {"http_status": hint["http_status"], **timing}
+
+
 def check_package_limits(probe, material):
     from .fleet_worker import DEFAULT_PACKAGE_FILE_BYTES, DEFAULT_PACKAGE_FILES, package_bounds
 
@@ -1094,6 +1109,10 @@ class AssetService:
                 if k in row
             },
         )
+        if row["status"] == "failed" and asset["kind"] == "model" and asset["source"]["kind"] == "huggingface":
+            retry = model_retry_hint(row)
+            if retry:
+                value["node"]["source_retry"] = retry
         with self.asset_transaction() as db:
             latest = json.loads(
                 db.execute(
@@ -1147,6 +1166,12 @@ class AssetService:
                     OR (json_extract(data,'$.experiment')=1 AND json_extract(data,'$.status')='registered') ORDER BY rowid DESC""")
             ]
         registered = self.rows("fleet_assets")
+        models = {(a["asset_id"], a.get("revision")) for a in registered if a["source"]["kind"] == "huggingface"}
+        for operation in operations:
+            if operation.get("status") == "failed" and (operation.get("asset_id"), operation.get("revision")) in models:
+                node = operation.get("node") or {}
+                if retry := model_retry_hint(node):
+                    node["source_retry"] = retry
         groups = {}
         for asset in registered:
             prepared = asset.get("prepared") or {}
@@ -1305,6 +1330,8 @@ class AssetService:
             error_type = node.get("error_type")
             if isinstance(error_type, str) and error_type.isidentifier() and len(error_type) <= 80:
                 visible["error_type"] = error_type
+            if value.get("status") == "failed" and (retry := model_retry_hint(node)):
+                visible["source_retry"] = retry
             progress = node.get("progress")
             if isinstance(progress, dict):
                 visible["progress"] = {k: progress[k] for k in ("received_bytes", "downloaded_bytes", "expected_bytes")

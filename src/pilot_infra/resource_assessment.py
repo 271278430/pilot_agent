@@ -162,7 +162,7 @@ def hybrid_capacity(model, context, concurrency):
     }
 
 
-def model_requirements(model, context, concurrency):
+def model_requirements(model, context, concurrency, *, pipeline=False):
     if not model:
         return {"known": False, "reason": "尚未选择已登记模型"}
     try:
@@ -216,6 +216,26 @@ def model_requirements(model, context, concurrency):
     elif scope_unknown:
         reason = "需核对引擎实际采用的文本配置，顶层与嵌套配置未能确认相同的注意力维度"
     partial = {}
+    if pipeline and kv is not None:
+        partial.update(layer_count=dimensions[0], hidden_size=config["hidden_size"])
+        if model.get("server_id"):
+            manifest = model["manifest"]
+            profile = manifest.get("pipeline_weights")
+            signature = manifest.get("digest")
+            if profile and digest(manifest["files"]) != signature:
+                profile = None
+        else:
+            from .fleet_worker import pipeline_weight_profile
+
+            signature = model.get("manifest_digest")
+            base = Path(model["path"]).resolve()
+            try:
+                files = [{"path": p.name, "bytes": p.stat().st_size} for p in sorted(base.glob("*.safetensors"))]
+                profile = pipeline_weight_profile(base, config, files, signature)
+            except OSError:
+                profile = None
+        if valid_pipeline_profile(profile, signature, config, weights):
+            partial["pipeline_weights"] = profile
     if nested and scope_unknown and not hybrid and not latent and not separate_kv_dims:
         layers, heads, head_dim = nested
         partial["text_kv_bytes_at_load_fp16"] = 2 * layers * heads * head_dim * 2 * context * concurrency
@@ -439,6 +459,56 @@ def rank_static_mib(requirements, ranks, attention_ranks=None):
     return per_rank * 1.1 / 1024**2
 
 
+def valid_pipeline_profile(profile, signature, config, weights):
+    if (not isinstance(profile, dict) or profile.get("source") != "dense_safetensors_v1"
+            or not re.fullmatch(r"[a-f0-9]{64}", str(signature)) or profile.get("manifest_sha256") != signature
+            or profile.get("config_sha256") != digest(config) or type(profile.get("tied_embeddings")) is not bool
+            or type(profile.get("header_bytes")) is not int or not 0 < profile["header_bytes"] <= 32 * 1024**2):
+        return False
+    rows = profile.get("weights_by_tp")
+    layers = config["num_hidden_layers"]
+    if not isinstance(rows, list) or len(rows) != 8 or not 0 < layers <= 512 or not all(
+        isinstance(row, list) and len(row) == layers + 2 and all(type(value) is int and 0 < value <= weights for value in row) for row in rows
+    ):
+        return False
+    return (sum(rows[0]) + profile["header_bytes"] == weights
+            and all(all(value <= whole <= tp * value for value, whole in zip(row, rows[0], strict=True)) for tp, row in enumerate(rows, 1))
+            and digest({k: v for k, v in profile.items() if k != "sha256"}) == profile.get("sha256"))
+
+
+def layout_memory(requirements, count, layout=None, attention_tp=None):
+    layout = layout or {}
+    tp = layout.get("tensor_parallel_size", count)
+    whole = rank_static_mib(requirements, tp, attention_tp)
+    if layout.get("pipeline_parallel_size", 1) == 1:
+        return [whole] * count, None
+    stages = layout.get("pipeline_layers") or []
+    layer_count = requirements.get("layer_count")
+    width = tp * layout.get("prefill_context_parallel_size", 1)
+    if (len(stages) != layout["pipeline_parallel_size"] or not all(type(n) is int and n > 0 for n in stages)
+            or sum(stages) != layer_count or count != width * len(stages)):
+        raise ValueError("流水线层段、模型层数或已选设备数量不符")
+    profile = requirements.get("pipeline_weights")
+    if not profile:
+        return [whole] * count, {"basis": "whole_model_fallback", "static_mib_by_rank": [whole] * count}
+    first, *layers, last = profile["weights_by_tp"][tp - 1]
+    padding = 64 * requirements["hidden_size"] * 2
+    kv_rank = requirements["kv_bytes"] * math.ceil(requirements["kv_heads"] / tp) / requirements["kv_heads"]
+    result = []
+    start = 0
+    for stage, length in enumerate(stages):
+        weights = sum(layers[start:start + length])
+        if stage == 0:
+            weights += first + padding
+        if stage == len(stages) - 1:
+            weights += last + padding
+            if profile["tied_embeddings"]:
+                weights += first
+        result.extend([(weights + kv_rank * length / layer_count) * 1.1 / 1024**2] * width)
+        start += length
+    return result, {"basis": profile["source"], "profile_sha256": profile["sha256"], "static_mib_by_rank": result}
+
+
 def memory_budget_mib(engine, static, free, total):
     if engine == "sglang":
         return free, static, free - 2048
@@ -455,15 +525,19 @@ def suggested_fraction_bounds(engine, static, free, total):
 
 
 def check_capacity(observation, plan, limits, model, root, engine=None, *, attention_tp_size=None):
+    layout = plan["serving"].get("parallel") or {}
     requirements = model_requirements(
-        model, plan["serving"]["context_length"], max(plan["workload"]["concurrency"])
+        model, plan["serving"]["context_length"], max(plan["workload"]["concurrency"]), pipeline=layout.get("pipeline_parallel_size", 1) > 1
     )
+    if observation.get("accelerator_platform") != "cuda":
+        requirements.pop("pipeline_weights", None)
     if not requirements["known"]:
         if "混合注意力" in requirements.get("reason", "") or "MLA" in requirements.get("reason", ""):
             raise ValueError(requirements["reason"])
         raise ValueError("模型KV配置缺失，不能批准容量未知的执行方案；" + requirements.get("reason", "未知"))
     gpus = {g["index"]: g for g in observation.get("gpus", [])}
-    for device in plan["gpu_ids"]:
+    budgets, pipeline = layout_memory(requirements, len(plan["gpu_ids"]), layout, attention_tp_size if engine == "sglang" else None)
+    for device, static in zip(plan["gpu_ids"], budgets, strict=True):
         gpu = gpus.get(device)
         if not gpu or gpu.get("platform") not in {"cuda", "musa"}:
             raise ValueError("设备容量未知或当前平台尚无可执行数值观测")
@@ -474,9 +548,6 @@ def check_capacity(observation, plan, limits, model, root, engine=None, *, atten
         fraction = plan["serving"]["mem_fraction_static"]
         if type(fraction) not in {int, float} or not math.isfinite(fraction) or not 0 < fraction < 1:
             raise ValueError("静态显存比例无效，不能批准")
-        layout = plan["serving"].get("parallel") or {}
-        ranks = layout.get("tensor_parallel_size", len(plan["gpu_ids"]))
-        static = rank_static_mib(requirements, ranks, attention_tp_size if engine == "sglang" else None)
         basis, minimum, maximum = memory_budget_mib(engine, static, free, total)
         allocated = basis * fraction
         if allocated < minimum:
@@ -488,6 +559,9 @@ def check_capacity(observation, plan, limits, model, root, engine=None, *, atten
                 raise ValueError(f"GPU {device} 的动态显存余量不足；需要至少 2048 MiB")
             raise ValueError(f"GPU {device} 可用显存不足；需要约 {allocated:.0f} MiB，当前 {free:.0f} MiB")
     check_host_capacity(observation, limits, root)
+    requirements.pop("pipeline_weights", None)
+    if pipeline:
+        requirements["pipeline_memory"] = pipeline
     return requirements
 
 

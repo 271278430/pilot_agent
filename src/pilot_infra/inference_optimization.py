@@ -10,7 +10,10 @@ from urllib.parse import urlsplit
 
 from pydantic import Field
 
-from .contracts import Contract, ServingConfig
+from repopilot.storage import now
+
+from .benchmark import quality_scope
+from .contracts import IDLE_PAUSE_REASON, Contract, ServingConfig
 from .deployment_comparison import Incomparable, load_run, read_artifact, read_result, require
 from .store import digest
 
@@ -96,14 +99,16 @@ def latest_change(db, task_id):
 
 
 def bind_stage(db, task_id, operation, action, data, binding):
-    experiment, stage, change, expected_candidate = binding
+    experiment, stage, change, expected_candidate, owner = binding
     row = db.execute("SELECT state FROM optimization_experiments WHERE id=? AND task_id=?", (experiment, task_id)).fetchone()
     require(row, "experiment_not_found")
     state = json.loads(row[0])
     require(stage not in state["jobs"], "stage_already_submitted")
     require(latest_change(db, task_id) == change, "service_changed")
-    live = db.execute("SELECT json_extract(state,'$.service_candidate') FROM tasks WHERE id=?", (task_id,)).fetchone()[0]
-    require(live == expected_candidate, "service_changed")
+    live = json.loads(db.execute("SELECT state FROM tasks WHERE id=?", (task_id,)).fetchone()[0])
+    require(live.get("service_candidate") == expected_candidate, "service_changed")
+    require(live.get("owner_optimization_id") in (None, experiment), "different_owner_experiment")
+    require(owner or live.get("execution_mode") != "manual", "manual_control")
     state["jobs"][stage] = operation
     data.update(optimization_id=experiment, optimization_stage=stage)
     db.execute("UPDATE optimization_experiments SET state=? WHERE id=?", (json.dumps(state), experiment))
@@ -181,7 +186,7 @@ def compare_experiment(first, second, config, *, restoring=False):
             **({"operator_execution": measured["profile"]["operator"]} if factor == "operator_build" and not restoring else {}),
             **({"speculative_decoding": measured["speculative_decoding"]} if factor == "speculative_algorithm" and not restoring else {}),
             "baseline_sha256": summary["evidence_sha256"], "candidate_sha256": measured["evidence_sha256"],
-            "quality_scope": "four_smoke_prompts", "timing_scope": "client_stream",
+            **quality_scope(before["settings"][1]), "timing_scope": "client_stream",
             "statistical_significance_established": False}
 
 
@@ -444,7 +449,10 @@ class OptimizationService:
             with self.store.db() as db:
                 before = self.review(db, task, req.experiment_id)
             try:
-                return self.advance(task, req.experiment_id, before)
+                if (owner and before.get("initiator") is None and before["status"] == "prepared"
+                        and task["state"].get("execution_mode") == "agent" and task["state"].get("phase") == "optimization"):
+                    task = self.recover_owner_experiment(task, before)
+                return self.advance(task, req.experiment_id, before, owner)
             except ValueError:
                 with self.store.db() as db:
                     after = self.review(db, task, req.experiment_id)
@@ -539,20 +547,63 @@ class OptimizationService:
             state = json.loads(db.execute("SELECT state FROM tasks WHERE id=?", (tid,)).fetchone()[0])
             require(state.get("service_candidate") == baseline["id"] and not state.get("active_job") and not self.store.online_member(db, tid)
                     and latest_change(db, tid) == summary["launch_job_id"], "service_changed")
+            require(owner or state.get("execution_mode") != "manual", "manual_control")
+            for row in db.execute("SELECT id FROM optimization_experiments WHERE task_id=? AND "
+                                  "(json_extract(config,'$.baseline_launch')=? OR id=?)", (tid, summary["launch_job_id"], state.get("owner_optimization_id"))):
+                require(self.review(db, task, row[0])["status"] in {"accepted", "restored"}, "existing_experiment_requires_settlement")
             if reopening:
                 require(state == task["state"] and state["deadline_epoch"] > time.time(), "delivered_service_changed")
                 reserved = {r[0] for r in db.execute("SELECT resource FROM locks WHERE task_id=?", (tid,))}
                 require(all(f"{task['plan']['machine_id']}:gpu:{i}" in reserved for i in task["plan"]["gpu_ids"]), "delivered_service_lease_changed")
                 prior = {k: v for k, v in state["outcome"].items() if k != "outcome_history"}
                 state.update(status="running", phase="optimization", outcome_history=[*state.get("outcome_history", []), prior], outcome={})
-                db.execute("UPDATE tasks SET state=? WHERE id=?", (json.dumps(state), tid))
             else:
                 require(state["status"] == "running", "task_no_longer_running")
             experiment = uuid.uuid5(uuid.NAMESPACE_URL, "pilot:optimization:" + tid + ":" + request.request_id).hex
+            if owner:
+                state.update(execution_mode="manual", owner_optimization_id=experiment)
+                db.execute("UPDATE tasks SET state=? WHERE id=?", (json.dumps(state), tid))
             db.execute("INSERT INTO optimization_experiments VALUES(?,?,?,?,?)",
-                       (experiment, tid, request.request_id, json.dumps(config), json.dumps({"jobs": {}, "candidate_id": selected["id"] if selected else None})))
+                       (experiment, tid, request.request_id, json.dumps(config), json.dumps({"jobs": {}, "candidate_id": selected["id"] if selected else None,
+                                                                                           "initiator": "owner" if owner else "agent"})))
         with self.store.db() as db:
             return self.review(db, task, experiment)
+
+    def legacy_recovery_available(self, db, task, state, report):
+        tid, plan = task["id"], task["plan"]
+        if (report.get("initiator") is not None or report["status"] != "prepared" or report["jobs"] or not state.get("outcome_history")
+                or state.get("phase") != "optimization" or state.get("execution_mode") != "agent" or state.get("owner_optimization_id")
+                or state.get("active_job") or state.get("authority_stop_reason") or state.get("deadline_epoch", 0) <= time.time()
+                or state["status"] != "running" and (state["status"] != "paused" or state.get("error") != IDLE_PAUSE_REASON)
+                or state.get("service_candidate") != report["baseline_candidate"] or latest_change(db, tid) != report["baseline_launch"]
+                or self.store.online_member(db, tid)):
+            return False
+        if db.execute("SELECT 1 FROM operations WHERE task_id=? AND status IN ('submitted','running','unknown')", (tid,)).fetchone():
+            return False
+        if db.execute("SELECT 1 FROM optimization_experiments WHERE task_id=? AND id!=? AND json_extract(config,'$.baseline_launch')=?",
+                      (tid, report["experiment_id"], report["baseline_launch"])).fetchone():
+            return False
+        locks = {r[0] for r in db.execute("SELECT resource FROM locks WHERE task_id=?", (tid,))}
+        return (all(f"{plan['machine_id']}:gpu:{i}" in locks for i in plan["gpu_ids"])
+                and db.execute("SELECT 1 FROM resource_grants WHERE id=? AND task_id=? AND json_extract(data,'$.revoked')=0 "
+                               "AND json_extract(data,'$.expires_at')>?", (plan.get("authorization_id"), tid, time.time())).fetchone() is not None)
+
+    def recover_owner_experiment(self, task, report):
+        tid, experiment = task["id"], report["experiment_id"]
+        grant = self.infra.resources.check_task(task, "execute")
+        require(grant and grant["id"] == task["plan"].get("authorization_id"), "delivered_service_needs_valid_owner_lease")
+        with self.store.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            live = json.loads(db.execute("SELECT state FROM tasks WHERE id=?", (tid,)).fetchone()[0])
+            if live.get("owner_optimization_id") == experiment and live.get("execution_mode") == "manual" and live["status"] == "running":
+                return self.store.get(tid)
+            require(live == task["state"] and self.legacy_recovery_available(db, task, live, report), "owner_optimization_recovery_unavailable")
+            live.update(status="running", execution_mode="manual", error=None, owner_optimization_id=experiment)
+            db.execute("UPDATE tasks SET state=? WHERE id=?", (json.dumps(live), tid))
+            db.execute("UPDATE optimization_experiments SET state=json_set(state,'$.initiator','owner') WHERE id=? AND task_id=?", (experiment, tid))
+            db.execute("INSERT INTO events(task_id,kind,data,created) VALUES(?,?,?,?)",
+                       (tid, "owner_optimization_recovered", json.dumps({"experiment_id": report["experiment_id"]}), now()))
+        return self.store.get(tid)
 
     def review(self, db, task, experiment):
         row = db.execute("SELECT config,state FROM optimization_experiments WHERE id=? AND task_id=?", (experiment, task["id"])).fetchone()
@@ -622,17 +673,25 @@ class OptimizationService:
                             report["measured_requests"] = request_counts(read_result(self.store, task["id"], job, EVIDENCE_LIMIT))[1]
                         except RECORD_ERRORS:
                             pass
+            if self.legacy_recovery_available(db, task, task["state"], report):
+                try:
+                    grant = self.infra.resources.check_task(task, "execute")
+                except ValueError:
+                    grant = None
+                if grant and grant["id"] == task["plan"].get("authorization_id"):
+                    report["owner_idle_recovery"] = True
             return report
         except RECORD_ERRORS as error:
             return {**report, "status": "review_required", "reason": str(error) if isinstance(error, Incomparable) else "evidence_unverified"}
 
-    def advance(self, task, experiment, report):
+    def advance(self, task, experiment, report, owner):
         tid = task["id"]
         stages = {"prepared": "launch", "test_required": "test", "confirm_required": "confirm", "rollback_required": "rollback",
                   "rollback_test_required": "rollback_test"}
         stage = stages.get(report["status"])
         if not stage:
             return report
+        require(task["state"].get("owner_optimization_id") in (None, experiment), "different_owner_experiment")
         self.infra.running(task)
         base = next(c for c in task["state"]["candidates"] if c["id"] == report["baseline_candidate"])
         current = task["state"].get("service_candidate")
@@ -663,7 +722,7 @@ class OptimizationService:
             require(current in allowed, "service_changed")
         try:
             self.infra.submit(task, "launch" if stage in {"launch", "rollback"} else "test", target,
-                              optimization=(experiment, stage, expected_change, current))
+                              optimization=(experiment, stage, expected_change, current, owner))
         except ValueError:
             with self.store.db() as db:
                 updated = self.review(db, task, experiment)

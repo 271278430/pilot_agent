@@ -106,6 +106,7 @@ def test_attention_tp_rank_does_not_identify_gpu_across_dp_groups():
     assert [row["engine_rank"] for row in rows] == [0, 0]
 
 
+@pytest.mark.pilot_scenario("cross_node", workflow="internal_dp_request")
 def test_one_request_correlates_only_its_two_dp_groups():
     probe, prefill, decode, groups = fixture()
     result = correlate(probe, prefill, decode, groups)
