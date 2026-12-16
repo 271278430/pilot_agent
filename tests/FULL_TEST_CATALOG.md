@@ -9,7 +9,7 @@
 下方 Python 数字是静态定义数量，参数化后的实际用例数以 pytest 结果为准。
 自动化测试中的模拟和条件跳过不等于真实模型、GPU 或远端业务验收。
 
-Python 测试脚本：152；Node 测试脚本：24；辅助脚本：11。
+Python 测试脚本：155；Node 测试脚本：24；辅助脚本：11。
 
 ## Python 功能与业务回归
 
@@ -90,6 +90,7 @@ Python 测试脚本：152；Node 测试脚本：24；辅助脚本：11。
 - [test_pd_batch_comparison.py](test_pd_batch_comparison.py)：6 个测试定义
 - [test_pd_container.py](test_pd_container.py)：22 个测试定义；Exercise the real subprocess and HTTP boundary using CPU fixture packages in place of SGLang.
 - [test_pd_engine_inventory.py](test_pd_engine_inventory.py)：4 个测试定义
+- [test_pd_hicache_source_replay.py](test_pd_hicache_source_replay.py)：1 个测试定义
 - [test_pd_host_lifecycle.py](test_pd_host_lifecycle.py)：35 个测试定义；Owner Host review, admission and restart with two simulated PD site endpoints.
 - [test_pd_model_rank_residency.py](test_pd_model_rank_residency.py)：6 个测试定义
 - [test_pd_model_transport_ports.py](test_pd_model_transport_ports.py)：11 个测试定义
@@ -112,6 +113,7 @@ Python 测试脚本：152；Node 测试脚本：24；辅助脚本：11。
 - [test_pd_site_control.py](test_pd_site_control.py)：15 个测试定义；Durable node control, partial submissions, expiry and the real Host wire contract.
 - [test_pd_site_decode.py](test_pd_site_decode.py)：16 个测试定义；CPU coverage for the dedicated Decode capture and host process-generation binding.
 - [test_pd_site_docker.py](test_pd_site_docker.py)：27 个测试定义；Exercise the PD Docker lifecycle against daemon-shaped responses without taking a GPU.
+- [test_pd_site_dp_sources.py](test_pd_site_dp_sources.py)：8 个测试定义
 - [test_pd_site_lane.py](test_pd_site_lane.py)：4 个测试定义；Bind the CPU echo to a reviewed task, two original carriers and both byte directions.
 - [test_pd_site_model_elf.py](test_pd_site_model_elf.py)：7 个测试定义
 - [test_pd_site_observer.py](test_pd_site_observer.py)：9 个测试定义；Exercise the observer RPC against local enrollments and its original capture.
@@ -124,6 +126,7 @@ Python 测试脚本：152；Node 测试脚本：24；辅助脚本：11。
 - [test_pd_site_server.py](test_pd_site_server.py)：8 个测试定义；Exercise the node daemon's authenticated single-frame protocol and socket ownership.
 - [test_pd_site_serving.py](test_pd_site_serving.py)：18 个测试定义
 - [test_pd_slice_segments.py](test_pd_slice_segments.py)：5 个测试定义
+- [test_pd_source_reference.py](test_pd_source_reference.py)：2 个测试定义
 - [test_pd_staging_recovery.py](test_pd_staging_recovery.py)：2 个测试定义
 - [test_pd_standby.py](test_pd_standby.py)：7 个测试定义
 - [test_pd_state_batch_material.py](test_pd_state_batch_material.py)：5 个测试定义
@@ -140,7 +143,7 @@ Python 测试脚本：152；Node 测试脚本：24；辅助脚本：11。
 - [test_project_snapshot.py](test_project_snapshot.py)：4 个测试定义
 - [test_projects.py](test_projects.py)：14 个测试定义；Project admission, persistent identity and actual model-selection boundaries.
 - [test_publication_check.py](test_publication_check.py)：8 个测试定义；The publication guard detects private paths and credential patterns.
-- [test_ray_site.py](test_ray_site.py)：10 个测试定义
+- [test_ray_site.py](test_ray_site.py)：15 个测试定义
 - [test_rdma_topology.py](test_rdma_topology.py)：8 个测试定义
 - [test_recovery.py](test_recovery.py)：5 个测试定义
 - [test_registration_retirement.py](test_registration_retirement.py)：9 个测试定义

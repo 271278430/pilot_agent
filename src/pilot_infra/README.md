@@ -106,6 +106,7 @@
 | [pd_site_control.py](pd_site_control.py) | 记录本地准入、启动意图和提交结果，隔离迟到的启动，并在租约到期后继续核对回收。 |
 | [pd_site_decode.py](pd_site_decode.py) | 生成固定 SGLang 的 Decode 观察候选，核对请求目标写入、实际提交与进程身份。 |
 | [pd_site_docker.py](pd_site_docker.py) | 按本站冻结的模型、MUSA 设备和专属中继创建隔离容器，核验容器归属并回收该运行。 |
+| [pd_site_dp_sources.py](pd_site_dp_sources.py) | 核验站点已审批用途、角色清单与原中继，从容器导出固定源码供审阅。 |
 | [pd_site_lane.py](pd_site_lane.py) | 在原中继容器内收发固定 CPU 探测包，核对进程、端口、阶段顺序和原报文摘要。 |
 | [pd_site_lane_host.py](pd_site_lane_host.py) | 由 Owner 通过两条已登记 SSH 连接转发探测包，核对两端字节摘要并归档结果。 |
 | [pd_site_model_elf.py](pd_site_model_elf.py) | 从原模型进程的文件映射核对 RDMA 传输库、进程代次和登记摘要。 |
@@ -126,6 +127,7 @@
 | [pd_site_services.py](pd_site_services.py) | 导出站点的 systemd 服务配置，核对目录、状态库和交接给 Owner 的双端身份。 |
 | [pd_site_serving.py](pd_site_serving.py) | 在原路由命名空间执行在线推理，按请求限制并发、访问时间和结果保留。 |
 | [pd_slice_segments.py](pd_slice_segments.py) | 核对异宽 Prefill 发送段与同一传输会话的源页、目标位置和实际完成字节。 |
+| [pd_source_reference.py](pd_source_reference.py) | 在 Owner 原始数据库的同一只读快照中复核和导出角色源码清单。 |
 | [pd_staging_recovery.py](pd_staging_recovery.py) | 按运行标识、文件摘要和目录身份核查容器创建前留下的暂存文件。 |
 | [pd_state_batch_material.py](pd_state_batch_material.py) | 导出批量写入程序、两份固定依赖和校验清单，供已登记的容器使用。 |
 | [pd_state_batch_worker.py](pd_state_batch_worker.py) | 在单个获准的 MUSA rank 上执行十二块定长缓冲的传输并生成回执。 |
