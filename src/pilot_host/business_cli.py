@@ -36,6 +36,7 @@ def run(parser, argv):
     parser.add_argument("--pd-transport", choices=["rdma", "ssh_tcp"], help="Filter the PD candidates by transport")
     parser.add_argument("--review-digest", help="Reviewed digest for a distributed start or a saved layout comparison")
     parser.add_argument("--run-id")
+    parser.add_argument("--role", choices=("prefill", "decode"), help="Measured engine role for a source reference")
     parser.add_argument("--phase", choices=["warm", "cold"])
     parser.add_argument("--baseline-id")
     parser.add_argument("--baseline-job", help="Completed baseline test Job for a TP comparison")
@@ -44,6 +45,20 @@ def run(parser, argv):
     parser.add_argument("--source-root", type=Path, help="Installed SGLang package directory for candidate export")
     parser.add_argument("--aux-protocol", choices=["source_rank_v1"], help="Versioned auxiliary frames for TP4 to TP2")
     args = parser.parse_args(argv)
+    if (args.category, args.action) == ("distributed", "export-source-reference"):
+        options = {key for key, value in vars(args).items() if value is not None} - {"root", "category", "action"}
+        if options != {"task_id", "run_id", "role", "output"}:
+            parser.error("export-source-reference requires --task-id ID --run-id ID --role ROLE --output DIRECTORY")
+        from pilot_infra.pd_source_reference import export_reference
+
+        try:
+            receipt = export_reference(args.root, args.task_id, args.run_id, args.role, args.output)
+        except (OSError, ValueError) as exc:
+            parser.error(public_error(exc))
+        print(json.dumps(receipt, ensure_ascii=False, indent=2))
+        return
+    if args.role is not None:
+        parser.error("--role applies to distributed export-source-reference")
     if args.aux_protocol is not None and (args.category, args.action) != ("distributed", "export-site-candidates"):
         parser.error("--aux-protocol applies to distributed export-site-candidates")
     if args.category == "distributed" and args.action in {"site-registration", "site-save"}:
@@ -371,6 +386,7 @@ def run(parser, argv):
                          "workload-result|rehearsal-material|rehearsal-layout|rehearsal-settle|rehearsal-cleanup|rehearsal-cleanup-plan --task-id ID --file JSON, "
                          "verify-transfer-fixture --file RECEIPT, export-state-batch --output FILE.zip, export-site-runtime --output NEW.pyz, "
                          "export-site-candidates --source-root SGLANG_DIR --output NEW.zip, verify-batch-material --task-id ID --run-id ID, "
+                         "export-source-reference --task-id ID --run-id ID --role ROLE --output DIRECTORY, "
                          "baseline-settings|paired-settings|attach-transfer-material|attach-batch-material|attach-workload-timing|attach-baseline-weights|verify-baseline-weights --task-id ID --file JSON, "
                          "or attach-workload --task-id ID --run-id RUN --phase warm|cold --file BATCH [--baseline-id ID]")
     else:

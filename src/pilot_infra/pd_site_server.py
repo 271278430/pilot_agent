@@ -215,6 +215,10 @@ def main(argv=None):
         from .pd_site_packages import main as prepare_main
 
         return prepare_main(argv[1:])
+    if argv[:1] == ["qualify-sources"]:
+        from .pd_site_dp_sources import main as source_main
+
+        return source_main(argv[1:])
     if argv[:1] in (["attest-node"], ["fingerprint-model"], ["prepare-relay"], ["retire-relay"], ["check-candidates"]):
         from .pd_site_docker import main as docker_main
 
@@ -237,7 +241,7 @@ def main(argv=None):
         return qualify_main(argv[1:], recover=argv[0] == "restore-rdma-runtime")
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
         "Site administration commands: service-config, service-layout, init-service-store, service-handoff, "
-        "attest-node, fingerprint-model, install-candidates, check-candidates, "
+        "attest-node, fingerprint-model, install-candidates, check-candidates, qualify-sources, "
         "prepare-packages, prepare-relay, retire-relay, check-rdma-holder, check-rdma-model, qualify-rdma-runtime, restore-rdma-runtime, observer-store. "
         "Use COMMAND --help for the required local inputs."
     ))

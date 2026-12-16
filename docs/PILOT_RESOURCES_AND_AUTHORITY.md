@@ -231,6 +231,34 @@ python3 -I -S -B "$SITE_RUNTIME" check-candidates --state-dir "$CONTROL_STATE" -
 
 2026-12-08 的双站点 CPU 实验中，登记的两个镜像分别匹配 Prefill 的 3 份原件、Decode 的 4 份原件。两台节点上的另一份缓存镜像均因原件摘要不同被拒绝。两端从原停用容器按固定清单各恢复 123 项离线依赖，在无 GPU 的隔离容器中只读加载依赖和各自的 3 份候选。Prefill 端成功导入路由器。两端导入目标模型类时均报告缺少 `einops`，在双核、4 GiB 配额下，引擎入口导入均超过 65 秒。实验结束后逐台核对了原容器状态、镜像、网络和卷，任务临时目录已回收。
 
+### 从登记镜像取得固定的 SGLang 源码
+
+Owner 从原工作区选择已经封存完整引擎包清单的一次运行和角色。以下命令以只读事务复核原始运行、容器与镜像绑定，重建该次采集的连接器，并校验归档的每一行与节点返回的完整清单摘要。导出文件含原任务、运行、角色、镜像、容器、两种清单摘要以及全部文件的元数据。
+
+```sh
+pilot-harness business --root "$OWNER_ROOT" distributed export-source-reference --task-id "$MEASURED_TASK" --run-id "$MEASURED_RUN" --role "$ROLE" --output "$OWNER_EXPORTS"
+```
+
+管理员核对 Owner 回执的 `reference_sha256`，将同名 JSON 原样复制至 `$CONTROL_STATE/source-inventories/$REFERENCE_SHA256.json`。该目录与清单可由管理员或此任务已登记的独立观察账户持有，控制账户需要穿越目录和读取清单的权限。目录与文件均须禁止组和其他账户写入。在当前任务原有的 `docker-approved/$TASK_ID.json` 内添加以下字段。用镜像内实际包路径、控制账户拥有的 `0700` 输出目录和已复核的回执摘要替换示例值。
+
+```json
+"source_qualification": {
+  "package": "/opt/example/python/sglang",
+  "output_dir": "/srv/example/source-review",
+  "purposes": ["cross_dp", "decode_host_cache"],
+  "reference_sha256": "<Owner 导出回执的 SHA-256>"
+}
+```
+
+当前站点已登记的 SSH/TCP CPU 中继、镜像和角色需与本次审批一致。Prefill 可登记 `cross_dp`，Decode 可登记上述两种目的。控制账户按已登记目的执行命令。
+
+```sh
+python3 -I -S -B "$SITE_RUNTIME" qualify-sources --state-dir "$CONTROL_STATE" --task-id "$TASK_ID" --purpose cross_dp
+python3 -I -S -B "$SITE_RUNTIME" qualify-sources --state-dir "$CONTROL_STATE" --task-id "$TASK_ID" --purpose decode_host_cache
+```
+
+站点复算原清单的树摘要与节点回执摘要，从对应角色、镜像的清单中提取五个固定文件的大小、执行位和 SHA-256。文件须为单链接普通文件，每份不超过 1 MiB，合计不超过 1,500,000 字节。站点在读取前后复核原审批、中继容器的进程代次、节点启动代次和完整参考清单。指定本地目录内的 ZIP 包含五份原文与来源记录，同一目的的已有文件会保留。该回执用于源码审阅，`formal_acceptance` 为 `false`。跨组生成和主存缓存加载需各自的运行证据。[Owner 归档导出](../src/pilot_infra/pd_source_reference.py) · [站点资格命令](../src/pilot_infra/pd_site_dp_sources.py)
+
 ## 一次跨机试跑留下什么
 
 | 对象 | 绑定依据 | 实验结束时 |
