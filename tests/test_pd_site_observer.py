@@ -559,7 +559,7 @@ def test_prefill_rpc_records_actual_route_and_rank_diagnostics_without_claiming_
         if previous_slice:
             _, before = prelaunch(root, frozen, "prefill")
             with monkeypatch.context() as previous:
-                previous.setattr("pilot_infra.pd_site_observer_store.head_slice_sources", lambda _: original_sources)
+                previous.setattr("pilot_infra.pd_site_observer_store.head_slice_sources", lambda _, *, aux_protocol=None: original_sources)
                 service.store.capture_baseline(scope["task_id"], scope["run_id"])
             service.close()
             service = observer(root)

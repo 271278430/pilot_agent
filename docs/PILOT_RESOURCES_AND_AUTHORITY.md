@@ -181,7 +181,7 @@ pilot-harness business --root . distributed probe-site-lane --task-id TASK_ID
 
 关闭通知使用原运行身份和空请求体。观察端收回本次捕获窗口后持久记录 `observation_closed` 事件。重复通知保留首次关闭时间。现场采集器在此事件之后采集恢复样本，标记为更早时间的样本会被拒收。若观察服务暂时离线，Host 已先尝试回收两端容器，任务保留待核查状态。通信恢复后重试 `recover`，不会再次发送生成探针。更新现有站点时，先在空闲窗口将两台节点的观察服务升级为支持 `close_observation` 的版本，再更新 Host。旧观察服务无法响应新通知时，Host 将保留资源锁并等待同一运行的独立复核。[关闭与恢复回归](../tests/test_pd_host_lifecycle.py)
 
-Host 分配运行编号、探针编号和租约后，现场采集器通过 `pending-baselines` 读取本次待采样范围。启动前独立采集现场，将原件存为 `enrollments/RUN_ID.baseline`，把原范围、探针编号、模型、租约、系统启动标识、站点网络命名空间及原件摘要存入同目录的 `RUN_ID.before.json`，Prefill 另含路由端口。不等宽 SSH/TCP 配方的两个角色各自保存 Host 请求内的 `head_slice_sources`。观察服务会在启动采集时比对角色进程实际加载的源码，读回封存记录时再次比对。观察账户调用 `capture-baseline --task-id TASK_ID --run-id RUN_ID` 后，等待中的 Host 请求才能取得原摘要。路由就绪后用 `RUN_ID.json` 补入实际容器、进程与网络命名空间，再调用 `register`。用 `python3 -I -S -B "$SITE_RUNTIME" observer-store --state-dir "$OBSERVER_STATE"` 加以上子命令。[站点登记示例](../tests/test_pd_site_observer_store.py)
+Host 分配运行编号、探针编号和租约后，现场采集器通过 `pending-baselines` 读取本次待采样范围。启动前独立采集现场，将原件存为 `enrollments/RUN_ID.baseline`，把原范围、探针编号、模型、租约、系统启动标识、站点网络命名空间及原件摘要存入同目录的 `RUN_ID.before.json`，Prefill 另含路由端口。不等宽 SSH/TCP 配方的两个角色各自保存 Host 请求中的 `head_slice_sources`。TP4→TP2 的来源编号配方还要求在启动前与路由登记文件中原样保存 `pd_aux_protocol`。观察服务会在启动采集时比对角色进程实际加载的源码，读回封存记录时再次比对。观察账户调用 `capture-baseline --task-id TASK_ID --run-id RUN_ID` 后，等待中的 Host 请求才能取得原摘要。路由就绪后用 `RUN_ID.json` 补入实际容器、进程与网络命名空间，再调用 `register`。用 `python3 -I -S -B "$SITE_RUNTIME" observer-store --state-dir "$OBSERVER_STATE"` 加以上子命令。[站点登记示例](../tests/test_pd_site_observer_store.py)
 
 两个观察端分别在 `prefill-channel.json` 和 `decode-channel.json` 登记 `writer_gid` 及独立绝对路径 `channel_root`。容器将通道目录只读挂到 `/run/pilot-pd-evidence`，路由和八个 rank 各有单独可写的 16 字节计数文件。实际使用的每个生产者须与登记的 PID、UID 匹配。封存时逐个核对发送次数、连续序号、丢包和忙碌标记。两台 S5000 的普通账户 CPU 实验均拒绝了尾包投递失败、尾包投至其他套接字，以及同一 rank 的两个线程争用发送槽。[Linux 现场回归](../tests/pd_prefill_cpu_scenario.py)
 
@@ -200,6 +200,8 @@ Prefill 的 HTTP 探针要求观察进程已位于原路由的网络命名空间
 ```powershell
 .\.venv\Scripts\pilot-harness.exe business --root . distributed export-site-candidates --source-root $sglangPackage --output .local\pd-site-candidates.zip
 ```
+
+使用 TP4→TP2 来源编号配方时，给导出命令追加 `--aux-protocol source_rank_v1`。两端使用同一份新包，在草稿中选择按来源核验，并各自完成站点登记。旧配方继续使用原包。
 
 ZIP 的 `manifest.json` 列出每个角色的原件、候选摘要和观测范围。Prefill 候选记录 Mooncake 直传 KV、末块各状态和辅助批次的字节与同步返回码。Mamba 路径另查张量数量、长度及层映射。CPU 回放中，两个登记张量只发送一个时，传输函数仍可能返回成功，诊断会标记覆盖不足。TCP 辅助路径在发送调用返回后记录每个缓冲区的长度和摘要。Decode 的基础候选记录引擎请求与输出提交，具备固定 Mooncake 接收器及编解码器的候选还记录目标缓冲区写入。两者均须由现场观察端核对载入的源码和设备映射，完整模型验收还需取得每个必需 KV 层和状态的交付证据。[候选导出](../src/pilot_infra/pd_site_candidates.py) · [Prefill 诊断](../src/pilot_infra/pd_site_prefill.py) · [Decode 接收端](../src/pilot_infra/pd_site_aux.py)
 

@@ -4,7 +4,7 @@ import json
 
 from .distributed_contracts import DistributedPlan
 from .fleet_worker import parallel_args, parallel_environment
-from .pd_site_protocol import AUX_TCP_ENV, head_slice_fanout
+from .pd_site_protocol import AUX_TCP_ENV, head_slice_fanout, ranked_aux_contraction
 
 PD_SITE_CHECKS = {
     "review_musa_tcp_site": "核验两端 MUSA SSH/TCP 站点、独立观察服务和本次授权。",
@@ -205,7 +205,7 @@ def review_material(raw, *, commands=None, environment=None, site=False):
     if site and raw["mode"] == "sglang_pd":
         base = material["environment"]
         material["environment"] = {**base, **{role: {**base.get(role, {}), AUX_TCP_ENV: "1"} for role in ("prefill", "decode")}}
-        if head_slice_fanout(raw):
+        if head_slice_fanout(raw) or ranked_aux_contraction(raw):
             commands = material["commands"]
             material["commands"] = {**commands, **{role: [*commands[role], "--page-size", str(raw.get("pd_page_size", 1)), "--dtype", "bfloat16"]
                                                    for role in ("prefill", "decode")}}

@@ -42,7 +42,10 @@ def run(parser, argv):
     parser.add_argument("--candidate-job", help="Completed candidate test Job for a TP comparison")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--source-root", type=Path, help="Installed SGLang package directory for candidate export")
+    parser.add_argument("--aux-protocol", choices=["source_rank_v1"], help="Versioned auxiliary frames for TP4 to TP2")
     args = parser.parse_args(argv)
+    if args.aux_protocol is not None and (args.category, args.action) != ("distributed", "export-site-candidates"):
+        parser.error("--aux-protocol applies to distributed export-site-candidates")
     if args.category == "distributed" and args.action in {"site-registration", "site-save"}:
         from pilot_infra.service import InfraService
 
@@ -162,7 +165,7 @@ def run(parser, argv):
         from pilot_infra.pd_site_candidates import export_site_candidates
 
         try:
-            receipt = export_site_candidates(args.source_root, args.output)
+            receipt = export_site_candidates(args.source_root, args.output, aux_protocol=args.aux_protocol)
         except (ValueError, OSError) as exc:
             parser.error(public_error(exc))
         print(json.dumps(receipt, ensure_ascii=False, indent=2))

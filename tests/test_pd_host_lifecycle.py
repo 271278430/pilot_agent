@@ -342,6 +342,135 @@ def test_unequal_tp_archive_replays_request_binding_and_commits_without_inventin
     assert read() == {"status": "unconfirmed", "reason": "observation_missing"}
 
 
+@pytest.mark.parametrize("defect", [
+    pytest.param(None, marks=pytest.mark.pilot_scenario("cross_node", workflow="unequal_tp_restore")),
+    "missing_half", "conflicting_aux",
+])
+def test_host_recomputes_four_to_two_writes_and_ranked_auxiliary_frames(host_site, monkeypatch, defect):
+    from pilot_infra.pd_site_adapter import head_slice_scope
+    from pilot_infra.pd_site_collection import collection_digest, transfer_verification
+    from pilot_infra.store import digest
+    from tests.test_pd_runtime_recipe import asymmetric_catalog
+
+    call, domain, runtime, _ = host_site
+    assets = domain.infra.assets.read()
+    models, images = assets["models"], assets["images"]
+    servers = {m["server_id"]: domain.registry.get(m["server_id"]) for m in models}
+    observations = {s: domain.infra.resources.latest(s) for s in servers}
+    catalog = asymmetric_catalog((domain, servers, observations, models, images), [1, 3, 5, 7], [2, 6], heads=8, dtype="bfloat16")
+    raw = {**plan(catalog), "pd_aux_protocol": "source_rank_v1"}
+    monkeypatch.setattr(AssetService, "projected", lambda self: (models, images))
+    tid = call("create", **raw)["id"]
+    approved = call("review", task_id=tid)
+    assert approved["review_digest"], approved["preflight"]
+    scope = approved["task"]["review"]["scope"]
+    layout = scope["kv_shard_layout"]
+    for name, value in head_slice_scope(layout, aux_protocol="source_rank_v1").items():
+        assert scope[name] == value
+    buffers, unit = 2 * layout["layer_end"], 2 * layout["connector"]["head_dim"]
+    runtime.content = False
+
+    def part(source):
+        return {"source_rank": source, "head_start": 2 * source, "head_end": 2 * source + 2,
+                "layout_sha256": digest("source-width-bf16"), "payload_sha256": digest(["source-payload", source])}
+
+    def frames(samples, source):
+        result = [{**s, "rank": source // 2, "source_rank": source} for s in samples]
+        if defect == "conflicting_aux" and source == 1:
+            result[0]["payload_sha256"] = digest("different contents for the shared slot")
+        return result
+
+    def observe(action, reply):
+        if action != "collect":
+            return
+        extend_with_tcp_observations(runtime.task, reply, "matched")
+        result = reply["result"]
+        if reply["scope"]["role"] == "decode":
+            writes = result["aux_tcp_writes"]
+            result["aux_tcp_writes"] = []
+            for row in result["ranks"]:
+                target = row["rank"]
+                sources = [2 * target, 2 * target + 1]
+                row.update(received_location_sha256=digest(["destination", target]), received_content={"pages": 1, "kv_buffers": buffers,
+                           "kv_bytes": 4 * buffers * unit, "segments": buffers, "state_buffers": 0, "state_bytes": 0,
+                           "layout_sha256": digest("target-width-bf16"), "payload_sha256": digest(["whole", target])},
+                           received_head_slices=[part(source) for source in sources])
+                samples = [s for s in writes if s["rank"] == target]
+                by_source = [frames(samples, source) for source in reversed(sources)]
+                result["aux_tcp_writes"].extend(frame for pair in zip(*by_source, strict=True) for frame in pair)
+            return
+        for row in result["diagnostic"]["ranks"]:
+            source = row["rank"]
+            target = source // 2
+            half = part(source)
+            sends = frames(row["aux_tcp_sends"], source)
+            edge = {"target": target, "target_tp": 2, "heads": 8, "head_start": half["head_start"], "head_end": half["head_end"],
+                    "pages": 1, "page_size": 1, "buffers": buffers, "head_bytes": unit, "completed_bytes": 2 * buffers * unit,
+                    "source_location_sha256": digest(["source", source]), "destination_location_sha256": digest(["destination", target]),
+                    "payload_sha256": half["payload_sha256"], "target_layout_sha256": half["layout_sha256"], "aux_sends": sends}
+            row.update(complete_direct_kv=False, aux_tcp_sends=[], head_slice_calls=1)
+            if defect != "missing_half" or source != 3:
+                row["completed_slices"] = [edge]
+
+    runtime.mutate = observe
+    result = call("start", task_id=tid, expected_digest=approved["review_digest"])
+    reopened = call("inspect", task_id=tid, run_id=result["run_id"])["formal_run"]
+    assert reopened["request_verified"] is (defect is None), reopened
+    if defect is None:
+        verified = reopened["transfer_verification"]
+        assert verified["pd_aux_protocol"] == "source_rank_v1" and verified["auxiliary_source_ranks_by_target"] == [[0, 1], [2, 3]]
+        assert verified["auxiliary_matched_ranks"] == verified["target_layout_matched_ranks"] == verified["decode_committed_ranks"] == [0, 1]
+        assert [(e["prefill_rank"], e["decode_rank"], e["head_start"], e["head_end"]) for e in verified["completed_slices"]] == [
+            (s, s // 2, 2 * s, 2 * s + 2) for s in range(4)]
+        assert reopened["auxiliary_tcp"]["buffers"] == 8
+        defects = {
+            "missing_send": lambda records: records.edge.clear(),
+            "missing_receive": lambda records: records.halves.pop(0),
+            "extra_receive": lambda records: records.halves.append(dict(records.halves[1])),
+            "wrong_source": lambda records: records.halves[1].update(source_rank=0),
+            "wrong_destination": lambda records: records.edge.update(target=1),
+            "wrong_heads": lambda records: records.halves[1].update(head_start=1),
+            "wrong_payload": lambda records: records.halves[1].update(payload_sha256=digest("different half")),
+            "wrong_layout": lambda records: records.edge.update(target_layout_sha256=digest("different layout")),
+            "whole_digest": lambda records: records.edge.update(payload_sha256=records.ranks[0]["received_content"]["payload_sha256"]),
+            "wrong_target_pointer": lambda records: records.edge.update(destination_location_sha256=digest("other destination")),
+            "wrong_bytes": lambda records: records.edge.update(completed_bytes=records.edge["completed_bytes"] - 1),
+            "wrong_aux_source": lambda records: records.writes[0].update(source_rank=0),
+            "wrong_aux_target": lambda records: records.writes[0].update(rank=1),
+            "missing_aux": lambda records: records.writes.pop(0),
+            "untagged_aux": lambda records: records.writes[0].pop("source_rank"),
+            "duplicate_aux": lambda records: records.writes.append(dict(records.writes[0])),
+            "wrong_slot": lambda records: records.writes[0].update(aux_index=records.writes[0]["aux_index"] + 1),
+            "wrong_order": lambda records: records.writes.insert(0, records.writes.pop(2)),
+            "extra_sender": lambda records: records.edge["aux_sends"][0].update(source_rank=0),
+            "legacy_receive": lambda records: records.ranks[0].pop("received_head_slices"),
+        }
+        for name, alter in defects.items():
+            archive = copy.deepcopy(result)
+            collection = archive["site_collection"]
+            prefill = collection["prefill"]["receipt"]["diagnostic"]["ranks"]
+            decode = collection["decode"]["receipt"]
+            edge = prefill[1]["completed_slices"][0]
+            halves = decode["ranks"][0]["received_head_slices"]
+            alter(SimpleNamespace(edge=edge, halves=halves, writes=decode["aux_tcp_writes"], ranks=decode["ranks"]))
+            archive["evidence"]["site_collection_sha256"] = collection_digest(collection)
+            assert transfer_verification(archive, collection)["status"] == "unconfirmed", name
+            assert not DistributedService.verified_evidence(archive, archive["evidence"]), name
+            if name == "wrong_payload":
+                with domain.store.db() as db:
+                    db.execute("UPDATE pd_tasks SET data=? WHERE id=?", (json.dumps(archive), tid))
+                inspected = call("inspect", task_id=tid, run_id=result["run_id"])["formal_run"]
+                assert not inspected["request_verified"] and "received_slice_content" in inspected["transfer_verification"]["missing_evidence"]
+                with domain.store.db() as db:
+                    db.execute("UPDATE pd_tasks SET data=? WHERE id=?", (json.dumps(result), tid))
+    else:
+        assert result["status"] == "failed" and result["restored"]
+    closed = call("stop", task_id=tid)
+    assert closed["restored"] and lock_count(domain) == 0
+    final = call("inspect", task_id=tid, run_id=result["run_id"])["formal_run"]
+    assert final["request_verified"] is (defect is None) and final["restored_roles"] == {"prefill": True, "decode": True}
+
+
 @pytest.mark.parametrize("prefill_width,decode_width,kv_heads,defect,affected_rank", [
     *(pytest.param(p, d, 24, None, None, marks=pytest.mark.pilot_scenario("cross_node", workflow="unequal_tp_restore"))
       for p, d in ((1, 2), (1, 4), (1, 8), (2, 4), (2, 6), (3, 6), (4, 8))),

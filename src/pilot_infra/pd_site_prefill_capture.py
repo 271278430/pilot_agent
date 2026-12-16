@@ -11,6 +11,7 @@ from .pd_site_decode import verify_sender_watermarks
 from .pd_site_prefill import (
     FULL_TRANSFER_SOURCES,
     PREFILL_CANDIDATE,
+    RANKED_SLICE_SOURCES,
     RDMA_SOURCES,
     SINGLE_CHUNK_SOURCES,
     SLICE_SOURCES,
@@ -67,7 +68,7 @@ def _observed_request(frozen, packets):
 
 def prefill_capture_sources(reviewed):
     if reviewed is not None:
-        return (reviewed,) if reviewed in SLICE_VERSIONS else ()
+        return (reviewed,) if reviewed in (*SLICE_VERSIONS, RANKED_SLICE_SOURCES) else ()
     return PREFILL_CANDIDATE, SLICE_SOURCES, TOKEN_SLICE_SOURCES, RDMA_SOURCES
 
 
@@ -145,7 +146,7 @@ def diagnostic_receipt(record):
     fields = ("rank", "gpu_id", "complete_direct_kv", "reviewed_state_slots_covered", "observed_sync_aux", "aux_tcp_sends")
     rows = [{k: row[k] for k in fields} for row in diagnostic.get("rank_diagnostics", [])]
     pins = record.get("source_sha256")
-    sliced = pins in SLICE_VERSIONS
+    sliced = pins in (*SLICE_VERSIONS, RANKED_SLICE_SOURCES)
     if (sliced or pins in (PREFILL_CANDIDATE, RDMA_SOURCES, FULL_TRANSFER_SOURCES, SINGLE_CHUNK_SOURCES)) and record.get("producer_tail_verified") is True:
         for item, row in zip(rows, diagnostic.get("rank_diagnostics", []), strict=True):
             if (pins == SINGLE_CHUNK_SOURCES and ("chunk_count" in row or len(row.get("chunks", [])) > 1)

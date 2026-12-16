@@ -730,6 +730,52 @@ def test_original_tcp_auxiliary_writes_from_two_prefill_ranks_have_no_receiver_v
     assert frames[1] == [b"23", b"1", b"0"] and frames[3] == [b"23", b"1", b"1"]
 
 
+def test_ranked_candidates_copy_four_registered_head_slices_and_attribute_every_aux_write(
+        archived_site_sources, archived_prefill_sources, monkeypatch):
+    decode = pd_site_decode.build_site_decode_sources({k: archived_site_sources[k] for k in pd_site_decode.ORIGINAL}, ranked=True)
+    prefill = pd.build_ranked_slice_sources(archived_prefill_sources)
+    receiver, scheduler = {}, {"_pilot_prefill_measured": set()}
+    for source, names, scope in (
+            (decode[pd_site_decode.DECODE], {"_pilot_pd_content", "_pilot_ranked_leaf", "_pilot_ranked_received"}, receiver),
+            (prefill[pd.SCHEDULER], {"_pilot_prefill_expected", "_pilot_pd_content", "_pilot_pd_ranges",
+                                     "_pilot_ranked_aux_target", "_pilot_ranked_slice_payloads"}, scheduler)):
+        exec("\n".join(ast.unparse(fn) for fn in ast.parse(source).body if isinstance(fn, ast.FunctionDef) and fn.name in names), scope)
+    test_original_head_slice_connector_copies_the_planned_heads_and_preserves_neighbor_slots(
+        archived_prefill_sources, receiver["_pilot_ranked_received"], scheduler, 4, 2, 8, False, 1, 0, "ranked", monkeypatch)
+
+
+def test_ranked_receiver_rejects_old_frames_invalid_sources_and_out_of_bounds_slots_before_copy(
+        archived_prefill_sources, monkeypatch):
+    from pilot_infra import pd_site_aux as aux
+
+    source = aux.build_receiver(archived_prefill_sources[aux.CONNECTOR], ranked=True)
+    methods = {"_handle_aux_data", "_pilot_ranked_aux_fields", "_pilot_aux_written"}
+    written, events = [], []
+    scope = {"AuxDataCodec": SimpleNamespace(deserialize_data_to_buffer=lambda *args: written.append(args)),
+             "logger": SimpleNamespace(debug=lambda *_: None)}
+    exec("from __future__ import annotations\n" + "\n".join(ast.unparse(n) for n in ast.walk(ast.parse(source))
+        if isinstance(n, ast.FunctionDef) and n.name in methods), scope)
+    monkeypatch.setitem(sys.modules, "sglang.srt.disaggregation.decode", SimpleNamespace(_pilot_emit_site_decode=lambda _, event: events.append(event)))
+    args = SimpleNamespace(gpu_id=1, aux_data_ptrs=[50], aux_data_lens=[8], aux_item_lens=[4])
+    manager = SimpleNamespace(attn_tp_rank=1, attn_tp_size=2, kv_args=args)
+    frame = [b"AUX_DATA", b"71", b"0", b"1", struct.pack(">I", 4), b"data", bytes([1, 2])]
+    for fields in (frame[:-1], [*frame, b"extra"], [*frame[:-1], bytes([2, 2])], [*frame[:-1], bytes([1, 1])],
+                   [*frame[:-1], bytes([1, 4])], [*frame[:3], b"2", *frame[4:]], [*frame[:2], b"-1", *frame[3:]],
+                   [*frame[:4], struct.pack(">I", 1), *frame[5:]], [*frame[:5], b"abc", frame[6]]):
+        scope["_handle_aux_data"](manager, fields)
+        assert not written and events.pop() is None
+    for source_rank in (3, 2):
+        scope["_handle_aux_data"](manager, [*frame[:-1], bytes([1, source_rank])])
+        assert aux.received_buffer(events[-1], 1, ranked=True)["source_rank"] == source_rank
+        with pytest.raises(ValueError):
+            aux.received_buffer(events[-1], 1)
+    assert written == [(args, 0, 1, b"data")] * 2
+    scope["AuxDataCodec"].deserialize_data_to_buffer = lambda *args: (_ for _ in ()).throw(ValueError("copy failed"))
+    with pytest.raises(ValueError, match="copy failed"):
+        scope["_handle_aux_data"](manager, frame)
+    assert len(events) == 2
+
+
 @pytest.mark.parametrize("p,d,heads,disagree,page_size,padding", [(p, d, 2*d, False, 1, 0) for d in range(2, 9) for p in range(1, d) if d % p == 0]
                          + [(p, d, h, False, 1, 0) for d in range(2, 9) for h in range(1, d) if d % h == 0
                             for p in range(1, h + 1) if h % p == 0]
@@ -774,14 +820,19 @@ def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_ne
 
     original = archived_prefill_sources[pd.CONNECTOR]
     assert hashlib.sha256(original.encode()).hexdigest() == pd.ORIGINAL_SHA256
-    material = pd.build_slice_sources(archived_prefill_sources)[pd.CONNECTOR] if observed else original
+    ranked = observed == "ranked"
+    build = pd.build_ranked_slice_sources if ranked else pd.build_slice_sources
+    material = build(archived_prefill_sources)[pd.CONNECTOR] if observed else original
     wanted_methods = {"send_kvcache_slice", "_register_kv_args", "send_metadata", "send_aux_tcp", "send_aux_data_to_endpoint", "_pilot_tcp_send"}
+    if ranked:
+        wanted_methods.update({"_pilot_slice_trace", "_pilot_ranked_aux_target"})
     nodes = [n for n in ast.walk(ast.parse(material)) if isinstance(n, ast.FunctionDef) and n.name in wanted_methods
              or isinstance(n, ast.ClassDef) and n.name in {"KVArgsRegisterInfo", "TransferInfo"}]
     namespace = {"concurrent": concurrent, "np": SimpleNamespace(arange=lambda n, dtype: Slots(range(n)), int64=int, int32=int,
                  frombuffer=lambda raw, dtype: Slots(struct.unpack(f"{len(raw)//4}i", raw))),
                  "struct": struct, "time": time, "dataclasses": dataclasses, "pack_int_lists": lambda values, code: b"" if not values else pytest.fail(),
-                 "_pilot_aux_target": pd._pilot_aux_target, "_pilot_component_scope": pd._pilot_component_scope, "_pilot_site_pages": pd._pilot_site_pages,
+                 "head_slice_geometry": pd.head_slice_geometry, "_pilot_aux_target": pd._pilot_aux_target,
+                 "_pilot_component_scope": pd._pilot_component_scope, "_pilot_site_pages": pd._pilot_site_pages,
                  "NetworkAddress": lambda addr, port: SimpleNamespace(to_tcp=lambda:(addr,port), is_ipv6=False),
                  "MooncakeKVManager":SimpleNamespace(AUX_DATA_HEADER=b"AUX_DATA"),
                  "unpack_int_lists": lambda raw, code: [] if not raw else pytest.fail(),
@@ -832,7 +883,7 @@ def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_ne
         return SimpleNamespace(page_size=page_size, k_buffer=tensors[:2], v_buffer=tensors[2:]), SimpleNamespace(
             pp_rank=0, gpu_id=rank, page_size=page_size, engine_rank=rank, total_kv_head_num=heads, kv_head_num=width // head_bytes,
             kv_data_ptrs=ptrs, kv_data_lens=[5*width*page_size]*4, kv_item_lens=[width*page_size]*4, kv_layer_ids=[], num_draft_entries=0,
-            aux_data_ptrs=[ptrs[-1]+340], aux_item_lens=[4], state_types=[], state_data_lens=[], state_item_lens=[], state_data_ptrs=[], state_layer_ids=[])
+            aux_data_ptrs=[ptrs[-1]+340], aux_item_lens=[4], aux_data_lens=[128], state_types=[], state_data_lens=[], state_item_lens=[], state_data_ptrs=[], state_layer_ids=[])
     def record(manager, chunk, kind, **facts):
         assert kind == "slice_complete" and chunk.room == 71
         selected[manager.attn_tp_rank].append(facts["transfer"])
@@ -863,19 +914,19 @@ def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_ne
                                    required_dst_info_num=max(1,d//p), _connect_to_bootstrap_server=connect)
         namespace["_register_kv_args"](receiver)
         namespace["send_metadata"](receiver, dst_pages, 23, [])
-    sink_tree = ast.parse(pd_site_aux.build_receiver(original))
-    handlers = [n for n in ast.walk(sink_tree) if isinstance(n, ast.FunctionDef) and n.name in {"_handle_aux_data", "_pilot_aux_written"}]
+    sink_tree = ast.parse(pd_site_aux.build_receiver(original, ranked=ranked))
+    handlers = [n for n in ast.walk(sink_tree) if isinstance(n, ast.FunctionDef) and n.name in {"_handle_aux_data", "_pilot_aux_written", "_pilot_ranked_aux_fields"}]
     sink = {"struct":struct, "logger":SimpleNamespace(debug=lambda *_:None)}
     exec("from __future__ import annotations\n" + "\n".join(ast.unparse(n) for n in handlers), sink)
     def capture_aux(manager, peer, chunk, target_args):
         pending_events, copied = [], []
         port = peer.dst_port
         rank = target_args.engine_rank
-        payload = bytes([manager.attn_tp_rank, 42, 218, 0])
+        payload = bytes([rank if ranked else manager.attn_tp_rank, 42, 218, 0])
         source_address = manager.kv_args.aux_data_ptrs[0] + 4
         def post(address, is_ipv6):
             assert address == (peer.endpoint, 9000+rank) and address[1] == port and not is_ipv6
-            return SimpleNamespace(send_multipart=lambda frame: sink["_handle_aux_data"](SimpleNamespace(kv_args=target_args, attn_tp_rank=rank), frame))
+            return SimpleNamespace(send_multipart=lambda frame: sink["_handle_aux_data"](SimpleNamespace(kv_args=target_args, attn_tp_rank=rank, attn_tp_size=d), frame))
         def copy_aux(args, index, slot, data):
             assert args is target_args and index == 0 and slot == 23
             address = args.aux_data_ptrs[index] + slot * args.aux_item_lens[index]
@@ -887,7 +938,7 @@ def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_ne
         namespace["AuxDataCodec"] = SimpleNamespace(serialize_data_from_buffer=lambda a,n: payload if (a,n)==(source_address,4) else pytest.fail())
         namespace["_pilot_worker_event"] = lambda mgr, ch, k, **facts: pending_events.append({"kind":k, "rank":mgr.attn_tp_rank, "room":ch.room, **facts})
         sink["AuxDataCodec"] = SimpleNamespace(deserialize_data_to_buffer=copy_aux)
-        channel = SimpleNamespace(_pilot_emit_site_decode=lambda slot,e: writes.append(pd_site_aux.received_buffer(e, rank)))
+        channel = SimpleNamespace(_pilot_emit_site_decode=lambda slot,e: writes.append(pd_site_aux.received_buffer(e, rank, ranked=ranked)))
         with monkeypatch.context() as patch:
             patch.setitem(sys.modules, "sglang.srt.disaggregation.decode", channel)
             token = pd._pilot_component_scope.set((manager, chunk, "aux", {}))
@@ -901,6 +952,9 @@ def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_ne
         for dst in range(d):
             target_pool, target_args = request_pool(dst, False)
             before, before_location, before_leaves = _pilot_pd_content(target_pool, target_args, list(dst_pages), None, 2)
+            before_projections = {}
+            if ranked:
+                _, before_projections = paged_content(target_pool, target_args, list(dst_pages), None, 2, 0, list(range(input_tokens)))
             for src in range(p):
                 start, end = max(source_first[src], target_first[dst]), min(source_first[src]+src_heads, target_first[dst]+dst_heads)
                 if start >= end or heads < p < d and src != dst // (d // p):
@@ -933,6 +987,23 @@ def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_ne
                         ("request_binding", {}), ("expected_content", {"head_slices":sample, "summary":src_content, "location_sha256":src_location}),
                         ("schedule", {"should_skip":False}), ("peer", {"dummy":False}), ("slice", {}), ("slice_complete", {"transfer":edge})))]
                     assert not pd._completed_slices(events[:-1], 71, src, p, set())
+                    if ranked:
+                        captured = capture_paged_source(paged_scheduler, manager, source_pool, src_slots, monkeypatch)
+                        events[1].update(head_slices=captured["head_slices"])
+                        aux = capture_aux(manager, peer, chunk, target_args)
+                        for kind, facts in (("state_layout", {"types": []}), ("state_skipped", {"skip_state": False}),
+                                            ("aux_begin", {}), ("aux_tcp", {}), ("aux_tcp_send", aux), ("aux_return", {"return_code": 0})):
+                            events.append({**stamp, "kind": kind, "seq": len(events), **facts})
+                        edge, = pd._completed_slices(events, 71, src, p, set(), ranked=True)
+                        assert edge["aux_sends"] == [writes[-1]] and writes[-1]["source_rank"] == src
+                        assert edge["payload_sha256"] == src_content["payload_sha256"] and edge["target_layout_sha256"] == src_content["layout_sha256"]
+                        for mutate in ("source_rank", "target_rank", "target_tp"):
+                            wrong = copy.deepcopy(events)
+                            wrong[-2][mutate] = 8
+                            wrong_edge, = pd._completed_slices(wrong, 71, src, p, set(), ranked=True)
+                            assert "aux_sends" not in wrong_edge and "target_layout_sha256" not in wrong_edge
+                        selected[src][-1] = edge
+                        continue
                     if p < d:
                         with monkeypatch.context() as change:
                             change.delitem(pending[src], peer.mooncake_session_id)
@@ -974,10 +1045,10 @@ def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_ne
             summary, location, after_leaves = _pilot_pd_content(target_pool, target_args, list(dst_pages), None, 2)
             common = {"room":71, "rank":dst, "rid":"decode-request", "input_tokens":input_tokens, "page_size":page_size, "aux_index":23}
             measured = {}
-            if page_size > 1:
+            if page_size > 1 or ranked:
                 (captured, _, _), measured = paged_content(target_pool, target_args, list(dst_pages), None, 2, 0, list(range(input_tokens)))
                 assert captured == (summary, location, after_leaves)
-            frames = [(3, {**common, "kind":"receive_before", "content":before, "location_sha256":before_location}),
+            frames = [(3, {**common, **before_projections, "kind":"receive_before", "content":before, "location_sha256":before_location}),
                       (5, {**common, **measured, "kind":"receive_after", "content":summary, "location_sha256":location,
                            "changed_segments":sum(a != b for a,b in zip(before_leaves, after_leaves, strict=True))})]
             receivers[dst] = {"rank":dst, **pd_site_decode._received_content(frames, 6, common, [(4, common)])}
@@ -994,6 +1065,18 @@ def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_ne
             assert size == row["elements"]*report["declared_element_bytes"]
         if observed:
             source = {"ranks":[{"rank":i, "head_slice_calls":len(edges), "completed_slices":edges} for i, edges in enumerate(selected)]}
+            if ranked:
+                assert len(writes) == 4
+                for dst, receiver in receivers.items():
+                    projections = receiver["received_head_slices"]
+                    assert pd_site_decode.valid_received_head_slices(projections, dst)
+                    for projection in projections:
+                        src = projection["source_rank"]
+                        edge, = selected[src]
+                        assert all(projection[k] == edge[k] for k in ("head_start", "head_end", "payload_sha256"))
+                        assert projection["layout_sha256"] == edge["target_layout_sha256"]
+                        assert receiver["received_location_sha256"] == edge["destination_location_sha256"]
+                return
             if disagree:
                 layout = {"kv_heads":heads, "layer_end":2, "connector":{"head_dim":head_bytes//2, "source_rank_by_target":[0, 0, 1, 1]}, "routes":routes}
                 decision = _unequal_result(source, {"ranks":list(receivers.values()), "aux_tcp_writes":writes}, layout)

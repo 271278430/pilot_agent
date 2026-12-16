@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .pd_participants import device_partition, prefill_state_requirements
 from .pd_rdma_targets import valid_queues, valid_receiver
+from .pd_site_aux import received_buffer
 from .pd_site_capture import MAX_PACKETS, SiteDecodeCapture
 from .pd_site_content import valid_content, valid_received_tokens, valid_reuse
 from .pd_site_decode import (
@@ -24,10 +25,12 @@ from .pd_site_decode import (
     CONTENT_PINS,
     DECODE_PINS,
     PAGED_AUX_SOURCES,
+    RANKED_AUX_SOURCES,
     RDMA_PINS,
     RDMA_QUEUE_PINS,
     RDMA_STATE_SOURCES,
     approved_rdma_sources,
+    valid_received_head_slices,
 )
 from .pd_site_model_elf import observe_model_elf
 from .pd_site_observer_store import PDObserverStore, _private, _read, _site_scope
@@ -36,6 +39,7 @@ from .pd_site_prefill import (
     FULL_TRANSFER_SOURCES,
     PRE_CONTENT_SOURCES,
     PREFILL_CANDIDATE,
+    RANKED_SLICE_SOURCES,
     RDMA_SOURCES,
     SINGLE_CHUNK_SOURCES,
     SLICE_VERSIONS,
@@ -264,17 +268,19 @@ class PDSiteObserver:
         pins = prefill_capture_sources(frozen.get("head_slice_sources")) if prefill else DECODE_PINS
         if type(source) is not dict or set(source) not in allowed or source["loaded_sources"] not in pins:
             raise ValueError("Missing observed engine processes and loaded source identities")
-        if "head_slice_sources" in frozen and source["loaded_sources"] != frozen["head_slice_sources"]:
+        ranked = source["loaded_sources"] == (RANKED_SLICE_SOURCES if prefill else RANKED_AUX_SOURCES)
+        if (("head_slice_sources" in frozen or ranked) and source["loaded_sources"] != frozen.get("head_slice_sources")
+                or ranked and len(info["gpu_ids"]) != (4 if prefill else 2)):
             raise ValueError("Observed head-slice sources differ from the original enrollment")
         if not prefill and "rdma_model" in frozen and source["loaded_sources"] != approved_rdma_sources(frozen["rdma_model"]):
             raise ValueError("Observed Decode sources differ from the approved RDMA model")
         binding = {**{k: source[k] for k in fields}, "scope": scope, "acceptance_probe_id": frozen["acceptance_probe_id"],
                    "lease_deadline": frozen["lease_deadline"], "gpu_ids": info["gpu_ids"],
                    "engine_watch": info["watch"], "engine_netns": info["netns"], "engine_identity": info["identity"]}
+        if "head_slice_sources" in frozen:
+            binding["head_slice_sources"] = frozen["head_slice_sources"]
         if prefill:
             binding["loaded_connector_sha256"] = source["loaded_sources"][CONNECTOR]
-            if "head_slice_sources" in frozen:
-                binding["head_slice_sources"] = frozen["head_slice_sources"]
         reviewed_namespace = None
         if "review_scope" in source:
             review = source["review_scope"]
@@ -386,6 +392,7 @@ class PDSiteObserver:
         if (type(summary) is not dict or type(result) is not dict
                 or summary.get("scope") != scope or summary.get("request_id") != marker
                 or summary.get("source_sha256") not in DECODE_PINS
+                or summary.get("source_sha256") == RANKED_AUX_SOURCES and frozen.get("head_slice_sources") != RANKED_AUX_SOURCES
                 or "head_slice_sources" in frozen and summary.get("source_sha256") != frozen["head_slice_sources"]
                 or "rdma_model" in frozen and summary.get("source_sha256") != approved_rdma_sources(frozen["rdma_model"])
                 or "model_elf_sha256" in result and (summary["source_sha256"] not in RDMA_PINS
@@ -398,9 +405,17 @@ class PDSiteObserver:
                 or summary.get("engine_identity") != identity or result.get("engine_identity") != identity):
             raise ValueError("Sealed Decode archive differs from the original request or commitment")
         ranks = result.get("ranks")
+        if summary["source_sha256"] == RANKED_AUX_SOURCES:
+            writes = result["aux_tcp_writes"]
+            if type(writes) is not list or len(writes) > 512 or any(type(e) is not dict for e in writes):
+                raise ValueError("Invalid sealed Decode ranked auxiliary writes")
+            for event in writes:
+                received_buffer({**event, "kind": "aux_tcp_written"}, event.get("rank"), ranked=True)
         if (type(ranks) is not list or len(ranks) != len(gpus)
                 or any(type(row) is not dict or row.get("rank") != i or row.get("gpu_id") != gpu
                        or ("received_content" in row) != ("received_location_sha256" in row)
+                       or "received_head_slices" in row and (summary["source_sha256"] != RANKED_AUX_SOURCES
+                            or "received_content" not in row or not valid_received_head_slices(row["received_head_slices"], i))
                        or "receiver_mr" in row and (summary["source_sha256"] not in RDMA_PINS
                             or not valid_receiver(row["receiver_mr"], row.get("received_content"))
                             or "state" in row["receiver_mr"] and summary["source_sha256"] != RDMA_STATE_SOURCES)
@@ -438,7 +453,8 @@ class PDSiteObserver:
                     or not _sha(record["model_elf_sha256"]) or record["model_elf_sha256"] != frozen.get("native_elf_sha256"))
                 or "sender_vf" in record and ("rdma_sender_vf" not in frozen or "model_elf_sha256" not in record
                     or record["sender_vf"] != sender_vf_profile(frozen["rdma_sender_vf"]))
-                or record.get("source_sha256") not in (PREFILL_CANDIDATE, *SLICE_VERSIONS, RDMA_SOURCES, FULL_TRANSFER_SOURCES, SINGLE_CHUNK_SOURCES, PRE_CONTENT_SOURCES)
+                or record.get("source_sha256") not in (PREFILL_CANDIDATE, *SLICE_VERSIONS, RANKED_SLICE_SOURCES, RDMA_SOURCES, FULL_TRANSFER_SOURCES, SINGLE_CHUNK_SOURCES, PRE_CONTENT_SOURCES)
+                or record.get("source_sha256") == RANKED_SLICE_SOURCES and frozen.get("head_slice_sources") != RANKED_SLICE_SOURCES
                 or "head_slice_sources" in frozen and record.get("source_sha256") != frozen["head_slice_sources"]
                 or type(seal) is not dict or not _gpu_ids(seal.get("gpu_ids")) or seal["gpu_ids"] != gpus
                 or seal.get("diagnostic_sha256") != observation_digest(record)):

@@ -188,30 +188,46 @@ def test_original_review_without_tcp_auxiliary_can_still_fence_its_run(site):
     assert [action for _, action, _ in transport.calls] == ["inventory", "inventory", "fence", "fence"]
 
 
-def test_unequal_role_recipe_preserves_the_reviewed_observer_pins_on_export_and_dispatch(site):
+@pytest.mark.parametrize("ranked", [False, True])
+def test_unequal_role_recipe_preserves_the_reviewed_observer_pins_on_export_and_dispatch(site, ranked):
     from pilot_infra.pd_capacity import connector_head_slices
-    from pilot_infra.pd_site_adapter import head_slice_scope
-    from pilot_infra.pd_site_decode import PAGED_AUX_SOURCES
-    from pilot_infra.pd_site_prefill import SLICE_SOURCES
+    from pilot_infra.pd_site_adapter import archived_head_slice_sources, head_slice_scope
+    from pilot_infra.pd_site_protocol import head_slice_sources
 
     adapter, task, transport, _ = site
     plan, scope = task["plan"], task["review"]["scope"]
+    protocol = "source_rank_v1" if ranked else None
+    if ranked:
+        plan["pd_aux_protocol"] = protocol
     for node in plan["nodes"]:
-        node["gpu_ids"] = [1, 5] if node["role"] == "prefill" else [0, 2, 4, 6]
+        node["gpu_ids"] = [0, 2, 4, 6] if (node["role"] == "prefill") == ranked else [1, 5]
     roles = {n["role"]: {"gpu_ids": n["gpu_ids"], "server_id": n["server_id"]} for n in plan["nodes"]}
-    routes = [{"head_start": 2*r, "head_end": 2*r+2, "prefill_ranks": [r//2], "decode_rank": r} for r in range(4)]
+    routes = [{"head_start": 2*r, "head_end": 2*r+2, "prefill_ranks": [r if ranked else r//2],
+               "decode_rank": r//2 if ranked else r} for r in range(4)]
     layout = {"status": "planned", "layer_start": 0, "layer_end": 2, "kv_heads": 8, "roles": roles, "routes": routes,
               "architecture": "Qwen3ForCausalLM", "sglang_version": "0.5.17", "environment_sha256": "9"*64,
               "model_manifest_sha256": scope["nodes"][0]["model_digest"], "image_digest": scope["nodes"][0]["image_digest"],
               "connector": connector_head_slices(8, roles, routes, {"head_dim": 16, "dtype": "bfloat16"})}
-    scope.update(**head_slice_scope(layout), plan_digest=digest(plan), commands_digest=digest(review_material(plan, site=True)))
+    if ranked:
+        layout["connector"]["aux_protocol"] = protocol
+    scope.update(**head_slice_scope(layout, aux_protocol=protocol), plan_digest=digest(plan), commands_digest=digest(review_material(plan, site=True)))
+    pins = scope["head_slice_sources"]
+    assert archived_head_slice_sources(layout, pins, aux_protocol=protocol)
+    if ranked:
+        assert not archived_head_slice_sources(layout, pins)
+        assert not archived_head_slice_sources(layout, head_slice_scope(layout)["head_slice_sources"], aux_protocol=protocol)
+        for fields in ({}, {"aux_protocol": "other"}, {"aux_protocol": protocol, "request_blocker": "shared_aux_slot_without_sender"}):
+            assert not archived_head_slice_sources({**layout, "connector": fields}, pins, aux_protocol=protocol)
+        for fields in ({"page_size": True}, {"page_size": 2}, {"kv_heads": 2}):
+            assert not archived_head_slice_sources({**layout, **fields}, pins, aux_protocol=protocol)
     task.update(plan_digest=digest(plan))
     task["review"]["digest"] = digest(scope)
     profiles = adapter.site_enrollment(task)["nodes"]
     for node, profile in zip(plan["nodes"], profiles, strict=True):
-        expected = SLICE_SOURCES if node["role"] == "prefill" else PAGED_AUX_SOURCES
+        expected = head_slice_sources(node["role"], aux_protocol=protocol)
         assert profile["recipe"]["head_slice_sources"] == expected
         adapter._call(task, node, "admit", with_recipe=True)
+        assert transport.calls[-1][2]["body"].get("pd_aux_protocol") == protocol
         assert transport.calls[-1][2]["body"]["head_slice_sources"] == expected
         with pytest.raises(ValueError, match="配方冲突"):
             adapter._call(task, node, "admit", {"head_slice_sources": {}}, with_recipe=True)

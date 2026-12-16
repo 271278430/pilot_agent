@@ -58,21 +58,22 @@ def _managed_rdma_request(task, collection, receipts):
     return True
 
 
-def valid_buffer(row):
-    if type(row) is not dict or set(row) != SAMPLE:
+def valid_buffer(row, *, ranked=False):
+    if type(row) is not dict or set(row) != (SAMPLE | {"source_rank"} if ranked else SAMPLE):
         return False
     try:
-        received_buffer({"kind": "aux_tcp_written", **row}, row["rank"])
+        received_buffer({"kind": "aux_tcp_written", **row}, row["rank"], ranked=ranked)
         return row["aux_index"] < 2**31
     except ValueError:
         return False
 
 
-def _valid_samples(rows, rank, room):
+def _valid_samples(rows, rank, room, *, source_rank=None):
     if not isinstance(rows, list) or not 1 <= len(rows) <= 128:
         return False
     for index, row in enumerate(rows):
-        if (not valid_buffer(row) or row["room"] != room or row["rank"] != rank or row["buffer_index"] != index
+        if (not valid_buffer(row, ranked=source_rank is not None) or row.get("source_rank") != source_rank
+                or row["room"] != room or row["rank"] != rank or row["buffer_index"] != index
                 or row["buffer_count"] != len(rows) or row["aux_index"] != rows[0]["aux_index"]):
             return False
     return True
@@ -105,6 +106,7 @@ def check_prefill_diagnostic(task, node, value):
             or route["observed_marker"] != value["request_id"] or type(route["bootstrap_room"]) is not int or route["bootstrap_room"] <= 0
             or type(value["ranks"]) is not list or len(value["ranks"]) != len(node["gpu_ids"])):
         raise ValueError("Prefill 诊断缺少本次请求的已封存观察")
+    ranked = task["plan"].get("pd_aux_protocol") == "source_rank_v1"
     flags = {"complete_direct_kv", "reviewed_state_slots_covered", "observed_sync_aux"}
     for i, row in enumerate(value["ranks"]):
         fields = flags | {"rank", "gpu_id", "aux_tcp_sends"}
@@ -112,8 +114,8 @@ def check_prefill_diagnostic(task, node, value):
         if (type(row) is not dict or set(row) - {"chunk_count", "reused_prefix", "rdma_calls", "head_slice_calls", "completed_slices"} not in (fields, proof, fields | {"transfer_blocker"})
                 or "completed_slices" in row and (type(row.get("head_slice_calls")) is not int or type(row["completed_slices"]) is not list
                     or not 1 <= len(row["completed_slices"]) <= min(8, row["head_slice_calls"])
-                    or any(not valid_head_transfer(edge, i, len(value["ranks"])) for edge in row["completed_slices"])
-                    or any("aux_sends" in edge and not _valid_samples(edge["aux_sends"], edge["target"], route["bootstrap_room"])
+                    or any(not valid_head_transfer(edge, i, len(value["ranks"]), ranked=ranked) for edge in row["completed_slices"])
+                    or any("aux_sends" in edge and not _valid_samples(edge["aux_sends"], edge["target"], route["bootstrap_room"], source_rank=i if ranked else None)
                            for edge in row["completed_slices"])
                     or len({edge["target"] for edge in row["completed_slices"]}) != len(row["completed_slices"]))
                 or "head_slice_calls" in row and (task["plan"].get("pd_transport") != "ssh_tcp" or
@@ -127,7 +129,7 @@ def check_prefill_diagnostic(task, node, value):
                 or "transfer_blocker" in row and row["transfer_blocker"] != "prefill_content_unverified"
                 or type(row["rank"]) is not int or row["rank"] != i or type(row["gpu_id"]) is not int
                 or row["gpu_id"] != node["gpu_ids"][i] or any(type(row[k]) is not bool for k in flags)
-                or row["aux_tcp_sends"] != [] and not _valid_samples(row["aux_tcp_sends"], i, route["bootstrap_room"])):
+                or row["aux_tcp_sends"] != [] and (ranked or not _valid_samples(row["aux_tcp_sends"], i, route["bootstrap_room"]))):
             raise ValueError("Prefill 诊断的设备或 TCP 发送记录不完整")
         if "rdma_calls" in row:
             check_records(row["rdma_calls"])
@@ -179,6 +181,17 @@ def auxiliary_tcp_result(task, prefill, decode):
         return {"status": "unconfirmed", "reason": reason}
     writes = decode["aux_tcp_writes"]
     if unequal:
+        if (len(prefill["ranks"]), len(decode["ranks"])) == (4, 2):
+            from .pd_capacity import head_slice_eligible
+            from .pd_site_adapter import archived_head_slice_sources
+
+            scope = task["review"]["scope"]
+            protocol = task["plan"].get("pd_aux_protocol")
+            layout = scope.get("kv_shard_layout")
+            if (protocol != "source_rank_v1" or scope.get("pd_aux_protocol") != protocol
+                    or not head_slice_eligible(task["plan"], layout)
+                    or not archived_head_slice_sources(layout, scope.get("head_slice_sources"), aux_protocol=protocol)):
+                return {"status": "unconfirmed", "reason": "write_inventory"}
         evidence = _unequal_result(prefill, decode)
         matched = evidence.get("auxiliary_matched_ranks")
         if not matched:
@@ -201,7 +214,7 @@ def auxiliary_tcp_result(task, prefill, decode):
             "payload_bytes": sum(s["payload_bytes"] for s in all_sends), "samples_sha256": digest(all_sends)}
 
 
-def check_decode_receipt(value):
+def check_decode_receipt(value, *, ranked=None):
     fields = {"engine_identity", "route", "ranks"}
     scope = {"run_id", "review_digest", "server_id", "node_identity"}
     route = scope | {"role", "path", "marker_source", "observed_marker", "bootstrap_room"}
@@ -212,7 +225,7 @@ def check_decode_receipt(value):
             or "receiver_vf" in value and ("model_elf_sha256" not in value or not _valid_vf(value["receiver_vf"]))
             or type(value["route"]) is not dict or set(value["route"]) != route
             or type(value["ranks"]) is not list or not 1 <= len(value["ranks"]) <= 8
-            or any(type(row) is not dict or set(row) - {"received_tokens", "reused_prefix", "receiver_mr", "receiver_queues"} not in (rank, rank | {"received_content", "received_location_sha256"})
+            or any(type(row) is not dict or set(row) - {"received_tokens", "reused_prefix", "receiver_mr", "receiver_queues", "received_head_slices"} not in (rank, rank | {"received_content", "received_location_sha256"})
                    or "received_tokens" in row and ("reused_prefix" in row or not valid_received_tokens(row["received_tokens"], row.get("received_content")))
                    or "receiver_mr" in row and not valid_receiver(row["receiver_mr"], row.get("received_content"))
                    or "receiver_queues" in row and ("receiver_mr" not in row or not valid_queues(row["receiver_queues"]))
@@ -224,6 +237,13 @@ def check_decode_receipt(value):
         if (any(not _rid(row[k]) for k in scope)
                 or type(row["bootstrap_room"]) is not int or not 0 < row["bootstrap_room"] < 2**64):
             raise ValueError("Decode 观察的运行或请求身份无效")
+    for row in value["ranks"]:
+        if "received_head_slices" in row:
+            from .pd_site_decode import valid_received_head_slices
+
+            if (ranked is False or "received_content" not in row or {"received_tokens", "reused_prefix", "receiver_mr", "receiver_queues"} & row.keys()
+                    or not valid_received_head_slices(row["received_head_slices"], row["rank"])):
+                raise ValueError("Decode 合并头范围或分片摘要无效")
     if (value["route"]["role"] != "decode" or value["route"]["path"] != "/v1/chat/completions"
             or value["route"]["marker_source"] != "user" or not _rid(value["route"]["observed_marker"])
             or any(type(row["rank"]) is not int or type(row["gpu_id"]) is not int
@@ -233,7 +253,7 @@ def check_decode_receipt(value):
                    for row in value["ranks"])):
         raise ValueError("Decode 观察的路由或提交字段无效")
     if "aux_tcp_writes" in value and (type(value["aux_tcp_writes"]) is not list or len(value["aux_tcp_writes"]) > 512
-                                      or any(not valid_buffer(s) for s in value["aux_tcp_writes"])):
+                                      or any(not valid_buffer(s, ranked=ranked if ranked is not None else type(s) is dict and "source_rank" in s) for s in value["aux_tcp_writes"])):
         raise ValueError("PD 辅助缓冲区回执包含未登记字段或超出限额")
 
 
@@ -266,16 +286,39 @@ def _rank_gap(src, dst, required):
     return None
 
 
+def _merged_auxiliary_sources(prefill, writes):
+    if (type(writes) is not list or not 0 < len(writes) <= 512
+            or any(not valid_buffer(frame, ranked=True) or frame["source_rank"] not in range(4)
+                   or frame["rank"] != frame["source_rank"] // 2 for frame in writes)):
+        return {}
+    inventories = {}
+    room = prefill.get("route", {}).get("bootstrap_room", writes[0]["room"])
+    for row in prefill["ranks"]:
+        source = row["rank"]
+        target = source // 2
+        edges = row.get("completed_slices", [])
+        if len(edges) != 1 or edges[0]["target"] != target:
+            continue
+        sent = edges[0].get("aux_sends")
+        received = [frame for frame in writes if frame["source_rank"] == source]
+        if sent == received and _valid_samples(received, target, room, source_rank=source):
+            inventories[source] = [{k: v for k, v in frame.items() if k != "source_rank"} for frame in received]
+    return {target: sorted(source for source in inventories if source // 2 == target) for target in range(2)
+            if 2 * target in inventories and inventories[2 * target] == inventories.get(2 * target + 1)}
+
+
 def _unequal_result(prefill, decode, layout=None):
     calls = [{"rank": r["rank"], "calls": r["head_slice_calls"]} for r in prefill["ranks"] if "head_slice_calls" in r]
     receivers = {r["rank"]: r for r in decode["ranks"]}
     p, d = len(prefill["ranks"]), len(receivers)
+    merging = (p, d) == (4, 2)
     gaps = ["prefill_slice_call"] if len(calls) != p else []
     result = {"status": "unconfirmed", "reason": "unequal_head_slices_unconfirmed", "prefill_slice_calls": calls,
               "decode_committed_ranks": sorted(receivers)}
     observed, covered, aux_targets, projected = [], set(), set(), set()
     geometry = set()
     replica_payloads = {}
+    projected_edges = set()
     writes = decode.get("aux_tcp_writes", [])
     if any(len({e["source_location_sha256"] for e in row.get("completed_slices", [])}) > 1 for row in prefill["ranks"]):
         gaps.append("source_location_mismatch")
@@ -290,7 +333,12 @@ def _unequal_result(prefill, decode, layout=None):
                        and edge["destination_location_sha256"] == dst["received_location_sha256"]
                        and (content["pages"], content["kv_buffers"], content["kv_bytes"]) ==
                        (edge["pages"], edge["buffers"], edge["pages"] * edge["page_size"] * edge["buffers"] * edge["head_bytes"] * max(1, edge["heads"] // d)))
-            matched = located and edge.get("payload_sha256") == content["payload_sha256"]
+            destination = content
+            if merging:
+                destination = next((part for part in dst.get("received_head_slices", [])
+                                    if (part["source_rank"], part["head_start"], part["head_end"]) ==
+                                    (row["rank"], edge["head_start"], edge["head_end"])), None)
+            matched = bool(located and destination and edge.get("payload_sha256") == destination["payload_sha256"])
             logical = edge.get("payload_sha256")
             if edge["page_size"] > 1:
                 logical = edge.get("request_payload_sha256")
@@ -298,13 +346,15 @@ def _unequal_result(prefill, decode, layout=None):
                     "request_payload_sha256": logical, "input_tokens": edge.get("input_tokens"), "page_size": edge["page_size"]})
             elif "received_tokens" in dst:
                 matched = False
-            if matched and edge.get("target_layout_sha256") == content["layout_sha256"]:
-                projected.add(edge["target"])
+            if matched and edge.get("target_layout_sha256") == destination["layout_sha256"]:
+                projected_edges.add((row["rank"], edge["target"]))
+                if not merging:
+                    projected.add(edge["target"])
                 if edge["heads"] < d:
                     key = edge["head_start"], edge["head_end"]
                     replica_payloads.setdefault(key, set()).add((logical, content["layout_sha256"]))
             auxiliary = edge.get("aux_sends")
-            if auxiliary and auxiliary == [s for s in writes if s["rank"] == edge["target"]]:
+            if not merging and auxiliary and auxiliary == [s for s in writes if s["rank"] == edge["target"]]:
                 aux_targets.add(edge["target"])
             observed.append({"prefill_rank": row["rank"], "decode_rank": edge["target"], "head_start": edge["head_start"],
                              "head_end": edge["head_end"], "completed_bytes": edge["completed_bytes"],
@@ -315,6 +365,10 @@ def _unequal_result(prefill, decode, layout=None):
         if any(len(row.get("completed_slices", [])) != row.get("head_slice_calls", 0) for row in prefill["ranks"]):
             gaps.append("unresolved_slice_attempts")
     required = {(i,j) for i in range(p) for j in range(d) if i * d < (j+1) * p and j * p < (i+1) * d}
+    if merging:
+        merged_sources = _merged_auxiliary_sources(prefill, writes)
+        aux_targets = set(merged_sources)
+        projected = {j for j in receivers if {(2 * j, j), (2 * j + 1, j)} <= projected_edges}
     if len(geometry) != 1 or covered != required:
         gaps.extend(["source_target_head_ranges", "completed_slice_bytes"])
     if not observed or covered != required or len(geometry) != 1 or not all(edge["content_matched"] for edge in observed):
@@ -341,12 +395,14 @@ def _unequal_result(prefill, decode, layout=None):
                     first = edge["prefill_rank"] // replicas * replicas
                     actual.append((list(range(first, first + replicas)), edge["decode_rank"], edge["head_start"], edge["head_end"]))
                 if ((heads, page, buffers, size) != (layout["kv_heads"], layout.get("page_size", 1), 2 * layout["layer_end"], 2 * layout["connector"]["head_dim"])
+                        or merging and layout["connector"].get("aux_protocol") != "source_rank_v1"
                         or physical != expected_sources or physical is not None and any(type(rank) is not int for rank in physical)
                         or sorted(required) != sorted(actual)):
                     gaps.append("reviewed_head_layout")
                 else:
                     result.pop("reason")
                     return {**result, "status": "verified", "prefill_ranks": p, "verified_ranks": d,
+                            **({"pd_aux_protocol": "source_rank_v1", "auxiliary_source_ranks_by_target": [merged_sources[j] for j in sorted(receivers)]} if merging else {}),
                             **({"page_size": page, "input_tokens": tokens, "padding_slots": pages * page - tokens} if page > 1 else {}),
                             **({"prefill_head_replicas": p // heads} if p > heads else {}),
                             **({"decode_head_replicas": d // heads} if d > heads else {}),
@@ -405,7 +461,8 @@ def transfer_verification(task, collection, *, online_attempt=None):
         if prefill["status"] != "observed":
             return {**missing, "reason": "send_incomplete", "role": "prefill"}
         decode = receipts["decode"]
-        check_decode_receipt(decode)
+        ranked = plan.get("pd_aux_protocol") == "source_rank_v1"
+        check_decode_receipt(decode, ranked=ranked)
         if not native and ("model_elf_sha256" in decode or any("receiver_mr" in row for row in decode["ranks"])):
             return {**missing, "reason": "request_mismatch", "role": "decode"}
         reason = _decode_correlation(task, prefill, decode, unequal=unequal)
@@ -425,9 +482,9 @@ def transfer_verification(task, collection, *, online_attempt=None):
 
                 reviewed = {r["role"]: r for r in scope["nodes"]}
                 required = prefill_state_requirements(reviewed["prefill"]["pd_state_manifest"], reviewed["prefill"], nodes["prefill"]["gpu_ids"])
-                if (not head_slice_eligible(plan, layout) or any(required.values())
-                        or plan.get("pd_page_size", 1) != 1 and digest(review_material(plan, site=True)) != scope.get("commands_digest")
-                        or not archived_head_slice_sources(layout, scope.get("head_slice_sources"))
+                if (not head_slice_eligible(plan, layout) or any(required.values()) or scope.get("pd_aux_protocol") != plan.get("pd_aux_protocol")
+                        or (ranked or plan.get("pd_page_size", 1) != 1) and digest(review_material(plan, site=True)) != scope.get("commands_digest")
+                        or not archived_head_slice_sources(layout, scope.get("head_slice_sources"), aux_protocol=plan.get("pd_aux_protocol"))
                         or any(not r.get("pd_site_binding") or r["image_digest"] != layout["image_digest"]
                                or r["model_digest"] != layout["model_manifest_sha256"] for r in reviewed.values())):
                     layout = None

@@ -107,11 +107,12 @@ def load_pd_site_adapter(root, **kwargs):
     return PDSiteAdapter(root, **kwargs)
 
 
-def head_slice_scope(layout):
-    return {"kv_shard_layout": layout, "head_slice_sources": {role: dict(head_slice_sources(role)) for role in ("prefill", "decode")}}
+def head_slice_scope(layout, *, aux_protocol=None):
+    return {"kv_shard_layout": layout, **({"pd_aux_protocol": aux_protocol} if aux_protocol is not None else {}),
+            "head_slice_sources": {role: dict(head_slice_sources(role, aux_protocol=aux_protocol)) for role in ("prefill", "decode")}}
 
 
-def archived_head_slice_sources(layout, sources):
+def archived_head_slice_sources(layout, sources, *, aux_protocol=None):
     from .pd_site_decode import AUX_SOURCES
     from .pd_site_prefill import (
         ALIGNED_SLICE_SOURCES,
@@ -120,6 +121,16 @@ def archived_head_slice_sources(layout, sources):
         TP2_TP4_SLICE_SOURCES,
     )
 
+    roles = layout["roles"]
+    widths = len(roles["prefill"]["gpu_ids"]), len(roles["decode"]["gpu_ids"])
+    if aux_protocol is not None or widths[0] > widths[1]:
+        connector = layout.get("connector")
+        page = layout.get("page_size", 1)
+        return (aux_protocol == "source_rank_v1" and widths == (4, 2) and type(page) is int and page == 1
+                and isinstance(connector, dict) and connector.get("aux_protocol") == aux_protocol
+                and "request_blocker" not in connector
+                and type(layout.get("kv_heads")) is int and layout["kv_heads"] > 0 and layout["kv_heads"] % 4 == 0
+                and sources == head_slice_scope(layout, aux_protocol=aux_protocol)["head_slice_sources"])
     current = head_slice_scope(layout)["head_slice_sources"]
     if sources == current:
         return True
@@ -128,8 +139,6 @@ def archived_head_slice_sources(layout, sources):
     current = {**current, "decode": AUX_SOURCES}
     if sources == {**current, "prefill": TOKEN_SLICE_SOURCES}:
         return True
-    roles = layout["roles"]
-    widths = len(roles["prefill"]["gpu_ids"]), len(roles["decode"]["gpu_ids"])
     if sources == {**current, "prefill": DECODE_REPLICA_SLICE_SOURCES}:
         return layout["kv_heads"] >= widths[0]
     return (layout["kv_heads"] >= widths[1] and
@@ -376,13 +385,16 @@ class PDSiteAdapter(PDOnlineClient):
             raise ValueError("PD 执行配方已变化，请重新审阅")
         slice_recipe = {}
         if plan.get("pd_transport") == "ssh_tcp" and (len({len(n["gpu_ids"]) for n in plan["nodes"]}) > 1
-                                                      or "head_slice_sources" in scope or "kv_shard_layout" in scope):
-
+                                                      or {"head_slice_sources", "kv_shard_layout", "pd_aux_protocol"} & scope.keys()):
             layout = scope.get("kv_shard_layout")
             if (not head_slice_eligible(plan, layout)
-                    or scope.get("head_slice_sources") != head_slice_scope(layout)["head_slice_sources"]):
+                    or ("pd_aux_protocol" in scope) != (plan.get("pd_aux_protocol") is not None)
+                    or scope.get("pd_aux_protocol") != plan.get("pd_aux_protocol")
+                    or scope.get("head_slice_sources") != head_slice_scope(layout, aux_protocol=plan.get("pd_aux_protocol"))["head_slice_sources"]):
                 raise ValueError("头切片布局或观察包已变化，请重新审阅")
             slice_recipe["head_slice_sources"] = dict(scope["head_slice_sources"][node["role"]])
+            if "pd_aux_protocol" in scope:
+                slice_recipe["pd_aux_protocol"] = scope["pd_aux_protocol"]
         roles = {"prefill", "router"} if node["role"] == "prefill" else {"decode"}
         material = {section: {k: v for k, v in values.items() if k in roles}
                     for section, values in recipe.items()}
@@ -469,11 +481,13 @@ class PDSiteAdapter(PDOnlineClient):
         nodes = {n["role"]: n for n in task["plan"]["nodes"]}
         unequal = len(nodes["prefill"]["gpu_ids"]) != len(nodes["decode"]["gpu_ids"])
         scope = task["review"]["scope"]
-        if ((task["plan"].get("pd_parallel") or {}).get("dp_size", 1) != 1 or unequal and
+        if ((task["plan"].get("pd_parallel") or {}).get("dp_size", 1) != 1
+                or ("pd_aux_protocol" in scope) != (task["plan"].get("pd_aux_protocol") is not None)
+                or scope.get("pd_aux_protocol") != task["plan"].get("pd_aux_protocol") or unequal and
                 (not head_slice_eligible(task["plan"], scope.get("kv_shard_layout"))
                  or checked.get("kv_shard_layout") != scope["kv_shard_layout"]
-                 or head_slice_scope(scope["kv_shard_layout"])["head_slice_sources"] != scope.get("head_slice_sources"))):
-            raise UnsupportedSiteObservation("当前 PD 逐请求采集器支持同宽 TP 和一个 DP 组。请选择可核验的布局。")
+                 or head_slice_scope(scope["kv_shard_layout"], aux_protocol=task["plan"].get("pd_aux_protocol"))["head_slice_sources"] != scope.get("head_slice_sources"))):
+            raise UnsupportedSiteObservation("当前 PD 逐请求采集器需要一个 DP 组，不等宽 TP 还需要与审阅一致的头切片布局和辅助传输协议。")
         if task["plan"].get("pd_online_serving") and any(row.get("platform") != "musa" for row in checked["nodes"]):
             raise UnsupportedSiteObservation("当前在线 PD 站点适配器需要两组已登记的 MUSA 设备。")
         if task["plan"].get("pd_online_serving") and task["plan"].get("pd_online_protocol") != ONLINE_PROTOCOL:

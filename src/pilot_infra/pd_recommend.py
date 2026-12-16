@@ -202,13 +202,13 @@ def _pd_groups(image, idle, requirements, context, concurrency, obs, limits, mod
 
 def _seed_widths(viable, allow_unequal):
     widths = {width for _, width in viable}
-    pairs = [(p, d) for p in widths for d in widths if p == d or allow_unequal and p < d and d % p == 0]
+    pairs = [(p, d) for p in widths for d in widths if p == d or allow_unequal and (p < d and d % p == 0 or (p, d) == (4, 2))]
     nodes = {w: sorted((n for n, tp in viable if tp == w), key=lambda n: (-max(row[2] for row in viable[n, w].values()), n)) for w in widths}
     for p, d in sorted(pairs, key=lambda pair: (sum(pair), pair[0] != pair[1], pair)):
         yield p, d, combinations(nodes[p], 2) if p == d else product(nodes[p], nodes[d])
 
 
-def _seed_head_slices(roles, images, models, context):
+def _seed_head_slices(roles, images, models, context, aux_protocol):
     placements, assets = {}, {}
     for node, image in zip(roles, images, strict=True):
         role = node["role"]
@@ -216,8 +216,8 @@ def _seed_head_slices(roles, images, models, context):
             return False
         placements[role] = {k: node[k] for k in ("server_id", "gpu_ids")}
         assets[role] = (models.get((node["server_id"], node["model_asset"])), image, len(node["gpu_ids"]))
-    layout = asset_kv_shard_layout(context, "ssh_tcp", placements, assets)
-    return head_slice_eligible({"mode": "sglang_pd", "pd_transport": "ssh_tcp", "nodes": roles}, layout)
+    layout = asset_kv_shard_layout(context, "ssh_tcp", placements, assets, aux_protocol=aux_protocol)
+    return head_slice_eligible({"mode": "sglang_pd", "pd_transport": "ssh_tcp", "nodes": roles, "pd_aux_protocol": aux_protocol}, layout)
 
 
 def _seed_roles(request, inventory, observations, servers, executors, matches, models, images):
@@ -272,12 +272,17 @@ def _seed_roles(request, inventory, observations, servers, executors, matches, m
                       if (observation or {}).get("accelerator_platform") == "musa"
                       and servers[node]["connection"]["transport"] in {"ssh", "ssh_chain", "existing_tunnel"}}
     fallback = None
+    fallback_priority = -1
+    port_counts = {node: len(set(server["policy"].get("network_ports", []))) for node, server in servers.items()}
     for prefill_tp, decode_tp, pairs in _seed_widths(viable, request.pd_transport in (None, "ssh_tcp")):
         unequal = prefill_tp != decode_tp
+        protocol = "source_rank_v1" if prefill_tp > decode_tp else None
         for left, right in pairs:
             musa_tcp_pair = left in musa_ssh_nodes and right in musa_ssh_nodes
-            if left == right or (fallback or unequal) and not musa_tcp_pair:
+            if left == right or unequal and not musa_tcp_pair:
                 continue
+            if not unequal and port_counts[left] < 3 <= port_counts[right]:
+                left, right = right, left
             if executors[left].get("node_identity") == executors[right].get("node_identity"):
                 findings.add("verify_node")
                 continue
@@ -303,22 +308,25 @@ def _seed_roles(request, inventory, observations, servers, executors, matches, m
                     transport = request.pd_transport or ("ssh_tcp" if musa_tcp_pair else None)
                     backend = pd_site_check(transport, (i.get("platform") for i in pair))
                     roles = [{**p, "role": "prefill", "image_asset": a}, {**d, "role": "decode", "image_asset": b}]
-                    if unequal and not _seed_head_slices(roles, pair, models_by_id, context):
+                    if unequal and not _seed_head_slices(roles, pair, models_by_id, context, protocol):
                         findings.add("verify_unequal_tp_transfer")
                         continue
                     widths = ({"tensor_ranks_by_role": {"prefill": prefill_tp, "decode": decode_tp}}
                               if unequal else {"tensor_ranks_per_node": prefill_tp})
                     suggestion = {"basis": "registered_asset_estimate", **widths, "context_length": context,
+                            **({"pd_aux_protocol": protocol} if protocol else {}),
                             "max_concurrency": concurrency, "mem_fraction_static": fraction,
                             **({"max_new_tokens": output, **request.workload_selection} if request.workload_selection else {}),
                             "limits_per_node": {k: min(node_limits[left][k], node_limits[right][k]) for k in node_limits[left]},
                             "requested_transport": request.pd_transport, "proposed_transport": transport,
                             "roles": roles,
                             "next_checks": [backend, "review_peer_network", "review_runtime_limits", "compose_pair_draft"]}
-                    if backend == "review_musa_tcp_site" or request.pd_transport == "rdma":
+                    priority = 2 * int(backend == "review_musa_tcp_site" or request.pd_transport == "rdma") + int(
+                        port_counts[left] >= 3 and port_counts[right] >= 1)
+                    if priority == 3:
                         return suggestion, []
-                    if fallback is None:
-                        fallback = suggestion
+                    if priority > fallback_priority:
+                        fallback, fallback_priority = suggestion, priority
             if not matching_images:
                 findings.add("verify_matching_images")
     return (fallback, []) if fallback else (None, sorted(findings))

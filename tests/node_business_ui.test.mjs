@@ -906,7 +906,7 @@ test('unequal TP details show per-layer head ranges, eligible replicas and plann
    assert.ok(text(blocked.render()).includes(label('连接器源区间')+' 4–7'))
    const reverse={...layout,connector:{status:'aligned',request_blocker:'shared_aux_slot_without_sender'}}
    const merge=fixture(()=>({ok:true,value:{task_id:id,integrity:true,mode:'sglang_pd',nodes:[],kv_shard_layout:reverse}}),'DistributedPreparation',{taskId:id},lang)
-   merge.render();await settle();assert.ok(text(merge.render()).includes(label('TP4 → TP2 的两个 Prefill rank 会写同一 Decode 辅助槽。固定版本的 TCP 辅助消息缺少发送 rank，逐请求验收无法区分两端写入。请按可用资源重选等宽 TP。')))
+   merge.render();await settle();assert.ok(text(merge.render()).includes(label('TP4 → TP2 的原版辅助消息没有发送 rank。请为支持的 BF16 纯 KV 模型新建带来源编号的双端配方，或选择可用的等宽 TP。')))
    const physical=[0,0,1,1,2,2,3,3],routes=physical.map((source,target)=>{
      const head=Math.floor(target/4)
      return {prefill_ranks:[head*2,head*2+1],decode_rank:target,head_start:head,head_end:head+1}
@@ -1006,7 +1006,8 @@ test('model recommendations compare explicit content and transport without savin
  assert.deepEqual(opened,[id]);assert.equal(ui.calls.length,1)
 })
 test('owner completes only private site fields for a PD recommendation and retries the original draft',async()=>{
- for(const [language,unequal] of [['zh',false],['en',false],['zh',true],['en',true]]){
+ for(const [language,unequal] of [['zh',false],['en',false],['zh',true],['en',true],['zh','merge'],['en','merge']]){
+  const merge=unequal==='merge'
   const tr=key=>language==='en'?english[key]:key
   const servers=[{id:'left'},{id:'right'}],query={model_asset:'weights',server_ids:[],objective:'resource_efficiency'}
   const proposal={adoption_sha256:'2'.repeat(64),context_length:1024,max_concurrency:1,tensor_ranks_per_node:2,
@@ -1017,6 +1018,12 @@ test('owner completes only private site fields for a PD recommendation and retri
    delete proposal.tensor_ranks_per_node
    Object.assign(proposal,{proposed_transport:'ssh_tcp',tensor_ranks_by_role:{prefill:2,decode:4}})
    proposal.roles[1].gpu_ids=[0,2,3,6]
+   if(merge){
+    proposal.pd_aux_protocol='source_rank_v1'
+    proposal.tensor_ranks_by_role={prefill:4,decode:2}
+    proposal.roles[0].gpu_ids=[0,2,3,6]
+    proposal.roles[1].gpu_ids=[3,5]
+   }
   }
   let reply=proposal
   const jumps=[],selection=fixture((op,args)=>{
@@ -1030,9 +1037,10 @@ test('owner completes only private site fields for a PD recommendation and retri
   const adoption=()=>nodes(selection.render()).find(n=>n.type?.name==='PairDraftAdoption')
   const offer=adoption().props;assert.equal(offer.proposal,proposal)
   if(unequal){
-   assert.ok(text(selection.render()).includes('Prefill TP2 → Decode TP4'))
+   assert.ok(text(selection.render()).includes(merge?'Prefill TP4 → Decode TP2':'Prefill TP2 → Decode TP4'))
    for(const bad of [{proposed_transport:'rdma'},{tensor_ranks_per_node:2},{tensor_ranks_by_role:{prefill:2,decode:3}},
-     {tensor_ranks_by_role:{prefill:4,decode:2}},{tensor_ranks_by_role:{prefill:2,decode:8}},
+     merge?{pd_aux_protocol:undefined}:{tensor_ranks_by_role:{prefill:4,decode:2}},{tensor_ranks_by_role:{prefill:2,decode:8}},
+     {pd_aux_protocol:'other'},...(merge?[{pd_page_size:2}]:[]),
      {roles:[proposal.roles[0],{...proposal.roles[1],gpu_ids:[0,1,1,2]}]},{pd_online_serving:true}]){
     reply={...proposal,...bad};await compare()
     assert.equal(adoption(),undefined);assert.ok(text(selection.render()).includes(tr('部署建议与本次筛选条件不一致，请重新比较。')))
@@ -1047,7 +1055,7 @@ test('owner completes only private site fields for a PD recommendation and retri
   const child=fixture(async(op,args)=>{
    assert.equal(op,'distributed-adopt')
    if(++attempt===1){await new Promise(done=>{release=done});return {ok:false,error:{message:'reply lost'}}}
-   const returned=attempt===2?{...args.plan,[language==='zh'?'pd_decode_radix_cache':'pd_online_serving']:true}:args.plan
+   const returned=attempt===2?(merge?{...args.plan,pd_aux_protocol:undefined}:{...args.plan,[language==='zh'?'pd_decode_radix_cache':'pd_online_serving']:true}):args.plan
    return {ok:true,value:{id:'a'.repeat(32),status:'draft',plan:returned,plan_digest:'b'.repeat(64),adoption:{sha256:args.expected_digest,query:args.query}}}
   },'PairDraftAdoption',offer,language)
   const tree=()=>nodes(child.render()),input=(label,target=tree())=>nodes(target.find(n=>n.type==='label'&&text(n).trim()===label)).find(n=>n.type==='input')
@@ -1057,7 +1065,8 @@ test('owner completes only private site fields for a PD recommendation and retri
   await submit();assert.equal(child.calls.length,0)
   set(input(tr('统一服务模型名')),'my-model')
   const page=tree().find(n=>n.type==='label'&&text(n).includes(tr('每个 KV 页的 token 数')))
-  assert.equal(Boolean(page),unequal)
+  assert.equal(Boolean(page),Boolean(unequal&&!merge))
+  if(merge)assert.ok(text(child.render()).includes(tr('按来源核对两个 Prefill rank 写入同一 Decode rank 的数据')))
   if(page)set(nodes(page).find(n=>n.type==='select'),'4')
   const online=input(tr('验收通过后允许在线请求'))
   if(proposal.proposed_transport==='ssh_tcp'&&!unequal){
@@ -1078,9 +1087,10 @@ test('owner completes only private site fields for a PD recommendation and retri
   assert.equal(sent.expected_digest,proposal.adoption_sha256)
   assert.equal(sent.plan.pd_online_serving,proposal.proposed_transport==='ssh_tcp'&&!unequal?true:undefined)
   assert.equal(sent.plan.pd_decode_radix_cache,undefined)
-  assert.equal(sent.plan.pd_page_size,unequal?4:undefined)
+  assert.equal(sent.plan.pd_page_size,unequal&&!merge?4:undefined)
+  assert.equal(sent.plan.pd_aux_protocol,merge?'source_rank_v1':undefined)
   assert.equal(sent.plan.pd_memory_fraction,0.45);assert.equal(sent.plan.max_concurrency,1);assert.equal(sent.plan.duration_seconds,600)
-  assert.deepEqual(Array.from(sent.plan.nodes,n=>[n.server_id,...n.gpu_ids,n.model_asset,n.image_asset,n.limits.memory_gib]),[['left',2,4,'m0','i0',12],['right',...(unequal?[0,2,3,6]:[3,5]),'m1','i1',12]])
+  assert.deepEqual(Array.from(sent.plan.nodes,n=>[n.server_id,...n.gpu_ids,n.model_asset,n.image_asset,n.limits.memory_gib]),[['left',...(merge?[0,2,3,6]:[2,4]),'m0','i0',12],['right',...(unequal&&!merge?[0,2,3,6]:[3,5]),'m1','i1',12]])
   assert.equal(sent.plan.nodes[0].rdma_devices.length,proposal.proposed_transport==='rdma'?2:0)
   assert.equal(sent.plan.nodes[0].ports.router,30002);assert.equal(sent.plan.nodes[1].address,'10.6.0.2')
   assert.deepEqual(jumps,['a'.repeat(32)])
@@ -2886,6 +2896,34 @@ test('new PD drafts suggest SSH/TCP only for a registered MUSA SSH pair',async()
  }
 })
 
+test('manual TP4 to TP2 drafts bind the auxiliary protocol and clear it when the layout changes',async()=>{
+ for(const language of ['en','zh']){
+  const tr=key=>language==='en'?english[key]:key
+  const servers=['a','b'].map(id=>({id,label:id,observation:{accelerator_platform:'musa'},connection:{transport:'ssh'}}))
+  let stale=false
+  const ui=fixture((op,args)=>{
+   if(op==='resource-catalog')return {ok:true,value:{servers,assets:{models:[],images:[]}}}
+   if(op==='distributed-catalog')return {ok:true,value:[]}
+   assert.equal(op,'distributed-preflight')
+   return {ok:true,value:{plan:stale?{...args,pd_aux_protocol:undefined}:args,nodes:[],ready_for_review:true,ready_for_execution:false}}
+  },'DistributedWorkbench',{},language)
+  const tree=()=>nodes(ui.render()),control=(label,root=tree())=>nodes(root.find(n=>n.type==='label'&&text(n).trimStart().startsWith(tr(label)))).find(n=>n.type==='input')
+  const gpu=(role,value)=>control('GPU 编号（逗号分隔）',nodes(tree().find(n=>n.type==='fieldset'&&text(n.children[0])===role))).props.onChange({target:{value}})
+  const option=()=>control('按来源核对两个 Prefill rank 写入同一 Decode rank 的数据')
+  const check=async()=>{await tree().find(n=>n.type==='button'&&text(n)===tr('静态预检')).props.onClick();await settle();return ui.calls.at(-1).payload}
+  ui.render();await settle();ui.render();await settle()
+  gpu('prefill','1,2,4,6');gpu('decode','0,7')
+  assert.equal(option().props.checked,false)
+  option().props.onChange({target:{checked:true}})
+  assert.equal((await check()).pd_aux_protocol,'source_rank_v1')
+  stale=true;await check()
+  assert.ok(text(ui.render()).includes(tr('返回的准备状态与当前方案不一致。请重新读取。')))
+  gpu('decode','0,3,5,7');assert.equal(option(),undefined)
+  assert.equal((await check()).pd_aux_protocol,undefined)
+  gpu('decode','0,7');assert.equal(option().props.checked,false)
+ }
+})
+
 test('Ray drafts retain their recipe or review the exact managed site before launch in both languages',async()=>{
  for(const language of ['zh','en']){
   const tr=key=>language==='zh'?key:english[key]
@@ -3796,6 +3834,26 @@ test('formal request acceptance, per-rank transfers and node restoration remain 
      reload();ui.render();await settle()
      assert.ok(verdict().includes(label('本次模型请求待验收'))&&!verdict().includes(matched)&&!verdict().includes(copies))
    }
+   data.pd_aux_protocol='source_rank_v1'
+   data.pd_transport='ssh_tcp'
+   const merged={status:'verified',pd_aux_protocol:data.pd_aux_protocol,prefill_ranks:4,verified_ranks:2,
+     auxiliary_matched_ranks:[0,1],target_layout_matched_ranks:[0,1],auxiliary_source_ranks_by_target:[[0,1],[2,3]],
+     completed_slices:ranks.map(source=>({...edge,prefill_rank:source,decode_rank:Math.floor(source/2),head_start:source*2,head_end:(source+1)*2,completed_bytes:128})).reverse()}
+   run.transfer_verification=merged
+   reload();ui.render();await settle()
+   assert.ok(verdict().includes(label('本次模型请求已通过验收'))&&verdict().includes('P0 + P1 → D0 / P2 + P3 → D1'))
+   for(const defect of [{pd_aux_protocol:undefined},{auxiliary_source_ranks_by_target:[[0,1],[2,2]]},{completed_slices:merged.completed_slices.slice(1)},
+     {completed_slices:merged.completed_slices.map(e=>e.prefill_rank===2?{...e,decode_rank:0}:e)},
+     {completed_slices:merged.completed_slices.map(e=>e.prefill_rank===1?{...e,head_start:0}:e)}]){
+     run.transfer_verification={...merged,...defect}
+     reload();ui.render();await settle()
+     assert.ok(verdict().includes(label('本次模型请求待验收'))&&!verdict().includes('P0 + P1'))
+   }
+   delete data.pd_aux_protocol
+   run.transfer_verification=merged
+   reload();ui.render();await settle()
+   assert.ok(verdict().includes(label('本次模型请求待验收')))
+   delete data.pd_transport
    run.request_verified=false
    run.transfer_verification={status:'verified',verified_ranks:2}
    reload();ui.render();await settle()

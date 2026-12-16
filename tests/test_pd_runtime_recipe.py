@@ -424,6 +424,62 @@ def test_shared_auxiliary_slots_block_reverse_execution_and_reselect_available_e
     assert service.get(task["id"])["plan"]["nodes"] == task["plan"]["nodes"]
 
 
+def test_ranked_contraction_freezes_physical_devices_source_slices_and_protocol(ssh_plan_catalog):
+    from pilot_infra.pd_capacity import head_slice_eligible
+    from tests.test_distributed_planning import tcp_plan
+
+    service, _, _, _, images = ssh_plan_catalog
+    raw = tcp_plan(asymmetric_catalog(ssh_plan_catalog, [1, 3, 5, 7], [2, 6], dtype="bfloat16"))
+    ranked = {**raw, "pd_aux_protocol": "source_rank_v1"}
+    old = service.preflight(raw)
+    check = service.preflight(ranked)
+    layout = check["kv_shard_layout"]
+    assert not old["ready_for_review"] and check["ready_for_review"], check["issues"]
+    assert head_slice_eligible(ranked, layout) and not head_slice_eligible(raw, layout)
+    assert not head_slice_eligible(ranked, old["kv_shard_layout"])
+    assert layout["connector"]["aux_protocol"] == "source_rank_v1"
+    slices = layout["connector"]["slices"]
+    assert [(s["prefill_rank"], s["decode_rank"], s["destination_offset_elements"], s["elements"]) for s in slices] == [
+        (0, 0, 0, 32), (1, 0, 32, 32), (2, 1, 0, 32), (3, 1, 32, 32)]
+    wrong = copy.deepcopy(layout)
+    wrong["connector"]["slices"][1]["destination_offset_elements"] = 0
+    assert not head_slice_eligible(ranked, wrong)
+    wrong = copy.deepcopy(layout)
+    wrong["routes"][0]["decode_rank"] = False
+    assert not head_slice_eligible(ranked, wrong)
+    for options in ({"pd_decode_radix_cache": True}, {"pd_page_size": 2}, {"pd_online_serving": True},
+                    {"pd_transport": "rdma"}, {"pd_aux_protocol": "other"}):
+        with pytest.raises(ValueError):
+            DistributedPlan.model_validate({**ranked, **options})
+    draft = service.create(ranked)
+    assert service.inspect_for_agent({"task_id": draft["id"]})["pd_aux_protocol"] == "source_rank_v1"
+    assert review_material(draft["plan"], site=True)["commands"]["decode"][-4:] == ["--page-size", "1", "--dtype", "bfloat16"]
+    images[0]["platform"] = "cuda"
+    assert not service.preflight(ranked)["ready_for_review"]
+
+
+def test_resource_recommendation_chooses_ranked_contraction_when_only_prefill_node_has_router_ports(ssh_plan_catalog):
+    from tests.test_deployment_advice import pair_adoption
+
+    service, _, observations, _, _ = ssh_plan_catalog
+    asymmetric_catalog(ssh_plan_catalog, [1, 3, 5, 7], [2, 6], dtype="bfloat16", weight_bytes=33 * 1024**3)
+    for index, capacity in enumerate((12_288, 30_000)):
+        obs = observations[f"node-{index}"]
+        for gpu in obs["gpus"]:
+            gpu.update(total_mib=capacity, free_mib=capacity)
+        obs["digest"] = digest({k: v for k, v in obs.items() if k != "digest"})
+    query = {"model_asset": "model-0", "pd_transport": "ssh_tcp", "context_length": 512, "concurrency": 3}
+    offer = service.readiness(query, owner=True)["asset_proposal"]
+    assert offer and offer["pd_aux_protocol"] == "source_rank_v1" and offer["tensor_ranks_by_role"] == {"prefill": 4, "decode": 2}
+    request = pair_adoption(service, **query)
+    with pytest.raises(ValueError):
+        service.adopt(request)
+    request["plan"]["pd_aux_protocol"] = offer["pd_aux_protocol"]
+    saved = service.adopt(request)
+    assert service.preflight(saved["plan"])["ready_for_review"]
+    assert service.adopt(request)["id"] == saved["id"] and len(service.list()) == 1
+
+
 @pytest.mark.parametrize("case", ["approved", "unapproved_device", "busy_device", "missing_flag", "unordered",
                                   "reverse", "crossing", "replicated", "source_replicas", "float16", "unknown_dtype"])
 def test_tcp_head_slice_preflight_binds_the_discovered_model_and_selected_physical_devices(ssh_plan_catalog, case):

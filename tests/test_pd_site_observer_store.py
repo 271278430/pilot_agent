@@ -268,7 +268,7 @@ def test_unsafe_local_enrollment_permissions_are_rejected(site):
 def prelaunch(root, frozen, role):
     fields = ("scope", "acceptance_probe_id", "served_model_name", "lease_deadline", "boot_id", "site_netns", "baseline_sha256")
     before = {key: copy.deepcopy(frozen[key]) for key in fields}
-    for key in ("native_elf_sha256", "rdma_sender_vf", "rdma_receiver_vf", "rdma_model", "head_slice_sources"):
+    for key in ("native_elf_sha256", "rdma_sender_vf", "rdma_receiver_vf", "rdma_model", "head_slice_sources", "pd_aux_protocol"):
         if key in frozen:
             before[key] = copy.deepcopy(frozen[key])
     before["scope"]["role"] = role
@@ -285,23 +285,33 @@ def prelaunch(root, frozen, role):
                 "body": {"acceptance_probe_id": before["acceptance_probe_id"], "lease_deadline": before["lease_deadline"],
                          "served_model_name": before["served_model_name"], "node": {"role": role,
                              "server_id": before["scope"]["server_id"], "ports": {"router": frozen["router_port"]} if role == "prefill" else {}}}}
-    for key in ("rdma_model", "head_slice_sources"):
+    for key in ("rdma_model", "head_slice_sources", "pd_aux_protocol"):
         if key in before:
-            envelope["body"][key] = dict(before[key])
+            envelope["body"][key] = copy.deepcopy(before[key])
     return before, envelope
 
 
 @pytest.mark.parametrize("role", ["prefill", "decode"])
-def test_head_slice_baseline_binds_the_same_sources_on_both_sides(site, role):
+@pytest.mark.parametrize("protocol", [None, "source_rank_v1"])
+def test_head_slice_baseline_binds_the_same_sources_on_both_sides(site, role, protocol):
     from pilot_infra.pd_site_protocol import head_slice_sources
 
     root, _, frozen, _, _ = site
-    frozen["head_slice_sources"] = head_slice_sources(role)
+    frozen["head_slice_sources"] = head_slice_sources(role, aux_protocol=protocol)
+    if protocol:
+        frozen["pd_aux_protocol"] = protocol
     before, request = prelaunch(root, frozen, role)
     scope = before["scope"]
     store = open_store(root)
     store.capture_baseline(scope["task_id"], scope["run_id"])
     assert store.baseline(request) == {"state_sha256": before["baseline_sha256"]}
+    other = copy.deepcopy(request)
+    if protocol:
+        del other["body"]["pd_aux_protocol"]
+    else:
+        other["body"]["pd_aux_protocol"] = "source_rank_v1"
+    with pytest.raises(ValueError, match="original enrollment"):
+        store.baseline(other)
     request["body"]["head_slice_sources"] = head_slice_sources("decode" if role == "prefill" else "prefill")
     with pytest.raises(ValueError, match="original enrollment"):
         store.baseline(request)
@@ -339,13 +349,17 @@ def test_managed_model_baseline_matches_original_grant_and_live_vf(site, defect)
         store.baseline(request)
 
 
-@pytest.mark.parametrize("role,upgraded", [("prefill", False), ("decode", False), ("prefill", True)])
-def test_sampler_discovers_live_run_and_original_rpc_waits_for_independent_bytes(site, role, upgraded, monkeypatch):
+@pytest.mark.parametrize("role,version", [("prefill", "plain"), ("decode", "plain"), ("prefill", "previous"),
+                                          ("prefill", "ranked"), ("decode", "ranked")])
+def test_sampler_discovers_live_run_and_original_rpc_waits_for_independent_bytes(site, role, version, monkeypatch):
     from pilot_infra.pd_site_prefill import ALIGNED_SLICE_SOURCES
+    from pilot_infra.pd_site_protocol import head_slice_sources
 
     root, _, frozen, _, calls = site
-    if upgraded:
+    if version == "previous":
         frozen["head_slice_sources"] = ALIGNED_SLICE_SOURCES
+    if version == "ranked":
+        frozen.update(pd_aux_protocol="source_rank_v1", head_slice_sources=head_slice_sources(role, aux_protocol="source_rank_v1"))
     before, request = prelaunch(root, frozen, role)
     scope = request["scope"]
     # Exercise opening an existing observer store from before the sampler mailbox existed.
@@ -354,12 +368,12 @@ def test_sampler_discovers_live_run_and_original_rpc_waits_for_independent_bytes
     reader, sampler = open_store(root), open_store(root)
     with ThreadPoolExecutor(2) as pool:
         with monkeypatch.context() as previous:
-            if upgraded:
+            if version == "previous":
                 with pytest.raises(ValueError, match="role sources"):
                     reader.baseline(request, await_sample=True)
                 with pytest.raises(ValueError, match="original sampling request"):
                     sampler.capture_baseline(scope["task_id"], scope["run_id"])
-                previous.setattr("pilot_infra.pd_site_observer_store.head_slice_sources", lambda _: ALIGNED_SLICE_SOURCES)
+                previous.setattr("pilot_infra.pd_site_observer_store.head_slice_sources", lambda _, *, aux_protocol=None: ALIGNED_SLICE_SOURCES)
             result = pool.submit(reader.baseline, request, await_sample=True)
             end = time.monotonic() + 3
             while not (pending := sampler.pending_baselines()) and time.monotonic() < end:
@@ -367,6 +381,15 @@ def test_sampler_discovers_live_run_and_original_rpc_waits_for_independent_bytes
         assert len(pending) == 1 and not result.done()
         projected = {k: v for k, v in before.items() if k not in {"boot_id", "baseline_sha256", "site_netns"}}
         assert pending == [projected]
+        if version == "ranked":
+            old = dict(frozen, head_slice_sources=head_slice_sources(role))
+            del old["pd_aux_protocol"]
+            _, old_request = prelaunch(root, old, role)
+            with pytest.raises(ValueError, match="pending Host request"):
+                sampler.capture_baseline(scope["task_id"], scope["run_id"])
+            with pytest.raises(ValueError, match="already bound"):
+                sampler.baseline(old_request, await_sample=True)
+            prelaunch(root, frozen, role)
         other = copy.deepcopy(request)
         other["body"]["acceptance_probe_id"] = "c" * 32
         with pytest.raises(ValueError, match="already bound"):
@@ -375,7 +398,7 @@ def test_sampler_discovers_live_run_and_original_rpc_waits_for_independent_bytes
         capture = sampler.capture_baseline(scope["task_id"], scope["run_id"])
         assert result.result(timeout=3) == duplicate.result(timeout=3) == capture
     assert not open_store(root).pending_baselines() and not calls
-    if upgraded:
+    if version != "plain":
         assert open_store(root).capture_baseline(scope["task_id"], scope["run_id"]) == capture
         assert open_store(root).baseline(request, await_sample=True) == capture
 
@@ -521,12 +544,17 @@ def test_prelaunch_prefill_upgrades_without_reopening_original_raw_file(site):
         store.baseline(baseline_rpc)
 
 
-@pytest.mark.parametrize("field", ["scope", "acceptance_probe_id", "served_model_name", "router_port", "lease_deadline", "baseline_sha256", "head_slice_sources"])
+@pytest.mark.parametrize("field", ["scope", "acceptance_probe_id", "served_model_name", "router_port", "lease_deadline",
+                                   "baseline_sha256", "head_slice_sources", "pd_aux_protocol"])
 def test_post_start_router_cannot_replace_prelaunch_binding(site, field):
-    from pilot_infra.pd_site_prefill import ALIGNED_SLICE_SOURCES, SLICE_SOURCES
+    from pilot_infra.pd_site_prefill import (
+        ALIGNED_SLICE_SOURCES,
+        RANKED_SLICE_SOURCES,
+        SLICE_SOURCES,
+    )
 
     root, _, frozen, _, _ = site
-    if field == "head_slice_sources":
+    if field in ("head_slice_sources", "pd_aux_protocol"):
         frozen["head_slice_sources"] = SLICE_SOURCES
     before, baseline_rpc = prelaunch(root, frozen, "prefill")
     scope = before["scope"]
@@ -541,6 +569,8 @@ def test_post_start_router_cannot_replace_prelaunch_binding(site, field):
         changed[field] += 60
     elif field == "head_slice_sources":
         changed[field] = ALIGNED_SLICE_SOURCES
+    elif field == "pd_aux_protocol":
+        changed.update(pd_aux_protocol="source_rank_v1", head_slice_sources=RANKED_SLICE_SOURCES)
     else:
         changed[field] = {"acceptance_probe_id": "1" * 32, "served_model_name": "other", "baseline_sha256": "1" * 64}[field]
     install(root, changed)

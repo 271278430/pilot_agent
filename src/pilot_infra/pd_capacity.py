@@ -4,13 +4,13 @@ import math
 import re
 
 from .distributed_preparation import runtime_preparation
-from .pd_site_protocol import head_slice_fanout, head_slice_geometry
+from .pd_site_protocol import head_slice_fanout, head_slice_geometry, ranked_aux_contraction
 from .resource_assessment import gpu_occupancy_known, manifest_weight_bytes, model_requirements
 from .store import digest
 
 UNEQUAL_TP_BLOCKER = "非等宽 TP 需要站点逐请求核验各层 KV 头的发送 rank、接收内容与 Decode 提交。"
 UNEQUAL_TP_CROSSING = "该 TP 组合需要跨 rank 拆头，原版 Mooncake 切片覆盖了错误的头范围。请改选分片边界可对齐的宽度。"
-MERGED_AUX_BLOCKER = "TP4 → TP2 的两个 Prefill rank 会写同一 Decode 辅助槽。固定版本的 TCP 辅助消息缺少发送 rank，逐请求验收无法区分两端写入。请按可用资源重选等宽 TP。"
+MERGED_AUX_BLOCKER = "TP4 → TP2 的原版辅助消息没有发送 rank。请为支持的 BF16 纯 KV 模型新建带来源编号的双端配方，或选择可用的等宽 TP。"
 
 
 def frozen_fractions(receipt, task_id, plan_digest):
@@ -121,15 +121,24 @@ def head_slice_eligible(plan, layout):
         p, d = (roles[r]["gpu_ids"] for r in ("prefill", "decode"))
         heads, dim = layout["kv_heads"], layout["connector"]["head_dim"]
         fanout = head_slice_fanout(plan)
+        contraction = ranked_aux_contraction(plan)
         page = plan.get("pd_page_size", 1)
         geometry = head_slice_geometry(heads, len(p), len(d))
-        if (not fanout or not geometry or type(dim) is not int or not 1 <= dim <= 65536 or type(page) is not int
+        if (not (fanout or contraction) or not geometry or type(dim) is not int or not 1 <= dim <= 65536 or type(page) is not int
+                or layout["connector"].get("aux_protocol") != plan.get("pd_aux_protocol") or "request_blocker" in layout["connector"]
                 or page not in (1, 2, 4) or type(layout.get("page_size", 1)) is not int or layout.get("page_size", 1) != page):
             return False
         source_heads, target_heads, replicas = geometry
         source_replicas = max(1, len(p) // heads)
         routes, slices = [], []
         for target in range(len(d)):
+            if contraction:
+                for source in (2 * target, 2 * target + 1):
+                    start = source * source_heads
+                    routes.append({"head_start": start, "head_end": start + source_heads, "prefill_ranks": [source], "decode_rank": target})
+                    slices.append({"prefill_rank": source, "decode_rank": target, "source_offset_elements": 0,
+                                   "destination_offset_elements": (source % 2) * source_heads * dim, "elements": source_heads * dim})
+                continue
             source = target // fanout
             start = target // replicas * target_heads
             first = source // source_replicas * source_replicas
@@ -145,15 +154,17 @@ def head_slice_eligible(plan, layout):
                 return False
         elif physical is not None:
             return False
-        return (p == sorted(set(p)) and d == sorted(set(d))
-                and layout["status"] == "planned" and roles == layout["roles"] and layout["layer_start"] == 0
+        return (p == sorted(set(p)) and d == sorted(set(d)) and all(type(device) is int and 0 <= device <= 127 for device in (*p, *d))
+                and layout["status"] == "planned" and digest(roles) == digest(layout["roles"])
+                and type(layout["layer_start"]) is int and layout["layer_start"] == 0
+                and (not contraction or type(layout.get("schema_version")) is int and layout["schema_version"] == 1 and layout.get("basis") == "static")
                 and type(layout["layer_end"]) is int and 1 <= layout["layer_end"] <= 2048
                 and layout["architecture"] in {"LlamaForCausalLM", "Qwen2ForCausalLM", "Qwen3ForCausalLM", "Qwen3MoeForCausalLM"}
                 and layout["sglang_version"] == "0.5.17" and layout["connector"]["connector_sha256"] == ORIGINAL_SHA256
-                and layout["connector"]["method"] == "send_kvcache_slice" and layout["routes"] == routes
+                and layout["connector"]["method"] == "send_kvcache_slice" and digest(layout["routes"]) == digest(routes)
                 and all(re.fullmatch("[a-f0-9]{64}", str(layout[k])) for k in ("model_manifest_sha256", "environment_sha256"))
                 and re.fullmatch("sha256:[a-f0-9]{64}", str(layout["image_digest"])) is not None
-                and layout["connector"]["slices"] == slices and layout["connector"]["status"] == ("replicated" if replicas > 1 else "aligned")
+                and digest(layout["connector"]["slices"]) == digest(slices) and layout["connector"]["status"] == ("replicated" if replicas > 1 else "aligned")
                 and layout["connector"].get("declared_dtype") == "bfloat16" and layout["connector"]["declared_element_bytes"] == 2)
     except (AttributeError, KeyError, TypeError, ValueError):
         return False
@@ -208,13 +219,13 @@ def pd_kv_shard_layout(plan, models, images):
         image = next((i for i in images if i.get("server_id") == node.server_id and i["id"] == node.image_asset), None)
         roles[node.role] = {"server_id": node.server_id, "gpu_ids": node.gpu_ids}
         assets[node.role] = (model, image, role_capacity_inputs(plan, node)["attention_tp_size"])
-    layout = asset_kv_shard_layout(plan.context_length, plan.pd_transport, roles, assets)
+    layout = asset_kv_shard_layout(plan.context_length, plan.pd_transport, roles, assets, aux_protocol=plan.pd_aux_protocol)
     if plan.pd_page_size != 1:
         layout["page_size"] = plan.pd_page_size
     return layout
 
 
-def asset_kv_shard_layout(context_length, transport, roles, assets):
+def asset_kv_shard_layout(context_length, transport, roles, assets, *, aux_protocol=None):
     result = {"schema_version": 1, "basis": "static", "status": "unavailable"}
     configs, manifests, image_pins = [], set(), set()
     for role, (model, image, attention_tp) in assets.items():
@@ -266,9 +277,11 @@ def asset_kv_shard_layout(context_length, transport, roles, assets):
     p, d = (len(roles[role]["gpu_ids"]) for role in ("prefill", "decode"))
     if transport == "ssh_tcp" and heads < p < d and head_slice_geometry(heads, p, d) and connector["status"] == "replicated":
         connector["source_rank_by_target"] = [target // (d // p) for target in range(d)]
-    if (transport == "ssh_tcp" and connector["status"] == "aligned"
-            and (len(roles["prefill"]["gpu_ids"]), len(roles["decode"]["gpu_ids"])) == (4, 2)):
-        connector["request_blocker"] = "shared_aux_slot_without_sender"
+    if transport == "ssh_tcp" and connector["status"] == "aligned" and (p, d) == (4, 2):
+        if aux_protocol == "source_rank_v1" and all(image.get("platform") == "musa" for _, image, _ in assets.values()):
+            connector["aux_protocol"] = aux_protocol
+        else:
+            connector["request_blocker"] = "shared_aux_slot_without_sender"
     return {**result, "status": "planned", "roles": roles, "model_manifest_sha256": manifests.pop(),
             "image_digest": image_digest, "environment_sha256": environment_digest,
             "architecture": config["architectures"][0], "sglang_version": "0.5.17",

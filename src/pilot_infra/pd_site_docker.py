@@ -25,6 +25,7 @@ from .pd_site_protocol import (
     AdmissionIssue,
     head_slice_fanout,
     head_slice_sources,
+    ranked_aux_contraction,
     rdma_model_layout,
     rdma_model_material,
 )
@@ -170,9 +171,11 @@ def freeze_recipe(raw, role, model_path, *, image_python_path=None, runtime_pack
     if rdma_model is not None:
         recipe["rdma_model"] = rdma_model
     if plan["pd_transport"] == "ssh_tcp" and len({len(n["gpu_ids"]) for n in plan["nodes"]}) > 1:
-        if not head_slice_fanout(plan):
-            raise ValueError("Unequal TP requires a single source for every Decode rank")
-        recipe["head_slice_sources"] = dict(head_slice_sources(role))
+        if not head_slice_fanout(plan) and not ranked_aux_contraction(plan):
+            raise ValueError("Unequal TP requires a supported head-slice layout and auxiliary transfer protocol")
+        if ranked_aux_contraction(plan):
+            recipe["pd_aux_protocol"] = plan["pd_aux_protocol"]
+        recipe["head_slice_sources"] = dict(head_slice_sources(role, aux_protocol=recipe.get("pd_aux_protocol")))
     if image_python_path is not None:
         recipe["image_python_path"] = worker.validate_image_python_path(image_python_path)
     if runtime_packages is not None:
@@ -657,8 +660,12 @@ class PDSiteDocker:
         if "image_python_path" in expected and not worker.validate_image_python_path(expected["image_python_path"]):
             raise ValueError("Invalid enrolled image Python path")
         node, = [n for n in plan["nodes"] if n["role"] == scope["role"] and n["server_id"] == scope["server_id"]]
-        if "head_slice_sources" in expected or len({len(n["gpu_ids"]) for n in plan["nodes"]}) > 1:
-            if (not head_slice_fanout(plan) or expected.get("head_slice_sources") != head_slice_sources(scope["role"])
+        if ("head_slice_sources" in expected or "pd_aux_protocol" in expected or plan.get("pd_aux_protocol") is not None
+                or len({len(n["gpu_ids"]) for n in plan["nodes"]}) > 1):
+            ranked = ranked_aux_contraction(plan)
+            if (not (head_slice_fanout(plan) or ranked) or ("pd_aux_protocol" in expected) != ranked
+                    or expected.get("pd_aux_protocol") != plan.get("pd_aux_protocol")
+                    or expected.get("head_slice_sources") != head_slice_sources(scope["role"], aux_protocol=plan.get("pd_aux_protocol"))
                     or "candidates" not in profile or profile.get("capture") is None):
                 raise AdmissionIssue("image_sources", "Unequal TP requires enrolled role candidates and the observer channel")
         if (profile.get("schema") != 1 or formal != ("rdma_model" in profile)
@@ -758,6 +765,9 @@ class PDSiteDocker:
                 raise AdmissionIssue("image_sources", "Cached SGLang image incompatible with the reviewed candidates: " + ", ".join(failed))
         if "head_slice_sources" in profile["recipe"] and (not overlay or overlay["pins"] != profile["recipe"]["head_slice_sources"]):
             raise AdmissionIssue("image_sources", "Installed role candidates differ from the reviewed head-slice capture")
+        if (overlay and "pd_aux_protocol" not in profile["recipe"]
+                and overlay["pins"] == head_slice_sources(scope["role"], aux_protocol="source_rank_v1")):
+            raise AdmissionIssue("image_sources", "Source-ranked role candidates require their approved TP4 to TP2 recipe")
         path = _local_path(profile["model_path"])
         if path.resolve(strict=True) != path or _tree_digest(path) != profile["model_tree_digest"]:
             raise AdmissionIssue("model_changed", "Model tree differs from its locally verified manifest")

@@ -41,8 +41,8 @@ def sample(tmp_path, monkeypatch):
     monkeypatch.setattr(prefill, "PREFILL_ORIGINAL", {name: sha(raw[name]) for name in prefill.PREFILL_ORIGINAL})
     monkeypatch.setattr(decode, "ORIGINAL", {name: sha(raw[name]) for name in (decode.CHAT, decode.DECODE)})
     monkeypatch.setattr(prefill, "build_slice_sources", lambda data: {k: v + "# prefill\n" for k, v in data.items()})
-    monkeypatch.setattr(decode, "build_site_decode_sources", lambda sources, *, paged: {k: v + "# decode\n" for k, v in sources.items()} if paged else {})
-    monkeypatch.setattr(aux, "build_receiver", lambda source: source + "# decode\n")
+    monkeypatch.setattr(decode, "build_site_decode_sources", lambda sources, *, paged, ranked: {k: v + "# decode\n" for k, v in sources.items()} if paged else {})
+    monkeypatch.setattr(aux, "build_receiver", lambda source, *, ranked: source + "# decode\n")
     return root, raw
 
 
@@ -170,19 +170,22 @@ def test_existing_outputs_and_unrelated_owner_options_are_rejected(tmp_path, sam
     with pytest.raises(SystemExit):
         main(["--root", str(owner), "distributed", "readiness", "--source-root", str(root)])
     assert "applies to" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        main(["--root", str(owner), "distributed", "readiness", "--aux-protocol", "source_rank_v1"])
+    assert "--aux-protocol applies to" in capsys.readouterr().err
     assert set(tmp_path.iterdir()) == {root, target}
 
 
-@pytest.fixture(scope="module")
-def exported_site_archive():
+def _exported_site_archive(protocol):
     from tests.test_pd_site_prefill import read_archived_sources
 
     project = Path(__file__).resolve().parents[1]
     names = {**prefill.PREFILL_ORIGINAL, **decode.ORIGINAL}
     original = read_archived_sources(names)
-    pins = {"prefill/" + name: pin for name, pin in prefill.SLICE_SOURCES.items()}
-    pins.update({"decode/" + name: decode.PAGED_AUX_SOURCES[name] for name in decode.ORIGINAL})
-    pins[f"decode/{aux.CONNECTOR}"] = aux.RECEIVER_PIN
+    prefill_pins = prefill.RANKED_SLICE_SOURCES if protocol else prefill.SLICE_SOURCES
+    decode_pins = decode.RANKED_AUX_SOURCES if protocol else decode.PAGED_AUX_SOURCES
+    pins = {"prefill/" + name: pin for name, pin in prefill_pins.items()}
+    pins.update({"decode/" + name: decode_pins[name] for name in (*decode.ORIGINAL, aux.CONNECTOR)})
     cli = Path(sys.executable).with_name("pilot-harness.exe" if os.name == "nt" else "pilot-harness")
     command = [str(cli)] if cli.is_file() else [sys.executable, "-m", "pilot_host.cli"]
     with tempfile.TemporaryDirectory() as work:
@@ -190,6 +193,8 @@ def exported_site_archive():
         root, target = base / "sglang", base / "observations.zip"
         write_sources(root, {name: original[name].encode() for name in names})
         args = [*command, "business", *argv(base / "unused-owner", root, target)]
+        if protocol:
+            args.extend(["--aux-protocol", protocol])
         result = subprocess.run(args, capture_output=True, text=True, cwd=project, timeout=45, check=True)
         receipt = json.loads(result.stdout)
         assert receipt["archive_sha256"] == sha(target.read_bytes())
@@ -198,6 +203,7 @@ def exported_site_archive():
         with zipfile.ZipFile(target) as bundle:
             manifest = json.loads(bundle.read("manifest.json"))
             assert manifest["formal_acceptance"] is False
+            assert manifest.get("pd_aux_protocol") == protocol and ("pd_aux_protocol" in manifest) == bool(protocol)
             assert len(bundle.namelist()) == 7 and receipt["manifest_sha256"] == sha(bundle.read("manifest.json"))
             for entry, pin in pins.items():
                 _, name = entry.split("/", 1)
@@ -207,37 +213,105 @@ def exported_site_archive():
         retry = subprocess.run(args, capture_output=True, text=True, cwd=project, timeout=45)
         assert retry.returncode == 2 and "already exists" in retry.stderr
         assert sha(target.read_bytes()) == receipt["archive_sha256"] and set(base.iterdir()) == {root, target}
+        if protocol:
+            repeated = base / "second.zip"
+            assert exporter.export_site_candidates(root, repeated, aux_protocol=protocol) == receipt
+            assert repeated.read_bytes() == target.read_bytes()
         yield receipt["archive_sha256"], checked, original
     assert not base.exists()
 
 
-@pytest.mark.parametrize("role", ["prefill", "decode"])
-@pytest.mark.parametrize("widths,page", [((2, 2), None), ((2, 4), None), ((2, 4), 4)])
-def test_single_export_is_admitted_for_both_roles_and_frozen_widths(exported_site_archive, tmp_path, monkeypatch, widths, page, role):
-    from pilot_infra import pd_site_control, pd_site_docker
-    from tests.test_pd_site_docker import candidate_fixture
+@pytest.fixture(scope="module")
+def exported_site_archive():
+    yield from _exported_site_archive(None)
 
-    archive, members, _ = exported_site_archive
+
+@pytest.fixture(scope="module")
+def ranked_site_archive():
+    yield from _exported_site_archive("source_rank_v1")
+
+
+@pytest.mark.parametrize("defect", ["unknown", "unset", "old_tagged", "old_prefill", "old_decode"])
+def test_checked_ranked_archive_requires_matching_both_roles_and_protocol(exported_site_archive, ranked_site_archive, tmp_path, defect):
+    _, legacy, _ = exported_site_archive
+    _, ranked, _ = ranked_site_archive
+    entries = dict(legacy if defect == "old_tagged" else ranked)
+    manifest = json.loads(entries["manifest.json"])
+    if defect == "unset":
+        del manifest["pd_aux_protocol"]
+    elif defect in ("old_prefill", "old_decode"):
+        prefix = defect.removeprefix("old_") + "/"
+        for name in manifest["files"]:
+            if name.startswith(prefix):
+                entries[name] = legacy[name]
+                manifest["files"][name]["candidate_sha256"] = sha(entries[name])
+    else:
+        manifest["pd_aux_protocol"] = "unknown" if defect == "unknown" else "source_rank_v1"
+    entries["manifest.json"] = json.dumps(manifest).encode()
+    path = tmp_path / "changed.zip"
+    path.write_bytes(site_bundle.archive_bytes(entries))
+    with pytest.raises(ValueError):
+        site_bundle.checked_archive(path, sha(path.read_bytes()))
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize("widths,page", [((2, 2), None), ((2, 4), None), ((2, 4), 4), ((4, 2), 1)])
+def test_single_export_is_admitted_for_both_roles_and_frozen_widths(exported_site_archive, ranked_site_archive, tmp_path, monkeypatch, widths, page, role):
+    from pilot_infra import pd_site_control, pd_site_docker, pd_site_overlay
+    from tests.test_pd_site_docker import candidate_fixture, launch
+
+    archives = {item[0]: item[1] for item in (exported_site_archive, ranked_site_archive)}
+    ranked = widths == (4, 2)
+    archive = (ranked_site_archive if ranked else exported_site_archive)[0]
     f = candidate_fixture(tmp_path, monkeypatch, role)
     raw = f.profile["plan"]
     for node in raw["nodes"]:
         node["gpu_ids"] = list(range(widths[0] if node["role"] == "prefill" else widths[1]))
     if page:
         raw["pd_page_size"] = page
+    if ranked:
+        with pytest.raises(ValueError):
+            pd_site_docker.freeze_recipe(raw, role, "/srv/model")
+        raw["pd_aux_protocol"] = "source_rank_v1"
     frozen = pd_site_docker.freeze_recipe(raw, role, "/srv/model")
     f.profile.update(frozen, candidates={"archive_sha256":archive}, capture={"root":"/published", "observer_uid":5001, "writer_gid":5002})
     f.scope["plan_digest"] = frozen["plan_digest"]
     f.docker.rows[f.docker.holder]["Config"]["Labels"]["pilot.pd.plan"] = frozen["plan_digest"]
-    pd_site_docker.worker.atomic(f.approved, f.profile)
     monkeypatch.setattr(pd_site_docker.worker, "musa_capacity", lambda: (dict.fromkeys(range(4), 10000), set()))
+    for checksum, entries in archives.items():
+        write_sources(f.state / "docker-candidates" / checksum, entries)
+    monkeypatch.setattr(site_bundle, "_trusted", lambda *_, **__: None)
     def installed(state, archive_sha256, role, *, with_pins):
-        assert archive_sha256 == archive and with_pins
-        pins = {name.split("/",1)[1]:sha(raw) for name,raw in members.items() if name.startswith(role + "/")}
-        return {name:f"/installed/{archive}/{role}/{name}" for name in pins}, pins
+        assert with_pins
+        files = site_bundle._installed(state / "docker-candidates" / archive_sha256, archive_sha256)
+        pins = {name.split("/", 1)[1]: item["candidate_sha256"] for name, item in files.items() if name.startswith(role + "/")}
+        return {name: f"/installed/{archive_sha256}/{role}/{name}" for name in pins}, pins
     monkeypatch.setattr(site_bundle, "verified_sources", installed)
     recipe = frozen["recipe"]
     assert pd_site_control._recipe(f.scope, recipe)
+    other, = set(archives) - {archive}
+    f.profile["candidates"]["archive_sha256"] = other
+    pd_site_docker.worker.atomic(f.approved, f.profile)
+    with pytest.raises(pd_site_docker.AdmissionIssue):
+        f.backend.admit(f.scope, recipe)
+    f.recipe = recipe
+    with pytest.raises(pd_site_docker.AdmissionIssue):
+        launch(f)
+    assert not f.docker.started
+    f.profile["candidates"]["archive_sha256"] = archive
+    pd_site_docker.worker.atomic(f.approved, f.profile)
     assert all(f.backend.admit(f.scope, recipe).values())
+    if ranked:
+        assert recipe["pd_aux_protocol"] == "source_rank_v1"
+        with pytest.raises(ValueError):
+            pd_site_control._recipe(f.scope, {k: v for k, v in recipe.items() if k != "pd_aux_protocol"})
+        monkeypatch.setattr(pd_site_docker, "_channel", lambda *_: Path("/published/channel"))
+        assert launch(f)
+        engine, = [f.docker.rows[i] for i in f.docker.started if f.docker.rows[i]["Config"]["Labels"]["pilot.pd.component"] == role]
+        args = engine["Config"]["Cmd"]
+        assert json.loads(args[args.index(pd_site_overlay.INSPECT) + 1]) == recipe["head_slice_sources"]
+        mounts = [m for m in engine["HostConfig"]["Mounts"] if m["Target"].startswith(f.package + "/")]
+        assert len(mounts) == 3 and all(m["ReadOnly"] and (archive + "/" + role + "/") in m["Source"] for m in mounts)
     if widths[0] != widths[1]:
         command = recipe["material"]["commands"][role]
         assert command[command.index("--page-size") + 1] == str(page or 1)

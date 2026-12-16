@@ -45,10 +45,12 @@ LEGACY_AUX_SOURCES = {**LEGACY_CANDIDATE, pd_site_aux.CONNECTOR: pd_site_aux.REC
 AUX_SOURCES = {**CANDIDATE, pd_site_aux.CONNECTOR: pd_site_aux.RECEIVER_PIN,
                pd_site_aux.CODEC: pd_site_aux.ORIGINAL_CODEC}
 PAGED_AUX_SOURCES = {**AUX_SOURCES, DECODE: "c3c5bb70fb7866884a345375dd296be84301048ae61b929dcc61fdee74c58375"}
+RANKED_AUX_SOURCES = {**AUX_SOURCES, DECODE: "1a1c0ed5d2bfeb03e6b5d296a118bbd094764e6d0c13eef0aa388d813ffdd7d2",
+                      pd_site_aux.CONNECTOR: pd_site_aux.RANKED_RECEIVER_PIN}
 FULL_TRANSFER_AUX = {**FULL_TRANSFER_CANDIDATE, pd_site_aux.CONNECTOR: pd_site_aux.RECEIVER_PIN,
                      pd_site_aux.CODEC: pd_site_aux.ORIGINAL_CODEC}
-CONTENT_PINS = (CANDIDATE, AUX_SOURCES, PAGED_AUX_SOURCES, FULL_TRANSFER_CANDIDATE, FULL_TRANSFER_AUX, *RDMA_PINS)
-AUX_PINS = (AUX_SOURCES, PAGED_AUX_SOURCES, FULL_TRANSFER_AUX, LEGACY_AUX_SOURCES, *RDMA_QUEUE_PINS)
+CONTENT_PINS = (CANDIDATE, AUX_SOURCES, PAGED_AUX_SOURCES, RANKED_AUX_SOURCES, FULL_TRANSFER_CANDIDATE, FULL_TRANSFER_AUX, *RDMA_PINS)
+AUX_PINS = (AUX_SOURCES, PAGED_AUX_SOURCES, RANKED_AUX_SOURCES, FULL_TRANSFER_AUX, LEGACY_AUX_SOURCES, *RDMA_QUEUE_PINS)
 DECODE_PINS = (*CONTENT_PINS, LEGACY_CANDIDATE, LEGACY_AUX_SOURCES)
 
 
@@ -275,9 +277,64 @@ def _pilot_slice_received(pool, args, pages, slot, layers, prefix_len, input_ids
     return (measurement, None, None), {"request_payload_sha256":hashlib.sha256(b"".join(logical)).hexdigest()}
 
 
-def build_site_decode_sources(originals, *, paged=False):
+def _pilot_ranked_leaf(block, leaves, projections):
+    import hashlib
+
+    raw = memoryview(block).cast("B")
+    leaves.append(hashlib.sha256(raw).digest())
+    if projections is not None:
+        middle = len(raw) // 2
+        for digest, part in zip(projections[1], (raw[:middle], raw[middle:]), strict=True):
+            digest.update(hashlib.sha256(part).digest())
+
+
+def _pilot_ranked_received(pool, args, pages, slot, layers, prefix_len, input_ids):
+    import hashlib
+    import json
+
+    heads = args.total_kv_head_num
+    rank = args.gpu_id
+    if (rank not in (0, 1) or args.engine_rank != rank or type(heads) is not int or not 4 <= heads <= 65536
+            or heads % 4 or args.kv_head_num != heads // 2 or args.page_size != 1 or len(input_ids) != len(pages)
+            or slot is not None or prefix_len or args.state_types or pool is not getattr(pool, "full_kv_pool", pool)):
+        raise ValueError("Unsupported ranked Decode receive range")
+    projections = ([], [hashlib.sha256(), hashlib.sha256()])
+    measurement = _pilot_pd_content(pool, args, pages, slot, layers, projections)
+    layout = hashlib.sha256(json.dumps(projections[0], separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+    width = heads // 4
+    rows = [{"source_rank": source, "head_start": source * width, "head_end": (source + 1) * width,
+             "payload_sha256": digest.hexdigest(), "layout_sha256": layout}
+            for source, digest in zip(range(rank * 2, rank * 2 + 2), projections[1], strict=True)]
+    return (measurement, None, None), {"received_head_slices": rows}
+
+
+def _ranked_decode_source(source):
+    original = "            leaves.append(hashlib.sha256(memoryview(block).cast(\"B\")).digest())"
+    layout = "        layout.append([name, layer, transfer_ids[i], str(tensor.dtype), list(tensor.shape[1:]), width, len(selected), items[i]])"
+    measure = "(content, location, leaves), reuse, prefix_location = _pilot_pd_ranges("
+    patches = {
+        "def _pilot_pd_content(pool, kv_args, pages, state_slot, num_layers):":
+            "def _pilot_pd_content(pool, kv_args, pages, state_slot, num_layers, projections=None):",
+        original: "            _pilot_ranked_leaf(block, leaves, projections)",
+        layout: layout + "\n        if projections is not None:\n"
+                "            require(kv and width == 1 and tensor.ndim == 3 and str(tensor.dtype) == 'torch.bfloat16'\n"
+                "                    and tensor.shape[1] == kv_args.kv_head_num and items[i] == tensor.shape[1] * tensor.shape[2] * 2)\n"
+                "            projections[0].append([name, layer, transfer_ids[i], str(tensor.dtype),\n"
+                "                                   [int(tensor.shape[1]) // 2, int(tensor.shape[2])], width, len(selected), items[i] // 2])",
+        measure: "((content, location, leaves), reuse, prefix_location), projections = _pilot_ranked_received(",
+        '{**event, "kind": "receive_before"': '{**event, **projections, "kind": "receive_before"',
+        '{**event, "kind": "receive_after"': '{**event, **projections, "kind": "receive_after"',
+    }
+    for old, new in patches.items():
+        if source.count(old) != (2 if old == measure else 1):
+            raise ValueError("Unexpected ranked Decode measurement boundary")
+        source = source.replace(old, new)
+    return source + "\n\n" + inspect.getsource(_pilot_ranked_leaf) + "\n\n" + inspect.getsource(_pilot_ranked_received)
+
+
+def build_site_decode_sources(originals, *, paged=False, ranked=False):
     """Generate two new task-owned files, refusing a different engine or an old trace candidate."""
-    if (type(originals) is not dict or set(originals) != set(ORIGINAL)
+    if (paged and ranked or type(originals) is not dict or set(originals) != set(ORIGINAL)
             or any(not isinstance(s, str) or len(s) > 2_000_000 for s in originals.values())
             or {n: hashlib.sha256(s.encode()).hexdigest() for n, s in originals.items()} != ORIGINAL):
         raise ValueError("Unsupported original SGLang Decode source")
@@ -320,6 +377,10 @@ def build_site_decode_sources(originals, *, paged=False):
             source += "\n\n" + inspect.getsource(_pilot_slice_leaf) + "\n\n" + inspect.getsource(_pilot_slice_received)
             if hashlib.sha256(source.encode()).hexdigest() != PAGED_AUX_SOURCES[path]:
                 raise ValueError("Paged Decode observations differ from the reviewed source")
+        if ranked and path == DECODE:
+            source = _ranked_decode_source(source)
+            if hashlib.sha256(source.encode()).hexdigest() != RANKED_AUX_SOURCES[path]:
+                raise ValueError("Ranked Decode observations differ from the reviewed source")
         compile(source, path, "exec")
         sources[path] = source
     return sources
@@ -381,11 +442,29 @@ def verify_sender_watermarks(frozen, packets, marks):
             raise ValueError("PD sender reported a gap, failed delivery or unfinished event")
 
 
+def valid_received_head_slices(value, rank):
+    if (type(value) is not list or len(value) != 2 or type(rank) is not int or rank not in (0, 1)
+            or any(type(row) is not dict or set(row) != {"source_rank", "head_start", "head_end", "payload_sha256", "layout_sha256"}
+                   or any(type(row[k]) is not int for k in ("source_rank", "head_start", "head_end"))
+                   or any(type(row[k]) is not str or not re.fullmatch("[a-f0-9]{64}", row[k])
+                          for k in ("payload_sha256", "layout_sha256")) for row in value)):
+        return False
+    width = value[0]["head_end"] - value[0]["head_start"]
+    return (0 < width <= 16384 and value[0]["layout_sha256"] == value[1]["layout_sha256"]
+            and all((row["source_rank"], row["head_start"], row["head_end"]) == (source, source * width, (source + 1) * width)
+                    for source, row in enumerate(value, 2 * rank)))
+
+
 def _receive_event(event, rank):
     fields = {"kind", "rank", "rid", "room", "input_tokens", "page_size", "aux_index", "content", "location_sha256"}
     after = event["kind"] == "receive_after"
     if after:
         fields |= {"changed_segments", "metadata_room"}
+    if "received_head_slices" in event:
+        if (event.get("page_size") != 1 or not valid_received_head_slices(event["received_head_slices"], rank)
+                or "reused_prefix" in event or event.get("content", {}).get("state_buffers") != 0):
+            raise ValueError("Invalid Decode head slice projections")
+        fields.add("received_head_slices")
     if "request_payload_sha256" in event:
         tokens = {k:event.get(k) for k in ("input_tokens", "page_size", "request_payload_sha256")}
         if not after or "reused_prefix" in event or not valid_received_tokens(tokens, event.get("content")):
@@ -429,6 +508,14 @@ def _received_content(events, sequence, commit, writes):
             or after["changed_segments"] != after["content"]["segments"]):
         return {}
     result = {"received_content": after["content"], "received_location_sha256": after["location_sha256"]}
+    if "received_head_slices" in before or "received_head_slices" in after:
+        previous, current = before.get("received_head_slices"), after.get("received_head_slices")
+        if (not previous or not current or any(not first < seq < last for seq, e in writes
+                if e["rank"] == commit["rank"] and e["room"] == commit["room"])
+                or any(any(a[k] != b[k] for k in ("source_rank", "head_start", "head_end", "layout_sha256"))
+                       or a["payload_sha256"] == b["payload_sha256"] for a, b in zip(previous, current, strict=True))):
+            return {}
+        result["received_head_slices"] = current
     if "request_payload_sha256" in after:
         result["received_tokens"] = {k: after[k] for k in ("input_tokens", "page_size", "request_payload_sha256")}
     if "reused_prefix" in after:
@@ -459,7 +546,8 @@ def collect_site_decode(request, lookup_run, read_window):
         raise ValueError("Invalid PD Decode collection request")
     frozen = lookup_run(scope["task_id"], scope["run_id"])
     if (not frozen or frozen["scope"] != scope or frozen["acceptance_probe_id"] != body["request_id"]
-            or frozen["engine_identity"] != body["engine_identity"] or frozen["loaded_sources"] not in DECODE_PINS):
+            or frozen["engine_identity"] != body["engine_identity"] or frozen["loaded_sources"] not in DECODE_PINS
+            or frozen["loaded_sources"] == RANKED_AUX_SOURCES and frozen.get("head_slice_sources") != RANKED_AUX_SOURCES):
         raise ValueError("PD Decode capture is outside the original instrumented engine")
     limits = [request.get("expires_at"), frozen.get("lease_deadline")]
     if any(type(t) not in (int, float) or not math.isfinite(t) or t <= time.time() for t in limits):
@@ -496,6 +584,7 @@ def collect_site_decode(request, lookup_run, read_window):
             commits.append((pids.index(pid), packet["sequence"], event))
         elif (event.get("kind") in ("receive_before", "receive_after") and pid in pids
               and frozen["loaded_sources"] in CONTENT_PINS
+              and ("received_head_slices" in event) == (frozen["loaded_sources"] == RANKED_AUX_SOURCES)
               and ("request_payload_sha256" not in event or frozen["loaded_sources"] == PAGED_AUX_SOURCES)
               and ("receiver_mr" not in event or frozen["loaded_sources"] in RDMA_PINS)
               and (not isinstance(event.get("receiver_mr"), dict) or "state" not in event["receiver_mr"] or frozen["loaded_sources"] == RDMA_STATE_SOURCES)
@@ -507,7 +596,7 @@ def collect_site_decode(request, lookup_run, read_window):
             received[pid].append((packet["sequence"], event))
         elif (event.get("kind") == "aux_tcp_written" and pid in pids
               and frozen["loaded_sources"] in AUX_PINS):
-            writes.append((packet["sequence"], pd_site_aux.received_buffer(event, pids.index(pid))))
+            writes.append((packet["sequence"], pd_site_aux.received_buffer(event, pids.index(pid), ranked=frozen["loaded_sources"] == RANKED_AUX_SOURCES)))
         else:
             raise ValueError("PD event did not come from its original role process")
     marker = body["request_id"]

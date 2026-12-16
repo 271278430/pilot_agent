@@ -65,9 +65,14 @@ def _recipe(scope, body):
         rdma_model_material(body["rdma_model"], scope["role"])
         required.add("rdma_model")
     if "head_slice_sources" in body:
-        if body.get("transport") != "ssh_tcp" or body["head_slice_sources"] != head_slice_sources(scope["role"]):
+        if (body.get("transport") != "ssh_tcp"
+                or body["head_slice_sources"] != head_slice_sources(scope["role"], aux_protocol=body.get("pd_aux_protocol"))):
             raise ValueError("Head-slice capture requires the original role's approved SSH/TCP sources")
         required.add("head_slice_sources")
+    if "pd_aux_protocol" in body:
+        if body["pd_aux_protocol"] != "source_rank_v1" or "head_slice_sources" not in body:
+            raise ValueError("Source-ranked auxiliary frames require the reviewed role sources")
+        required.add("pd_aux_protocol")
     if "image_python_path" in body:
         from .fleet_worker import validate_image_python_path
 

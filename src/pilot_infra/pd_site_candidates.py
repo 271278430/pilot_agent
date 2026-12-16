@@ -54,7 +54,7 @@ def _original(root, name, expected):
     return raw.decode("utf-8")
 
 
-def export_site_candidates(source_root, output):
+def export_site_candidates(source_root, output, *, aux_protocol=None):
     """Build a byte-reproducible role archive and publish it only at a new local path."""
     root, target = _local_path(source_root), _local_path(output)
     _checked_directory(target.parent)
@@ -63,11 +63,15 @@ def export_site_candidates(source_root, output):
     if os.path.lexists(target):
         raise FileExistsError("Candidate ZIP output already exists")
 
+    if aux_protocol not in (None, "source_rank_v1"):
+        raise ValueError("Unknown PD auxiliary frame protocol")
     pins = {**prefill.PREFILL_ORIGINAL, **decode.ORIGINAL}
     originals = {name: _original(root, name, pin) for name, pin in pins.items()}
-    candidates = {"prefill": prefill.build_slice_sources({name: originals[name] for name in prefill.PREFILL_ORIGINAL}),
-                  "decode": decode.build_site_decode_sources({name: originals[name] for name in decode.ORIGINAL}, paged=True)}
-    candidates["decode"][pd_site_aux.CONNECTOR] = pd_site_aux.build_receiver(originals[pd_site_aux.CONNECTOR])
+    ranked = aux_protocol == "source_rank_v1"
+    build_prefill = prefill.build_ranked_slice_sources if ranked else prefill.build_slice_sources
+    candidates = {"prefill": build_prefill({name: originals[name] for name in prefill.PREFILL_ORIGINAL}),
+                  "decode": decode.build_site_decode_sources({name: originals[name] for name in decode.ORIGINAL}, paged=not ranked, ranked=ranked)}
+    candidates["decode"][pd_site_aux.CONNECTOR] = pd_site_aux.build_receiver(originals[pd_site_aux.CONNECTOR], ranked=ranked)
     entries, files = {}, {}
     for role, sources in candidates.items():
         for name, source in sources.items():
@@ -77,6 +81,7 @@ def export_site_candidates(source_root, output):
                             "candidate_sha256": hashlib.sha256(entries[entry]).hexdigest()}
     manifest = {
         "schema": 1, "artifact": "sglang_pd_site_candidates", "formal_acceptance": False, "files": files,
+        **({"pd_aux_protocol": aux_protocol} if ranked else {}),
         "decode_aux_required_originals": {pd_site_aux.CODEC: pd_site_aux.ORIGINAL_CODEC},
         "observation_scope": {
             "prefill": ("Chat request marker and room, rank request binding, Mooncake direct KV, active state slots, "

@@ -588,6 +588,8 @@ class DistributedService:
                         pd_memory_fraction=proposal["mem_fraction_static"], duration_seconds=proposal["limits_per_node"]["duration_seconds"])
         if "max_new_tokens" in proposal:
             expected["max_new_tokens"] = proposal["max_new_tokens"]
+        if "pd_aux_protocol" in proposal:
+            expected["pd_aux_protocol"] = proposal["pd_aux_protocol"]
         for option in ("pd_decode_radix_cache", "pd_online_serving"):
             if plan.get(option) is True:
                 expected[option] = True
@@ -765,6 +767,8 @@ class DistributedService:
         options = {key: True for key in ("pd_decode_radix_cache", "pd_online_serving") if getattr(plan, key)}
         if plan.pd_page_size != 1:
             options["pd_page_size"] = plan.pd_page_size
+        if plan.pd_aux_protocol:
+            options["pd_aux_protocol"] = plan.pd_aux_protocol
         if plan.pd_online_protocol:
             options["pd_online_protocol"] = plan.pd_online_protocol
         if request.run_id:
@@ -783,7 +787,7 @@ class DistributedService:
             saved = task.get("kv_shard_layout")
             valid_saved = task.get("kv_shard_sha256") == digest([task["plan_digest"], saved])
             matches = valid_saved and isinstance(saved, dict) and (saved == shards or
-                "connector" not in saved and saved == {k: v for k, v in shards.items() if k != "connector"})
+                not plan.pd_aux_protocol and "connector" not in saved and saved == {k: v for k, v in shards.items() if k != "connector"})
             shards = {**shards, "matches_saved_layout": matches, **({"saved_layout": saved} if valid_saved and not matches else {})}
         projected = {(a["server_id"], kind, a["id"]): a for kind, group in (("model", models), ("image", images)) for a in group}
         commands = (render_commands(task["plan"]) if plan.mode == "sglang_pd"
@@ -1010,7 +1014,8 @@ class DistributedService:
                 "commands_digest": digest(current_review_material(task["plan"], site=site)),
                 **({"auxiliary_transport": "tcp"} if site else {}),
                 **({"rdma_models": models} if models else {}),
-                **(head_slice_scope(checked["kv_shard_layout"]) if site and all(n.get("pd_site_binding") for n in checked["nodes"])
+                **(head_slice_scope(checked["kv_shard_layout"], aux_protocol=task["plan"].get("pd_aux_protocol"))
+                   if site and all(n.get("pd_site_binding") for n in checked["nodes"])
                    and head_slice_eligible(task["plan"], checked.get("kv_shard_layout")) else {})}
 
     def _inspect_site(self, task, checked, *, report_checks=False):

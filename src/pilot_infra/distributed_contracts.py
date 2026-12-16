@@ -141,6 +141,7 @@ class DistributedPlan(Contract):
     mode: Literal["sglang_pd", "sglang_ray", "vllm_ray"]
     pd_transport: Literal["rdma", "ssh_tcp"] = "rdma"
     pd_page_size: int = Field(default=1, strict=True)
+    pd_aux_protocol: Literal["source_rank_v1"] | None = None
     pd_memory_fraction: float | None = Field(default=None, strict=True, gt=0, lt=1, allow_inf_nan=False)
     pd_decode_radix_cache: bool = Field(default=False, strict=True)
     pd_online_serving: bool = Field(default=False, strict=True)
@@ -168,7 +169,7 @@ class DistributedPlan(Contract):
     @model_serializer(mode="wrap")
     def serialize(self, handler):
         fields = handler(self)
-        for key in ("ray_parallel", "ray_site", "ray_gpu_memory_utilization", "pd_online_protocol", "ray_online_protocol"):
+        for key in ("ray_parallel", "ray_site", "ray_gpu_memory_utilization", "pd_online_protocol", "ray_online_protocol", "pd_aux_protocol"):
             if fields.get(key) is None:
                 fields.pop(key, None)
         if not self.pd_decode_radix_cache:
@@ -195,6 +196,11 @@ class DistributedPlan(Contract):
 
     @model_validator(mode="after")
     def topology(self):
+        if self.pd_aux_protocol is not None:
+            from .pd_site_protocol import ranked_aux_contraction
+
+            if not ranked_aux_contraction(self.model_dump()):
+                raise ValueError("Ranked auxiliary frames require a single-group SSH/TCP TP4 to TP2 plan with one token per page")
         if self.pd_page_size != 1:
             from .pd_site_protocol import head_slice_fanout
 

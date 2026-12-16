@@ -22,13 +22,14 @@ MAX_MANIFEST = 65_536
 MAX_ARCHIVE = 6 * MAX_SOURCE + MAX_MANIFEST + 65_536
 
 
-def selected_sources(role):
-    if role == "prefill":
-        return {name: (pin, prefill.SLICE_SOURCES[name]) for name, pin in prefill.PREFILL_ORIGINAL.items()}
-    if role == "decode":
-        return {**{name: (pin, decode.PAGED_AUX_SOURCES[name]) for name, pin in decode.ORIGINAL.items()},
-                aux.CONNECTOR: (aux.ORIGINAL_CONNECTOR, aux.RECEIVER_PIN)}
-    raise ValueError("Unsupported site candidate role")
+def selected_sources(role, *, aux_protocol=None):
+    from .pd_site_protocol import head_slice_sources
+
+    if role not in ("prefill", "decode"):
+        raise ValueError("Unsupported site candidate role")
+    originals = prefill.PREFILL_ORIGINAL if role == "prefill" else {**decode.ORIGINAL, aux.CONNECTOR: aux.ORIGINAL_CONNECTOR}
+    candidates = head_slice_sources(role, aux_protocol=aux_protocol)
+    return {name: (pin, candidates[name]) for name, pin in originals.items()}
 
 
 def _sha(data):
@@ -75,9 +76,9 @@ def _checksum(value):
     return value
 
 
-def _pins():
+def _pins(*, aux_protocol=None):
     return {role + "/" + name: {"role": role, "source_sha256": original, "candidate_sha256": candidate}
-            for role in ("prefill", "decode") for name, (original, candidate) in selected_sources(role).items()}
+            for role in ("prefill", "decode") for name, (original, candidate) in selected_sources(role, aux_protocol=aux_protocol).items()}
 
 
 def checked_archive(path, archive_sha256):
@@ -104,7 +105,14 @@ def checked_archive(path, archive_sha256):
 
 def _verify_bytes(content, pins, archive_sha256):
     manifest = json.loads(content["manifest.json"], object_pairs_hook=_unique)
-    if type(manifest) is dict and isinstance(files := manifest.get("files"), dict) and files != pins:
+    fields = {"schema", "artifact", "formal_acceptance", "files", "decode_aux_required_originals", "observation_scope"}
+    ranked = type(manifest) is dict and "pd_aux_protocol" in manifest
+    if ranked:
+        if manifest["pd_aux_protocol"] != "source_rank_v1":
+            raise ValueError("Unknown PD auxiliary frame protocol")
+        fields.add("pd_aux_protocol")
+        pins = _pins(aux_protocol=manifest["pd_aux_protocol"])
+    elif type(manifest) is dict and isinstance(files := manifest.get("files"), dict) and files != pins:
         legacy = {**pins, "decode/" + decode.DECODE: {**pins["decode/" + decode.DECODE], "candidate_sha256": decode.CANDIDATE[decode.DECODE]}}
         for source in (*prefill.SLICE_VERSIONS[1:], prefill.PREFILL_CANDIDATE):
             previous = {**legacy, **{"prefill/" + name: {**pins["prefill/" + name], "candidate_sha256": pin} for name, pin in source.items()}}
@@ -114,8 +122,7 @@ def _verify_bytes(content, pins, archive_sha256):
         else:
             raise ValueError("Candidate archive differs from the reviewed role pins")
         pins = legacy
-    if (not isinstance(manifest, dict) or set(manifest) != {
-            "schema", "artifact", "formal_acceptance", "files", "decode_aux_required_originals", "observation_scope"}
+    if (not isinstance(manifest, dict) or set(manifest) != fields
             or type(manifest["schema"]) is not int or manifest["schema"] != 1
             or manifest["artifact"] != "sglang_pd_site_candidates" or manifest["formal_acceptance"] is not False
             or manifest["files"] != pins or manifest["decode_aux_required_originals"] != {aux.CODEC: aux.ORIGINAL_CODEC}

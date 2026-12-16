@@ -65,11 +65,21 @@ def online_rank_capture(plan):
 
 def head_slice_fanout(plan):
     if (plan.get("mode") != "sglang_pd" or plan.get("pd_transport") != "ssh_tcp"
-            or any(plan.get(key) for key in ("pd_parallel", "pd_runtime", "pd_decode_radix_cache", "pd_online_serving"))):
+            or any(plan.get(key) for key in ("pd_parallel", "pd_runtime", "pd_decode_radix_cache", "pd_online_serving", "pd_aux_protocol"))):
         return 0
     widths = {node["role"]: len(node["gpu_ids"]) for node in plan["nodes"]}
     prefill, decode = widths.get("prefill", 0), widths.get("decode", 0)
     return decode // prefill if 1 <= prefill < decode <= 8 and decode % prefill == 0 else 0
+
+
+def ranked_aux_contraction(plan):
+    if (plan.get("pd_aux_protocol") != "source_rank_v1" or plan.get("mode") != "sglang_pd" or plan.get("pd_transport") != "ssh_tcp"
+            or any(plan.get(key) for key in ("pd_parallel", "pd_runtime", "pd_decode_radix_cache", "pd_online_serving"))
+            or type(plan.get("pd_page_size", 1)) is not int or plan.get("pd_page_size", 1) != 1):
+        return False
+    nodes = plan.get("nodes")
+    return bool(isinstance(nodes, list) and len(nodes) == 2 and all(type(n) is dict and type(n.get("gpu_ids")) is list for n in nodes)
+                and {n.get("role"): len(n["gpu_ids"]) for n in nodes} == {"prefill": 4, "decode": 2})
 
 
 def head_slice_geometry(heads, prefill, decode):
@@ -81,7 +91,14 @@ def head_slice_geometry(heads, prefill, decode):
     return max(1, heads // prefill), max(1, heads // decode), max(1, decode // heads)
 
 
-def head_slice_sources(role):
+def head_slice_sources(role, *, aux_protocol=None):
+    if aux_protocol == "source_rank_v1":
+        from .pd_site_decode import RANKED_AUX_SOURCES
+        from .pd_site_prefill import RANKED_SLICE_SOURCES
+
+        return {"prefill": RANKED_SLICE_SOURCES, "decode": RANKED_AUX_SOURCES}[role]
+    if aux_protocol is not None:
+        raise ValueError("Unknown PD auxiliary transfer protocol")
     from .pd_site_decode import PAGED_AUX_SOURCES
     from .pd_site_prefill import SLICE_SOURCES
 

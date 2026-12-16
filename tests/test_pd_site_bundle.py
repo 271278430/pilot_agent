@@ -31,7 +31,7 @@ def archive(tmp_path, monkeypatch):
             original, candidate = sha(name.encode()), sha(raw[entry])
             expected[role][name] = original, candidate
             files[entry] = {"role": role, "source_sha256": original, "candidate_sha256": candidate}
-    monkeypatch.setattr(bundle, "selected_sources", expected.__getitem__)
+    monkeypatch.setattr(bundle, "selected_sources", lambda role, *, aux_protocol=None: expected[role])
     raw["manifest.json"] = json.dumps({
         "schema": 1, "artifact": "sglang_pd_site_candidates", "formal_acceptance": False, "files": files,
         "decode_aux_required_originals": {bundle.aux.CODEC: bundle.aux.ORIGINAL_CODEC},

@@ -89,7 +89,7 @@ Python 测试脚本：148；Node 测试脚本：24；辅助脚本：11。
 - [test_pd_batch_comparison.py](test_pd_batch_comparison.py)：6 个测试定义
 - [test_pd_container.py](test_pd_container.py)：22 个测试定义；Exercise the real subprocess and HTTP boundary using CPU fixture packages in place of SGLang.
 - [test_pd_engine_inventory.py](test_pd_engine_inventory.py)：4 个测试定义
-- [test_pd_host_lifecycle.py](test_pd_host_lifecycle.py)：34 个测试定义；Owner Host review, admission and restart with two simulated PD site endpoints.
+- [test_pd_host_lifecycle.py](test_pd_host_lifecycle.py)：35 个测试定义；Owner Host review, admission and restart with two simulated PD site endpoints.
 - [test_pd_model_rank_residency.py](test_pd_model_rank_residency.py)：6 个测试定义
 - [test_pd_model_transport_ports.py](test_pd_model_transport_ports.py)：11 个测试定义
 - [test_pd_model_verification.py](test_pd_model_verification.py)：4 个测试定义；Owner weight verification reads the registered model once for a pair of runs.
@@ -101,11 +101,11 @@ Python 测试脚本：148；Node 测试脚本：24；辅助脚本：11。
 - [test_pd_rdma_candidate.py](test_pd_rdma_candidate.py)：15 个测试定义
 - [test_pd_rehearsal.py](test_pd_rehearsal.py)：27 个测试定义
 - [test_pd_relay.py](test_pd_relay.py)：11 个测试定义；Socket-level checks for bounded PD stream flow control, without GPUs or SSH.
-- [test_pd_runtime_recipe.py](test_pd_runtime_recipe.py)：33 个测试定义
+- [test_pd_runtime_recipe.py](test_pd_runtime_recipe.py)：35 个测试定义
 - [test_pd_site_adapter.py](test_pd_site_adapter.py)：22 个测试定义；Contract tests for the registered SSH to site-service boundary.
 - [test_pd_site_aux.py](test_pd_site_aux.py)：2 个测试定义；Destination copies and request-bound receipts for Mooncake TCP auxiliary data.
 - [test_pd_site_bundle.py](test_pd_site_bundle.py)：8 个测试定义；Check the installed site archive against the original and candidate bytes pinned in the runtime.
-- [test_pd_site_candidates.py](test_pd_site_candidates.py)：12 个测试定义；Check the Owner's offline export, including the exact archived SGLang originals when present.
+- [test_pd_site_candidates.py](test_pd_site_candidates.py)：13 个测试定义；Check the Owner's offline export, including the exact archived SGLang originals when present.
 - [test_pd_site_check.py](test_pd_site_check.py)：5 个测试定义；Owner PD site diagnostics, fixed filesystem checks, peer identity and redacted responses.
 - [test_pd_site_content.py](test_pd_site_content.py)：4 个测试定义；Exercise the request buffer hooks on distinct byte-addressable source and destination pools.
 - [test_pd_site_control.py](test_pd_site_control.py)：15 个测试定义；Durable node control, partial submissions, expiry and the real Host wire contract.
@@ -117,7 +117,7 @@ Python 测试脚本：148；Node 测试脚本：24；辅助脚本：11。
 - [test_pd_site_observer_store.py](test_pd_site_observer_store.py)：21 个测试定义；Local SQLite enrollment, real loopback HTTP and recovery of site observer evidence.
 - [test_pd_site_overlay.py](test_pd_site_overlay.py)：2 个测试定义；Run the same candidate source guard as the engine against real Python import resolution.
 - [test_pd_site_packages.py](test_pd_site_packages.py)：3 个测试定义；Freeze the per-node package source and budget, and exercise the site's offline cache.
-- [test_pd_site_prefill.py](test_pd_site_prefill.py)：25 个测试定义；KV connector diagnostics, loss handling and offline replay of the pinned Prefill source.
+- [test_pd_site_prefill.py](test_pd_site_prefill.py)：27 个测试定义；KV connector diagnostics, loss handling and offline replay of the pinned Prefill source.
 - [test_pd_site_probe.py](test_pd_site_probe.py)：8 个测试定义；Run the observer probe against a real loopback HTTP server with a fixture ownership record.
 - [test_pd_site_rdma_holder.py](test_pd_site_rdma_holder.py)：15 个测试定义
 - [test_pd_site_server.py](test_pd_site_server.py)：8 个测试定义；Exercise the node daemon's authenticated single-frame protocol and socket ownership.

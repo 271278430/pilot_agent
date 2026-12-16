@@ -64,18 +64,26 @@ def _baseline_fields(role):
     return fields
 
 
-def _known_slice_sources(role):
+def _slice_binding(role, material):
     from .pd_site_decode import AUX_SOURCES
     from .pd_site_prefill import SLICE_VERSIONS
 
-    return SLICE_VERSIONS if role == "prefill" else (head_slice_sources(role), AUX_SOURCES)
+    if "pd_aux_protocol" in material:
+        if material["pd_aux_protocol"] != "source_rank_v1" or "head_slice_sources" not in material:
+            raise ValueError("Invalid protocol or missing role sources in the head-slice binding")
+        known = (head_slice_sources(role, aux_protocol=material["pd_aux_protocol"]),)
+    elif "head_slice_sources" in material:
+        known = SLICE_VERSIONS if role == "prefill" else (head_slice_sources(role), AUX_SOURCES)
+    else:
+        return {}
+    if material["head_slice_sources"] not in known or "native_elf_sha256" in material:
+        raise ValueError("Invalid role sources in the head-slice binding")
+    return {key: material[key] for key in ("head_slice_sources", "pd_aux_protocol") if key in material}
 
 
 def _pinned_fields(frozen, fields):
-    if "head_slice_sources" in frozen:
-        if "native_elf_sha256" in frozen or frozen["head_slice_sources"] not in _known_slice_sources(frozen["scope"]["role"]):
-            raise ValueError("Head-slice sources differ from the approved role")
-        fields = fields | {"head_slice_sources"}
+    if "head_slice_sources" in frozen or "pd_aux_protocol" in frozen:
+        fields = fields | _slice_binding(frozen["scope"]["role"], frozen).keys()
     if "native_elf_sha256" in frozen:
         value = frozen["native_elf_sha256"]
         if not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value):
@@ -233,7 +241,7 @@ class PDObserverStore:
                 binding = json.loads(pending["binding"])
                 if (pending["boot"] != frozen["boot_id"] or pending["expires"] <= self.clock()
                         or pending["monotonic_deadline"] <= time.monotonic()
-                        or binding.get("head_slice_sources") != frozen.get("head_slice_sources")
+                        or _slice_binding(scope["role"], binding) != _slice_binding(scope["role"], frozen)
                         or any(frozen.get(key) != value for key, value in binding.items())):
                     raise ValueError("Prelaunch sample differs from the pending Host request")
             existing = db.execute("SELECT lifecycle,frozen FROM runs WHERE run_id=?", (run_id,)).fetchone()
@@ -242,7 +250,7 @@ class PDObserverStore:
                     raise ValueError("Prelaunch baseline cannot replace an existing run or observation")
             else:
                 if (not pending and "head_slice_sources" in frozen
-                        and frozen["head_slice_sources"] != head_slice_sources(scope["role"])):
+                        and frozen["head_slice_sources"] != head_slice_sources(scope["role"], aux_protocol=frozen.get("pd_aux_protocol"))):
                     raise ValueError("Previous head-slice sources require the original sampling request")
                 try:
                     db.execute("""INSERT INTO runs(run_id,scope,frozen,baseline,probe_id,lifecycle)
@@ -265,10 +273,7 @@ class PDObserverStore:
                 or type(lease) not in (float, int) or not math.isfinite(lease) or not now < lease <= now + 14400):
             raise ValueError("Invalid independent baseline sampling request")
         binding = {"scope": scope, "acceptance_probe_id": marker, "served_model_name": model, "lease_deadline": lease}
-        if "head_slice_sources" in body:
-            if body["head_slice_sources"] not in _known_slice_sources(scope["role"]):
-                raise ValueError("Invalid role sources in the head-slice baseline request")
-            binding["head_slice_sources"] = body["head_slice_sources"]
+        binding.update(_slice_binding(scope["role"], body))
         if "rdma_model" in body:
             binding["rdma_model"] = rdma_model_material(body["rdma_model"], scope["role"])
         if scope["role"] == "prefill":
@@ -290,7 +295,8 @@ class PDObserverStore:
                 expires = min(expires, existing["expires"])
                 end = min(end, existing["monotonic_deadline"])
             else:
-                if "head_slice_sources" in body and body["head_slice_sources"] != head_slice_sources(scope["role"]):
+                if ("head_slice_sources" in body
+                        and body["head_slice_sources"] != head_slice_sources(scope["role"], aux_protocol=body.get("pd_aux_protocol"))):
                     raise ValueError("Invalid role sources in the head-slice baseline request")
                 if db.execute("""SELECT COUNT(*) FROM baseline_requests
                     WHERE boot=? AND expires>? AND monotonic_deadline>?""", (boot, self.clock(), time.monotonic())).fetchone()[0] >= 32:
@@ -338,7 +344,8 @@ class PDObserverStore:
                 raise ValueError("Baseline request differs from original local enrollment")
             if ("rdma_model" in body or "rdma_model" in original) and body.get("rdma_model") != original.get("rdma_model"):
                 raise ValueError("Managed model baseline differs from the requested original enrollment")
-            if ("head_slice_sources" in body) != ("head_slice_sources" in original) or body.get("head_slice_sources") != original.get("head_slice_sources"):
+            if any((key in body) != (key in original) or body.get(key) != original.get(key)
+                   for key in ("head_slice_sources", "pd_aux_protocol")):
                 raise ValueError("Head-slice baseline differs from the requested original enrollment")
             _verified_baseline(row["baseline"], original["baseline_sha256"])
             return {"state_sha256": original["baseline_sha256"]}
