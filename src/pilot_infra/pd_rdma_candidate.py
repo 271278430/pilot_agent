@@ -501,7 +501,7 @@ def decode_candidate(originals):
         if len(raw) > 2048:''')
     compile(source, decode.DECODE, "exec")
     output[decode.DECODE] = source
-    if any(hashlib.sha256(src.encode()).hexdigest() != decode.RDMA_PAIR_SOURCES[name] for name, src in output.items()):
+    if any(hashlib.sha256(src.encode()).hexdigest() != decode.RDMA_STATE_SOURCES[name] for name, src in output.items()):
         raise ValueError("RDMA Decode connector differs from its enrolled source pin")
     return output
 
@@ -554,7 +554,8 @@ def export_candidate(archive, source_root, output):
                                 "sender_queue_path": "Each successful captured post can bracket one RC/RTS QP, its original command file description, primary port and worker namespace on devices without automatic path migration.",
                                 "peer_scope": "One classic endpoint, up to eight global RC queue pairs and one VF per role. The first connection must be established exactly once or the original queues must span the request. Queue tags bind each GID and QPN to this room and rank.",
                                 "max_active_calls_per_process": 16, "receiver_mr_observed": False,
-                                "receiver_scope": "one classic RDMA context, ordinary KV, at most 256 advertised segments" if receiver else None},
+                                "receiver_scope": "one classic RDMA context, direct KV and one active Mamba slot, at most 256 advertised segments" if receiver else None,
+                                "decode_source_sha256": decode.RDMA_STATE_SOURCES[decode.DECODE] if receiver else None},
         "receiver_registration_verified": False,
     }
     entries["manifest.json"] = (json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode()

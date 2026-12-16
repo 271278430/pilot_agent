@@ -33,9 +33,23 @@ def _pilot_decode_mrs(queue, pages, prefix_len, slot, event):
         args = queue.kv_manager.kv_args
         selected = pages[prefix_len // event["page_size"]:]
         items = list(zip(args.kv_data_ptrs, args.kv_item_lens, strict=True))
-        if slot is not None or not selected or not 0 < len(items) * len(selected) <= 256:
+        if not selected or not 0 < len(items) * len(selected) <= 256:
             return {}
         ranges = [(base + page * size, size) for base, size in items for page in selected]
+        kv_count = len(ranges)
+        if slot is not None:
+            if (type(slot) is not int or slot < 0 or prefix_len or
+                    [getattr(t, "name", t).lower() for t in args.state_types] != ["mamba"]):
+                return {}
+            ptrs, = args.state_data_ptrs
+            sizes, = args.state_item_lens
+            lengths, = args.state_data_lens
+            if not 0 < len(ptrs) <= 256 - kv_count:
+                return {}
+            for base, size, length in zip(ptrs, sizes, lengths, strict=True):
+                if any(type(n) is not int or n <= 0 for n in (base, size, length)) or (slot + 1) * size > length:
+                    return {}
+                ranges.append((base + slot * size, size))
         backend = queue.kv_manager.engine
         engine = getattr(backend, "engine", backend)
         if type(engine) is not TransferEngine:
@@ -48,25 +62,41 @@ def _pilot_decode_mrs(queue, pages, prefix_len, slot, event):
             regions = engine.pilot_receiver_regions(event["room"], event["rank"], ranges)
         if type(regions) is not list or len(regions) != len(ranges):
             return {}
-        target = []
-        generations = []
-        for (tag, offset, size, generation), (_, expected) in zip(regions, ranges, strict=True):
-            if type(generation) is not int or not 0 < generation < 2**64 or size != expected:
-                return {}
-            target.append((tag, offset, size))
-            generations.append([tag, offset, size, generation])
-        raw = json.dumps(sorted(generations), separators=(",", ":")).encode()
-        return {**_pilot_queue_inventory(queues),
-                "receiver_mr": {**_pilot_rdma_coverage(target), "generation_sha256": hashlib.sha256(raw).hexdigest()}}
+        def registered(rows):
+            target, generations = [], []
+            for (tag, offset, size, generation), (_, expected) in rows:
+                if type(generation) is not int or not 0 < generation < 2**64 or size != expected:
+                    raise ValueError("Invalid receiver registration")
+                target.append((tag, offset, size))
+                generations.append([tag, offset, size, generation])
+            raw = json.dumps(sorted(generations), separators=(",", ":")).encode()
+            return {**_pilot_rdma_coverage(target), "generation_sha256": hashlib.sha256(raw).hexdigest()}
+
+        rows = list(zip(regions, ranges, strict=True))
+        receipt = registered(rows[:kv_count])
+        if slot is not None:
+            _pilot_rdma_coverage([(tag, start, size) for tag, start, size, _ in regions])
+            receipt["state"] = registered(rows[kv_count:])
+        return {**_pilot_queue_inventory(queues), "receiver_mr": receipt}
     except Exception:
         return {}
 
 
 def valid_receiver(value, content):
-    return (type(value) is dict and set(value) == {"coverage_sha256", "generation_sha256", "bytes"}
-            and type(content) is dict and content.get("state_buffers") == 0 and type(value["bytes"]) is int
-            and 0 < value["bytes"] == content.get("kv_bytes") and all(type(value[k]) is str and re.fullmatch("[a-f0-9]{64}", value[k])
-                for k in ("coverage_sha256", "generation_sha256")))
+    if type(value) is not dict or type(content) is not dict:
+        return False
+    fields = {"coverage_sha256", "generation_sha256", "bytes"}
+    def registered(row, size):
+        return (type(row) is dict and type(row.get("bytes")) is int and 0 < row["bytes"] == size
+                and all(type(row.get(k)) is str and re.fullmatch("[a-f0-9]{64}", row[k])
+                        for k in ("coverage_sha256", "generation_sha256")))
+    if not registered(value, content.get("kv_bytes")):
+        return False
+    if content.get("state_buffers") == 0:
+        return set(value) == fields
+    state = value.get("state")
+    return (type(content.get("state_buffers")) is int and content["state_buffers"] > 0 and set(value) == fields | {"state"}
+            and registered(state, content.get("state_bytes")) and set(state) == fields)
 
 
 def _pilot_queue_inventory(rows):

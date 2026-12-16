@@ -28,7 +28,7 @@ MAX_TIMED_CALLS = 20
 SAMPLE_FIELDS = {"status": str, "attempt_id": str, "prompt_tokens": int, "completion_tokens": int,
                  "finish_reason": str, "quality_passed": bool}
 WORKLOAD_FIELDS = ("prompt_sha256", "expected_sha256", "max_tokens", "timeout_seconds")
-COMPARISON_OPTIONS = ("first_content_slo_ms", "timed_calls_per_service", "concurrency", "lifecycle_skew_seconds", "min_sustained_dispatch_ms")
+COMPARISON_OPTIONS = ("first_content_slo_ms", "timed_calls_per_service", "concurrency", "lifecycle_skew_seconds", "min_sustained_dispatch_ms", "gpu_pricing")
 FORECAST_SOURCE = "Select a completed comparison with the same services, workload and first-content target"
 RANK_FIELDS = ("server_id", "rank", "gpu_id", "bundle_index")
 COMPARISON_REASONS = {"batch_stopped", "concurrent_traffic", "dispatch_unknown", "finish_mismatch", "protocol_mismatch",
@@ -37,6 +37,11 @@ COMPARISON_REASONS = {"batch_stopped", "concurrent_traffic", "dispatch_unknown",
 
 class Selection(Contract):
     comparison_id: Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
+
+
+class GpuPricing(Contract):
+    currency: str = Field(pattern=r"^[A-Z]{3}$")
+    hourly_by_node: dict[ServiceID, Annotated[float, Field(ge=0, le=1e6)]] = Field(min_length=1)
 
 
 class Prepare(Selection):
@@ -54,6 +59,7 @@ class Prepare(Selection):
     concurrency: int | None = Field(default=None, ge=1, le=4)
     first_content_slo_ms: int | None = Field(default=None, ge=1, le=20000)
     lifecycle_skew_seconds: int | None = Field(default=None, ge=0, le=14400)
+    gpu_pricing: GpuPricing | None = None
     min_sustained_dispatch_ms: int | None = Field(default=None, ge=1, le=200000)
     forecast_from: Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")] | None = None
 
@@ -66,6 +72,8 @@ class Prepare(Selection):
             raise ValueError("Select at least two chat service topologies")
         if len(set(services.values())) != len(services):
             raise ValueError("Select distinct services for each topology")
+        if self.gpu_pricing is not None and self.lifecycle_skew_seconds is None:
+            raise ValueError("GPU pricing requires a lifecycle exposure window")
         if self.first_content_slo_ms is not None and self.first_content_slo_ms > self.timeout_seconds * 1000:
             raise ValueError("The first-content target exceeds the request timeout")
         if self.forecast_from is not None and (self.forecast_from == self.comparison_id or self.first_content_slo_ms is None):
@@ -159,7 +167,7 @@ def measured_gpu_allocation(rows, steps, batch, gpu_count, reservations):
             "successful": len(rows), "gpu_seconds": gpu_seconds, "gpu_seconds_per_success": gpu_seconds / len(rows)}
 
 
-def lifecycle_allocation(db, pins, steps, rows, summary, reservations, status, load_comparable, skew):
+def lifecycle_allocation(db, pins, steps, rows, summary, reservations, status, load_comparable, skew, pricing=None, priced_resources=None):
     def result(reason, sides=None):
         return {"scope": "dedicated_pilot_task_reservations", "reason": reason, "sides": sides or {}}
 
@@ -188,7 +196,8 @@ def lifecycle_allocation(db, pins, steps, rows, summary, reservations, status, l
                       WHERE own.task_id=? AND other.task_id<>own.task_id AND other.acquired<own.released
                       AND (other.released IS NULL OR other.released>own.acquired) LIMIT 1""", (tid,)).fetchone():
             return result("shared_deployment")
-        device_windows = [list(r) for r in db.execute("SELECT acquired,released FROM gpu_reservations WHERE task_id=? ORDER BY resource", (tid,))]
+        devices = db.execute("SELECT resource,acquired,released FROM gpu_reservations WHERE task_id=? ORDER BY resource", (tid,)).fetchall()
+        device_windows = [[r["acquired"], r["released"]] for r in devices]
         starts, ends = zip(*device_windows, strict=True)
         last_start, first_end = windows[0]
         if (min(s["started"] for s in steps.values()) < last_start or max(s["ended"] for s in steps.values()) > first_end):
@@ -213,6 +222,17 @@ def lifecycle_allocation(db, pins, steps, rows, summary, reservations, status, l
         correct = summary[side]["successful"]
         costs[side] = {"reservation_windows": device_windows, "gpus": gpus, "gpu_seconds": ledger["gpu_seconds"],
                        "correct_timed_replies": correct, "gpu_seconds_per_correct_reply": ledger["gpu_seconds"] / correct}
+        if pricing:
+            resources = [r["resource"] for r in devices]
+            if resources != (priced_resources or {}).get(side):
+                return result("reservation_unverified")
+            nodes = [resource.rsplit(":gpu:", 1)[0] for resource in resources]
+            rates = pricing["hourly_by_node"]
+            if any(node not in rates for node in nodes):
+                return result("reservation_unverified")
+            amount = math.fsum((end - start) * rates[node] / 3600 for node, (start, end) in zip(nodes, device_windows, strict=True))
+            costs[side]["estimated_charge"] = {"resources_in_window_order": resources, "currency": pricing["currency"],
+                                               "total": amount, "per_correct_reply": amount / correct}
     if max(earliest) - min(earliest) > skew or max(latest) - min(latest) > skew:
         return result("exposure_mismatch")
     return result(None, costs)
@@ -228,13 +248,25 @@ def step_order(pins, workload):
 def definition_sha(key, fingerprint, pins, workload):
     fields = {k: workload[k] for k in (*WORKLOAD_FIELDS, "client_sha256")}
     fields.update({k: workload[k] for k in ("first_content_scope", *COMPARISON_OPTIONS) if k in workload})
-    fields.update({k: workload[k] for k in ("forecast_from", "forecast_evidence_sha256") if k in workload})
+    fields.update({k: workload[k] for k in ("forecast_from", "forecast_evidence_sha256", "gpu_resources_by_side") if k in workload})
     return digest([key, fingerprint, pins, fields, step_order(pins, workload)])
 
 
 def read_definition(saved):
     try:
         pins, workload = json.loads(saved["pins"]), json.loads(saved["workload"])
+        if type(workload) is dict and "gpu_pricing" in workload:
+            GpuPricing.model_validate(workload["gpu_pricing"])
+            if "lifecycle_skew_seconds" not in workload:
+                return None
+        if type(workload) is dict and "gpu_resources_by_side" in workload:
+            resources = workload["gpu_resources_by_side"]
+            if (not isinstance(resources, dict) or not isinstance(pins, dict) or resources.keys() != pins.keys() or "gpu_pricing" not in workload
+                    or any(not isinstance(cards, list) or not cards or any(not isinstance(v, str) or not
+                           re.fullmatch(r"[A-Za-z0-9_-]{1,64}:gpu:(0|[1-9][0-9]*)", v) for v in cards)
+                           or cards != sorted(set(cards)) for cards in resources.values())
+                    or {v.rsplit(":gpu:", 1)[0] for cards in resources.values() for v in cards} != workload["gpu_pricing"]["hourly_by_node"].keys()):
+                return None
         if (type(pins) is dict and len(pins) >= 2 and pins.keys() <= BACKENDS.keys() and type(workload) is dict
                 and workload.get("first_content_scope", FIRST_CONTENT_SCOPE) == FIRST_CONTENT_SCOPE
                 and ("ray" not in pins or "first_content_scope" in workload)
@@ -399,6 +431,8 @@ class ServingComparison:
                     checked[source] = False
                     row = db.execute("SELECT data FROM pd_tasks WHERE id=?", (pin["task_id"],)).fetchone()
                     task = stored_json(row[0], dict) if row else None
+                    if side == "pd":
+                        checked[("online_pd_task", pin["task_id"])] = task
                     if (task and task.get("id") == pin["task_id"] and task.get("execution_backend") == BACKENDS[side]
                             and task.get("run_id") == pin["launch_id"] and task.get("acceptance_probe_id") == pin["test_id"]
                             and (task.get("review") or {}).get("digest") == pin["candidate_digest"]
@@ -451,6 +485,8 @@ class ServingComparison:
         return {"state": state, "sides": sides}
 
     def prepare(self, spec, allowed):
+        from .inference_optimization import serving_gpu_resources
+
         key, fingerprint = spec.comparison_id, digest(spec.model_dump(exclude_none=True))
         services = spec.services()
         with self.store.db() as db:
@@ -476,10 +512,14 @@ class ServingComparison:
                         or len(spec.prompt.encode()) > policy["max_input_bytes"]):
                     raise ValueError("Select current ready chat baselines of the requested topologies within their limits")
                 sources[side] = (raw["task_id"], min(policy["max_concurrency"], policy["per_replica"], raw.get("max_concurrency", policy["per_replica"])))
-        pins = {}
+        pins, priced_resources = {}, {}
         for side, (tid, cap) in sources.items():
             frozen = self.control.replicas.freeze(tid)
             verified = self.control.replicas.authority(frozen)
+            if spec.gpu_pricing:
+                priced_resources[side] = serving_gpu_resources(frozen)
+                if not priced_resources[side]:
+                    raise ValueError("Each priced service requires its original GPU allocation")
             pin = {"service_id": services[side], "revision": getattr(spec, side + "_revision"), "task_id": tid, "snapshot_sha256": digest(frozen),
                    "model": frozen["model"], "candidate_digest": frozen["digest"], "launch_id": frozen["launch_id"], "test_id": frozen["test_id"]}
             if side == "single":
@@ -499,11 +539,16 @@ class ServingComparison:
             pins[side] = pin
             if (spec.concurrency or 1) > 1:
                 pin["routing_limit"] = cap
+        priced_nodes = {resource.rsplit(":gpu:", 1)[0] for resources in priced_resources.values() for resource in resources}
+        if spec.gpu_pricing and priced_nodes != spec.gpu_pricing.hourly_by_node.keys():
+            raise ValueError("Enter one GPU hourly rate for each allocated node")
         if len({p["model"] for p in pins.values()}) != 1:
             raise ValueError("The accepted model manifests differ")
         workload = {"prompt_sha256": sha(spec.prompt), "expected_sha256": sha(spec.expected_output),
                     "max_tokens": spec.max_tokens, "timeout_seconds": spec.timeout_seconds, "first_content_scope": FIRST_CONTENT_SCOPE}
         workload.update(spec.model_dump(include=set(COMPARISON_OPTIONS), exclude_none=True))
+        if priced_resources:
+            workload["gpu_resources_by_side"] = priced_resources
         origin = timing_origin(self.store.root, "local")
         if not origin:
             raise ValueError("The comparison timing host could not be verified")
@@ -626,7 +671,7 @@ class ServingComparison:
         with self.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
             original = self.control.requests.lookup(db, pin["service_id"], request.request_id)
-            receipt = self.control.requests.receipt(original) if original else {}
+            receipt = self.control.requests.receipt(original, db=db) if original else {}
             reason = self.receipt_reason(side, number, pin, request, original, receipt, reply, key)
             first = receipt.get("host_first_content_ns")
             if not reason and "first_content_scope" in workload and (type(first) is not int or not started <= first <= stopped):
@@ -709,7 +754,7 @@ class ServingComparison:
                 original = self.control.requests.lookup(db, sid, rid)
                 fault = step["reason"] if valid_reason(step["reason"]) else "receipt_changed"
                 try:
-                    receipt = self.control.requests.receipt(original) if original and not (fault and step["ended"] is None) else {}
+                    receipt = self.control.requests.receipt(original, db=db, transfer_cache=checked) if original and not (fault and step["ended"] is None) else {}
                 except (TypeError, ValueError):
                     receipt, fault = {}, "receipt_changed"
                 elapsed = step["elapsed_ms"]
@@ -848,14 +893,15 @@ class ServingComparison:
         return {"comparison_id": key, "status": status, "reason": reason, "next_step": len(steps) if status == "ready" else None,
                 **({"goodput_validation": self.validate_forecast(db, pins, workload, checked, rows, status, load_comparable, summary)}
                    if include_forecast and "forecast_from" in workload else {}),
-                **({"lifecycle_allocation": lifecycle_allocation(db, pins, steps, rows, summary, allocations, status, load_comparable, workload["lifecycle_skew_seconds"])}
+                **({"lifecycle_allocation": lifecycle_allocation(db, pins, steps, rows, summary, allocations, status, load_comparable,
+                                                                workload["lifecycle_skew_seconds"], workload.get("gpu_pricing"), workload.get("gpu_resources_by_side"))}
                    if include_allocation and "lifecycle_skew_seconds" in workload else {}),
                 "timing_scope": "host_serving_call_e2e", "traffic_scope": "pilot_managed_services_during_calls",
                 **({"load_comparable": load_comparable} if concurrency > 1 else {}),
                 **({"first_content_scope": FIRST_CONTENT_SCOPE} if has_first else {}),
                 "model_manifest_sha256": pins[baseline_side]["model"], "services": {s: {k: pins[s][k] for k in (
                     "service_id", "revision", "task_id", "launch_id", "test_id", "acceptance_sha256", "routing_limit") if k in pins[s]} for s in pins},
-                "workload": {k: workload[k] for k in (*WORKLOAD_FIELDS, *COMPARISON_OPTIONS, "forecast_from") if k in workload},
+                "workload": {k: workload[k] for k in (*WORKLOAD_FIELDS, *COMPARISON_OPTIONS, "forecast_from", "gpu_resources_by_side") if k in workload},
                 "rows": rows, "summary": summary, "other_requests": others}
 
     def task_reservations(self, db, pin):
@@ -891,6 +937,8 @@ class ServingComparison:
                 report = self.report(db, saved, checked, include_allocation=False, include_forecast=False)
                 entry = {"comparison_id": saved["id"], "status": report["status"],
                          **{s + "_service_id": p["service_id"] for s, p in report["services"].items()}}
+                if resources := report.get("workload", {}).get("gpu_resources_by_side"):
+                    entry["gpu_resources_by_side"] = resources
                 if report["status"] == "measured" and report.get("load_comparable") is not False and "first_content_slo_ms" in report["workload"]:
                     entry["forecast_protocol"] = {**report["workload"], **{s + "_revision": p["revision"] for s, p in report["services"].items()}}
                 comparisons.append(entry)

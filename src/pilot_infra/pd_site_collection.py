@@ -8,7 +8,7 @@ from .pd_rdma_events import check_records, sender_writes
 from .pd_rdma_targets import valid_queues, valid_receiver
 from .pd_site_aux import FIELDS as SAMPLE
 from .pd_site_aux import received_buffer
-from .pd_site_content import valid_content, valid_reuse
+from .pd_site_content import valid_content, valid_received_tokens, valid_reuse
 from .pd_site_prefill import valid_head_transfer
 from .store import digest
 
@@ -212,7 +212,8 @@ def check_decode_receipt(value):
             or "receiver_vf" in value and ("model_elf_sha256" not in value or not _valid_vf(value["receiver_vf"]))
             or type(value["route"]) is not dict or set(value["route"]) != route
             or type(value["ranks"]) is not list or not 1 <= len(value["ranks"]) <= 8
-            or any(type(row) is not dict or set(row) - {"reused_prefix", "receiver_mr", "receiver_queues"} not in (rank, rank | {"received_content", "received_location_sha256"})
+            or any(type(row) is not dict or set(row) - {"received_tokens", "reused_prefix", "receiver_mr", "receiver_queues"} not in (rank, rank | {"received_content", "received_location_sha256"})
+                   or "received_tokens" in row and ("reused_prefix" in row or not valid_received_tokens(row["received_tokens"], row.get("received_content")))
                    or "receiver_mr" in row and not valid_receiver(row["receiver_mr"], row.get("received_content"))
                    or "receiver_queues" in row and ("receiver_mr" not in row or not valid_queues(row["receiver_queues"]))
                    or "reused_prefix" in row and not valid_reuse(row["reused_prefix"], row.get("received_content"))
@@ -284,17 +285,24 @@ def _unequal_result(prefill, decode, layout=None):
                 return {**result, "missing_evidence": ["target_rank_mismatch"]}
             dst = receivers[edge["target"]]
             content = dst.get("received_content")
-            geometry.add(tuple(edge[k] for k in ("heads", "pages", "page_size", "buffers", "head_bytes")))
+            geometry.add((edge["heads"], edge["pages"], edge["page_size"], edge["buffers"], edge["head_bytes"], edge.get("input_tokens")))
             located = (isinstance(content, dict) and not content["state_buffers"] and not dst.get("reused_prefix")
                        and edge["destination_location_sha256"] == dst["received_location_sha256"]
                        and (content["pages"], content["kv_buffers"], content["kv_bytes"]) ==
                        (edge["pages"], edge["buffers"], edge["pages"] * edge["page_size"] * edge["buffers"] * edge["head_bytes"] * max(1, edge["heads"] // d)))
             matched = located and edge.get("payload_sha256") == content["payload_sha256"]
+            logical = edge.get("payload_sha256")
+            if edge["page_size"] > 1:
+                logical = edge.get("request_payload_sha256")
+                matched = bool(matched and logical and dst.get("received_tokens") == {
+                    "request_payload_sha256": logical, "input_tokens": edge.get("input_tokens"), "page_size": edge["page_size"]})
+            elif "received_tokens" in dst:
+                matched = False
             if matched and edge.get("target_layout_sha256") == content["layout_sha256"]:
                 projected.add(edge["target"])
                 if edge["heads"] < d:
                     key = edge["head_start"], edge["head_end"]
-                    replica_payloads.setdefault(key, set()).add((content["payload_sha256"], content["layout_sha256"]))
+                    replica_payloads.setdefault(key, set()).add((logical, content["layout_sha256"]))
             auxiliary = edge.get("aux_sends")
             if auxiliary and auxiliary == [s for s in writes if s["rank"] == edge["target"]]:
                 aux_targets.add(edge["target"])
@@ -323,7 +331,7 @@ def _unequal_result(prefill, decode, layout=None):
             elif layout is None:
                 gaps.append("reviewed_head_layout")
             else:
-                heads, _, page, buffers, size = next(iter(geometry))
+                heads, pages, page, buffers, size, tokens = next(iter(geometry))
                 physical = layout["connector"].get("source_rank_by_target")
                 replicas = max(1, p // heads)
                 expected_sources = [target // (d // p) for target in range(d)] if heads < p < d else None
@@ -332,23 +340,31 @@ def _unequal_result(prefill, decode, layout=None):
                 for edge in observed:
                     first = edge["prefill_rank"] // replicas * replicas
                     actual.append((list(range(first, first + replicas)), edge["decode_rank"], edge["head_start"], edge["head_end"]))
-                if ((heads, page, buffers, size) != (layout["kv_heads"], 1, 2 * layout["layer_end"], 2 * layout["connector"]["head_dim"])
+                if ((heads, page, buffers, size) != (layout["kv_heads"], layout.get("page_size", 1), 2 * layout["layer_end"], 2 * layout["connector"]["head_dim"])
                         or physical != expected_sources or physical is not None and any(type(rank) is not int for rank in physical)
                         or sorted(required) != sorted(actual)):
                     gaps.append("reviewed_head_layout")
                 else:
                     result.pop("reason")
                     return {**result, "status": "verified", "prefill_ranks": p, "verified_ranks": d,
+                            **({"page_size": page, "input_tokens": tokens, "padding_slots": pages * page - tokens} if page > 1 else {}),
                             **({"prefill_head_replicas": p // heads} if p > heads else {}),
                             **({"decode_head_replicas": d // heads} if d > heads else {}),
                             "target_layout_matched_ranks": sorted(projected)}
     return {**result, "missing_evidence": gaps}
 
 
-def transfer_verification(task, collection):
+def transfer_verification(task, collection, *, online_attempt=None):
     missing = {"status": "unconfirmed", "reason": "observation_missing"}
     try:
         review, plan = task["review"], task["plan"]
+        if online_attempt is not None:
+            from .pd_site_protocol import online_rank_capture
+
+            if (not online_rank_capture(plan) or type(online_attempt) is not str or not re.fullmatch("[0-9a-f]{32}", online_attempt)
+                    or online_attempt == task["acceptance_probe_id"]):
+                return missing
+            task = {**task, "acceptance_probe_id": online_attempt}
         if (type(collection) is not dict or collection.get("request_id") != task["acceptance_probe_id"]
                 or collection.get("run_id") != task["run_id"] or collection.get("review_digest") != review["digest"]
                 or digest(review["scope"]) != review["digest"] or digest(plan) != task["plan_digest"]
@@ -359,7 +375,7 @@ def transfer_verification(task, collection):
         source = ((collection.get("prefill") or {}).get("receipt") or {}).get("diagnostic") or {}
         if transport != "ssh_tcp" and not (native and any(type(row) is dict and "rdma_calls" in row for row in source.get("ranks", []))):
             return {**missing, "reason": "rdma_request_evidence_missing"}
-        commitment = (task.get("evidence") or {}).get("site_collection_sha256")
+        commitment = None if online_attempt is not None else (task.get("evidence") or {}).get("site_collection_sha256")
         if native:
             original = collection_digest(collection)
             if collection.get("native_capture_sha256") != original or commitment is not None and commitment != original:
@@ -405,9 +421,12 @@ def transfer_verification(task, collection):
             scope = review["scope"]
             layout = scope.get("kv_shard_layout")
             if layout is not None:
+                from .distributed_recipes import review_material
+
                 reviewed = {r["role"]: r for r in scope["nodes"]}
                 required = prefill_state_requirements(reviewed["prefill"]["pd_state_manifest"], reviewed["prefill"], nodes["prefill"]["gpu_ids"])
                 if (not head_slice_eligible(plan, layout) or any(required.values())
+                        or plan.get("pd_page_size", 1) != 1 and digest(review_material(plan, site=True)) != scope.get("commands_digest")
                         or not archived_head_slice_sources(layout, scope.get("head_slice_sources"))
                         or any(not r.get("pd_site_binding") or r["image_digest"] != layout["image_digest"]
                                or r["model_digest"] != layout["model_manifest_sha256"] for r in reviewed.values())):
@@ -421,6 +440,7 @@ def transfer_verification(task, collection):
         receiver_ranks = []
         target_ranks = []
         bound_ranks = []
+        bound_state_ranks = []
         sender_vf_ranks = []
         receiver_vf_ranks, paired_ranks = [], []
         destination = next(r for r in review["scope"]["nodes"] if r["role"] == "decode")
@@ -457,12 +477,18 @@ def transfer_verification(task, collection):
                     if observed["kv_target"] != {k: receiver[k] for k in ("coverage_sha256", "bytes")}:
                         return {**missing, "reason": "rdma_target_mismatch", "role": "decode", "rank": rank}
                     bound_ranks.append(rank)
+                if required[rank] and receiver and observed.get("state_target"):
+                    state = receiver.get("state")
+                    if not state or observed["state_target"] != {k: state[k] for k in ("coverage_sha256", "bytes")}:
+                        return {**missing, "reason": "rdma_target_mismatch", "role": "decode", "rank": rank}
+                    bound_state_ranks.append(rank)
                 queues = destinations[rank].get("receiver_queues")
                 if queues and receiver_vf and receiver_ns:
                     if not _vf_matches(receiver_vf, nodes["decode"], receiver_ns, queues["path"]):
                         return {**missing, "reason": "rdma_receiver_vf_mismatch", "role": "decode", "rank": rank}
                     receiver_vf_ranks.append(rank)
-                    if rank in sender_vf_ranks and rank in bound_ranks and observed.get("sender_peers") and not required[rank]:
+                    if (rank in sender_vf_ranks and rank in bound_ranks and observed.get("sender_peers")
+                            and (not required[rank] or rank in bound_state_ranks)):
                         peers = {(remote, local) for local, remote, generation in queues["peers"]}
                         if any(tuple(pair) not in peers for pair in observed["sender_peers"]):
                             return {**missing, "reason": "rdma_peer_mismatch", "role": "decode", "rank": rank}
@@ -473,9 +499,11 @@ def transfer_verification(task, collection):
             managed = _managed_rdma_request(task, collection, {"prefill": prefill, "decode": decode})
             aux = auxiliary_tcp_result(task, prefill, decode)["status"] == "matched"
             if (managed and aux and paired_ranks == list(range(len(destinations)))
-                    and all(not row["state_bytes"] and not row["aux_bytes"] for row in writes)):
+                    and all(not row["aux_bytes"] for row in writes)):
                 return {"status": "verified", "verified_ranks": len(destinations), "transport": "rdma",
                         "paired_queue_ranks": paired_ranks, "sender_work_requests": sum(row["work_requests"] for row in writes),
+                        **({"matched_state_ranks": bound_state_ranks, "sender_state_bytes": sum(row["state_bytes"] for row in writes)}
+                           if bound_state_ranks else {}),
                         "sender_kv_bytes": sum(row["kv_bytes"] for row in writes)}
             return {**missing, "reason": "rdma_request_evidence_missing", "application_content_ranks": len(writes),
                     "sender_work_requests": sum(row["work_requests"] for row in writes),
@@ -493,7 +521,7 @@ def transfer_verification(task, collection):
                        ([] if managed else ["managed_rdma_model_runtime"]) + ([] if aux else ["auxiliary_buffers"]))
                     + (["remote_write_range"] if len(target_ranks) != len(writes) else [])
                     + (["receiver_mr_generation"] if len(receiver_ranks) != len(writes) else [])
-                    + (["state_write_target"] if any(row["state_bytes"] for row in writes) else [])
+                    + (["state_write_target"] if any(row["state_bytes"] and i not in bound_state_ranks for i, row in enumerate(writes)) else [])
                     + (["auxiliary_write_target"] if any(row["aux_bytes"] for row in writes) else [])}
         if auxiliary_tcp_result(task, prefill, decode)["status"] != "matched":
             return {**missing, "reason": "auxiliary_unconfirmed"}

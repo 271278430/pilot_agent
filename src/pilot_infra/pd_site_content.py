@@ -34,6 +34,16 @@ def valid_reuse(value, suffix):
             and value["content"]["kv_bytes"] + suffix["kv_bytes"] <= 64 * 1024**2)
 
 
+def valid_received_tokens(value, content):
+    if (type(value) is not dict or set(value) != {"input_tokens", "page_size", "request_payload_sha256"}
+            or not valid_content(content) or content["state_buffers"]):
+        return False
+    page, tokens, payload = value["page_size"], value["input_tokens"], value["request_payload_sha256"]
+    return (type(page) is int and page in (2, 4) and type(tokens) is int and (content["pages"] - 1) * page < tokens <= content["pages"] * page
+            and type(payload) is str and re.fullmatch("[0-9a-f]{64}", payload) is not None
+            and (tokens % page != 0 or payload == content["payload_sha256"]))
+
+
 def _pilot_pd_ranges(pool, args, pages, slot, layers, prefix_tokens, input_ids):
     import hashlib
     import json

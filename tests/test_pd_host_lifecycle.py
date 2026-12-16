@@ -353,6 +353,8 @@ def test_unequal_tp_archive_replays_request_binding_and_commits_without_inventin
       for defect in ("missing_content", "missing_aux", "missing_commit") for rank in range(4)),
     *((2, 4, 2, defect, 3) for defect in ("replica_payload", "replica_layout", "destination", "missing_edge")),
     (2, 4, 2, "previous_sources", None),
+    (2, 4, 1, "previous_source_replicas", None),
+    *((2, 4, 1, case, 1) for case in ("paged_aligned", "paged_partial", "paged_count", "paged_content", "paged_padding")),
     *(pytest.param(p, d, h, None, None, id=f"prefill-replicas-{p}-{d}-{h}",
                    marks=pytest.mark.pilot_scenario("cross_node", workflow="unequal_tp_restore")) for p, d, h in ((2, 4, 1), (4, 8, 2))),
     *((4, 8, 2, defect, 1) for defect in ("source_replica_payload", "source_replica_layout", "equivalent_sender")),
@@ -360,12 +362,13 @@ def test_unequal_tp_archive_replays_request_binding_and_commits_without_inventin
 def test_head_slices_use_the_owner_review_original_request_and_two_node_restoration(
     host_site, monkeypatch, prefill_width, decode_width, kv_heads, defect, affected_rank,
 ):
-    from pilot_infra import pd_site_prefill
+    from pilot_infra import pd_site_decode, pd_site_prefill
     from pilot_infra.pd_site_adapter import archived_head_slice_sources, head_slice_scope
     from pilot_infra.pd_site_prefill import (
         ALIGNED_SLICE_SOURCES,
         DECODE_REPLICA_SLICE_SOURCES,
         SLICE_SOURCES,
+        TOKEN_SLICE_SOURCES,
         TP2_TP4_SLICE_SOURCES,
     )
     from pilot_infra.store import digest
@@ -378,11 +381,20 @@ def test_head_slices_use_the_owner_review_original_request_and_two_node_restorat
     observations = {s: domain.infra.resources.latest(s) for s in servers}
     catalog = (domain, servers, observations, models, images)
     decode_devices = [1, 3, 5, 7] if kv_heads < decode_width == 4 else list(range(decode_width))
-    previous = defect == "previous_sources"
+    previous = defect in ("previous_sources", "previous_source_replicas")
+    previous_pins = TOKEN_SLICE_SOURCES if defect == "previous_source_replicas" else DECODE_REPLICA_SLICE_SOURCES
+    current_decode = pd_site_decode.PAGED_AUX_SOURCES
     if previous:
-        monkeypatch.setattr(pd_site_prefill, "SLICE_SOURCES", DECODE_REPLICA_SLICE_SOURCES)
+        monkeypatch.setattr(pd_site_prefill, "SLICE_SOURCES", previous_pins)
+        monkeypatch.setattr(pd_site_decode, "PAGED_AUX_SOURCES", pd_site_decode.AUX_SOURCES)
         defect = None
     raw = plan(asymmetric_catalog(catalog, list(range(prefill_width)), decode_devices, heads=kv_heads, dtype="bfloat16"))
+    page = 1
+    if defect and defect.startswith("paged_"):
+        page = raw["pd_page_size"] = 2 if defect == "paged_aligned" else 4
+        if defect in ("paged_partial", "paged_aligned"):
+            defect = None
+    tokens = 3 if page == 4 else page
     fanout = decode_width // prefill_width
     heads_per_target = max(1, kv_heads // decode_width)
     first_heads = [target * kv_heads // decode_width for target in range(decode_width)]
@@ -414,13 +426,23 @@ def test_head_slices_use_the_owner_review_original_request_and_two_node_restorat
         role, result = reply["scope"]["role"], reply["result"]
         layout = scope["kv_shard_layout"]
         buffers, heads, unit = 2*layout["layer_end"], layout["kv_heads"], 2*layout["connector"]["head_dim"]
-        size = buffers * heads_per_target * unit
+        size = buffers * heads_per_target * unit * page
         if role == "decode":
             for rank in result["ranks"]:
                 index = rank["rank"]
                 rank.update(received_location_sha256=digest(["destination",index]), received_content={
                     "pages":1, "kv_buffers":buffers, "segments":buffers, "state_buffers":0, "state_bytes":0,
                     "kv_bytes":size, "layout_sha256":layout_hash(index), "payload_sha256":payload_hash(index)})
+                if page > 1:
+                    rank["received_tokens"] = {"input_tokens":tokens, "page_size":page, "request_payload_sha256":payload_hash(index)}
+                    if tokens < page:
+                        rank["received_content"]["payload_sha256"] = digest(["with padding",index // fanout])
+                    if index == affected_rank and defect == "paged_count":
+                        rank["received_tokens"]["input_tokens"] -= 1
+                    if index == affected_rank and defect == "paged_content":
+                        rank["received_tokens"]["request_payload_sha256"] = digest("wrong valid token")
+                    if index == affected_rank and defect == "paged_padding":
+                        rank["received_content"]["payload_sha256"] = digest("wrong terminal padding")
                 if index == affected_rank:
                     if defect == "layout":
                         rank["received_content"]["layout_sha256"] = digest("different received layout")
@@ -448,10 +470,14 @@ def test_head_slices_use_the_owner_review_original_request_and_two_node_restorat
                 if defect == "equivalent_sender" and row["rank"] < 2:
                     target = (target + fanout) % (2 * fanout)
                 row["completed_slices"].append({"target":target, "target_tp":decode_width, "heads":heads, "head_start":first_heads[target],
-                    "head_end":first_heads[target]+heads_per_target, "pages":1, "page_size":1, "buffers":buffers,
+                    "head_end":first_heads[target]+heads_per_target, "pages":1, "page_size":page, "buffers":buffers,
                     "head_bytes":unit, "completed_bytes":size, "source_location_sha256":digest(["source",row["rank"]]),
                     "destination_location_sha256":digest(["destination",target]), "payload_sha256":payload_hash(target),
                     "target_layout_sha256":layout_hash(target), "aux_sends":[{**s,"rank":target} for s in sends]})
+                if page > 1:
+                    row["completed_slices"][-1].update(input_tokens=tokens, request_payload_sha256=payload_hash(target))
+                    if tokens < page:
+                        row["completed_slices"][-1]["payload_sha256"] = digest(["with padding",row["rank"]])
             if defect == "width":
                 row["completed_slices"][-1]["head_end"] += 1
             if defect == "wrong_source":
@@ -460,12 +486,15 @@ def test_head_slices_use_the_owner_review_original_request_and_two_node_restorat
     result = call("start", task_id=tid, expected_digest=reviewed["review_digest"])
     if previous:
         monkeypatch.setattr(pd_site_prefill, "SLICE_SOURCES", SLICE_SOURCES)
-        assert result["review"]["scope"]["head_slice_sources"]["prefill"] == DECODE_REPLICA_SLICE_SOURCES
+        monkeypatch.setattr(pd_site_decode, "PAGED_AUX_SOURCES", current_decode)
+        assert result["review"]["scope"]["head_slice_sources"] == {"prefill":previous_pins, "decode":pd_site_decode.AUX_SOURCES}
     summary = call("inspect", task_id=tid, run_id=result["run_id"])["formal_run"]
     assert summary["request_verified"] is (defect is None), summary
     if not defect:
         assert (summary["prefill_ranks"], summary["decode_ranks"]) == (prefill_width, decode_width)
         verification = summary["transfer_verification"]
+        if page > 1:
+            assert (verification["page_size"], verification["input_tokens"], verification["padding_slots"]) == (page, tokens, page - tokens)
         assert [(r["prefill_rank"], r["decode_rank"], r["head_start"], r["head_end"])
                 for r in verification["completed_slices"]] == expected_routes
         assert verification["target_layout_matched_ranks"] == verification["auxiliary_matched_ranks"] == list(range(decode_width))
@@ -478,12 +507,12 @@ def test_head_slices_use_the_owner_review_original_request_and_two_node_restorat
         ranks = result["site_collection"]["decode"]["receipt"]["ranks"]
         assert [(r["rank"], r["gpu_id"], r["request_id"]) for r in ranks] == [
             (i, device, result["acceptance_probe_id"]) for i, device in enumerate(decode_devices)]
-        aligned = {**scope["head_slice_sources"], "prefill": ALIGNED_SLICE_SOURCES}
-        assert archived_head_slice_sources(scope["kv_shard_layout"], aligned) is (kv_heads >= decode_width)
-        decode_pins = {**scope["head_slice_sources"], "prefill": DECODE_REPLICA_SLICE_SOURCES}
-        assert archived_head_slice_sources(scope["kv_shard_layout"], decode_pins) is (kv_heads >= prefill_width)
-        legacy = {**scope["head_slice_sources"], "prefill": TP2_TP4_SLICE_SOURCES}
-        assert archived_head_slice_sources(scope["kv_shard_layout"], legacy) is ((prefill_width, decode_width) == (2, 4) and kv_heads >= decode_width)
+        aligned = {"decode":pd_site_decode.AUX_SOURCES, "prefill": ALIGNED_SLICE_SOURCES}
+        assert archived_head_slice_sources(scope["kv_shard_layout"], aligned) is (page == 1 and kv_heads >= decode_width)
+        decode_pins = {**aligned, "prefill": DECODE_REPLICA_SLICE_SOURCES}
+        assert archived_head_slice_sources(scope["kv_shard_layout"], decode_pins) is (page == 1 and kv_heads >= prefill_width)
+        legacy = {**aligned, "prefill": TP2_TP4_SLICE_SOURCES}
+        assert archived_head_slice_sources(scope["kv_shard_layout"], legacy) is (page == 1 and (prefill_width, decode_width) == (2, 4) and kv_heads >= decode_width)
         assert not archived_head_slice_sources(scope["kv_shard_layout"], {**legacy, "decode": {}})
         assert summary["auxiliary_tcp"]["status"] == "matched"
         changed = copy.deepcopy(result)
@@ -500,6 +529,8 @@ def test_head_slices_use_the_owner_review_original_request_and_two_node_restorat
                         "source_replica_layout": "replica_content_mismatch", "missing_edge": "source_target_head_ranges"}.get(defect)
         if expected_gap:
             assert expected_gap in failure["missing_evidence"]
+        if page > 1:
+            assert "received_slice_content" in failure["missing_evidence"]
     if previous or kv_heads < prefill_width and not defect:
         runtime.fail = "restoration"
         stranded = call("stop", task_id=tid)
@@ -522,6 +553,8 @@ def test_head_slices_use_the_owner_review_original_request_and_two_node_restorat
         if action in {"admit", "launch"}:
             role = request["scope"]["role"]
             assert request["body"]["head_slice_sources"] == scope["head_slice_sources"][role]
+            command = request["body"]["material"]["commands"][role]
+            assert command.count("--page-size") == 1 and command[command.index("--page-size") + 1] == str(page)
 
 
 @pytest.mark.parametrize(("hybrid", "chunked", "cache"), [pytest.param(False, False, None, marks=pytest.mark.pilot_scenario("cross_node", workflow="pd_request_restore")), (True, False, None),
@@ -587,9 +620,9 @@ def test_formal_host_accepts_the_two_sealed_collectors_after_a_device_buffer_cop
         directory.mkdir()
         window = {"scope": scope, "request_id": marker, "engine_identity": identity, "complete": True,
                   "watermarks": marks, "packets": packets}
-        capture = SimpleNamespace(lock=threading.RLock(), folder=directory, scope=scope, frozen=frozen, thread=True,
+        capture = SimpleNamespace(lock=threading.RLock(), window_folder=directory, scope=scope, frozen=frozen, thread=True,
                                   closed=False, failed=False, marker=marker, sources=frozen["loaded_sources"],
-                                  packets=packets, final_marks=marks, lease=task["deadline"], _seal=lambda *_: window, close=lambda: None)
+                                  packets=packets, final_marks=marks, lease=task["deadline"], _seal=lambda *_: window, finish=lambda: None)
         if role == "decode":
             reply["result"] = pd_site_capture.SiteDecodeCapture.collect(capture, request)
         else:
@@ -702,9 +735,12 @@ def test_owner_exports_both_rdma_qualification_profiles_without_a_deployment_gra
 
 @pytest.mark.pilot_scenario("cross_node")
 @pytest.mark.parametrize("defect", [pytest.param(None, marks=pytest.mark.pilot_scenario("cross_node", workflow="managed_rdma_restore")),
-                                    "lost_approval", "holder_changed", "different_init", "wrong_elf", "missing_aux"])
+                                    "lost_approval", "holder_changed", "different_init", "wrong_elf", "missing_aux",
+                                    "mamba", "mamba_missing_write", "mamba_wrong_slot", "mamba_cross_write",
+                                    "mamba_other_queue", "mamba_old_sources", "mamba_swapped_targets"])
 def test_owner_runs_a_reviewed_rdma_model_and_rechecks_the_archived_request(host_site, defect):
     from pilot_infra.pd_rdma_targets import _pilot_rdma_coverage
+    from pilot_infra.pd_site_decode import DECODE, RDMA_STATE_SOURCES
     from pilot_infra.rdma_topology import sender_vf_profile
     from tests.test_distributed_planning import plan as rdma_plan
     from tests.test_pd_rdma_candidate import add_queue_path, target_call
@@ -713,6 +749,8 @@ def test_owner_runs_a_reviewed_rdma_model_and_rechecks_the_archived_request(host
     topology = rdma_plan()
     nodes = json.loads(path.read_text())["nodes"]
     models, vfs = {}, {}
+    hybrid = str(defect).startswith("mamba")
+    success = defect in {None, "mamba"}
     for index, node in enumerate(topology["nodes"]):
         role, sid = node["role"], node["server_id"]
         namespace = {"boot_id": "10000000-0000-0000-0000-000000000001", "name": "assigned", "device": 4,
@@ -721,6 +759,8 @@ def test_owner_runs_a_reviewed_rdma_model_and_rechecks_the_archived_request(host
         vfs[role] = sender_vf_profile({"namespace": namespace, "verbs": {"mlx5_0": {"name": "uverbs0", "major_minor": "231:48"}}})
         models[role] = {"holder_profile_sha256": str(index + 2) * 64, "native_elf_sha256": str(index + 4) * 64,
                         "sglang_package": "/opt/site/sglang"}
+        if role == "decode" and hybrid and defect != "mamba_old_sources":
+            models[role]["decode_source_sha256"] = RDMA_STATE_SOURCES[DECODE]
     write_config(path.parent.parent, nodes)
     approved = False
 
@@ -729,6 +769,8 @@ def test_owner_runs_a_reviewed_rdma_model_and_rechecks_the_archived_request(host
         model = models[role]
         if action == "inventory":
             result["rdma_model"] = dict(model)
+            if role == "prefill" and hybrid:
+                result["pd_state_manifest"]["ranks"][0]["required_types"] = ["mamba"]
         elif action == "admit":
             assert runtime.calls[-1][2]["body"]["rdma_model"] == model
             result["asset_digests"] = approved
@@ -742,11 +784,25 @@ def test_owner_runs_a_reviewed_rdma_model_and_rechecks_the_archived_request(host
             source.update(sender_vf=vfs[role], model_elf_sha256=model["native_elf_sha256"])
             room = source["route"]["bootstrap_room"]
             for row in source["ranks"]:
-                records = add_queue_path(target_call("a" * 64, row["transfer_source"]["kv_bytes"], room=room, rank=row["rank"]))
+                if defect == "mamba_swapped_targets":
+                    row["transfer_source"]["state_bytes"] = row["transfer_source"]["kv_bytes"]
+                kv_tag = "b" if defect == "mamba_swapped_targets" else "a"
+                records = add_queue_path(target_call(kv_tag * 64, row["transfer_source"]["kv_bytes"], room=room, rank=row["rank"]))
                 index = next(i for i, event in enumerate(records) if event[0] == "doorbell")
                 records[index][4] = 0
                 records.insert(index, ["peer_route", 1, 6, "7" * 64, "8" * 64, 21])
                 row["rdma_calls"] = [records]
+                if hybrid:
+                    tag = "a" if defect in {"mamba_cross_write", "mamba_swapped_targets"} else "b"
+                    state = add_queue_path(target_call(tag * 64, row["transfer_source"]["state_bytes"],
+                                                       room=room, rank=row["rank"], call=2, component=1, chain=9))
+                    if defect == "mamba_missing_write":
+                        state.pop(next(i for i, event in enumerate(state) if event[0] == "target"))
+                    index = next(i for i, event in enumerate(state) if event[0] == "doorbell")
+                    state[index][4] = 0
+                    peer = "5" if defect == "mamba_other_queue" else "8"
+                    state.insert(index, ["peer_route", 2, 9, "7" * 64, peer * 64, 21])
+                    row["rdma_calls"].append(state)
         elif action == "collect":
             result.update(receiver_vf=vfs[role], model_elf_sha256="0" * 64 if defect == "wrong_elf" else model["native_elf_sha256"])
             if defect == "missing_aux":
@@ -755,10 +811,20 @@ def test_owner_runs_a_reviewed_rdma_model_and_rechecks_the_archived_request(host
                 row["receiver_mr"] = {**_pilot_rdma_coverage([("a" * 64, 256, row["received_content"]["kv_bytes"])]),
                                       "generation_sha256": "c" * 64}
                 row["receiver_queues"] = {"path": vfs[role]["path"], "peers": [["8" * 64, "7" * 64, 17]]}
+                if hybrid:
+                    if defect == "mamba_swapped_targets":
+                        row["received_content"]["state_bytes"] = row["received_content"]["kv_bytes"]
+                    slot_start = 260 if defect == "mamba_wrong_slot" else 256
+                    row["receiver_mr"]["state"] = {**_pilot_rdma_coverage([("b" * 64, slot_start, row["received_content"]["state_bytes"])]),
+                                                   "generation_sha256": "d" * 64}
 
     runtime.mutate = observe
     tid = call("create", **topology)["id"]
     pending = call("review", task_id=tid)
+    if defect == "mamba_old_sources":
+        assert (not pending.get("review_digest") and pending["site_enrollment"]["purpose"] == "rdma_runtime_qualification"
+                and not pending["site_enrollment"]["model_launch_authorized"] and not lock_count(data))
+        return
     exported = pending["site_enrollment"]
     assert pending["review_digest"] is None and exported["purpose"] == "rdma_model_deployment"
     assert exported["model_launch_authorized"] is False and exported["requires_site_approval"]
@@ -776,9 +842,19 @@ def test_owner_runs_a_reviewed_rdma_model_and_rechecks_the_archived_request(host
         assert not lock_count(data) and not any(action == "launch" for _, action, _ in runtime.calls)
         return
     task = call("start", task_id=tid, expected_digest=reviewed["review_digest"])
-    if defect is None:
+    if success:
         assert task["status"] == "running", task.get("site_collection")
-        assert call("stop", task_id=tid)["restored"]
+        if hybrid:
+            runtime.fail = "restoration"
+            assert not call("stop", task_id=tid)["restored"] and lock_count(data) > 0
+            previous = len(runtime.calls)
+            runtime.fail = None
+            closed = call("recover", task_id=tid)
+            assert closed["restored"] and closed["run_id"] == task["run_id"] and call("recover", task_id=tid) == closed
+            assert all(action in {"fence", "settle", "close_observation", "restoration"} and req["scope"]["run_id"] == task["run_id"]
+                       for _, action, req in runtime.calls[previous:])
+        else:
+            assert call("stop", task_id=tid)["restored"]
         for field in ("holder_profile_sha256", "container_id", "runtime_sha256"):
             changed = copy.deepcopy(task)
             changed["rdma_launches"]["decode"][field] = "0" * 64
@@ -787,10 +863,12 @@ def test_owner_runs_a_reviewed_rdma_model_and_rechecks_the_archived_request(host
         assert task["status"] == "failed" and task["restored"]
         assert sum(action == "probe" for _, action, _ in runtime.calls) == int(defect != "different_init")
     summary = call("inspect", task_id=tid, run_id=task["run_id"])["formal_run"]
-    assert summary["request_verified"] is (defect is None)
+    assert summary["request_verified"] is success
     assert all(summary["restored_roles"].values()) and not lock_count(data)
-    if defect is None:
+    if success:
         assert summary["transfer_verification"]["transport"] == "rdma" and summary["transfer_verification"]["paired_queue_ranks"] == [0]
+        if hybrid:
+            assert summary["transfer_verification"]["matched_state_ranks"] == [0] and summary["transfer_verification"]["sender_state_bytes"] == 4
 
 
 def test_owner_can_enroll_exact_profiles_before_admission_and_ready_reviews_expire(host_site):

@@ -60,9 +60,9 @@ python3 -I -S -B "$SITE_RUNTIME" check-rdma-holder --state-dir "$CONTROL_STATE" 
 
 该命令先核对原容器与命名空间，并检查同一 Docker daemon 上其他容器对该命名空间的使用，再核对每张 VF 的字符设备。最后重读原代次。输出列出首个缺项，全部通过时附容器运行身份及登记摘要。该检查只读，可在同一任务中重复执行。[站点容器核查](../src/pilot_infra/pd_site_rdma_holder.py)
 
-正式 RDMA 模型运行使用两台 MUSA 节点、每台一个已分配的 VF、等宽 TP 和仅含 KV 的模型。两端站点分别完成以下登记。
+正式 RDMA 模型运行使用两台 MUSA 节点、每台一个已分配的 VF、等宽 TP，支持纯 KV 以及 KV 加 Mamba 状态的配方。两端站点分别完成以下登记。
 
-1. 在观察端本次计划的 `inventory/PLAN_DIGEST-ROLE.json` 结果中加入 `rdma_model`。其 `holder_profile_sha256` 取本站持有者核验返回的配方摘要，`native_elf_sha256` 取固定传输库的内容摘要，`sglang_package` 填写批准镜像内的绝对包路径。
+1. 在观察端本次计划的 `inventory/PLAN_DIGEST-ROLE.json` 结果中加入 `rdma_model`。其 `holder_profile_sha256` 取本站持有者核验返回的配方摘要，`native_elf_sha256` 取固定传输库的内容摘要，`sglang_package` 填写批准镜像内的绝对包路径。需要传送 Mamba 状态时，把导出清单的 `application_capture.decode_source_sha256` 登记为 Decode 端 `rdma_model.decode_source_sha256`。审批绑定这份采集源码，接收端按本次请求的实际状态槽核对注册范围。
 2. Owner 重新审阅。在两端准入前可分别下载 `purpose=rdma_model_deployment` 配方。管理员核对模型和镜像、捕获通道、设备和限额，设置本站 `expires_at` 为 Unix 秒时间戳。控制端只在批准期限覆盖任务租约时接受模型启动。此前资格容器的审批仅用于资格实验。
 3. 启动前的观察登记沿用相同 `rdma_model` 和 `native_elf_sha256`。Prefill 另填 `rdma_sender_vf`，Decode 填 `rdma_receiver_vf`，均含本站命名空间和按 HCA 登记的 verbs 设备。运行时两端观察登记引用同一份 Host 审阅范围。控制端与观察端分别核对模型容器的初始进程代次，随后逐 rank 核对实际传输库、请求页、收发队列及 Decode 提交。
 4. 在原任务停止、恢复并核对双方回执。站点控制只回收本次模型组件，并复核原命名空间持有者。两端未结算时，主机保留资源锁。[受管模型](../src/pilot_infra/pd_site_rdma_model.py) · [站点生命周期](../tests/test_pd_host_lifecycle.py)

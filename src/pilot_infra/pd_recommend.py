@@ -635,9 +635,10 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
         ray_options, ray_checks = _ray_advice(service, ray_drafts, matches, images_by_node, inventory, observations, executors, locks)
         options.extend(ray_options)
         blocked.update(ray_checks)
+    prefill_context_checks = []
     for node_id, row in inventory.items():
         single, checks, measurements = single_node_candidates(request, registered[node_id], row, observations[node_id],
-                                                             executors[node_id], matches, images, service.root)
+                                                             executors[node_id], matches, images, service.root, prefill_context_checks=prefill_context_checks)
         options.extend(single)
         calibration.extend(measurements)
         blocked.update(checks)
@@ -677,6 +678,8 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
                 target["trial_blocker"] = gap
                 blocked.add(gap)
     advice = advice_result(request, options, blocked, exploratory, hybrid_capacity=capacity, calibration=measurement_plan)
+    if prefill_context_checks:
+        advice["prefill_context_checks"] = prefill_context_checks
     if ray_scan_truncated:
         advice["ray_scan_truncated"] = True
     if advice["preferred"]:

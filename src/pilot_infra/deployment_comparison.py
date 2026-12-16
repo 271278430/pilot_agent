@@ -363,10 +363,16 @@ def load_run(service, db, summary, *, max_bytes=None, optimization=None, operato
         try:
             if plan["serving"].get("prefill_token_budget") is not None:
                 scheduler_args(plan["serving"], assets["image"]["engine"], assets["image"])
-            checked = verify_layout(plan, geometry, candidate["digest"], capture["sample"], capture["raw"], benchmark.model_vocabulary(assets["model"]))
+            checked = verify_layout(plan, geometry, candidate["digest"], capture["sample"], capture["raw"], benchmark.model_vocabulary(assets["model"]),
+                                    archived_routing=capture.get("expert_routing"))
         except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
             raise Incomparable("parallel_execution_unverified") from exc
+        routing = checked.pop("expert_routing", None)
         require(all(capture.get(k) == v for k, v in checked.items()), "parallel_execution_unverified")
+        if "expert_routing" in capture:
+            require(routing is not None and isinstance(capture["expert_routing"], list), "parallel_execution_unverified")
+        if routing is not None:
+            summary["expert_routing"] = routing
         summary.update(layout_reference(layout, geometry), rank_evidence_sha256=capture["raw_sha256"])
         conditions["layout_sha256"] = summary["layout_sha256"]
         if "prefill_measurement" in checked:

@@ -26,6 +26,7 @@ import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 try:
@@ -1675,8 +1676,7 @@ def watch_service(root, task_id, launch_id):
         if record.get("stopped") or record.get("labels", {}).get("pilot.infra.launch") != launch_id:
             return
         if cancelled(root, launch_id, record["deadline"]):
-            with path_in(root, "node-mutation.lock").open("a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+            with mutation_lock(root):
                 state = state_path(root, task_id)
                 if not state.is_file():
                     return
@@ -1688,6 +1688,22 @@ def watch_service(root, task_id, launch_id):
                 stop_service(root, task_id, expected_launch=launch_id)
             return
         time.sleep(0.2)
+
+
+@contextmanager
+def mutation_lock(root, name="node-mutation.lock"):
+    with path_in(root, name).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def start_service_watchdog(root, task_id, operation_id):
+    watcher = subprocess.Popen(
+        [sys.executable, __file__, "watch", str(root), task_id, operation_id, (_IMAGE_STORE or {}).get("sha256", "")],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+    )
+    return {"pid": watcher.pid, "boot_id": boot(),
+            "start_ticks": Path("/proc/" + str(watcher.pid) + "/stat").read_text().rsplit(")", 1)[1].split()[19]}
 
 
 def digest(value):
@@ -3560,32 +3576,34 @@ def archive_startup_cgroup(root, obj, receipt):
         labels = receipt["labels"]
         operation = labels["pilot.infra.launch"]
         path = journal(root, operation)
-        row = json.loads(path.read_text())
-        request = row["request"]
-        expected = launch_labels(root, request["task_id"], request["candidate"]["digest"], operation)
         action = "calibrate" if receipt.get("kind") == "capacity_calibration" else "launch"
-        if (labels != expected or row.get("operation_id") != operation or request["action"] != action
-                or row.get("status") != "running" or row.get("request_digest") != digest(request)
-                or request["boot_id"] != receipt["boot_id"] or request["machine_identity"] != receipt["machine_identity"]):
-            return
         sample = startup_cgroup_sample(obj, receipt)
         if sample is None:
             return
         binding, observed = sample
-        previous = row.get("startup_cgroup_v2")
-        if previous and (previous["binding"] != binding or previous["labels"] != expected or previous["boot_id"] != request["boot_id"]):
-            return
-        row["startup_cgroup_v2"] = {
-            "binding": binding, "labels": expected, "boot_id": request["boot_id"],
-            "first": previous["first"] if previous else observed, "latest": observed,
-            "sample_count": previous["sample_count"] + 1 if previous else 1,
-        }
-        atomic(path, row)
+        guard = mutation_lock(root) if action == "calibrate" else nullcontext()
+        with guard:
+            row = json.loads(path.read_text())
+            request = row["request"]
+            expected = launch_labels(root, request["task_id"], request["candidate"]["digest"], operation)
+            if (labels != expected or row.get("operation_id") != operation or request["action"] != action
+                    or row.get("status") != "running" or row.get("failure_log") or row.get("request_digest") != digest(request)
+                    or request["boot_id"] != receipt["boot_id"] or request["machine_identity"] != receipt["machine_identity"]):
+                return
+            previous = row.get("startup_cgroup_v2")
+            if previous and (previous["binding"] != binding or previous["labels"] != expected or previous["boot_id"] != request["boot_id"]):
+                return
+            row["startup_cgroup_v2"] = {
+                "binding": binding, "labels": expected, "boot_id": request["boot_id"],
+                "first": previous["first"] if previous else observed, "latest": observed,
+                "sample_count": previous["sample_count"] + 1 if previous else 1,
+            }
+            atomic(path, row)
     except (OSError, ValueError, KeyError, TypeError):
         return
 
 
-LAYOUT_WORKER_SHA256 = "84d5ef704077759d0c0f4bf03a60549b4dd2c659c871a103d5c6d39a3d2d6691"
+LAYOUT_WORKER_SHA256 = "6b08e4645cb7a6401337a994d1f50f60a28fa05d90fa9dff3cf0b4cb1bd8101f"
 PREFILL_WORKER_SHA256 = "77b7f3ec1bf01198eae8a8cb5d006996d368f9cf7aab83c4d5115363cab07725"
 LAYOUT_BOOT = """import os,runpy,sys,tempfile
 from pathlib import Path
@@ -3611,7 +3629,9 @@ print(json.dumps(rows,separators=(',',':')))"""
 
 def layout_observer_available(image, serving):
     environment = image.get("environment") or {}
-    return bool(serving.get("parallel") and serving.get("disable_cuda_graph") is True and image.get("engine") == "vllm"
+    layout = serving.get("parallel")
+    return bool(layout and layout.get("prefill_context_parallel_size", 1) == 1
+                and serving.get("disable_cuda_graph") is True and image.get("engine") == "vllm"
                 and image.get("platform") == "cuda" and (environment.get("packages") or {}).get("vllm") == "0.10.2"
                 and "--worker-cls" in (environment.get("cli_diagnostics", {}).get("vllm_server_help", {}).get("available_flags") or []))
 
@@ -3638,7 +3658,7 @@ def observed_layout_command(command, candidate, image, source):
     return ["python3", "-B", "-c", LAYOUT_BOOT, source, candidate["digest"], *command[3:]]
 
 
-def parallel_args(layout, count, engine):
+def parallel_args(layout, count, engine, image=None):
     if layout is None:
         return ["--tp-size" if engine == "sglang" else "--tensor-parallel-size", str(count)]
     degrees = ("tensor_parallel_size", "pipeline_parallel_size", "prefill_context_parallel_size", "decode_context_parallel_size")
@@ -3647,6 +3667,9 @@ def parallel_args(layout, count, engine):
     tp, pp, pcp, dcp = values = [layout.get(key, 1 if key != "tensor_parallel_size" else None) for key in degrees]
     if any(type(value) is not int or not 1 <= value <= 16 for value in values) or pp * pcp * tp != count:
         raise ValueError("TP × PP × prefill CP must match the number of reserved devices")
+    if (pcp > 1 and (image or {}).get("platform") == "cuda"
+            and (((image or {}).get("environment") or {}).get("packages") or {}).get("vllm") == "0.10.2"):
+        raise ValueError("CUDA vLLM 0.10.2 不支持 Prefill 上下文并行")
     if (pcp == 1 and tp % dcp) or (pcp > 1 and dcp not in (1, pcp, tp * pcp)):
         raise ValueError("Decode context group does not fit the TP and prefill context dimensions")
     stages = layout.get("pipeline_layers", [])
@@ -4078,7 +4101,7 @@ def node_engine_command(request, operation_id, page_size):
             cmd += ["--disable-cuda-graph"]
     else:
         cmd += [
-            *parallel_args(s.get("parallel"), len(gpu_ids), "vllm"),
+            *parallel_args(s.get("parallel"), len(gpu_ids), "vllm", request.get("image")),
             "--max-model-len",
             str(s["context_length"]),
             "--gpu-memory-utilization",
@@ -4090,6 +4113,16 @@ def node_engine_command(request, operation_id, page_size):
 
 
 def launch(root, request, operation_id):
+    if request.get("action") == "calibrate":
+        return run_calibration(root, request, operation_id)
+    return create_service(root, request, operation_id)
+
+
+class ServiceAlreadyOwned(ValueError):
+    pass
+
+
+def create_service(root, request, operation_id):
     task_id = request["task_id"]
     calibration = request.get("action") == "calibrate"
     cpu_args = cpu_set_args(request.get("limits", {}))
@@ -4128,6 +4161,16 @@ def launch(root, request, operation_id):
         calibration_workload(request.get("workload"), s)
         space = calibration_space(request["limits"])
     page_size = checked_page_size(s, request.get("reviewed_page_size"), recipe.get("engine"))
+    state = state_path(root, task_id)
+    if state.is_file():
+        prior = json.loads(state.read_bytes())
+        if (calibration or prior.get("kind") == "capacity_calibration") and not prior.get("stopped"):
+            raise ServiceAlreadyOwned("Original task still owns its service receipt")
+        if prior.get("kind") == "capacity_calibration":
+            original = journal(root, prior["labels"]["pilot.infra.launch"])
+            saved = json.loads(original.read_bytes()) if original.is_file() else {}
+            if not (saved.get("status") == "completed" or saved.get("status") in {"failed", "cancelled"} and saved.get("cleanup_confirmed") is True):
+                raise ServiceAlreadyOwned("Original calibration receipt is awaiting settlement")
     operator, operator_source = operator_material(root, request, operation_id)
     image = json.loads(docker(["image", "inspect", request["image"]["digest"]]).stdout)[0]
     if (calibration or operator) and image["Config"].get("Volumes"):
@@ -4351,6 +4394,11 @@ def launch(root, request, operation_id):
             raise ValueError("Original operator module workspace already exists")
         record.update(operator_mount=operator, operator_path=str(operator_file))
     atomic(state_path(root, task_id), record)
+    if calibration:
+        record["watchdog"] = start_service_watchdog(root, task_id, operation_id)
+        atomic(state_path(root, task_id), record)
+        if cancelled(root, operation_id, request["deadline"]):
+            raise InterruptedError("Calibration cancelled before device reservation")
     if operator:
         with os.fdopen(os.open(operator_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o444), "wb") as stream:
             info = os.fstat(stream.fileno())
@@ -4374,21 +4422,9 @@ def launch(root, request, operation_id):
             network_args += ["--label", k + "=" + v]
         record["network_id"] = docker([*network_args, network_name]).stdout.strip()
         atomic(state_path(root, task_id), record)
-    watcher = subprocess.Popen(
-        [sys.executable, __file__, "watch", str(root), task_id, operation_id, (_IMAGE_STORE or {}).get("sha256", "")],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    record["watchdog"] = {
-        "pid": watcher.pid,
-        "boot_id": boot(),
-        "start_ticks": Path("/proc/" + str(watcher.pid) + "/stat")
-        .read_text()
-        .rsplit(")", 1)[1]
-        .split()[19],
-    }
-    atomic(state_path(root, task_id), record)
+    if not calibration:
+        record["watchdog"] = start_service_watchdog(root, task_id, operation_id)
+        atomic(state_path(root, task_id), record)
     docker_args = [
         "create",
         "--name",
@@ -4436,6 +4472,8 @@ def launch(root, request, operation_id):
     for k, v in environment.items():
         docker_args += ["-e", k + "=" + v]
     if calibration:
+        if cancelled(root, operation_id, request["deadline"]):
+            raise InterruptedError("Calibration cancelled before container creation")
         record["create_attempted"] = True
         atomic(state_path(root, task_id), record)
     container_id = docker([*docker_args, image["Id"], *cmd[1:]]).stdout.strip()
@@ -4444,7 +4482,7 @@ def launch(root, request, operation_id):
     record["container_id"] = container_id
     atomic(state_path(root, task_id), record)
     if calibration:
-        return run_calibration(root, request, operation_id, record)
+        return record
     if operator:
         check_operator_container(inspect(container_id), record)
         if cancelled(root, operation_id, request["deadline"]):
@@ -4602,25 +4640,30 @@ def calibration_container(obj, record, *, after_execution=False):
             and (not record.get("cpu_ids") or cpu_ids(host.get("CpusetCpus", "")) == record["cpu_ids"]))
 
 
-def run_calibration(root, request, operation_id, record):
-    obj = inspect(record["name"])
-    if not calibration_container(obj, record) or obj["State"].get("Status") != "created":
-        raise ValueError("Calibration container differs from the reviewed sandbox")
-    samples = {"before_start": calibration_idle(record, request)}
-    if cancelled(root, operation_id, request["deadline"]):
-        raise InterruptedError("Calibration cancelled before start")
-    with CalibrationMemorySampler(record, request, operation_id) as memory:
-        return observe_calibration(root, request, operation_id, record, samples, memory)
+def run_calibration(root, request, operation_id, record=None):
+    with ExitStack() as stack:
+        with mutation_lock(root):
+            if cancelled(root, operation_id, request["deadline"]):
+                raise InterruptedError("Calibration cancelled before start")
+            if record is None:
+                record = create_service(root, request, operation_id)
+            obj = inspect(record["name"])
+            if not calibration_container(obj, record) or obj["State"].get("Status") != "created":
+                raise ValueError("Calibration container differs from the reviewed sandbox")
+            samples = {"before_start": calibration_idle(record, request)}
+            memory = stack.enter_context(CalibrationMemorySampler(record, request, operation_id))
+            accounting = (request.get("calibration_schema"), record["platform"]) == (6, "cuda")
+            before_start = calibration_accounting_mode(request["gpu_uuids"], memory.origin) if accounting else None
+            if cancelled(root, operation_id, request["deadline"]):
+                raise InterruptedError("Calibration cancelled before start")
+            docker(["start", record["container_id"]])
+        return observe_calibration(root, request, operation_id, record, samples, memory, before_start)
 
 
-def observe_calibration(root, request, operation_id, record, samples, memory):
+def observe_calibration(root, request, operation_id, record, samples, memory, before_start):
     container = record["container_id"]
     gpu_ids, workload = record["gpu_ids"], request["workload"]
     accounting = (request.get("calibration_schema"), record["platform"]) == (6, "cuda")
-    before_start = calibration_accounting_mode(request['gpu_uuids'], memory.origin) if accounting else None
-    if accounting and cancelled(root, operation_id, request['deadline']):
-        raise InterruptedError('Calibration cancelled before start')
-    docker(["start", container])
     phases = []
     rank_samples = {}
     pool_samples = {}
@@ -4700,7 +4743,11 @@ def observe_calibration(root, request, operation_id, record, samples, memory):
     lines = [line for line in log.splitlines() if "Mamba Cache is allocated" in line]
     selected = "\n".join(lines) + "\n" if 0 < len(lines) <= len(gpu_ids) and all(len(line) <= 512 for line in lines) else None
     ranks = calibration_rank_receipt(log, rank_samples, record, request["gpu_uuids"], operation_id)
-    stop_service(root, request["task_id"], expected_launch=operation_id)
+    with mutation_lock(root):
+        if cancelled(root, operation_id, request["deadline"]):
+            raise InterruptedError("Calibration cancelled before settlement")
+        if not stop_service(root, request["task_id"], expected_launch=operation_id).get("stopped"):
+            raise ValueError("Original calibration service receipt missing during settlement")
     trace = memory.trace(log)
     allocator_evidence = {}
     if allocator:
@@ -4878,8 +4925,7 @@ def record_calibration_failure(root, task_id, operation_id, record):
 def cleanup_calibration(root, request, operation_id, row):
     task_id = request["task_id"]
     row.setdefault("failure_log", {"status": "unavailable"})
-    with path_in(root, "node-mutation.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with mutation_lock(root):
         state = state_path(root, task_id)
         if state.is_file():
             record = json.loads(state.read_text())
@@ -4922,15 +4968,15 @@ def run_operation(root, operation_id):
         atomic(p, row)
         if request["machine_identity"] != identity() or request["boot_id"] != boot():
             raise ValueError("Node identity/boot changed")
-        mutex = path_in(root, "node-mutation.lock")
+        mutex = "node-mutation.lock"
         # Transfers have their own mutex so simultaneous downloads cannot
         # consume the same space estimate or block a GPU service cancellation.
         if request["action"] == "asset_prepare":
-            mutex = path_in(root, "asset-preparation.lock")
+            mutex = "asset-preparation.lock"
         elif request["action"] == "adapter_check":
-            mutex = path_in(root, "adapter-check.lock")
-        with mutex.open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            mutex = "adapter-check.lock"
+        guard = nullcontext() if request["action"] == "calibrate" else mutation_lock(root, mutex)
+        with guard:
             if cancelled(root, operation_id, request["deadline"]):
                 raise InterruptedError("Operation cancelled/expired")
             result = perform(root, request, operation_id)
@@ -4953,7 +4999,10 @@ def run_operation(root, operation_id):
         if request["action"] == "asset_prepare" and request.get("kind") == "model" and request.get("source", {}).get("kind") == "huggingface":
             if retry := model_source_retry(exc, time.time()):
                 row["source_retry"] = retry
-        if request["action"] == "launch":
+        if isinstance(exc, ServiceAlreadyOwned):
+            if request["action"] == "calibrate":
+                row.update(cleanup_confirmed=True, failure_log={"status": "unavailable"})
+        elif request["action"] == "launch":
             try:
                 intent = state_path(root, request["task_id"])
                 if intent.is_file():
@@ -5134,12 +5183,16 @@ def dispatch(root, action, request):
         if action == "cancel":
             path_in(root, "operations/" + request["operation_id"] + ".cancel").touch()
         if row["status"] in {"running", "submitted"} and not alive(row):
-            row.update(
-                status="unknown",
-                error="Original node worker absent; effects require reconciliation",
-            )
-            settle_operator_material(row)
-            atomic(p, row)
+            with ExitStack() as locks:
+                if row["request"].get("action") == "calibrate":
+                    locks.enter_context(mutation_lock(root, "submission.lock"))
+                    locks.enter_context(mutation_lock(root))
+                    row = json.loads(p.read_bytes())
+                    if row["status"] not in {"running", "submitted"} or alive(row):
+                        return row
+                row.update(status="unknown", error="Original node worker absent; effects require reconciliation")
+                settle_operator_material(row)
+                atomic(p, row)
         return row
     if action == "identity":
         return service_identity(root, request["task_id"])

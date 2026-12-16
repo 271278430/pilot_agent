@@ -112,14 +112,21 @@ def head_slice_scope(layout):
 
 
 def archived_head_slice_sources(layout, sources):
+    from .pd_site_decode import AUX_SOURCES
     from .pd_site_prefill import (
         ALIGNED_SLICE_SOURCES,
         DECODE_REPLICA_SLICE_SOURCES,
+        TOKEN_SLICE_SOURCES,
         TP2_TP4_SLICE_SOURCES,
     )
 
     current = head_slice_scope(layout)["head_slice_sources"]
     if sources == current:
+        return True
+    if layout.get("page_size", 1) != 1 or type(sources) is not dict or sources.get("decode") != AUX_SOURCES:
+        return False
+    current = {**current, "decode": AUX_SOURCES}
+    if sources == {**current, "prefill": TOKEN_SLICE_SOURCES}:
         return True
     roles = layout["roles"]
     widths = len(roles["prefill"]["gpu_ids"]), len(roles["decode"]["gpu_ids"])
@@ -139,9 +146,11 @@ def reviewed_rdma_models(plan, rows):
         return {}
     source = next(r for r in rows if r["role"] == "prefill")
     devices = next(n["gpu_ids"] for n in plan["nodes"] if n["role"] == "prefill")
-    if any(prefill_state_requirements(source["pd_state_manifest"], source, devices).values()):
+    models = {r["role"]: rdma_model_material(r["rdma_model"], r["role"]) for r in rows}
+    states = set().union(*prefill_state_requirements(source["pd_state_manifest"], source, devices).values())
+    if states and (states != {"mamba"} or "decode_source_sha256" not in models["decode"]):
         return {}
-    return {r["role"]: rdma_model_material(r["rdma_model"]) for r in rows}
+    return models
 
 
 def _exchange_frame(client, uid, request, deadline):
@@ -213,7 +222,8 @@ def _relay():
     role = inputs["endpoint"]
     actions = {"control": {"admit", "lane_probe", "launch", "fence", "settle"},
                "observer": {"inventory", "baseline", "readiness", "probe", "read_probe", "collect", "read_collection",
-                            "close_observation", "restoration", "serving_capability", "serving_identity", "serving_begin", "serving_read", "serving_cancel"}}
+                            "close_observation", "restoration", "serving_capability", "serving_identity", "serving_begin", "serving_read", "serving_cancel",
+                            "serving_arm_transfer", "serving_collect_transfer"}}
     uid = inputs["uid"]
     if (role not in actions or request["action"] not in actions[role]
             or type(uid) is not int or uid <= 0 or request["protocol"] != "pilot-pd-site-v1"):
@@ -455,7 +465,7 @@ class PDSiteAdapter(PDOnlineClient):
         if task["plan"].get("pd_transport", "rdma") == "rdma":
             models = reviewed_rdma_models(task["plan"], checked["nodes"])
             if not models or models != task["review"]["scope"].get("rdma_models"):
-                raise UnsupportedSiteObservation("RDMA 模型部署需要两端登记单 VF、固定模型运行库及等宽纯 KV 配方。")
+                raise UnsupportedSiteObservation("RDMA 模型部署需要两端登记单 VF、固定模型运行库及等宽 TP。混合 Mamba 状态还需登记 Decode 的状态采集源码摘要。")
         nodes = {n["role"]: n for n in task["plan"]["nodes"]}
         unequal = len(nodes["prefill"]["gpu_ids"]) != len(nodes["decode"]["gpu_ids"])
         scope = task["review"]["scope"]
@@ -507,12 +517,15 @@ class PDSiteAdapter(PDOnlineClient):
         return checks
 
     def capture_baselines(self, task):
+        from .pd_site_protocol import online_rank_capture
+
         snapshots = {}
         probe_id = task["acceptance_probe_id"]
         if not re.fullmatch(r"[a-f0-9]{32}", str(probe_id)):
             raise ValueError("缺少正式 PD 验收请求身份")
         for node in task["plan"]["nodes"]:
             baseline = self._call(task, node, "baseline", {"acceptance_probe_id": probe_id,
+                                  **({"online_capture_plan": task["plan"]} if online_rank_capture(task["plan"]) else {}),
                                   "lease_deadline": task["deadline"]}, with_recipe=True)
             if set(baseline) != {"state_sha256"} or not _sha(baseline["state_sha256"]):
                 raise ValueError("PD 独立观察端未记录运行前状态")

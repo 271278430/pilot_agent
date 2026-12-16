@@ -1,6 +1,8 @@
 import copy
 import hashlib
 import json
+import os
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -30,6 +32,8 @@ class Router(BaseHTTPRequestHandler):
         router = self.server
         router.wire_sha256 = hashlib.sha256(encoded).hexdigest()
         router.sent.append((self.path, self.headers["X-Request-ID"], body))
+        if hasattr(router, "capture_request"):
+            router.capture_request(body["user"])
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -82,12 +86,12 @@ def topology():
 
 
 @pytest.fixture
-def online_site(tmp_path, monkeypatch, router):
+def online_site(tmp_path, monkeypatch, router, request):
     call, data, runtime, _ = prepare_host_site(tmp_path, monkeypatch)
     value = topology()
     value["nodes"][0]["ports"]["router"] = router.server_port
     data.registry.get("node-0")["policy"]["network_ports"].append(router.server_port)
-    tid = call("create", **value)["id"]
+    tid = (data.create(value, session_id=request.param) if hasattr(request, "param") else call("create", **value))["id"]
     review = call("review", task_id=tid)
     assert review["review_digest"], review["preflight"]
     task = call("start", task_id=tid, expected_digest=review["review_digest"])
@@ -115,7 +119,7 @@ def online_site(tmp_path, monkeypatch, router):
                         "active" if role == "prefill" else "baselined", "completed" if role == "prefill" else "unclaimed",
                         json.dumps(task["evidence"]["http"]) if role == "prefill" else None))
             obs.store._event(db, task["run_id"], "baseline_recorded")
-        monkeypatch.setattr(obs, "_readiness", lambda scope, *, arm: live[scope["server_id"]])
+        monkeypatch.setattr(obs, "_readiness", lambda scope, *, arm=True: live[scope["server_id"]])
         monkeypatch.setattr(obs, "_sealed_" + role, lambda scope, *_: task["site_collection"][scope["role"]]["receipt"])
     monkeypatch.setattr(pd_site_serving, "_current_netns", lambda: [1, 2])
     monkeypatch.setattr(pd_site_serving, "observe_runtime", lambda *args: {"container_id": "e"*64, "runtime_sha256": "7"*64})
@@ -123,6 +127,7 @@ def online_site(tmp_path, monkeypatch, router):
         sock.getpeername() == ("127.0.0.1", router.server_port) or pytest.fail("Unexpected socket destination")))
     state = SimpleNamespace(call=call, task=task, adapter=PDSiteAdapter(tmp_path), data=data, router=router, live=live,
                             sites=sites, scopes=scopes, lost=None, requests=[], samples=[])
+    state.baselines = {req["scope"]["role"]: req for _, action, req in runtime.calls if action == "baseline"}
     exchange = runtime.observe_files
 
     def transport(server, command, arguments, timeout):
@@ -424,7 +429,7 @@ def test_owner_attaches_generates_reopens_and_retires_the_original_two_nodes(onl
         assert result["identity_before_send"] and result["identity_after_stream"] and result["pd_attempt_settled"]
         assert result["deployment"]["run_id"] == s.task["run_id"] and result["output_chars"] == result["completion_tokens"] == 2
         saved = owner("view", request_id="route")["receipt"]
-        assert saved["output_sha256"] == result["output_sha256"] and "text" not in saved
+        assert saved["output_sha256"] == result["output_sha256"] and "text" not in saved and "pd_transfer" not in saved
         assert saved["generation_protocol"]["wire_sha256"] == s.router.wire_sha256
         assert owner("generate", **payload)["attempt_id"] == result["attempt_id"]
         assert len(s.router.sent) == 1 and s.request.prompt not in json.dumps(saved)
@@ -434,6 +439,178 @@ def test_owner_attaches_generates_reopens_and_retires_the_original_two_nodes(onl
     assert retired["lifecycle"] == "retired" and retired["members"][0]["phase"] == "released"
     restored = s.call("inspect", task_id=s.task["id"], run_id=s.task["run_id"])["formal_run"]
     assert restored["request_verified"] and restored["restored_roles"] == {"prefill": True, "decode": True}
+
+
+@pytest.mark.pilot_scenario("cross_node", workflow="pd_online_retirement")
+@pytest.mark.parametrize("online_site", ["rank-evidence-session"], indirect=True)
+def test_online_requests_rearm_original_channels_and_reopen_only_their_own_rank_receipts(online_site, tmp_path, monkeypatch):
+    from pilot_infra import pd_site_capture, pd_site_decode, pd_site_prefill
+    from pilot_infra.pd_site_prefill_capture import SitePrefillCapture
+    from pilot_infra.serving_control import ServingControl
+    from pilot_infra.serving_pd import PDReplica, archive_online_transfer
+    from tests.pd_prefill_cpu_scenario import prefill_content_packets
+    from tests.test_pd_site_content import decode_content_packets
+
+    s = online_site
+    task = s.task
+    captures = {}
+    def bind(path, gid):
+        path.touch()
+        receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        receiver.bind(("127.0.0.1", 0))
+        receiver.setblocking(False)
+        return receiver
+
+    monkeypatch.setattr(pd_site_capture, "_bind", bind)
+    monkeypatch.setattr(pd_site_capture._SiteCapture, "_packet", lambda c: json.loads(c.receiver.recv(16384)))
+    if os.name != "posix":
+        monkeypatch.setattr(pd_site_capture, "_private_root", lambda root: root)
+        monkeypatch.setattr(pd_site_capture, "_sync_directory", lambda folder: None)
+    for module in (pd_site_capture, pd_site_decode, pd_site_prefill):
+        monkeypatch.setattr(module, "observe_runtime", lambda *_: {"container_id": "e"*64, "runtime_sha256": "7"*64})
+    for role, site in s.sites.items():
+        scope = s.scopes[role]
+        pid = 100 if role == "prefill" else 200
+        node = next(n for n in task["plan"]["nodes"] if n["role"] == role)
+        reviewed = next(n for n in task["review"]["scope"]["nodes"] if n["role"] == role)
+        frozen = {"scope": scope, "acceptance_probe_id": task["acceptance_probe_id"], "engine_identity": {"container_id": "e"*64, "runtime_sha256": "7"*64},
+                  "gpu_ids": node["gpu_ids"], "engine_watch": {"init_pid": pid, "role_pids": [pid + 1, pid + 2]},
+                  "engine_uid": pid + 10, "engine_netns": [4, pid], "route_pid": pid + 1, "rank_pids": [pid + 2],
+                  "lease_deadline": task["deadline"], "parallel": {"tp": 1, "dp": 1, "pp": 1}}
+        frozen["loaded_sources"] = pd_site_decode.AUX_SOURCES
+        capture_type = pd_site_capture.SiteDecodeCapture
+        if role == "prefill":
+            capture_type = SitePrefillCapture
+            frozen.update(pd_state_manifest=reviewed["pd_state_manifest"], loaded_sources=pd_site_prefill.PREFILL_CANDIDATE,
+                          loaded_connector_sha256=pd_site_prefill.CANDIDATE_SHA256)
+        folder = site.root / "captures"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        cap = captures[role] = site._captures[task["run_id"]] = capture_type(folder, scope, task["acceptance_probe_id"], task["deadline"])
+        baseline = s.baselines[role]
+        assert baseline["body"]["online_capture_plan"] == task["plan"]
+        with monkeypatch.context() as enrolled:
+            enrolled.setattr(site.store, "baseline", lambda *a, **kw: {"state_sha256": "f"*64})
+            enrolled.setattr(site, "_capture_required", lambda *_: True)
+            with pytest.raises(ValueError, match="reviewed plan"):
+                site.handle({**baseline, "body": {**baseline["body"], "online_capture_plan": {**task["plan"], "max_concurrency": 2}}})
+            site.handle(baseline)
+        assert cap.keep_channel
+        cap.arm(frozen)
+        sealed = getattr(PDSiteObserver, "_sealed_" + role)
+        def read(scope, body, enrollment, key=None, *, owner=site, archive=sealed):
+            if key:
+                return archive(owner, scope, body, enrollment, key)
+            return task["site_collection"][scope["role"]]["receipt"]
+        monkeypatch.setattr(site, "_sealed_" + role, read)
+
+    room = 63
+    def emit(marker):
+        nonlocal room
+        room += 1
+        src, dst = captures["prefill"], captures["decode"]
+        decoder = {**dst.frozen, "acceptance_probe_id": marker}
+        target, summaries, locations = decode_content_packets(monkeypatch, decoder, room, "decode-" + marker)
+        rank = dst.frozen["rank_pids"][0]
+        aux = {"rank": 0, "room": room, "buffer_index": 0, "buffer_count": 1, "aux_index": 7, "payload_bytes": 8, "payload_sha256": "b"*64}
+        target.insert(2, {"pid": rank, "uid": decoder["engine_uid"], "event": {"kind": "aux_tcp_written", **aux}})
+        for seq, packet in enumerate(target[1:], 1):
+            packet["sequence"] = seq
+        source = prefill_content_packets({**src.frozen, "acceptance_probe_id": marker}, room, "prefill-" + marker, summaries, locations, aux_sends=[[aux]])
+        if getattr(s.router, "wrong_marker", False):
+            target[0]["event"]["marker"] = task["acceptance_probe_id"]
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as producer:
+            for cap, packets in ((src, source), (dst, target)):
+                for packet in packets:
+                    slot = "route" if packet["pid"] == cap.frozen["route_pid"] else "rank-0"
+                    watermark = cap.pages[slot]
+                    assert watermark[0] == 1 and int.from_bytes(watermark[8:16], "big") + 1 == packet["sequence"]
+                    watermark[8:16] = packet["sequence"].to_bytes(8, "big")
+                    producer.sendto(json.dumps(packet).encode(), cap.receiver.getsockname())
+
+    emit(task["acceptance_probe_id"])
+    for role, cap in captures.items():
+        collect = {"scope": cap.scope, "protocol": "pilot-pd-site-v1", "action": "collect", "nonce": "9"*32,
+                   "expires_at": time.time() + 10, "body": {"engine_identity": cap.frozen["engine_identity"], "request_id": cap.marker}}
+        (cap.collect_diagnostic if role == "prefill" else cap.collect)(collect)
+        assert not cap.closed and cap.thread is None
+    s.router.capture_request = emit
+    collect_transfer = PDReplica.collect_transfer
+    def collect_settled(replica, sid, rid, attempt, deadline):
+        with s.data.store.db() as db:
+            row = db.execute("SELECT status,ended,quality FROM serving_requests WHERE service_id=? AND request_id=?", (sid, rid)).fetchone()
+        assert tuple(row) == ("succeeded", row["ended"], 1) and row["ended"] < deadline
+        if rid == "observation-timeout":
+            raise TimeoutError
+        return collect_transfer(replica, sid, rid, attempt, deadline)
+    monkeypatch.setattr(PDReplica, "collect_transfer", collect_settled)
+    def owner(action, **values):
+        return HostDomain(tmp_path).call("infra-serving-" + action, role="owner", arguments={"service_id": "live-pd", **values})
+    installed = owner("create", task_id=task["id"])
+    def generate(rid):
+        return owner("generate", request_id=rid, prompt="private online payload", expected_output="春天", max_tokens=8)
+    try:
+        s.lost = "serving_collect_transfer"
+        accepted = generate("separate")
+        assert accepted["status"] == "succeeded"
+        assert set(accepted["pd_transfer"]) == {"attempt_id", "run_id", "collection_sha256", "decision"}
+        proof = owner("view", request_id="separate")["receipt"]["pd_transfer"]
+        assert proof["decision"] == {"status": "verified", "verified_ranks": 1}
+        first = proof["collection"]
+        assert first["prefill"]["receipt"]["diagnostic"]["request_id"] == first["decode"]["receipt"]["ranks"][0]["request_id"] == accepted["attempt_id"]
+        assert first["decode"]["receipt"]["ranks"][0]["received_content"]["kv_bytes"] > 0 and first["request_id"] != task["acceptance_probe_id"]
+        assert digest(first) == proof["collection_sha256"] and "private online payload" not in json.dumps(first)
+        s.router.wrong_marker = True
+        second = generate("wrong-marker")
+        assert second["status"] == "succeeded" and second["pd_transfer"]["decision"]["status"] == "unconfirmed"
+        partial = owner("view", request_id="wrong-marker")["receipt"]["pd_transfer"]["collection"]
+        assert partial["prefill"]["status"] == "collected" and partial["decode"]["status"] == "unconfirmed"
+        s.router.wrong_marker = False
+        assert generate("next")["pd_transfer"]["decision"] == proof["decision"]
+        assert generate("separate")["attempt_id"] == accepted["attempt_id"] and len(s.router.sent) == 3
+        recent = owner("view")["recent_requests"]
+        assert all(set(r["pd_transfer"]) == {"attempt_id", "run_id", "collection_sha256"} for r in recent)
+        scoped = s.data.infra.call_tool("serving_status", "rank-evidence-session", "infra-lead", {"service_id": "live-pd", "request_id": "separate"})
+        assert scoped["services"][0]["receipt"]["pd_transfer"] == accepted["pd_transfer"]
+        control = ServingControl(s.data.infra)
+        cache, sql = {}, []
+        with s.data.store.db() as db:
+            db.set_trace_callback(sql.append)
+            for rid in ("separate", "wrong-marker", "next"):
+                brief = control.requests.receipt(control.requests.lookup(db, "live-pd", rid), db=db, transfer_cache=cache)
+                assert "collection" not in brief["pd_transfer"]
+        assert sum("SELECT data FROM pd_tasks" in statement for statement in sql) == 1
+        timed = generate("observation-timeout")
+        assert timed["status"] == "succeeded" and timed["quality_passed"] and timed["pd_transfer"]["decision"]["status"] == "unconfirmed"
+    finally:
+        owner("retire", request_id="retire", expected_revision=installed["revision"])
+        owner("reconcile")
+    assert owner("view", request_id="separate")["receipt"]["pd_transfer"] == proof
+    with s.data.store.db() as db:
+        db.execute("DELETE FROM serving_pd_transfers WHERE service_id=? AND request_id=?", ("live-pd", "separate"))
+    assert owner("view", request_id="separate")["receipt"]["pd_transfer"]["decision"]["status"] == "unconfirmed"
+    scoped = s.data.infra.call_tool("serving_status", "rank-evidence-session", "infra-lead", {"service_id": "live-pd", "request_id": "separate"})
+    assert scoped["services"][0]["receipt"]["pd_transfer"] == {"decision": {"status": "unconfirmed", "reason": "observation_missing"}}
+    assert "decision" not in next(r for r in owner("view")["recent_requests"] if r["request_id"] == "separate")["pd_transfer"]
+    with s.data.store.db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        for missing in ("decode", "prefill"):
+            one = {**first, missing: {"status": "unconfirmed"}}
+            index = archive_online_transfer(db, task, "live-pd", "separate", accepted["attempt_id"],
+                                            {"collection": one, "collection_sha256": digest(one)})
+            assert index["decision"]["status"] == ("unconfirmed" if missing == "decode" else "verified")
+        assert index == accepted["pd_transfer"]
+        with pytest.raises(ValueError, match="original request"):
+            archive_online_transfer(db, task, "live-pd", "wrong-marker", second["attempt_id"], proof)
+        original = json.loads(db.execute("SELECT evidence FROM serving_requests WHERE service_id=? AND request_id=?", ("live-pd", "separate")).fetchone()[0])
+        original["pd_transfer"]["decision"] = {"status": "unconfirmed"}
+        db.execute("UPDATE serving_requests SET evidence=? WHERE service_id=? AND request_id=?",
+                   (json.dumps(original), "live-pd", "separate"))
+    assert owner("view", request_id="separate")["receipt"]["pd_transfer"] == proof
+    damaged = copy.deepcopy(first)
+    damaged["decode"]["receipt"]["ranks"][0]["received_location_sha256"] = "8"*64
+    with s.data.store.db() as db:
+        db.execute("UPDATE serving_pd_transfers SET collection=? WHERE service_id=? AND request_id=?", (json.dumps(damaged), "live-pd", "separate"))
+    assert owner("view", request_id="separate")["receipt"]["pd_transfer"] == {"decision": {"status": "unconfirmed", "reason": "observation_missing"}}
 
 
 def test_expiry_preserves_confirmed_prefix_and_original_binding(online_site):

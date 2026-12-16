@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import time
 from contextlib import suppress
@@ -125,6 +126,13 @@ def save_engine_log(directory, engine, failure_action=None, *, final=False):
             temporary.unlink(missing_ok=True)
 
 
+class CalibrationConnectionError(RuntimeError):
+    def __init__(self, job_id, action, error):
+        reason = "timeout" if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)) else "connection_lost"
+        self.check = {"job_id": job_id, "action": action, "reason": reason, "checked_at": time.time()}
+        super().__init__("原校准节点连接检查超时" if reason == "timeout" else "原校准节点连接中断")
+
+
 def calibration_outcome(service, task, job):
     from .asset_service import AssetService
     from .calibration_evidence import (
@@ -150,12 +158,19 @@ def calibration_outcome(service, task, job):
     assets = AssetService(service.store.root)
     executor = assets.executor(task["plan"]["machine_id"], cleanup=True)
     server = executor["server_snapshot"]
-    probe = assets.transport.call(server, executor, "probe", {})
+
+    def original(action, payload):
+        try:
+            return assets.transport.call(server, executor, action, payload)
+        except (TimeoutError, subprocess.TimeoutExpired, ConnectionError) as exc:
+            raise CalibrationConnectionError(job["id"], action, exc) from exc
+
+    probe = original("probe", {})
     current = calibration_scope(executor, probe, recovering=True)
     if binding["scope"] != {**current, "boot_id": binding["scope"]["boot_id"]}:
         raise ValueError("Original calibration executor unavailable")
     target = {"operation_id": op, "request_sha256": binding["request_sha256"]}
-    row = assets.transport.call(server, executor, "recover_calibration", target)
+    row = original("recover_calibration", target)
     if row.get("operation_id") != op or row.get("request_digest") != binding["request_sha256"]:
         raise ValueError("Calibration recovery receipt changed")
     if row["status"] == "completed":
@@ -192,7 +207,15 @@ def calibration_outcome(service, task, job):
 def recover_calibration(service, task, job):
     if task["plan"]["kind"] != "capacity_calibration" or job["action"] != "calibrate" or job["task_id"] != task["id"]:
         raise ValueError("Recovery requires the original calibration job")
-    state, result = calibration_outcome(service, task, job)
+    try:
+        state, result = calibration_outcome(service, task, job)
+    except CalibrationConnectionError as exc:
+        with service.store.db() as db:
+            db.execute("UPDATE tasks SET state=json_set(state,'$.recovery_check',json(?)) WHERE id=? "
+                       "AND json_extract(state,'$.active_job')=? AND EXISTS (SELECT 1 FROM operations "
+                       "WHERE id=? AND task_id=tasks.id AND status='unknown')",
+                       (json.dumps(exc.check), task["id"], job["id"], job["id"]))
+        raise
     path = service.store.path(task["id"], f"jobs/{job['id']}/result.json")
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_json(path, result)
@@ -446,6 +469,8 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
                 else:
                     result["cleanup_error"] = str(cleanup)[:1000]
                 result.update(capacity_verified=False, cleanup_confirmed=False)
+                if isinstance(cleanup, CalibrationConnectionError):
+                    result["recovery_check"] = cleanup.check
                 store.update(task["id"], status="paused", error="校准容器回收待核对，请恢复原作业。")
         if job["action"] not in {"engine_build", "calibrate"}:
             save_engine_log(directory, engine, job["action"] if state != "completed" else None, final=True)

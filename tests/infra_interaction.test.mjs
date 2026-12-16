@@ -1024,6 +1024,9 @@ test('the service panel follows an alert to the original request and clears stal
   for(const language of ['zh','en']){
     const service={service_id:'bound',members:[{task_id:tid,phase:'ready',role:'baseline'}],policy:{},
       release:{state:'rolled_back',percent:0,reason:'quality_sample_shortfall,ttft_sample_shortfall'},metrics:{sample_count:1},
+      rollback_recovery:{revision:3,status:'observed',route_switch_ms:50,routed_at:1000,recovery_ms:275,
+        trigger:'quality_rate',first_baseline_reply:{request_id:'recovered'},candidate_task_id:'c',
+        inflight:[{task_id:'c',request_id:'at-cutover',status:'cancelled',quality_passed:null}]},
       alerts:[{kind:'stream_interrupted',request_id:'one',occurrences:1}]}
     let respond
     const ui=receiptFixture({selected:session,locale:{getSnapshot:()=>({active:language})},handler:async(method,payload)=>{
@@ -1044,10 +1047,18 @@ test('the service panel follows an alert to the original request and clears stal
     const click=label=>nodes(panel.render()).find(n=>n.type==='button'&&text(n)===label).props.onClick()
     const setQuery=value=>nodes(panel.render()).find(n=>n.type==='input').props.onChange({target:{value}})
     const lookup=language==='zh'?'查询请求回执':'Look up request'
+    const tr=key=>language==='zh'?key:english[key]
+    assert.ok(text(panel.render()).includes(tr('触发至回复完成（含等待业务请求）')+' 275 ms'))
+    assert.ok(text(panel.render()).includes(tr('切回时的在途请求')+' · 1'))
+    assert.ok(text(panel.render()).includes(tr('已取消')))
+    const recovery=click('recovered');await settleUi()
+    assert.equal(ui.requests.at(-1).payload.request_id,'recovered')
+    respond({request_id:'recovered',service_id:'bound',status:'succeeded',quality_passed:true})
+    await recovery
+    assert.ok(text(panel.render()).includes(tr('参考答案核对通过')))
     const old=click('one');await settleUi();setQuery('two')
     const finishOld=respond
     const fresh=click(lookup);await settleUi()
-    const tr=key=>language==='zh'?key:english[key]
     respond({request_id:'two',service_id:'bound',status:'succeeded',quality_passed:false,
       generation_protocol:{max_tokens:8,requested_max_tokens:96,stop_count:2,enable_thinking:false},
       deployment:{machine_id:'node-two',candidate_id:'c2',allocated_gpu_ids:[3]}})

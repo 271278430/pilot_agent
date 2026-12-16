@@ -9,6 +9,43 @@ from .fleet_worker import parallel_args
 from .store import digest
 
 
+def mla_prefill_context_check(config, dcp=1):
+    text = config.get("text_config", config)
+    if not isinstance(text, dict):
+        return "pcp_model_unverified"
+    if config.get("is_encoder_decoder") or text.get("is_encoder_decoder") or text.get("is_causal") is False:
+        return "pcp_requires_causal_mla"
+    if text.get("model_type") in ("llama", "mistral", "qwen2", "qwen3") and text.get("kv_lora_rank") is None:
+        return "pcp_requires_causal_mla"
+    if text.get("model_type") not in ("deepseek_v2", "deepseek_v3"):
+        return "pcp_model_unverified"
+    if any(config.get(key) is not None for key in ("vision_config", "audio_config", "encoder_config", "vision_tower")):
+        return "pcp_multimodal_unsupported"
+    architecture = "DeepseekV2ForCausalLM" if text["model_type"] == "deepseek_v2" else "DeepseekV3ForCausalLM"
+    if (config.get("architectures") != [architecture] or type(text.get("kv_lora_rank")) is not int or type(text.get("qk_rope_head_dim")) is not int
+            or (text["kv_lora_rank"], text["qk_rope_head_dim"]) != (512, 64)):
+        return "pcp_model_unverified"
+    if dcp > 1 and "index_topk" not in text:
+        return "pcp_dense_mla_dcp_unsupported"
+    return None
+
+
+def prefill_context_readiness(image, config):
+    environment = image["environment"]
+    version = (environment.get("packages") or {}).get("vllm")
+    if version == "0.10.2":
+        return "pcp_version_unsupported"
+    if version != "0.35.0":
+        return "prefill_context_observer_unavailable"
+    if reason := mla_prefill_context_check(config):
+        return reason
+    required = ["--prefill-context-parallel-size", "--tensor-parallel-size", "--enforce-eager", "--worker-cls"]
+    if ((environment.get("cli_checks") or {}).get("vllm_server_help") is not True
+            or missing_help_flags(environment, "vllm_server_help", required) != []):
+        return "pcp_cli_unverified"
+    return "pcp_mla_capacity_and_capture_unverified"
+
+
 def layout_reference(settings, geometry):
     layout = ParallelLayout.model_validate(settings).model_dump()
     modes = [name for name, enabled in (("pp", layout["pipeline_parallel_size"] > 1),
@@ -20,7 +57,7 @@ def layout_reference(settings, geometry):
     return {"parallel": layout, "topology": topology, "layout_sha256": digest({"parallel": layout, "geometry": geometry})}
 
 
-def candidate_layouts(ranks, config, context):
+def candidate_layouts(ranks, config, context, *, verified_pipeline=False):
     yield "single_gpu" if ranks == 1 else "single_node_tp", None
     if ranks < 2:
         return
@@ -32,17 +69,17 @@ def candidate_layouts(ranks, config, context):
         partition = [(layers + 1) // 2, layers // 2]
         yield "single_node_pp", {"tensor_parallel_size": ranks // 2, "pipeline_parallel_size": 2, "pipeline_layers": partition}
         if context >= 8192:
-            yield "single_node_pcp", {"tensor_parallel_size": ranks // 2, "prefill_context_parallel_size": 2}
             yield "single_node_dcp", {"tensor_parallel_size": ranks, "decode_context_parallel_size": 2}
-            if ranks % 4 == 0:
-                yield "single_node_mixed", {"tensor_parallel_size": ranks // 4, "prefill_context_parallel_size": 2,
-                                            "pipeline_parallel_size": 2, "pipeline_layers": partition}
+    if verified_pipeline and type(layers) is int:
+        for stages in range(3, min(ranks, layers) + 1):
+            if ranks % stages == 0:
+                yield "single_node_pp", {"tensor_parallel_size": ranks // stages, "pipeline_parallel_size": stages}
     if any(type(text.get(key)) is int and text[key] >= ranks for key in ("num_local_experts", "num_experts", "n_routed_experts")):
         yield "single_node_ep", {"tensor_parallel_size": ranks, "enable_expert_parallel": True}
 
 
 def compile_layout(settings, devices, model, image, *, ray=False):
-    command = parallel_args(settings, len(devices), (image or {}).get("engine"))
+    command = parallel_args(settings, len(devices), (image or {}).get("engine"), image)
     if ray:
         command += ["--distributed-executor-backend", "--max-num-seqs", "--gpu-memory-utilization"]
     missing = missing_help_flags((image or {}).get("environment") or {}, "vllm_server_help", command)
@@ -50,12 +87,17 @@ def compile_layout(settings, devices, model, image, *, ray=False):
         raise ValueError("需要使用 vllm_parallel 核验固定镜像中的服务参数")
     if missing:
         raise ValueError("vLLM 镜像缺少所选布局参数：" + ", ".join(missing))
-    config = ((model or {}).get("manifest") or {}).get("config") or {}
-    config = config.get("text_config", config) if isinstance(config, dict) else None
+    manifest_config = ((model or {}).get("manifest") or {}).get("config") or {}
+    config = manifest_config.get("text_config", manifest_config) if isinstance(manifest_config, dict) else None
     if not isinstance(config, dict):
         raise ValueError("模型文本配置不可用")
     tp = settings["tensor_parallel_size"]
     pcp, dcp = settings.get("prefill_context_parallel_size", 1), settings.get("decode_context_parallel_size", 1)
+    if (pcp > 1 and image.get("platform") == "cuda"
+            and ((image.get("environment") or {}).get("packages") or {}).get("vllm") == "0.35.0"):
+        issue = mla_prefill_context_check(manifest_config, dcp)
+        if issue in ("pcp_requires_causal_mla", "pcp_dense_mla_dcp_unsupported", "pcp_multimodal_unsupported"):
+            raise ValueError(issue)
     heads, kv, layers = (config.get(name) for name in ("num_attention_heads", "num_key_value_heads", "num_hidden_layers"))
     if (any(type(value) is not int or not 0 < value <= 65536 for value in (heads, kv, layers))
             or heads % kv or heads % tp or (kv % tp and tp % kv)):

@@ -154,18 +154,23 @@ def test_previous_receive_pins_stay_readable_without_content(capture, pins):
     assert all("received_content" not in row for row in collect()["ranks"])
 
 
-@pytest.mark.parametrize("defect", ["none", "generation", "range", "partial", "foreign_source", "invalid"])
+@pytest.mark.parametrize("defect", ["none", "generation", "range", "partial", "foreign_source", "invalid", "state", "legacy_state"])
 def test_bound_receiver_registration_at_advertisement_and_commit(capture, monkeypatch, defect):
     from tests.test_pd_site_content import decode_content_packets
 
     _, frozen, window, collect = capture
     frozen["loaded_sources"] = decode.CANDIDATE if defect == "foreign_source" else decode.RDMA_SOURCES
-    packets, _, _ = decode_content_packets(monkeypatch, frozen, 12, "engine-received")
+    hybrid = defect in {"state", "legacy_state"}
+    if hybrid:
+        frozen["loaded_sources"] = decode.RDMA_STATE_SOURCES if defect == "state" else decode.RDMA_PAIR_SOURCES
+    packets, _, _ = decode_content_packets(monkeypatch, frozen, 12, "engine-received", hybrid=hybrid)
     for packet in packets:
         event = packet["event"]
         if event["kind"] not in ("receive_before", "receive_after"):
             continue
         mr = {"coverage_sha256": "a" * 64, "generation_sha256": "b" * 64, "bytes": event["content"]["kv_bytes"]}
+        if hybrid:
+            mr["state"] = {"coverage_sha256": "c" * 64, "generation_sha256": "d" * 64, "bytes": event["content"]["state_bytes"]}
         if event["kind"] == "receive_after" and event["rank"] == 0:
             if defect == "partial":
                 continue
@@ -179,13 +184,13 @@ def test_bound_receiver_registration_at_advertisement_and_commit(capture, monkey
     window["packets"] = packets
     for index, pid in enumerate(frozen["rank_pids"]):
         window["watermarks"][f"rank-{index}"]["attempts"] = sum(p["pid"] == pid for p in packets)
-    if defect in ("foreign_source", "invalid"):
+    if defect in ("foreign_source", "invalid", "legacy_state"):
         with pytest.raises(ValueError):
             collect()
         return
     ranks = collect()["ranks"]
     assert "receiver_mr" in ranks[1] and all("received_content" in row for row in ranks)
-    assert ("receiver_mr" in ranks[0]) == (defect == "none")
+    assert ("receiver_mr" in ranks[0]) == (defect in {"none", "state"})
 
 
 @pytest.mark.parametrize("case", ["warm", "packed", "bad_wire", "cold", "cold_reconnected", "cold_partial", "missing_before", "missing_after",
@@ -535,3 +540,9 @@ def test_engine_returns_normally_and_loss_prevents_acceptance(monkeypatch, captu
         collect()
     page[0] = 2
     assert business() == "normal response" and int.from_bytes(page[8:16], "big") == 1
+
+
+@pytest.mark.parametrize("content", [None, [], "invalid", {}, {"pages":2}])
+def test_paged_receive_event_rejects_malformed_content(content):
+    with pytest.raises(ValueError, match="Decode request token content"):
+        decode._receive_event({"kind":"receive_after", "page_size":4, "request_payload_sha256":"a" * 64, "content":content}, 0)

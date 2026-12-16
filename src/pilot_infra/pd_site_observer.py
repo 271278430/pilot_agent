@@ -16,15 +16,18 @@ from pathlib import Path
 from .pd_participants import device_partition, prefill_state_requirements
 from .pd_rdma_targets import valid_queues, valid_receiver
 from .pd_site_capture import MAX_PACKETS, SiteDecodeCapture
-from .pd_site_content import valid_content, valid_reuse
+from .pd_site_content import valid_content, valid_received_tokens, valid_reuse
 from .pd_site_decode import (
     AUX_PINS,
     AUX_SOURCES,
     CANDIDATE,
     CONTENT_PINS,
     DECODE_PINS,
-    RDMA_PAIR_SOURCES,
+    PAGED_AUX_SOURCES,
     RDMA_PINS,
+    RDMA_QUEUE_PINS,
+    RDMA_STATE_SOURCES,
+    approved_rdma_sources,
 )
 from .pd_site_model_elf import observe_model_elf
 from .pd_site_observer_store import PDObserverStore, _private, _read, _site_scope
@@ -49,6 +52,7 @@ from .pd_site_serving import PDOnlineRequests
 from .rdma_topology import sender_vf_profile
 
 DECODE_RDMA = RDMA_PINS[0]
+RDMA_PAIR_SOURCES = RDMA_QUEUE_PINS[0]
 
 
 def observation_digest(value):
@@ -111,7 +115,7 @@ def _check_inventory(result, scope, body):
     if model:
         if body.get("transport") != "rdma":
             raise ValueError("RDMA inventory belongs to a different transport")
-        rdma_model_material(result["rdma_model"])
+        rdma_model_material(result["rdma_model"], scope["role"])
     for field in fields:
         manifest = result[field]
         if (type(manifest) is not dict or type(manifest.get("schema_version")) is not int
@@ -262,6 +266,8 @@ class PDSiteObserver:
             raise ValueError("Missing observed engine processes and loaded source identities")
         if "head_slice_sources" in frozen and source["loaded_sources"] != frozen["head_slice_sources"]:
             raise ValueError("Observed head-slice sources differ from the original enrollment")
+        if not prefill and "rdma_model" in frozen and source["loaded_sources"] != approved_rdma_sources(frozen["rdma_model"]):
+            raise ValueError("Observed Decode sources differ from the approved RDMA model")
         binding = {**{k: source[k] for k in fields}, "scope": scope, "acceptance_probe_id": frozen["acceptance_probe_id"],
                    "lease_deadline": frozen["lease_deadline"], "gpu_ids": info["gpu_ids"],
                    "engine_watch": info["watch"], "engine_netns": info["netns"], "engine_identity": info["identity"]}
@@ -305,7 +311,7 @@ class PDSiteObserver:
             profile = frozen[vf_key]
             vf = sender_vf_profile(profile)
             if ("native_elf_sha256" not in binding or reviewed_namespace != vf["namespace_sha256"]
-                    or not prefill and source["loaded_sources"] != RDMA_PAIR_SOURCES
+                    or not prefill and source["loaded_sources"] not in RDMA_QUEUE_PINS
                     or vf["path"]["netns"] != binding["engine_netns"]):
                 raise ValueError("Model VF namespace or Host review differs")
             binding[vf_key] = profile
@@ -347,8 +353,8 @@ class PDSiteObserver:
                 "status": "matched", "elf_sha256": digest, "rank_count": len(original["rank_pids"]),
                 "request_transport_verified": False}
 
-    def _original_capture(self, scope, body, frozen):
-        marker = frozen["acceptance_probe_id"]
+    def _original_capture(self, scope, body, frozen, online_key=None):
+        marker = online_key[-1] if online_key else frozen["acceptance_probe_id"]
         if set(body) != {"request_id", "engine_identity"} or body["request_id"] != marker:
             raise ValueError("Foreign PD archive request")
         captures = self.root / "captures"
@@ -356,17 +362,22 @@ class PDSiteObserver:
         _private(captures, directory=True)
         _private(folder, directory=True)
         claim = _capture_json(folder, "claim.json")
-        if claim != {"scope": scope, "request_id": marker, "lease_deadline": frozen["lease_deadline"]}:
+        if claim != {"scope": scope, "request_id": frozen["acceptance_probe_id"], "lease_deadline": frozen["lease_deadline"]}:
             raise ValueError("Sealed PD archive differs from the original claim")
+        if online_key:
+            folder = folder / ("online-" + marker)
+            _private(folder, directory=True)
+            if _capture_json(folder, "claim.json") != {"scope": scope, "key": list(online_key), "lease_deadline": frozen["lease_deadline"]}:
+                raise ValueError("Sealed PD archive differs from the original online attempt")
         ready = self._readiness(scope, arm=False)["engine"]
         if (ready["state"] != "ready" or body["engine_identity"] != {k: ready[k] for k in ("container_id", "runtime_sha256")}):
             raise ValueError("Original PD engine generation cannot be confirmed")
         return folder, ready["gpu_ids"]
 
-    def _sealed_decode(self, scope, body, frozen):
-        marker = frozen["acceptance_probe_id"]
+    def _sealed_decode(self, scope, body, frozen, online_key=None):
+        marker = online_key[-1] if online_key else frozen["acceptance_probe_id"]
         try:
-            folder, gpus = self._original_capture(scope, body, frozen)
+            folder, gpus = self._original_capture(scope, body, frozen, online_key)
             summary = _capture_json(folder, "capture.json")
             result = _capture_json(folder, "result.json")
         except FileNotFoundError:
@@ -376,9 +387,10 @@ class PDSiteObserver:
                 or summary.get("scope") != scope or summary.get("request_id") != marker
                 or summary.get("source_sha256") not in DECODE_PINS
                 or "head_slice_sources" in frozen and summary.get("source_sha256") != frozen["head_slice_sources"]
+                or "rdma_model" in frozen and summary.get("source_sha256") != approved_rdma_sources(frozen["rdma_model"])
                 or "model_elf_sha256" in result and (summary["source_sha256"] not in RDMA_PINS
                     or not _sha(result["model_elf_sha256"]) or result["model_elf_sha256"] != frozen.get("native_elf_sha256"))
-                or "receiver_vf" in result and (summary["source_sha256"] != RDMA_PAIR_SOURCES or "model_elf_sha256" not in result
+                or "receiver_vf" in result and (summary["source_sha256"] not in RDMA_QUEUE_PINS or "model_elf_sha256" not in result
                     or result["receiver_vf"] != sender_vf_profile(frozen.get("rdma_receiver_vf")))
                 or ("aux_tcp_writes" in result) != (summary["source_sha256"] in AUX_PINS)
                 or not _sha(summary.get("packets_sha256"))
@@ -390,10 +402,13 @@ class PDSiteObserver:
                 or any(type(row) is not dict or row.get("rank") != i or row.get("gpu_id") != gpu
                        or ("received_content" in row) != ("received_location_sha256" in row)
                        or "receiver_mr" in row and (summary["source_sha256"] not in RDMA_PINS
-                            or not valid_receiver(row["receiver_mr"], row.get("received_content")))
-                       or "receiver_queues" in row and (summary["source_sha256"] != RDMA_PAIR_SOURCES
+                            or not valid_receiver(row["receiver_mr"], row.get("received_content"))
+                            or "state" in row["receiver_mr"] and summary["source_sha256"] != RDMA_STATE_SOURCES)
+                       or "receiver_queues" in row and (summary["source_sha256"] not in RDMA_QUEUE_PINS
                             or "receiver_mr" not in row or not valid_queues(row["receiver_queues"]))
-                       or "reused_prefix" in row and (summary["source_sha256"] not in (CANDIDATE, AUX_SOURCES, *RDMA_PINS)
+                       or "received_tokens" in row and (summary["source_sha256"] != PAGED_AUX_SOURCES or "reused_prefix" in row
+                            or not valid_received_tokens(row["received_tokens"], row.get("received_content")))
+                       or "reused_prefix" in row and (summary["source_sha256"] not in (CANDIDATE, AUX_SOURCES, PAGED_AUX_SOURCES, *RDMA_PINS)
                             or not valid_reuse(row["reused_prefix"], row.get("received_content")))
                        or "received_content" in row and (summary["source_sha256"] not in CONTENT_PINS
                             or not valid_content(row["received_content"]) or not _sha(row["received_location_sha256"]))
@@ -408,15 +423,15 @@ class PDSiteObserver:
             raise ValueError("Sealed Decode capture lacks its complete sender watermarks")
         return result
 
-    def _sealed_prefill(self, scope, body, frozen):
+    def _sealed_prefill(self, scope, body, frozen, online_key=None):
         try:
-            folder, gpus = self._original_capture(scope, body, frozen)
+            folder, gpus = self._original_capture(scope, body, frozen, online_key)
             seal = _capture_json(folder, "diagnostic-seal.json")
             record = _capture_json(folder, "diagnostic.json", max_bytes=min(MAX_PACKETS, (len(gpus) + 1) * 512) * 4096)
         except FileNotFoundError:
             raise ValueError("Original Prefill capture has no sealed diagnostic") from None
         if (type(record) is not dict or record.get("scope") != scope
-                or record.get("request_id") != frozen["acceptance_probe_id"]
+                or record.get("request_id") != (online_key[-1] if online_key else frozen["acceptance_probe_id"])
                 or record.get("engine_identity") != body["engine_identity"] or record.get("formal_acceptance") is not False
                 or record.get("status") not in ("observed", "unconfirmed")
                 or "model_elf_sha256" in record and (record.get("source_sha256") != RDMA_SOURCES
@@ -440,7 +455,7 @@ class PDSiteObserver:
             capture = self._captures.get(scope["run_id"])
         if capture is not None and request["action"] == "collect":
             with capture.lock:
-                if not capture.closed:
+                if not capture.closed and capture.thread is not None and capture.online_key is None:
                     result = diagnostic_receipt(capture.collect_diagnostic(request)) if prefill else capture.collect(request)
                     self._record(scope)
                     return result
@@ -511,6 +526,14 @@ class PDSiteObserver:
                 frozen = self._record(scope)["enrollment"]
                 if self._capture_required(scope["role"], frozen):
                     self._reserve(scope, frozen)
+                    plan = body.get("online_capture_plan")
+                    if plan is not None:
+                        from .pd_site_protocol import online_rank_capture
+                        from .pd_site_serving import _digest
+
+                        if _digest(plan) != scope["plan_digest"] or not online_rank_capture(plan):
+                            raise ValueError("Online capture requires its original reviewed plan")
+                        self._captures[scope["run_id"]].keep_channel = True
                 return result
         if action == "readiness" and not body:
             return self._readiness(scope)

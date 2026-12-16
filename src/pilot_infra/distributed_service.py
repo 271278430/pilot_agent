@@ -593,6 +593,8 @@ class DistributedService:
                 expected[option] = True
         if "pd_online_protocol" in plan:
             expected["pd_online_protocol"] = plan["pd_online_protocol"]
+        if "pd_page_size" in plan:
+            expected["pd_page_size"] = plan["pd_page_size"]
         if DistributedPlan.model_validate(expected).model_dump() != plan:
             raise ValueError("草稿布局、负载或限额与采纳的双机建议不符。")
         current = self.preflight(plan)
@@ -761,6 +763,8 @@ class DistributedService:
         plan = DistributedPlan.model_validate(task["plan"])
         formal = self._formal_run_summary(task)
         options = {key: True for key in ("pd_decode_radix_cache", "pd_online_serving") if getattr(plan, key)}
+        if plan.pd_page_size != 1:
+            options["pd_page_size"] = plan.pd_page_size
         if plan.pd_online_protocol:
             options["pd_online_protocol"] = plan.pd_online_protocol
         if request.run_id:

@@ -191,7 +191,7 @@ def test_original_review_without_tcp_auxiliary_can_still_fence_its_run(site):
 def test_unequal_role_recipe_preserves_the_reviewed_observer_pins_on_export_and_dispatch(site):
     from pilot_infra.pd_capacity import connector_head_slices
     from pilot_infra.pd_site_adapter import head_slice_scope
-    from pilot_infra.pd_site_decode import AUX_SOURCES
+    from pilot_infra.pd_site_decode import PAGED_AUX_SOURCES
     from pilot_infra.pd_site_prefill import SLICE_SOURCES
 
     adapter, task, transport, _ = site
@@ -209,7 +209,7 @@ def test_unequal_role_recipe_preserves_the_reviewed_observer_pins_on_export_and_
     task["review"]["digest"] = digest(scope)
     profiles = adapter.site_enrollment(task)["nodes"]
     for node, profile in zip(plan["nodes"], profiles, strict=True):
-        expected = SLICE_SOURCES if node["role"] == "prefill" else AUX_SOURCES
+        expected = SLICE_SOURCES if node["role"] == "prefill" else PAGED_AUX_SOURCES
         assert profile["recipe"]["head_slice_sources"] == expected
         adapter._call(task, node, "admit", with_recipe=True)
         assert transport.calls[-1][2]["body"]["head_slice_sources"] == expected

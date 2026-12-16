@@ -141,6 +141,7 @@ class ServingControl:
                     PRIMARY KEY(service_id,request_id));
                 CREATE TABLE IF NOT EXISTS serving_changes(service_id TEXT, revision INTEGER, changed REAL NOT NULL,
                     action TEXT NOT NULL, detail TEXT NOT NULL, PRIMARY KEY(service_id,revision));
+                CREATE INDEX IF NOT EXISTS serving_rollback_changes ON serving_changes(service_id,revision) WHERE action='rollback';
                 CREATE TABLE IF NOT EXISTS serving_requests(service_id TEXT, request_id TEXT, fingerprint TEXT NOT NULL,
                     status TEXT NOT NULL, created REAL NOT NULL, deadline REAL NOT NULL, pid INTEGER NOT NULL, process_start TEXT,
                     attempt_id TEXT UNIQUE, task_id TEXT, lane TEXT, revision INTEGER, started REAL, ended REAL, reason TEXT,
@@ -149,7 +150,11 @@ class ServingControl:
                 CREATE INDEX IF NOT EXISTS serving_request_capacity ON serving_requests(service_id,status,task_id);
                 CREATE INDEX IF NOT EXISTS serving_request_window ON serving_requests(service_id,created);
                 CREATE INDEX IF NOT EXISTS serving_request_stage ON serving_requests(service_id,revision,lane);
+                CREATE INDEX IF NOT EXISTS serving_baseline_replies ON serving_requests(service_id,revision,ended)
+                    WHERE lane='baseline' AND status='succeeded';
                 CREATE INDEX IF NOT EXISTS serving_request_task ON serving_requests(task_id) WHERE attempt_id IS NOT NULL;
+                CREATE TABLE IF NOT EXISTS serving_pd_transfers(service_id TEXT NOT NULL,request_id TEXT NOT NULL,
+                    attempt_id TEXT NOT NULL UNIQUE,summary TEXT NOT NULL,collection TEXT NOT NULL,PRIMARY KEY(service_id,request_id));
             """)
             db.execute("BEGIN IMMEDIATE")
             for table, name, definition in (("serving_services", "desired", "TEXT NOT NULL DEFAULT '[]'"),
@@ -313,10 +318,10 @@ class ServingControl:
         if allowed is not None and not self.targets(db, request).issubset(allowed):
             raise ValueError("Serving task scope changed; review the current service")
 
-    def call(self, action, args, *, allowed_tasks=None, readable_tasks=None):
+    def call(self, action, args, *, allowed_tasks=None, readable_tasks=None, transfer_details=False):
         request = self.validate(action, args)
         if action in {"list", "view"}:
-            return self.view(request, single=action == "view" and not request.task_id, allowed=allowed_tasks)
+            return self.view(request, single=action == "view" and not request.task_id, allowed=allowed_tasks, transfer_details=transfer_details)
         if action == "generate":
             return self.requests.generate(request, allowed_tasks)
         if action == "cancel":
@@ -338,11 +343,11 @@ class ServingControl:
         return {**{k: member[k] for k in ("task_id", "role", "phase", "job_id", "reason")},
                 "input_protocol": input_protocol(frozen),
                 "task_allocation": serving_allocation(db, {**frozen, "task_id": member["task_id"]}),
-                **{k: frozen[k] for k in ("candidate_id", "max_output_tokens", "backend", "run_id",
+                **{k: frozen[k] for k in ("candidate_id", "machine_id", "gpu_ids", "max_output_tokens", "backend", "run_id",
                                            "allocated_nodes", "deadline", "max_concurrency") if k in frozen},
                 "gpu_seconds": round(member["gpu_seconds"] + elapsed * frozen["gpus"], 2)}
 
-    def view(self, request, *, single, allowed=None, visible=None, own_groups=False):
+    def view(self, request, *, single, allowed=None, visible=None, own_groups=False, transfer_details=False):
         with self.infra.store.db() as db:
             db.execute("BEGIN")
             if single and not request.service_id:
@@ -372,7 +377,7 @@ class ServingControl:
                     row = self.requests.lookup(db, sid, request.request_id)
                     show = (row is not None and (not request.task_id or row["task_id"] == request.task_id)
                             and (visible is None or own_groups or row["task_id"] in visible))
-                    views.append({"service_id": sid, "receipt": self.requests.receipt(row) if show else None})
+                    views.append({"service_id": sid, "receipt": self.requests.receipt(row, db=db, transfer_details=transfer_details) if show else None})
                     continue
                 members = [m for m in members if not request.task_id or m["task_id"] == request.task_id]
                 scoped = visible is not None and not own_groups
@@ -398,7 +403,10 @@ class ServingControl:
                                 desired_replicas=len(configured) + sum(1 for m in members if m["elastic"] and m["role"] == "baseline"),
                                 ready_replicas=sum(1 for m in members if m["role"] in {"baseline", "canary", "fallback"} and m["phase"] == "ready"),
                                 history=[{**dict(r), "detail": json.loads(r["detail"])} for r in history],
-                                recent_requests=[self.requests.receipt(r) for r in recent])
+                                recent_requests=[self.requests.receipt(r, transfer_reference=True) for r in recent])
+                    recovery = self.requests.rollback_observation(db, group)
+                    if recovery is not None:
+                        view["rollback_recovery"] = recovery
                 views.append(view)
             if single and not views:
                 raise ValueError("Unknown serving service")
@@ -537,6 +545,8 @@ class ServingControl:
                 raise ValueError("The selected deployment changed after acceptance")
             members = [m for m in self.members(db, sid) if m["phase"] != "released"]
             policy, release = json.loads(group["policy"]), json.loads(group["release"])
+            detail = {**request.model_dump(exclude={"expected_revision", "service_id"} | omitted),
+                      "previous_desired_task_ids": json.loads(group["desired"])}
             origin = json.loads(db.execute("SELECT snapshot FROM serving_members WHERE service_id=? AND task_id=?",
                                            (sid, group["origin"])).fetchone()[0])
             if any(snapshot["model"] != origin.get("model") for snapshot in newcomers.values()):
@@ -553,7 +563,7 @@ class ServingControl:
                 db.execute("UPDATE serving_requests SET status='rejected',reason='service_retiring',ended=? "
                            "WHERE service_id=? AND status='queued'", (stamp, sid))
             elif action == "rollback":
-                self.rollback(db, sid, release, "owner_rollback")
+                detail["recovery"] = self.rollback(db, sid, release, "owner_rollback")
             else:
                 if release.get("state") in {"active", "retained"}:
                     raise ValueError("A release is still active or within its rollback window")
@@ -592,24 +602,44 @@ class ServingControl:
                     db.execute("UPDATE serving_services SET last_scale=?,desired=? WHERE service_id=?",
                                (time.time(), json.dumps(request.task_ids), sid))
             db.execute("INSERT INTO serving_commands VALUES(?,?,?)", (sid, request.request_id, fingerprint))
-            self.record(db, sid, action, {**request.model_dump(exclude={"expected_revision", "service_id"} | omitted),
-                                         "previous_desired_task_ids": json.loads(group["desired"])})
+            self.record(db, sid, action, detail)
 
-    @staticmethod
-    def rollback(db, sid, release, reason):
+    def rollback(self, db, sid, release, reason, *, wait_for_baseline=False):
         if release.get("state") not in {"active", "retained"}:
             raise ValueError("No release is eligible for rollback")
-        if reason == "owner_rollback" and release["state"] == "retained" and time.time() >= release["retain_until"]:
+        stamp = time.time()
+        if reason == "owner_rollback" and release["state"] == "retained" and stamp >= release["retain_until"]:
             raise ValueError("Rollback retention window expired")
         baseline_role = "reserve" if release["state"] == "retained" else "baseline"
-        if not db.execute("SELECT 1 FROM serving_members WHERE service_id=? AND role=? AND phase='ready'",
-                          (sid, baseline_role)).fetchone():
+        baselines = dict(db.execute(
+            "SELECT task_id,json_extract(snapshot,'$.launch_id') FROM serving_members WHERE service_id=? AND role=? AND phase='ready' "
+            "AND (json_type(snapshot,'$.deadline') IS NULL OR json_extract(snapshot,'$.deadline')>?)",
+            (sid, baseline_role, stamp)))
+        pending = release.get("rollback_pending")
+        detected = release.get("rollback_detected_at") if pending else stamp
+        old_percent = release.get("rollback_from_percent") if pending else release["percent"]
+        if not baselines:
+            if wait_for_baseline:
+                if not pending:
+                    release.update(rollback_pending=reason, rollback_detected_at=detected, rollback_from_percent=old_percent, percent=0)
+                    db.execute("UPDATE serving_services SET release=? WHERE service_id=?", (json.dumps(release), sid))
+                    self.record(db, sid, "rollback_waiting_for_baseline", {"reason": reason})
+                return
             raise ValueError("Original baseline requires verified recovery")
+        inflight = [dict(r) for r in db.execute("SELECT request_id,attempt_id,task_id FROM serving_requests "
+                                                "WHERE service_id=? AND status='running' ORDER BY rowid", (sid,))]
+        routed = time.time()
+        recovery = {"detected_at": detected, "routed_at": routed, "trigger": pending or reason, "from_percent": old_percent,
+                    "candidate_task_id": release["candidate_task_id"], "baseline_launches": baselines,
+                    "reference_required": release.get("min_quality_rate") is not None,
+                    "inflight": inflight}
         db.execute("UPDATE serving_members SET role='baseline' WHERE service_id=? AND role='reserve'", (sid,))
         db.execute("UPDATE serving_members SET role='drain' WHERE service_id=? AND task_id=?", (sid, release["candidate_task_id"]))
-        release.update(state="rolled_back", percent=0, reason=reason, rolled_back_at=time.time())
+        release.pop("rollback_pending", None)
+        release.update(state="rolled_back", percent=0, reason=reason, rolled_back_at=routed)
         db.execute("UPDATE serving_services SET release=?,desired=? WHERE service_id=?",
                    (json.dumps(release), json.dumps(release["baseline_task_ids"]), sid))
+        return recovery
 
     def release_step(self, db, group):
         sid, release = group["service_id"], json.loads(group["release"])
@@ -714,16 +744,9 @@ class ServingControl:
         return failures
 
     def gated_rollback(self, db, sid, release, reason):
-        role = "reserve" if release["state"] == "retained" else "baseline"
-        available = db.execute("SELECT 1 FROM serving_members WHERE service_id=? AND role=? AND phase='ready'", (sid, role)).fetchone()
-        if available:
-            release.pop("rollback_pending", None)
-            self.rollback(db, sid, release, reason)
-            self.record(db, sid, "rollback", {"reason": reason})
-        elif not release.get("rollback_pending"):
-            release.update(rollback_pending=reason, percent=0)
-            db.execute("UPDATE serving_services SET release=? WHERE service_id=?", (json.dumps(release), sid))
-            self.record(db, sid, "rollback_waiting_for_baseline", {"reason": reason})
+        recovery = self.rollback(db, sid, release, reason, wait_for_baseline=True)
+        if recovery is not None:
+            self.record(db, sid, "rollback", {"reason": reason, "recovery": recovery})
 
     def elastic_step(self, db, group):
         sid, policy = group["service_id"], json.loads(group["policy"])

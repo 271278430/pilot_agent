@@ -15,6 +15,7 @@ from .pd_site_prefill import (
     SINGLE_CHUNK_SOURCES,
     SLICE_SOURCES,
     SLICE_VERSIONS,
+    TOKEN_SLICE_SOURCES,
     _sequence_contiguous,
     inspect_site_prefill,
 )
@@ -67,7 +68,7 @@ def _observed_request(frozen, packets):
 def prefill_capture_sources(reviewed):
     if reviewed is not None:
         return (reviewed,) if reviewed in SLICE_VERSIONS else ()
-    return PREFILL_CANDIDATE, SLICE_SOURCES, RDMA_SOURCES
+    return PREFILL_CANDIDATE, SLICE_SOURCES, TOKEN_SLICE_SOURCES, RDMA_SOURCES
 
 
 class SitePrefillCapture(_SiteCapture):
@@ -101,8 +102,9 @@ class SitePrefillCapture(_SiteCapture):
                 private.update(watermarks=window["watermarks"], packet_count=len(window["packets"]))
                 verify_sender_watermarks(self.frozen, window["packets"], window["watermarks"])
                 private["producer_tail_verified"] = True
-                room, rid, packets = _observed_request(self.frozen, window["packets"])
-                diagnostic = inspect_site_prefill(self.frozen, room, lambda *_: {**window, "room": room, "packets": packets})
+                binding = {**self.frozen, "acceptance_probe_id": self.marker}
+                room, rid, packets = _observed_request(binding, window["packets"])
+                diagnostic = inspect_site_prefill(binding, room, lambda *_: {**window, "room": room, "packets": packets})
                 diagnostic["missing_evidence"].remove("request_marker_and_engine_rid")
                 diagnostic["missing_evidence"].remove("sealed_producer_watermarks")
                 raw = json.dumps(window["packets"], sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
@@ -122,11 +124,11 @@ class SitePrefillCapture(_SiteCapture):
             except (ValueError, TimeoutError, KeyError, TypeError, OSError):
                 private["status"] = "unconfirmed"
             finally:
-                self.close()
-            _write_once(self.folder, "diagnostic.json", private)
+                self.finish()
+            _write_once(self.window_folder, "diagnostic.json", private)
             # Written last. A crash before publication leaves an incomplete capture,
             # including when all diagnostic fields have already reached disk.
-            _write_once(self.folder, "diagnostic-seal.json", {
+            _write_once(self.window_folder, "diagnostic-seal.json", {
                 "diagnostic_sha256": diagnostic_digest(private), "gpu_ids": self.frozen["gpu_ids"],
             })
             return private

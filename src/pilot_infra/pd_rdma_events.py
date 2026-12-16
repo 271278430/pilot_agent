@@ -172,8 +172,8 @@ def sender_writes(records, room, rank):
         raise ValueError("Native request exceeds its capture budget")
     calls, chains, queues = set(), set(), {}
     result = {"kv_bytes": 0, "state_bytes": 0, "aux_bytes": 0, "work_requests": 0}
-    targets = []
-    complete = True
+    targets = [[], []]
+    complete = [True, True]
     paths, all_paths, routes, all_routes = set(), True, set(), True
     for call in records:
         component, size, work, intervals, observed_paths, peers = _call(call, room, rank, calls, chains, queues)
@@ -181,15 +181,18 @@ def sender_writes(records, room, rank):
         routes.update(peers)
         all_paths = all_paths and bool(observed_paths)
         paths.update(observed_paths)
-        if component == 0:
-            complete = complete and bool(intervals)
-            targets.extend(intervals)
+        if component in (0, 1):
+            complete[component] &= bool(intervals)
+            targets[component].extend(intervals)
         result[("kv_bytes", "state_bytes", "aux_bytes")[component]] += size
         result["work_requests"] += work
     if not result["kv_bytes"]:
         raise ValueError("No request-scoped native KV writes")
-    if complete:
-        result["kv_target"] = _pilot_rdma_coverage(targets)
+    for component, field in enumerate(("kv_target", "state_target")):
+        if complete[component] and targets[component]:
+            result[field] = _pilot_rdma_coverage(targets[component])
+    if "kv_target" in result and "state_target" in result:
+        _pilot_rdma_coverage(targets[0] + targets[1])
     if all_paths and len(paths) == 1:
         major, minor, port, dev, ino = paths.pop()
         result["sender_path"] = {"major_minor": f"{major}:{minor}", "port": port, "netns": [dev, ino]}

@@ -15,6 +15,34 @@ from pilot_infra.store import digest
 from tests.test_distributed_planning import parallel_plan
 
 
+def test_explicit_kv_page_size_is_frozen_for_both_head_sliced_roles_and_preserves_single_token_drafts(ssh_plan_catalog):
+    from pilot_infra.pd_capacity import head_slice_eligible
+    from tests.test_distributed_planning import tcp_plan
+
+    service = ssh_plan_catalog[0]
+    raw = tcp_plan(asymmetric_catalog(ssh_plan_catalog, [0, 1], [0, 1, 2, 3], heads=2, dtype="bfloat16"))
+    default = DistributedPlan.model_validate(raw).model_dump()
+    assert "pd_page_size" not in default
+    assert DistributedPlan.model_validate({**raw, "pd_page_size":1}).model_dump() == default
+    for page in (2, 4):
+        requested = {**raw, "pd_page_size":page}
+        checked = service.preflight(requested)
+        assert checked["ready_for_review"] and checked["kv_shard_layout"]["page_size"] == page
+        assert head_slice_eligible(requested, checked["kv_shard_layout"])
+        assert not head_slice_eligible(default, checked["kv_shard_layout"])
+        commands = review_material(requested, site=True)["commands"]
+        for role in ("prefill", "decode"):
+            assert flag(commands[role], "--page-size") == str(page)
+        assert "--page-size" not in commands["router"]
+    for invalid in (None, "2", True, 3, 8):
+        with pytest.raises(ValidationError):
+            DistributedPlan.model_validate({**raw, "pd_page_size":invalid})
+    for nodes in ([{**node, "gpu_ids":[0]} for node in raw["nodes"]],
+                  [{**node, "gpu_ids":([0,1] if node["role"] == "prefill" else [0,1,2])} for node in raw["nodes"]]):
+        with pytest.raises(ValidationError):
+            DistributedPlan.model_validate({**raw, "nodes":nodes, "pd_page_size":4})
+
+
 def runtime_plan():
     plan = parallel_plan()
     for node in plan["nodes"]:

@@ -81,12 +81,16 @@ def test_inventory_returns_only_the_bound_local_inspection(site, role):
         service.handle({**request, "body": {**request["body"], "result": row["result"]}})
 
 
-@pytest.mark.parametrize("defect", [None, "wrong_transport", "different_inputs", "bad_package", "missing_pin"])
+@pytest.mark.parametrize("defect", [None, "state_sources", "wrong_transport", "different_inputs", "bad_package", "missing_pin", "foreign_state_sources"])
 def test_observer_reads_managed_model_material_from_its_local_inventory(site, defect):
     root, http, _, _, _ = site
     request, sample, path = install_inventory(root, http, "decode")
     model = {"holder_profile_sha256": "4" * 64, "native_elf_sha256": "5" * 64, "sglang_package": "/opt/site/sglang"}
     sample["result"]["rdma_model"] = model
+    if defect in {"state_sources", "foreign_state_sources"}:
+        from pilot_infra.pd_site_decode import DECODE, RDMA_STATE_SOURCES
+
+        model["decode_source_sha256"] = RDMA_STATE_SOURCES[DECODE] if defect == "state_sources" else "0" * 64
     request["body"]["transport"] = "ssh_tcp" if defect == "wrong_transport" else "rdma"
     sample["inputs_sha256"] = observation_digest(request["body"])
     if defect == "different_inputs":
@@ -96,7 +100,7 @@ def test_observer_reads_managed_model_material_from_its_local_inventory(site, de
     elif defect == "bad_package":
         model["sglang_package"] = "/model/site/sglang"
     publish(path, sample)
-    if defect is None:
+    if defect in {None, "state_sources"}:
         assert observer(root).handle(request)["rdma_model"] == model
     else:
         with pytest.raises(ValueError):

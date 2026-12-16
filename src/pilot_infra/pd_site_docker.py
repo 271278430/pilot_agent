@@ -151,7 +151,7 @@ def freeze_recipe(raw, role, model_path, *, image_python_path=None, runtime_pack
     if rdma_model is not None:
         if not rdma_model_layout(plan) or runtime_packages is not None:
             raise ValueError("RDMA model approval requires the supported fixed image and single-VF recipe")
-        rdma_model_material(rdma_model)
+        rdma_model_material(rdma_model, role)
     if (role not in {"prefill", "decode"} or plan["mode"] != "sglang_pd"
             or (plan["pd_transport"] != "ssh_tcp") != (rdma_model is not None)):
         raise ValueError("This site backend requires the SSH/TCP relay or an approved RDMA model recipe")

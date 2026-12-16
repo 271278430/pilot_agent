@@ -1,15 +1,16 @@
 """Check the Owner's offline export, including the exact archived SGLang originals when present."""
 
+import ast
 import hashlib
 import json
 import os
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -19,7 +20,6 @@ from pilot_infra import pd_site_bundle as site_bundle
 from pilot_infra import pd_site_candidates as exporter
 from pilot_infra import pd_site_decode as decode
 from pilot_infra import pd_site_prefill as prefill
-from pilot_infra.store import digest
 
 
 def sha(raw):
@@ -41,7 +41,7 @@ def sample(tmp_path, monkeypatch):
     monkeypatch.setattr(prefill, "PREFILL_ORIGINAL", {name: sha(raw[name]) for name in prefill.PREFILL_ORIGINAL})
     monkeypatch.setattr(decode, "ORIGINAL", {name: sha(raw[name]) for name in (decode.CHAT, decode.DECODE)})
     monkeypatch.setattr(prefill, "build_slice_sources", lambda data: {k: v + "# prefill\n" for k, v in data.items()})
-    monkeypatch.setattr(decode, "build_site_decode_sources", lambda sources: {k: v + "# decode\n" for k, v in sources.items()})
+    monkeypatch.setattr(decode, "build_site_decode_sources", lambda sources, *, paged: {k: v + "# decode\n" for k, v in sources.items()} if paged else {})
     monkeypatch.setattr(aux, "build_receiver", lambda source: source + "# decode\n")
     return root, raw
 
@@ -173,23 +173,15 @@ def test_existing_outputs_and_unrelated_owner_options_are_rejected(tmp_path, sam
     assert set(tmp_path.iterdir()) == {root, target}
 
 
-def test_installed_owner_entry_on_archived_engine_sources():
+@pytest.fixture(scope="module")
+def exported_site_archive():
+    from tests.test_pd_site_prefill import read_archived_sources
+
     project = Path(__file__).resolve().parents[1]
-    archive = project / "runs/pilot-infra/infra.sqlite3"
-    if not archive.is_file():
-        pytest.skip("Owner's upstream SGLang archive is local only")
-    archive_digest = "7dec068c7ab13f2164bcaeff25d8a0613ccd7bf206064408d6b88cc15ab97da6"
-    with sqlite3.connect(archive.as_uri() + "?mode=ro", uri=True) as db:
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='pd_batch_contents'").fetchone():
-            pytest.skip("No original SGLang materials archived")
-        row = db.execute("SELECT raw FROM pd_batch_contents WHERE sha256=?", (archive_digest,)).fetchone()
-        if not row:
-            pytest.skip("This SGLang source archive is unavailable")
-    original = json.loads(row[0])
-    assert digest(original) == archive_digest
     names = {**prefill.PREFILL_ORIGINAL, **decode.ORIGINAL}
-    pins = {f"{role}/{name}": pin for role, material in (("prefill", prefill.SLICE_SOURCES), ("decode", decode.CANDIDATE))
-            for name, pin in material.items()}
+    original = read_archived_sources(names)
+    pins = {"prefill/" + name: pin for name, pin in prefill.SLICE_SOURCES.items()}
+    pins.update({"decode/" + name: decode.PAGED_AUX_SOURCES[name] for name in decode.ORIGINAL})
     pins[f"decode/{aux.CONNECTOR}"] = aux.RECEIVER_PIN
     cli = Path(sys.executable).with_name("pilot-harness.exe" if os.name == "nt" else "pilot-harness")
     command = [str(cli)] if cli.is_file() else [sys.executable, "-m", "pilot_host.cli"]
@@ -215,7 +207,86 @@ def test_installed_owner_entry_on_archived_engine_sources():
         retry = subprocess.run(args, capture_output=True, text=True, cwd=project, timeout=45)
         assert retry.returncode == 2 and "already exists" in retry.stderr
         assert sha(target.read_bytes()) == receipt["archive_sha256"] and set(base.iterdir()) == {root, target}
+        yield receipt["archive_sha256"], checked, original
     assert not base.exists()
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize("widths,page", [((2, 2), None), ((2, 4), None), ((2, 4), 4)])
+def test_single_export_is_admitted_for_both_roles_and_frozen_widths(exported_site_archive, tmp_path, monkeypatch, widths, page, role):
+    from pilot_infra import pd_site_control, pd_site_docker
+    from tests.test_pd_site_docker import candidate_fixture
+
+    archive, members, _ = exported_site_archive
+    f = candidate_fixture(tmp_path, monkeypatch, role)
+    raw = f.profile["plan"]
+    for node in raw["nodes"]:
+        node["gpu_ids"] = list(range(widths[0] if node["role"] == "prefill" else widths[1]))
+    if page:
+        raw["pd_page_size"] = page
+    frozen = pd_site_docker.freeze_recipe(raw, role, "/srv/model")
+    f.profile.update(frozen, candidates={"archive_sha256":archive}, capture={"root":"/published", "observer_uid":5001, "writer_gid":5002})
+    f.scope["plan_digest"] = frozen["plan_digest"]
+    f.docker.rows[f.docker.holder]["Config"]["Labels"]["pilot.pd.plan"] = frozen["plan_digest"]
+    pd_site_docker.worker.atomic(f.approved, f.profile)
+    monkeypatch.setattr(pd_site_docker.worker, "musa_capacity", lambda: (dict.fromkeys(range(4), 10000), set()))
+    def installed(state, archive_sha256, role, *, with_pins):
+        assert archive_sha256 == archive and with_pins
+        pins = {name.split("/",1)[1]:sha(raw) for name,raw in members.items() if name.startswith(role + "/")}
+        return {name:f"/installed/{archive}/{role}/{name}" for name in pins}, pins
+    monkeypatch.setattr(site_bundle, "verified_sources", installed)
+    recipe = frozen["recipe"]
+    assert pd_site_control._recipe(f.scope, recipe)
+    assert all(f.backend.admit(f.scope, recipe).values())
+    if widths[0] != widths[1]:
+        command = recipe["material"]["commands"][role]
+        assert command[command.index("--page-size") + 1] == str(page or 1)
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_exported_decode_hooks_accept_equal_width_kv_and_mamba_and_read_only_request_tokens(exported_site_archive, monkeypatch, hybrid):
+    from tests.test_pd_site_content import Buffer, _request
+
+    _, members, _ = exported_site_archive
+    events = []
+    hooks = {"_pilot_decode_active":lambda _:True, "_pilot_emit_site_decode":lambda slot,event:events.append(event)}
+    tree = ast.parse(members["decode/" + decode.DECODE])
+    names = {"_pilot_pd_content", "_pilot_pd_ranges", "_pilot_decode_mapping", "_pilot_decode_before", "_pilot_decode_after",
+             "_pilot_slice_leaf", "_pilot_slice_received"}
+    exec("\n".join(ast.unparse(fn) for fn in tree.body if isinstance(fn, ast.FunctionDef) and fn.name in names), hooks)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(is_tensor=lambda x:isinstance(x, Buffer), uint8=Buffer.dtype, strided=Buffer.layout))
+    dst, dr, pages, slot, blocks = _request(0, 71, "r", source=False, hybrid=hybrid)
+    _, _, _, _, source = _request(0, 71, "r", source=True, hybrid=hybrid)
+    hooks["_pilot_decode_before"](dst, dr, pages, [[SimpleNamespace(item=lambda:slot)]] if hybrid else [], 0)
+    for before, after in zip(source, blocks, strict=True):
+        after.numpy()[:] = before.numpy()
+    hooks["_pilot_decode_after"](dst.transfer_queue, dr, 71)
+    assert [e["kind"] for e in events] == ["receive_before", "receive_after"]
+    for event in events:
+        decode._receive_event(event, 0)
+    proof = decode._received_content(list(enumerate(events, 1)), 3, {"rank":0, "rid":"r", "room":71}, [])
+    assert bool(proof["received_content"]["state_buffers"]) is hybrid
+    if hybrid:
+        assert "received_tokens" not in proof
+    else:
+        logical_leaves = [hashlib.sha256(block.numpy()[:2] if i % 2 else block.numpy()).digest() for i, block in enumerate(blocks)]
+        assert proof["received_tokens"] == {"input_tokens":3, "page_size":2, "request_payload_sha256":sha(b"".join(logical_leaves))}
+
+
+def test_previous_direct_archive_still_opens_with_its_original_decode_and_prefill_pins(exported_site_archive, tmp_path):
+    _, current, originals = exported_site_archive
+    legacy = dict(current)
+    manifest = json.loads(legacy["manifest.json"])
+    for role, pins, build in (("decode", decode.ORIGINAL, decode.build_site_decode_sources),
+                              ("prefill", prefill.PREFILL_ORIGINAL, prefill.build_site_prefill_sources)):
+        for name, source in build({k:originals[k] for k in pins}).items():
+            key = role + "/" + name
+            legacy[key] = source.encode()
+            manifest["files"][key]["candidate_sha256"] = sha(legacy[key])
+    legacy["manifest.json"] = json.dumps(manifest).encode()
+    archive = tmp_path / "previous.zip"
+    archive.write_bytes(site_bundle.archive_bytes(legacy))
+    assert site_bundle.checked_archive(archive, sha(archive.read_bytes())) == legacy
 
 
 def test_installed_runtime_export_and_isolated_role_startup(tmp_path):

@@ -565,6 +565,112 @@ def test_candidate_gate_breach_can_roll_back_before_the_first_baseline_request(s
     assert release["windows"][0]["baseline"]["sample_count"] == 0
 
 
+def test_rollback_tracks_inflight_outcomes_and_first_verified_reply_after_cutover(serving, stream_handlers):
+    ctl, deploy, _, _, _, _, candidate_entered, resume, _, _ = serving
+    base, candidate = deploy(0), deploy(1)
+    call(ctl, "create", task_id=base)
+    call(ctl, "release", expected_revision=1, request_id="canary", candidate_task_id=candidate,
+         steps=[50, 100], min_samples=1, min_quality_rate=1.)
+    call(ctl, "generate", request_id=route_ids()["canary"], prompt="first", expected_output="wrong")
+    base_rid, candidate_rid = route_ids("held")["baseline"], route_ids("held")["canary"]
+    baseline_entered = threading.Event()
+
+    def hold_baseline(wire):
+        baseline_entered.set()
+        resume.wait(15)
+
+    stream_handlers["hold baseline"] = hold_baseline
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            baseline = pool.submit(call, ctl, "generate", request_id=base_rid, prompt="hold baseline", expected_output="ok")
+            canary = pool.submit(call, ctl, "generate", request_id=candidate_rid, prompt="wait", expected_output="wrong")
+            assert baseline_entered.wait(5) and candidate_entered.wait(5)
+            rollback = call(ctl, "reconcile")
+            report = rollback["rollback_recovery"]
+            assert report["revision"] == rollback["revision"] == 3
+            assert report["status"] == "awaiting_reply" and "recovery_ms" not in report
+            assert report["route_switch_ms"] >= 0 and report["trigger"] == "quality_rate" and report["from_percent"] == 50
+            inflight = {r["request_id"]: r for r in report["inflight"]}
+            assert set(inflight) == {base_rid, candidate_rid}
+            assert all(r["status"] == "running" and r["ended"] is None for r in inflight.values())
+        finally:
+            resume.set()
+        for result in (baseline.result(10), canary.result(10)):
+            assert result["attempt_id"] == inflight[result["request_id"]]["attempt_id"]
+    restarted = ServingControl(ctl.infra)
+    for rid, expected in (("unrated", None), ("mismatch", "wrong")):
+        receipt = call(restarted, "generate", request_id=rid, prompt="after cutover", expected_output=expected)
+        assert receipt["revision"] == 3 and receipt["task_id"] == base
+        assert call(restarted, "view")["rollback_recovery"]["status"] == "awaiting_reply"
+    confirmed = call(restarted, "generate", request_id="confirmed", prompt="after cutover", expected_output="ok")
+    report = call(restarted, "view")["rollback_recovery"]
+    assert report["status"] == "observed" and report["first_baseline_reply"] == {
+        **{k: confirmed[k] for k in ("request_id", "attempt_id", "task_id", "ended")}, "quality_passed": True}
+    assert report["recovery_ms"] == (confirmed["ended"] - report["detected_at"]) * 1000
+    assert {r["request_id"]: (r["status"], r["quality_passed"]) for r in report["inflight"]} == {
+        base_rid: ("succeeded", True), candidate_rid: ("succeeded", False)}
+    assert "rollback_recovery" not in ctl.call("view", {"task_id": base})["services"][0]
+    call(restarted, "retire", expected_revision=3, request_id="retire")
+    assert call(ServingControl(ctl.infra), "view")["rollback_recovery"] == report
+
+
+@pytest.mark.parametrize("archive", ["recorded", "old_pending"])
+def test_rollback_wait_time_survives_restart_and_preserves_missing_detection_time(serving, monkeypatch, archive):
+    ctl, deploy, _, _, _, _, _, _, generations, _ = serving
+    base, candidate = deploy(0), deploy(1)
+    call(ctl, "create", task_id=base)
+    call(ctl, "release", expected_revision=1, request_id="quality", candidate_task_id=candidate,
+         steps=[50, 100], min_samples=1, min_quality_rate=1.)
+    call(ctl, "generate", request_id=route_ids()["canary"], prompt="test", expected_output="wrong")
+    detected = time.time() - 10
+    now = detected
+    monkeypatch.setattr("pilot_infra.serving_control.time", SimpleNamespace(time=lambda: now))
+    generations[base] = "replacement"
+    pending = call(ctl, "reconcile")
+    assert pending["release"]["rollback_detected_at"] == detected and pending["release"]["rollback_pending"] == "quality_rate"
+    assert "rollback_recovery" not in pending
+    if archive == "old_pending":
+        with ctl.infra.store.db() as db:
+            db.execute("UPDATE serving_services SET release=json_remove(release,'$.rollback_detected_at','$.rollback_from_percent')")
+    restarted = ServingControl(ctl.infra)
+    now = detected + 4
+    assert call(restarted, "reconcile")["revision"] == pending["revision"]
+    del generations[base]
+    report = call(restarted, "reconcile")["rollback_recovery"]
+    assert report["routed_at"] == now
+    assert report["from_percent"] == (50 if archive == "recorded" else None)
+    assert report["route_switch_ms"] == (4000 if archive == "recorded" else None)
+    confirmed = call(restarted, "generate", request_id="recovered", prompt="test", expected_output="ok")
+    report = call(restarted, "view")["rollback_recovery"]
+    assert report["status"] == "observed" and report["first_baseline_reply"]["attempt_id"] == confirmed["attempt_id"]
+    assert report["recovery_ms"] == ((confirmed["ended"] - detected) * 1000 if archive == "recorded" else None)
+
+
+def test_manual_rollback_uses_only_the_same_routing_revision_and_original_launch(serving):
+    ctl, deploy, *_ = serving
+    base, candidate = deploy(0), deploy(1)
+    call(ctl, "create", task_id=base)
+    call(ctl, "release", expected_revision=1, request_id="release", candidate_task_id=candidate, steps=[50, 100])
+    change = {"expected_revision": 2, "request_id": "restore"}
+    report = call(ctl, "rollback", **change)["rollback_recovery"]
+    assert report["trigger"] == "owner_rollback" and not report["inflight"] and not report["reference_required"]
+    assert call(ctl, "rollback", **change)["rollback_recovery"] == report
+    reply = call(ctl, "generate", request_id="unrated", prompt="original")
+    observed = call(ctl, "view")["rollback_recovery"]
+    assert observed["status"] == "observed" and observed["first_baseline_reply"]["attempt_id"] == reply["attempt_id"]
+    assert observed["first_baseline_reply"]["quality_passed"] is None
+    with ctl.infra.store.db() as db:
+        db.execute("UPDATE serving_requests SET evidence=json_set(evidence,'$.deployment.launch_id','another') WHERE request_id='unrated'")
+    assert call(ctl, "view")["rollback_recovery"]["status"] == "awaiting_reply"
+    call(ctl, "scale", expected_revision=3, request_id="next", task_ids=[base])
+    call(ctl, "generate", request_id="after-scale", prompt="new version", expected_output="ok")
+    closed = call(ctl, "view")["rollback_recovery"]
+    assert closed["status"] == "closed_without_reply" and "recovery_ms" not in closed
+    with ctl.infra.store.db() as db:
+        db.execute("UPDATE serving_changes SET detail=json_remove(detail,'$.recovery') WHERE action='rollback'")
+    assert call(ServingControl(ctl.infra), "view")["rollback_recovery"] == {"revision": 3, "status": "unrecorded"}
+
+
 def test_queued_cancel_capacity_partial_output_and_generation_recovery(serving):
     ctl, deploy, _, _, arrivals, _, first, resume, generations, _ = serving
     tid = deploy(0)

@@ -65,9 +65,10 @@ def _baseline_fields(role):
 
 
 def _known_slice_sources(role):
+    from .pd_site_decode import AUX_SOURCES
     from .pd_site_prefill import SLICE_VERSIONS
 
-    return SLICE_VERSIONS if role == "prefill" else (head_slice_sources(role),)
+    return SLICE_VERSIONS if role == "prefill" else (head_slice_sources(role), AUX_SOURCES)
 
 
 def _pinned_fields(frozen, fields):
@@ -92,7 +93,7 @@ def _pinned_fields(frozen, fields):
             raise ValueError("VF requires the original boot, library and isolated namespace")
         fields = fields | {key}
     if "rdma_model" in frozen:
-        model = rdma_model_material(frozen["rdma_model"])
+        model = rdma_model_material(frozen["rdma_model"], frozen["scope"]["role"])
         if not pins or model["native_elf_sha256"] != frozen["native_elf_sha256"]:
             raise ValueError("Managed model baseline requires its original transport library and VF")
         fields = fields | {"rdma_model"}
@@ -269,7 +270,7 @@ class PDObserverStore:
                 raise ValueError("Invalid role sources in the head-slice baseline request")
             binding["head_slice_sources"] = body["head_slice_sources"]
         if "rdma_model" in body:
-            binding["rdma_model"] = rdma_model_material(body["rdma_model"])
+            binding["rdma_model"] = rdma_model_material(body["rdma_model"], scope["role"])
         if scope["role"] == "prefill":
             port = node["ports"].get("router") if isinstance(node.get("ports"), dict) else None
             if type(port) is not int or not 1024 <= port <= 65535:

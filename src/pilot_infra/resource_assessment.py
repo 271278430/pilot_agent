@@ -3,6 +3,9 @@
 import json
 import math
 import re
+from bisect import bisect_right
+from functools import cache
+from itertools import accumulate
 from pathlib import Path
 
 from .stack_catalog import supported_devices
@@ -476,6 +479,88 @@ def valid_pipeline_profile(profile, signature, config, weights):
             and digest({k: v for k, v in profile.items() if k != "sha256"}) == profile.get("sha256"))
 
 
+def pipeline_layer_bytes(requirements, tp):
+    profile = requirements["pipeline_weights"]
+    first, *layers, last = profile["weights_by_tp"][tp - 1]
+    padding = 64 * requirements["hidden_size"] * 2
+    layers[0] += first + padding
+    layers[-1] += last + padding + (first if profile["tied_embeddings"] else 0)
+    return layers
+
+
+def pipeline_costs(requirements, tp):
+    layers = pipeline_layer_bytes(requirements, tp)
+    per_head = requirements["kv_bytes"] // (len(layers) * requirements["kv_heads"])
+    kv = per_head * math.ceil(requirements["kv_heads"] / tp)
+    return [weight + kv for weight in layers]
+
+
+def balanced_pipeline_partition(costs, stages):
+    def partition(limit):
+        groups = [0]
+        used = 0
+        for i, cost in enumerate(costs):
+            if groups[-1] and (used + cost > limit or len(costs) - i == stages - len(groups)):
+                groups.append(0)
+                used = 0
+            groups[-1] += 1
+            used += cost
+        return groups
+
+    lower, upper = max(costs), sum(costs)
+    while lower < upper:
+        mid = (lower + upper) // 2
+        if len(partition(mid)) <= stages:
+            upper = mid
+        else:
+            lower = mid + 1
+    return partition(lower)
+
+
+def pipeline_partition_with_budgets(costs, budgets):
+    ends = list(accumulate(costs, initial=0))
+    layer_count = len(costs)
+    stages = len(budgets)
+    if min(budgets) < min(costs) or sum(budgets) < ends[-1] or max(budgets) < max(costs):
+        return None
+    furthest = {limit: [bisect_right(ends, total + limit) - 1 for total in ends] for limit in set(budgets)}
+    def last_stage(group):
+        for i, limit in enumerate(group):
+            if i == 0 or limit != group[i - 1]:
+                yield limit, group[:i] + group[i + 1:]
+
+    @cache
+    def reachable(group):
+        if not group:
+            return (0,)
+        last_layer = layer_count - (stages - len(group))
+        cuts = set()
+        for limit, previous in last_stage(group):
+            covered = 0
+            for start in reachable(previous):
+                end = min(furthest[limit][start], last_layer)
+                cuts.update(range(max(covered, start) + 1, end + 1))
+                covered = end
+        return tuple(sorted(cuts))
+
+    group = tuple(sorted(budgets))
+    if layer_count not in reachable(group):
+        return None
+    lengths = []
+    end = layer_count
+    while group:
+        for limit, previous in last_stage(group):
+            starts = reachable(previous)
+            boundary = bisect_right(starts, end - 1)
+            if boundary:
+                start = starts[boundary - 1]
+                if ends[end] - ends[start] <= limit:
+                    lengths.append(end - start)
+                    end, group = start, previous
+                    break
+    return lengths[::-1]
+
+
 def layout_memory(requirements, count, layout=None, attention_tp=None):
     layout = layout or {}
     tp = layout.get("tensor_parallel_size", count)
@@ -491,19 +576,12 @@ def layout_memory(requirements, count, layout=None, attention_tp=None):
     profile = requirements.get("pipeline_weights")
     if not profile:
         return [whole] * count, {"basis": "whole_model_fallback", "static_mib_by_rank": [whole] * count}
-    first, *layers, last = profile["weights_by_tp"][tp - 1]
-    padding = 64 * requirements["hidden_size"] * 2
+    layers = pipeline_layer_bytes(requirements, tp)
     kv_rank = requirements["kv_bytes"] * math.ceil(requirements["kv_heads"] / tp) / requirements["kv_heads"]
     result = []
     start = 0
-    for stage, length in enumerate(stages):
+    for length in stages:
         weights = sum(layers[start:start + length])
-        if stage == 0:
-            weights += first + padding
-        if stage == len(stages) - 1:
-            weights += last + padding
-            if profile["tied_embeddings"]:
-                weights += first
         result.extend([(weights + kv_rank * length / layer_count) * 1.1 / 1024**2] * width)
         start += length
     return result, {"basis": profile["source"], "profile_sha256": profile["sha256"], "static_mib_by_rank": result}

@@ -392,19 +392,24 @@ def calibration_failure_archive(binding):
             "stderr": {"tail_bytes": len(message), "tail_b64": base64.b64encode(message).decode(), "limited": False}}
 
 
-@pytest.mark.parametrize("mode", ["captured", "missing", "offline", "changed_digest", "wrong_machine", "unknown_recovery", "weight_loader", "musa_linker"])
+@pytest.mark.parametrize("mode", ["captured", "missing", "offline", "changed_digest", "wrong_machine", "unknown_recovery", "transport_timeout", "weight_loader", "musa_linker"])
 def test_calibration_failure_archive_is_private_bound_and_independent_of_cleanup(calibration, calibration_node, monkeypatch, mode):
     domain, session, task, _ = calibration
     service, tid = domain.infra, task["id"]
     job = start(service, task)["task"]["state"]["active_job"]
     original, pulls = FleetTransport.call, []
-    reconnecting = mode == "unknown_recovery"
+    reconnecting = mode in {"unknown_recovery", "transport_timeout"}
+    probe_disconnected = False
 
     def fail(transport, server, executor, action, payload):
+        if probe_disconnected and action == "probe":
+            raise ConnectionResetError("private route detail")
         row = original(transport, server, executor, action, payload)
         if action not in {"status", "recover_calibration"}:
             return row
         if action == "recover_calibration" and reconnecting:
+            if mode == "transport_timeout":
+                raise TimeoutError("private route detail")
             raise OSError("fixture node unavailable")
         binding = service.store.operation(job)["data"]["calibration_binding"]
         archive = calibration_failure_archive(binding)
@@ -446,12 +451,27 @@ def test_calibration_failure_archive_is_private_bound_and_independent_of_cleanup
     if reconnecting:
         assert result["cleanup_confirmed"] is False and service.store.operation(job)["status"] == "unknown"
         assert "secret diagnostic marker" not in json.dumps(result)
+        if mode == "transport_timeout":
+            first = service.calibration_status(tid)["recovery_check"]
+            assert first["reason"] == "timeout" and first["action"] == "recover_calibration" and first["job_id"] == job
+            probe_disconnected = True
+            review = service.dispatch("view", session, "owner", {})
+            with pytest.raises(worker.CalibrationConnectionError, match="原校准节点连接中断"):
+                service.control(tid, "recover", {"expected_revision": review["task"]["revision"], "request_id": "recheck-original-node"})
+            second = service.calibration_status(tid)["recovery_check"]
+            assert second["action"] == "probe" and second["reason"] == "connection_lost" and second["checked_at"] >= first["checked_at"]
+            assert "private route detail" not in json.dumps(second)
+            with service.store.db() as db:
+                assert db.execute("SELECT 1 FROM locks WHERE task_id=?", (tid,)).fetchone()
+            probe_disconnected = False
         reconnecting = False
         review = service.dispatch("view", session, "owner", {})
         service.control(tid, "recover", {"expected_revision": review["task"]["revision"], "request_id": "retry-original-log"})
     assert service.store.operation(job)["status"] == "failed" and calibration_node.count("submit") == 1
     assert len(pulls) == (0 if mode == "missing" else 1)
-    outcome = service.calibration_status(tid)["outcome"]
+    status = service.calibration_status(tid)
+    assert "recovery_check" not in status
+    outcome = status["outcome"]
     assert outcome["cleanup_confirmed"] is True and not outcome["capacity_verified"]
     summary = outcome["failure_log"]
     path = service.store.path(tid, f"jobs/{job}/calibration-failure.json")
@@ -460,10 +480,10 @@ def test_calibration_failure_archive_is_private_bound_and_independent_of_cleanup
     for endpoint in ("evidence", "evidence-download"):
         with pytest.raises(ValueError, match="registered evidence"):
             service.dispatch(endpoint, session, "owner", {"path": f"jobs/{job}/calibration-failure.json"})
-    if mode in {"captured", "unknown_recovery", "weight_loader", "musa_linker"}:
+    if mode in {"captured", "unknown_recovery", "transport_timeout", "weight_loader", "musa_linker"}:
         archive = json.loads(path.read_bytes())
         assert summary["sha256"] == digest(archive) and summary["status"] == "captured"
-        if mode == "captured":
+        if mode in {"captured", "transport_timeout"}:
             assert summary["failure_layer"] == "dependency_import" and summary["container_state"] == "exited"
             assert summary["exit_code"] == 1 and summary["oom_killed"] is False
         elif mode == "unknown_recovery":

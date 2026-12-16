@@ -66,7 +66,7 @@ def export_site_candidates(source_root, output):
     pins = {**prefill.PREFILL_ORIGINAL, **decode.ORIGINAL}
     originals = {name: _original(root, name, pin) for name, pin in pins.items()}
     candidates = {"prefill": prefill.build_slice_sources({name: originals[name] for name in prefill.PREFILL_ORIGINAL}),
-                  "decode": decode.build_site_decode_sources({name: originals[name] for name in decode.ORIGINAL})}
+                  "decode": decode.build_site_decode_sources({name: originals[name] for name in decode.ORIGINAL}, paged=True)}
     candidates["decode"][pd_site_aux.CONNECTOR] = pd_site_aux.build_receiver(originals[pd_site_aux.CONNECTOR])
     entries, files = {}, {}
     for role, sources in candidates.items():

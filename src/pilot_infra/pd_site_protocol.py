@@ -6,7 +6,8 @@ PROTOCOL = "pilot-pd-site-v1"
 AUX_TCP_ENV = "SGLANG_MOONCAKE_SEND_AUX_TCP"
 CONTROL = frozenset({"admit", "lane_probe", "launch", "fence", "settle"})
 OBSERVER = frozenset({"inventory", "baseline", "readiness", "probe", "read_probe", "collect", "read_collection",
-                      "close_observation", "restoration", "serving_capability", "serving_identity", "serving_begin", "serving_read", "serving_cancel"})
+                      "close_observation", "restoration", "serving_capability", "serving_identity", "serving_begin", "serving_read", "serving_cancel",
+                      "serving_arm_transfer", "serving_collect_transfer"})
 ADMISSION = frozenset({"container_isolation", "device_mapping", "port_isolation", "idle_devices",
                        "asset_digests", "lease_expiry", "durable_fencing"})
 ADMISSION_ISSUES = {
@@ -26,13 +27,18 @@ class AdmissionIssue(ValueError):
         super().__init__(detail or ADMISSION_ISSUES[code])
 
 
-def rdma_model_material(value):
+def rdma_model_material(value, role=None):
     from .pd_site_overlay import _package_path
 
-    if (type(value) is not dict or set(value) != {"holder_profile_sha256", "native_elf_sha256", "sglang_package"}
+    if (type(value) is not dict or set(value) - {"decode_source_sha256"} != {"holder_profile_sha256", "native_elf_sha256", "sglang_package"}
             or any(type(value[k]) is not str or not re.fullmatch("[0-9a-f]{64}", value[k])
                    for k in ("holder_profile_sha256", "native_elf_sha256"))):
         raise ValueError("Incomplete reviewed RDMA model material")
+    if "decode_source_sha256" in value:
+        from .pd_site_decode import DECODE, RDMA_STATE_SOURCES
+
+        if role == "prefill" or value["decode_source_sha256"] != RDMA_STATE_SOURCES[DECODE]:
+            raise ValueError("Unrecognized Decode capture source")
     _package_path(value["sglang_package"])
     return value
 
@@ -46,12 +52,23 @@ def rdma_model_layout(plan):
             and all(len(n.get("rdma_devices") or ([n["rdma_device"]] if n.get("rdma_device") else [])) == 1 for n in nodes))
 
 
+def online_rank_capture(plan):
+    from .pd_site_probe import ONLINE_PROTOCOL
+
+    return (type(plan) is dict and plan.get("mode") == "sglang_pd" and plan.get("pd_online_serving") is True
+            and plan.get("pd_online_protocol") == ONLINE_PROTOCOL and plan.get("pd_transport") == "ssh_tcp"
+            and type(plan.get("max_concurrency")) is int and plan["max_concurrency"] == 1
+            and not plan.get("pd_parallel") and not plan.get("pd_runtime") and type(plan.get("nodes")) is list
+            and len(plan["nodes"]) == 2 and all(type(n) is dict and type(n.get("gpu_ids")) is list and 1 <= len(n["gpu_ids"]) <= 8 for n in plan["nodes"])
+            and {n.get("role") for n in plan["nodes"]} == {"prefill", "decode"} and len({len(n["gpu_ids"]) for n in plan["nodes"]}) == 1)
+
+
 def head_slice_fanout(plan):
     if (plan.get("mode") != "sglang_pd" or plan.get("pd_transport") != "ssh_tcp"
             or any(plan.get(key) for key in ("pd_parallel", "pd_runtime", "pd_decode_radix_cache", "pd_online_serving"))):
         return 0
     widths = {node["role"]: len(node["gpu_ids"]) for node in plan["nodes"]}
-    prefill, decode = widths["prefill"], widths["decode"]
+    prefill, decode = widths.get("prefill", 0), widths.get("decode", 0)
     return decode // prefill if 1 <= prefill < decode <= 8 and decode % prefill == 0 else 0
 
 
@@ -65,17 +82,18 @@ def head_slice_geometry(heads, prefill, decode):
 
 
 def head_slice_sources(role):
-    from .pd_site_decode import AUX_SOURCES
+    from .pd_site_decode import PAGED_AUX_SOURCES
     from .pd_site_prefill import SLICE_SOURCES
 
-    return {"prefill": SLICE_SOURCES, "decode": AUX_SOURCES}[role]
+    return {"prefill": SLICE_SOURCES, "decode": PAGED_AUX_SOURCES}[role]
 
 
 SITE_TIMEOUTS = {"inventory": 30, "admit": 60, "lane_probe": 20, "baseline": 30, "launch": 60,
                  "readiness": 15, "probe": 600, "read_probe": 15, "collect": 60, "read_collection": 15,
                  "fence": 30, "settle": 120,
                  "close_observation": 15, "restoration": 60,
-                 "serving_capability": 15, "serving_identity": 15, "serving_begin": 15, "serving_read": 15, "serving_cancel": 15}
+                 "serving_capability": 15, "serving_identity": 15, "serving_begin": 15, "serving_read": 15, "serving_cancel": 15,
+                 "serving_arm_transfer": 15, "serving_collect_transfer": 15}
 
 
 def site_socket_path(role):

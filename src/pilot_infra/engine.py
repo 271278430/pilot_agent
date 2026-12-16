@@ -824,7 +824,7 @@ class VLLMEngine(SGLangEngine):
             "30000",
             "--dtype",
             "bfloat16",
-            *parallel_args(s.get("parallel"), len(self.task["plan"]["gpu_ids"]), "vllm"),
+            *parallel_args(s.get("parallel"), len(self.task["plan"]["gpu_ids"]), "vllm", getattr(self, "image", None)),
             "--max-model-len",
             str(s["context_length"]),
             "--gpu-memory-utilization",

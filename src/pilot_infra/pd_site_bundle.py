@@ -26,7 +26,7 @@ def selected_sources(role):
     if role == "prefill":
         return {name: (pin, prefill.SLICE_SOURCES[name]) for name, pin in prefill.PREFILL_ORIGINAL.items()}
     if role == "decode":
-        return {**{name: (pin, decode.CANDIDATE[name]) for name, pin in decode.ORIGINAL.items()},
+        return {**{name: (pin, decode.PAGED_AUX_SOURCES[name]) for name, pin in decode.ORIGINAL.items()},
                 aux.CONNECTOR: (aux.ORIGINAL_CONNECTOR, aux.RECEIVER_PIN)}
     raise ValueError("Unsupported site candidate role")
 
@@ -104,9 +104,15 @@ def checked_archive(path, archive_sha256):
 
 def _verify_bytes(content, pins, archive_sha256):
     manifest = json.loads(content["manifest.json"], object_pairs_hook=_unique)
-    legacy = {**pins, **{"prefill/" + name: {"role": "prefill", "source_sha256": original,
-                     "candidate_sha256": prefill.PREFILL_CANDIDATE[name]} for name, original in prefill.PREFILL_ORIGINAL.items()}}
-    if type(manifest) is dict and manifest.get("files") == legacy:
+    if type(manifest) is dict and isinstance(files := manifest.get("files"), dict) and files != pins:
+        legacy = {**pins, "decode/" + decode.DECODE: {**pins["decode/" + decode.DECODE], "candidate_sha256": decode.CANDIDATE[decode.DECODE]}}
+        for source in (*prefill.SLICE_VERSIONS[1:], prefill.PREFILL_CANDIDATE):
+            previous = {**legacy, **{"prefill/" + name: {**pins["prefill/" + name], "candidate_sha256": pin} for name, pin in source.items()}}
+            if files == previous:
+                legacy = previous
+                break
+        else:
+            raise ValueError("Candidate archive differs from the reviewed role pins")
         pins = legacy
     if (not isinstance(manifest, dict) or set(manifest) != {
             "schema", "artifact", "formal_acceptance", "files", "decode_aux_required_originals", "observation_scope"}

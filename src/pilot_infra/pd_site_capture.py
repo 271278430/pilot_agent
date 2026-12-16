@@ -131,6 +131,10 @@ class _SiteCapture:
                 raise ValueError("Published Decode channels must be separate from the private capture root")
         self.folder = parent / scope["run_id"]
         self.folder.mkdir(mode=0o700)  # Never reuse a previous capture, including after a lost reply.
+        self.window_folder = self.folder
+        self.keep_channel = False
+        self.online_key = self.window_timer = None
+        self.online_count = 0
         _sync_directory(parent)
         self.scope, self.marker = copy.deepcopy(scope), marker
         self.lease = lease_deadline
@@ -288,6 +292,11 @@ class _SiteCapture:
             marks[slot] = {"attempts": int.from_bytes(page[8:16],"big"),
                            "lost": bool(page[1]), "busy": bool(page[2])}
         self.final_marks = marks
+        if self.online_key is not None:
+            routes = [p["event"] for p in self.packets if p["event"].get("kind") == "route"]
+            if (len(routes) != 1 or routes[0].get("marker") != marker or type(routes[0].get("room")) is not int
+                    or any(p["event"].get("room") != routes[0]["room"] for p in self.packets)):
+                raise ValueError("Online capture did not isolate the original request room")
         result = {"scope": self.scope, "request_id": marker, "engine_identity": frozen["engine_identity"],
                   "complete": True, "packets": self.packets, "watermarks": marks}
         if self.start_elf and self._model_elf() == self.start_elf:
@@ -296,12 +305,73 @@ class _SiteCapture:
                 result["receiver_vf" if self.role == "decode" else "sender_vf"] = self.start_vf
         return result
 
+    def start_online(self, key, deadline):
+        with self.lock:
+            if (not self.keep_channel or self.closed or self.failed or not self.frozen or self._left() <= 0
+                    or not time.time() < deadline <= self.lease or key[-1] == self.frozen["acceptance_probe_id"]):
+                raise ValueError("Original online capture channel is unavailable")
+            if self.thread is not None:
+                if self.online_key == key and self.online_deadline == deadline:
+                    return
+                raise ValueError("Another capture still owns the original channel")
+            if self.online_count >= 4096:
+                raise ValueError("Online capture capacity exhausted")
+            folder = self.folder / ("online-" + key[-1])
+            folder.mkdir(mode=0o700)
+            _sync_directory(self.folder)
+            self.online_count += 1
+            _write_once(folder, "claim.json", {"scope": self.scope, "key": key, "lease_deadline": self.lease})
+            try:
+                self.count = 0
+                self.earlier_rooms.clear()
+                self._drain(earlier=True)
+                if self.earlier_rooms or any(self.pages[slot][:3] != bytes((2, 0, 0)) for slot in self.enabled_slots):
+                    raise ValueError("Original online producer interval did not end cleanly")
+                self.online_key, self.online_deadline = key, deadline
+                self.window_folder, self.marker = folder, key[-1]
+                self.stop = threading.Event()
+                for slot in self.enabled_slots:
+                    self.pages[slot][8:16] = bytes(8)
+                for slot in self.enabled_slots:
+                    self.pages[slot][0] = 1
+                self.thread = threading.Thread(target=self._record, daemon=True, name="pilot-pd-capture")
+                self.thread.start()
+                self.window_timer = threading.Timer(max(0, deadline - time.time()), self.expire_online, (key,))
+                self.window_timer.daemon = True
+                self.window_timer.start()
+            except BaseException:
+                self.close()
+                raise
+
+    def expire_online(self, key):
+        with self.lock:
+            if self.online_key == key and not self.closed:
+                try:
+                    self._seal(self.frozen, self.marker)
+                except (OSError, RuntimeError, ValueError):
+                    pass
+                finally:
+                    self.finish()
+
+    def finish(self):
+        marks = getattr(self, "final_marks", None)
+        if (not self.keep_channel or self.failed or not marks or any(v["lost"] or v["busy"] for v in marks.values())
+                or self.thread is None or self.thread.is_alive()):
+            self.close()
+            return
+        if self.window_timer:
+            self.window_timer.cancel()
+        self.thread = self.online_key = self.window_timer = self.final_marks = None
+        self.packets.clear()
+
     def close(self):
         with self.lock:
             if self.closed:
                 return
             self.closed = True
             try:
+                if self.window_timer:
+                    self.window_timer.cancel()
                 for page in self.pages.values():
                     page[0] = 2
                 self.stop.set()
@@ -342,19 +412,20 @@ class SiteDecodeCapture(_SiteCapture):
                     or request.get("body") != {"request_id": self.marker, "engine_identity": self.frozen["engine_identity"]}):
                 raise ValueError("Foreign request cannot seal a PD capture")
             try:
-                result = collect_site_decode(request, lambda *_: self.frozen, self._seal)
+                binding = {**self.frozen, "acceptance_probe_id": self.marker}
+                result = collect_site_decode(request, lambda *_: binding, self._seal)
                 def checksum(value):
                     data = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
                     return hashlib.sha256(data).hexdigest()
                 # Keep the independent counts and commitments without retaining other
                 # requests' event payloads. Publish the successful result last.
-                _write_once(self.folder, "capture.json", {"scope": self.scope, "request_id": self.marker,
+                _write_once(self.window_folder, "capture.json", {"scope": self.scope, "request_id": self.marker,
                             "engine_identity": result["engine_identity"], "source_sha256": self.sources,
                             "watermarks": self.final_marks, "received_events": len(self.packets),
                             "packets_sha256": checksum(self.packets), "result_sha256": checksum(result)})
-                _write_once(self.folder, "result.tmp", result)
-                (self.folder / "result.tmp").replace(self.folder / "result.json")
-                _sync_directory(self.folder)
+                _write_once(self.window_folder, "result.tmp", result)
+                (self.window_folder / "result.tmp").replace(self.window_folder / "result.json")
+                _sync_directory(self.window_folder)
                 return result
             finally:
-                self.close()
+                self.finish()

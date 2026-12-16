@@ -623,12 +623,11 @@ def test_unreadable_terminal_metadata_preserves_result_exception_and_worker_cont
     assert pd._pilot_component_scope.get() is None
 
 
-@pytest.fixture(scope="module")
-def archived_prefill_sources():
+def read_archived_sources(pins):
     if root := os.environ.get("PILOT_TEST_SGLANG_SOURCE_ROOT"):
         from pilot_infra.pd_site_candidates import _local_path, _original
 
-        return {name: _original(_local_path(root), name, pin) for name, pin in pd.PREFILL_ORIGINAL.items()}
+        return {name: _original(_local_path(root), name, pin) for name, pin in pins.items()}
     archive = Path(__file__).resolve().parents[1] / "runs/pilot-infra/infra.sqlite3"
     if not archive.is_file():
         pytest.skip("Set PILOT_TEST_SGLANG_SOURCE_ROOT to the sglang package from the pinned site image or use its local source archive")
@@ -641,7 +640,60 @@ def archived_prefill_sources():
             pytest.skip("No matching original source archive in this store")
     sources = json.loads(row[0])
     assert digest(sources) == material
-    return {name: sources[name] for name in pd.PREFILL_ORIGINAL}
+    return {name: sources[name] for name in pins}
+
+
+@pytest.fixture(scope="module")
+def archived_site_sources():
+    return read_archived_sources({**pd.PREFILL_ORIGINAL, **pd_site_decode.ORIGINAL})
+
+
+@pytest.fixture(scope="module")
+def archived_prefill_sources(archived_site_sources):
+    return {name: archived_site_sources[name] for name in pd.PREFILL_ORIGINAL}
+
+
+@pytest.fixture(scope="module")
+def paged_content(archived_site_sources):
+    original = {name:archived_site_sources[name] for name in pd_site_decode.ORIGINAL}
+    source = pd_site_decode.build_site_decode_sources(original, paged=True)[pd_site_decode.DECODE]
+    hooks = {}
+    names = {"_pilot_pd_content", "_pilot_pd_ranges", "_pilot_slice_leaf", "_pilot_slice_received"}
+    exec("\n".join(ast.unparse(fn) for fn in ast.parse(source).body if isinstance(fn, ast.FunctionDef) and fn.name in names), hooks)
+    return hooks["_pilot_slice_received"]
+
+
+@pytest.fixture(scope="module")
+def paged_scheduler(archived_prefill_sources):
+    source = pd.build_slice_sources(archived_prefill_sources)[pd.SCHEDULER]
+    names = {"_pilot_prefill_expected", "_pilot_pd_content", "_pilot_pd_ranges", "head_slice_geometry", "_pilot_slice_payloads"}
+    hooks = {"_pilot_prefill_measured":set()}
+    exec("\n".join(ast.unparse(fn) for fn in ast.parse(source).body if isinstance(fn, ast.FunctionDef) and fn.name in names), hooks)
+    return hooks
+
+
+def capture_paged_source(hooks, manager, pool, slots, monkeypatch):
+    tokens = list(range(len(slots)))
+    class Row:
+        def __getitem__(self, key):
+            assert key == (3, slice(None, len(tokens)))
+            return SimpleNamespace(detach=lambda:SimpleNamespace(cpu=lambda:SimpleNamespace(tolist=lambda:slots)))
+    request = SimpleNamespace(start_send_idx=0, extend_range=SimpleNamespace(end=len(tokens)), origin_input_ids=tokens,
+                              rid="r"*128, bootstrap_room=71, req_pool_idx=3)
+    scheduler = SimpleNamespace(disagg_prefill_bootstrap_queue=SimpleNamespace(kv_manager=manager, token_to_kv_pool=pool),
+                                token_to_kv_pool_allocator=SimpleNamespace(page_size=pool.page_size, get_kvcache=lambda:pool),
+                                req_to_token_pool=SimpleNamespace(req_to_token=Row()), model_config=SimpleNamespace(num_hidden_layers=2))
+    connector = SimpleNamespace(MooncakeKVManager=type(manager), _pilot_site_pages=pd._pilot_site_pages, _pilot_chunk_event=pd._pilot_chunk_event)
+    events = []
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "sglang.srt.disaggregation.mooncake.conn", connector)
+        patch.setattr(pd, "_pilot_emit_rank", lambda mgr,event:events.append(event))
+        hooks["_pilot_prefill_measured"].clear()
+        hooks["_pilot_prefill_expected"](scheduler, request, True, len(tokens))
+    event, = events
+    assert event["kind"] == "expected_content" and event["rid"] == request.rid
+    assert len(json.dumps({"sequence":512,"event":event}, separators=(",", ":")).encode()) <= 2048
+    return event
 
 
 @pytest.fixture(scope="module")
@@ -678,15 +730,17 @@ def test_original_tcp_auxiliary_writes_from_two_prefill_ranks_have_no_receiver_v
     assert frames[1] == [b"23", b"1", b"0"] and frames[3] == [b"23", b"1", b"1"]
 
 
-@pytest.mark.parametrize("p,d,heads,disagree", [(p, d, 2*d, False) for d in range(2, 9) for p in range(1, d) if d % p == 0]
-                         + [(p, d, h, False) for d in range(2, 9) for h in range(1, d) if d % h == 0
+@pytest.mark.parametrize("p,d,heads,disagree,page_size,padding", [(p, d, 2*d, False, 1, 0) for d in range(2, 9) for p in range(1, d) if d % p == 0]
+                         + [(p, d, h, False, 1, 0) for d in range(2, 9) for h in range(1, d) if d % h == 0
                             for p in range(1, h + 1) if h % p == 0]
-                         + [(p, d, h, False) for d in range(2, 9) for p in range(2, d) if d % p == 0
+                         + [(p, d, h, False, 1, 0) for d in range(2, 9) for p in range(2, d) if d % p == 0
                             for h in range(1, p) if p % h == 0]
-                         + [(4, 2, 8, False), (2, 3, 12, False), (3, 2, 12, False),
-                            pytest.param(2, 4, 1, True, id="different-source-replica")])
+                         + [(4, 2, 8, False, 1, 0), (2, 3, 12, False, 1, 0), (3, 2, 12, False, 1, 0),
+                            pytest.param(2, 4, 1, True, 1, 0, id="different-source-replica")]
+                         + [pytest.param(p, d, heads, False, page, padding, id=f"paged-{p}-{d}-{heads}-{page}-{padding}")
+                            for p, d, heads, page, padding in ((2,4,8,2,0), (2,4,2,2,1), (2,4,1,4,3), (2,4,8,4,1), (2,4,1,4,0), (1,8,4,4,1))])
 @pytest.mark.parametrize("observed", [False, True], ids=["original", "site-candidate"])
-def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_neighbor_slots(archived_prefill_sources, p, d, heads, disagree, observed, monkeypatch):
+def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_neighbor_slots(archived_prefill_sources, paged_content, paged_scheduler, p, d, heads, disagree, page_size, padding, observed, monkeypatch):
     import concurrent.futures
 
     from pilot_infra import pd_site_aux
@@ -698,7 +752,7 @@ def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_ne
     class Slots(list):
         def reshape(self, *shape):
             assert shape in ((-1, 1), (1, -1), (-1,))
-            return self
+            return Column(self) if shape == (-1, 1) else Slots(self)
         def astype(self, dtype):
             return self
         def tolist(self):
@@ -707,13 +761,16 @@ def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_ne
             return struct.pack(f"{len(self)}i", *self)
         def __add__(self, other):
             if isinstance(other, Slots):
-                assert len(other) == 1
-                other = other[0]
-            return Slots(value + other for value in self)
+                assert isinstance(self, Column)
+                return Slots(value + offset for value in self for offset in other)
+            return type(self)(value + other for value in self)
         __radd__ = __add__
         def __mul__(self, other):
-            return Slots(value * other for value in self)
+            return type(self)(value * other for value in self)
         __rmul__ = __mul__
+
+    class Column(Slots):
+        pass
 
     original = archived_prefill_sources[pd.CONNECTOR]
     assert hashlib.sha256(original.encode()).hexdigest() == pd.ORIGINAL_SHA256
@@ -742,19 +799,23 @@ def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_ne
     def pointers(rank, base):
         return [base + (4 * rank + i) * 512 for i in range(4)]
     src_pages, dst_pages = Slots([2, 0]), Slots([3, 1])
-    def content(buffer, first, count, token):
-        return bytes(32 * buffer + head + 128 * token for head in range(first, first + count) for _ in range(head_bytes))
+    src_slots, dst_slots = ([pg * page_size + slot for pg in pages for slot in range(page_size)] for pages in (src_pages, dst_pages))
+    input_tokens = len(src_slots) - padding
+    def content(buffer, first, count, token, source):
+        if token >= input_tokens:
+            return bytes([200 + source]) * (count * head_bytes)
+        return bytes((32 * buffer + head + 31 * token) % 251 for head in range(first, first + count) for _ in range(head_bytes))
     for src in range(p):
         for i, ptr in enumerate(pointers(src, 10000)):
-            for token, page in enumerate(src_pages):
-                memory[ptr + page*src_width:ptr + (page+1)*src_width] = content(i, source_first[src], src_heads, token)
+            for token, page in enumerate(src_slots):
+                memory[ptr + page*src_width:ptr + (page+1)*src_width] = content(i, source_first[src], src_heads, token, src)
     if disagree:
         memory[pointers(1, 10000)[0] + src_pages[0]*src_width] ^= 1
     expected[:] = memory
     for dst in range(d):
         for i, ptr in enumerate(pointers(dst, 100000)):
-            for token, page in enumerate(dst_pages):
-                expected[ptr + page*dst_width:ptr + (page+1)*dst_width] = content(i, target_first[dst], dst_heads, token)
+            for token, page in enumerate(dst_slots):
+                expected[ptr + page*dst_width:ptr + (page+1)*dst_width] = content(i, target_first[dst], dst_heads, token, dst // (d // p) if d >= p else 0)
         if disagree and dst // (d // p) == 1:
             expected[pointers(dst, 100000)[0] + dst_pages[0]*dst_width] ^= 1
     calls, routes = [], []
@@ -766,18 +827,18 @@ def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_ne
     def request_pool(rank, source):
         width, base = (src_width, 10000) if source else (dst_width, 100000)
         ptrs = pointers(rank, base)
-        tensors = [Buffer((5, width // head_bytes, head_bytes//2), ptr, rank, memoryview(memory)[ptr:ptr + 5*width],
+        tensors = [Buffer((5*page_size, width // head_bytes, head_bytes//2), ptr, rank, memoryview(memory)[ptr:ptr + 5*page_size*width],
                           dtype="torch.bfloat16", element_bytes=2) for ptr in ptrs]
-        return SimpleNamespace(page_size=1, k_buffer=tensors[:2], v_buffer=tensors[2:]), SimpleNamespace(
-            pp_rank=0, gpu_id=rank, page_size=1, engine_rank=rank, total_kv_head_num=heads, kv_head_num=width // head_bytes,
-            kv_data_ptrs=ptrs, kv_data_lens=[5*width]*4, kv_item_lens=[width]*4, kv_layer_ids=[], num_draft_entries=0,
+        return SimpleNamespace(page_size=page_size, k_buffer=tensors[:2], v_buffer=tensors[2:]), SimpleNamespace(
+            pp_rank=0, gpu_id=rank, page_size=page_size, engine_rank=rank, total_kv_head_num=heads, kv_head_num=width // head_bytes,
+            kv_data_ptrs=ptrs, kv_data_lens=[5*width*page_size]*4, kv_item_lens=[width*page_size]*4, kv_layer_ids=[], num_draft_entries=0,
             aux_data_ptrs=[ptrs[-1]+340], aux_item_lens=[4], state_types=[], state_data_lens=[], state_item_lens=[], state_data_ptrs=[], state_layer_ids=[])
     def record(manager, chunk, kind, **facts):
         assert kind == "slice_complete" and chunk.room == 71
         selected[manager.attn_tp_rank].append(facts["transfer"])
     monkeypatch.setattr(pd, "_pilot_worker_event", record)
     def transfer(session, source, target, lengths):
-        assert len(source) == len(target) == len(lengths) == len(src_pages)
+        assert len(source) == len(target) == len(lengths) == len(src_slots)
         for a, b, size in zip(source, target, lengths, strict=True):
             calls.append((((a - 10000) // 512 // 4, int(session.removeprefix("decode-"))), a, b, size))
             memory[b:b+size] = memory[a:a+size]
@@ -849,7 +910,7 @@ def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_ne
                 source_pool, args = request_pool(src, True)
                 peer = pending[src][f"decode-{dst}"]
                 registration = registrations[src][peer.mooncake_session_id]
-                manager = SimpleNamespace(kv_args=args, attn_tp_rank=src, attn_tp_size=p, pp_size=1, engine=SimpleNamespace(batch_transfer_sync=transfer),
+                manager = SimpleNamespace(kv_args=args, attn_tp_rank=src, attn_tp_size=p, attn_dp_rank=0, attn_cp_size=1, pp_size=1, engine=SimpleNamespace(batch_transfer_sync=transfer),
                                           transfer_infos={71: pending[src]}, decode_kv_args_table=registrations[src],
                                           get_mha_kv_ptrs_with_pp=lambda a, b: (a[:2], a[2:], b[:2], b[2:], 2))
                 chunk = SimpleNamespace(room=71, index_slice=slice(0,len(src_pages)), is_last_chunk=True, prefill_kv_indices=src_pages)
@@ -860,10 +921,13 @@ def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_ne
                 if observed and max(p,d) % min(p,d) == 0:
                     src_content, src_location, _ = _pilot_pd_content(source_pool, args, list(src_pages), None, 2)
                     def sample_heads(manager=manager, source_pool=source_pool, args=args):
-                        return pd._pilot_slice_payloads(manager, source_pool, SimpleNamespace(bootstrap_room=71), args, list(src_pages), 2)
+                        return pd._pilot_slice_payloads(manager, source_pool, SimpleNamespace(bootstrap_room=71, origin_input_ids=list(range(input_tokens))), args, list(src_pages), 2)
                     sample = sample_heads()
+                    if page_size > 1:
+                        event = capture_paged_source(paged_scheduler, manager, source_pool, src_slots[:input_tokens], monkeypatch)
+                        assert event["summary"] == src_content and event["location_sha256"] == src_location and sample == event["head_slices"]
                     edge = selected[src][-1]
-                    assert pd.valid_head_transfer(edge, src, p) and edge["completed_bytes"] == len(src_pages) * 4 * (end - start) * head_bytes
+                    assert pd.valid_head_transfer(edge, src, p) and edge["completed_bytes"] == len(src_slots) * 4 * (end - start) * head_bytes
                     stamp = {"room":71, "rid":"request", "start":0, "stop":len(src_pages), "step":None, "final":True}
                     events = [{**stamp, "kind":kind, "seq":i, **facts} for i,(kind,facts) in enumerate((
                         ("request_binding", {}), ("expected_content", {"head_slices":sample, "summary":src_content, "location_sha256":src_location}),
@@ -874,17 +938,17 @@ def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_ne
                             change.delitem(pending[src], peer.mooncake_session_id)
                             assert not sample_heads()
                         with monkeypatch.context() as change:
-                            change.setattr(registration, "dst_kv_item_len", dst_width + 1)
+                            change.setattr(registration, "dst_kv_item_len", dst_width * page_size + 1)
                             assert "target_layout_sha256" not in sample_heads()
-                            assert pd._pilot_slice_trace(manager, chunk, peer, peer.mooncake_session_id, src_pages, dst_pages, registration.dst_kv_ptrs, dst, d, dst_width, []) is None
-                        assert pd._pilot_slice_trace(manager, chunk, peer, "foreign", src_pages, dst_pages, registration.dst_kv_ptrs, dst, d, dst_width, []) is None
+                            assert pd._pilot_slice_trace(manager, chunk, peer, peer.mooncake_session_id, src_pages, dst_pages, registration.dst_kv_ptrs, dst, d, dst_width * page_size, []) is None
+                        assert pd._pilot_slice_trace(manager, chunk, peer, "foreign", src_pages, dst_pages, registration.dst_kv_ptrs, dst, d, dst_width * page_size, []) is None
                         if (src, dst) == (0, 0):
                             if heads < p:
                                 with monkeypatch.context() as change:
                                     change.setattr(args, "kv_head_num", 2)
                                     assert not sample_heads()
                                     assert pd._pilot_slice_trace(manager, chunk, peer, peer.mooncake_session_id, src_pages, dst_pages,
-                                                                 registration.dst_kv_ptrs, dst, d, dst_width, []) is None
+                                                                 registration.dst_kv_ptrs, dst, d, dst_width * page_size, []) is None
                             with monkeypatch.context() as change:
                                 change.setattr(registration, "dst_tp_rank", 1)
                                 assert not sample_heads()
@@ -908,9 +972,13 @@ def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_ne
                 elif observed:
                     assert not selected[src]
             summary, location, after_leaves = _pilot_pd_content(target_pool, target_args, list(dst_pages), None, 2)
-            common = {"room":71, "rank":dst, "rid":"decode-request", "input_tokens":len(dst_pages), "page_size":1, "aux_index":23}
+            common = {"room":71, "rank":dst, "rid":"decode-request", "input_tokens":input_tokens, "page_size":page_size, "aux_index":23}
+            measured = {}
+            if page_size > 1:
+                (captured, _, _), measured = paged_content(target_pool, target_args, list(dst_pages), None, 2, 0, list(range(input_tokens)))
+                assert captured == (summary, location, after_leaves)
             frames = [(3, {**common, "kind":"receive_before", "content":before, "location_sha256":before_location}),
-                      (5, {**common, "kind":"receive_after", "content":summary, "location_sha256":location,
+                      (5, {**common, **measured, "kind":"receive_after", "content":summary, "location_sha256":location,
                            "changed_segments":sum(a != b for a,b in zip(before_leaves, after_leaves, strict=True))})]
             receivers[dst] = {"rank":dst, **pd_site_decode._received_content(frames, 6, common, [(4, common)])}
     report = connector_head_slices(heads, roles, routes, {"head_dim": 2, "hidden_size": 48, "num_attention_heads": 24, "dtype": "bfloat16"})
@@ -920,9 +988,9 @@ def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_ne
         wanted = {(s["prefill_rank"], s["decode_rank"]): s for s in report["slices"]}
         for pair, a, b, size in calls:
             row = wanted[pair]
-            token = src_pages.index(((a-10000)%512)//src_width)
-            assert (a-10000)%512 == src_pages[token]*src_width + row["source_offset_elements"]*2
-            assert (b-100000)%512 == dst_pages[token]*dst_width + row["destination_offset_elements"]*2
+            token = src_slots.index(((a-10000)%512)//src_width)
+            assert (a-10000)%512 == src_slots[token]*src_width + row["source_offset_elements"]*2
+            assert (b-100000)%512 == dst_slots[token]*dst_width + row["destination_offset_elements"]*2
             assert size == row["elements"]*report["declared_element_bytes"]
         if observed:
             source = {"ranks":[{"rank":i, "head_slice_calls":len(edges), "completed_slices":edges} for i, edges in enumerate(selected)]}
@@ -946,12 +1014,31 @@ def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_ne
                 checked = _unequal_result(source, {"ranks":list(receivers.values()), "aux_tcp_writes":writes})
                 assert checked["status"] == "unconfirmed" and checked["auxiliary_matched_ranks"] == list(range(d))
                 assert checked["missing_evidence"] == ["reviewed_head_layout"]
-                layout = {"kv_heads":heads, "layer_end":2, "connector":{"head_dim":head_bytes//2}, "routes":routes}
+                layout = {"kv_heads":heads, "page_size":page_size, "layer_end":2, "connector":{"head_dim":head_bytes//2}, "routes":routes}
                 if heads < p:
                     assert _unequal_result(source, {"ranks":list(receivers.values()), "aux_tcp_writes":writes}, layout)["missing_evidence"] == ["reviewed_head_layout"]
                     layout["connector"]["source_rank_by_target"] = [target // (d // p) for target in range(d)]
                 result = _unequal_result(source, {"ranks":list(receivers.values()), "aux_tcp_writes":writes}, layout)
                 assert result["status"] == "verified" and result["target_layout_matched_ranks"] == list(range(d))
+                if page_size > 1:
+                    assert (result["page_size"], result["input_tokens"], result["padding_slots"]) == (page_size, input_tokens, padding)
+                    saved = receivers[0]["received_tokens"]
+                    for altered in ({**saved, "input_tokens": input_tokens - 1}, {**saved, "request_payload_sha256": "0"*64}, None):
+                        receivers[0]["received_tokens"] = altered
+                        assert "received_slice_content" in _unequal_result(source, {"ranks":list(receivers.values()), "aux_tcp_writes":writes}, layout)["missing_evidence"]
+                    receivers[0]["received_tokens"] = saved
+                    if heads < p and padding:
+                        assert receivers[0]["received_content"]["payload_sha256"] != receivers[2]["received_content"]["payload_sha256"]
+                        assert receivers[0]["received_tokens"] == receivers[2]["received_tokens"]
+                    if padding:
+                        target_pool, target_args = request_pool(0, False)
+                        for token in (input_tokens - 1, input_tokens):
+                            address = target_args.kv_data_ptrs[0] + dst_slots[token] * dst_width
+                            memory[address] ^= 1
+                            ((damaged, _, _), _, _), measured = paged_content(target_pool, target_args, list(dst_pages), None, 2, 0, list(range(input_tokens)))
+                            assert damaged["payload_sha256"] != receivers[0]["received_content"]["payload_sha256"]
+                            assert (measured["request_payload_sha256"] != saved["request_payload_sha256"]) == (token < input_tokens)
+                            memory[address] ^= 1
                 if heads < p:
                     assert result["prefill_head_replicas"] == p // heads
                     assert [(edge["prefill_rank"], edge["decode_rank"]) for edge in result["completed_slices"]] == [
@@ -977,9 +1064,11 @@ def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_ne
                 assert _unequal_result(source, {"ranks":list(receivers.values()), "aux_tcp_writes":wrong_aux})["missing_evidence"] == ["auxiliary_target_writes"]
                 receivers[0]["received_content"]["payload_sha256"] = "f"*64
                 assert _unequal_result(source, {"ranks":list(receivers.values())})["missing_evidence"] == ["received_slice_content"]
-            trace = pd._pilot_slice_trace(manager, chunk, peer, peer.mooncake_session_id, src_pages, dst_pages, pointers(dst, 100000), dst, d, dst_width, [])
+            trace = pd._pilot_slice_trace(manager, chunk, peer, peer.mooncake_session_id, src_pages, dst_pages, pointers(dst, 100000), dst, d, dst_width * page_size, [])
             assert trace is not None
             faults = ["failed", "wrong_source", "wrong_target", "short", "duplicate", "missing"]
+            if padding:
+                faults += ["missing_tail", "wrong_tail"]
             if p < d:
                 faults.append("reassigned")
             for fault in faults:
@@ -990,6 +1079,11 @@ def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_ne
                     if fault == "missing" and j == 0:
                         continue
                     layer = [(a, b, n) for a,b,n in last if sp <= a < sp + 512]
+                    if fault == "missing_tail":
+                        layer = layer[:-1]
+                    elif fault == "wrong_tail":
+                        a, b, n = layer[-1]
+                        layer[-1] = a, b + dst_width, n
                     batch = (trace, sp, dp, [a+int(fault == "wrong_source") for a,b,n in layer], [b+int(fault == "wrong_target") for a,b,n in layer],
                              [n-int(fault == "short") for a,b,n in layer], -1 if fault == "failed" else 0)
                     pd._pilot_slice_layer(*batch)

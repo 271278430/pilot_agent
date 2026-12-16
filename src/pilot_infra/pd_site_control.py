@@ -62,7 +62,7 @@ def _recipe(scope, body):
     if "rdma_model" in body:
         if body.get("transport") != "rdma":
             raise ValueError("RDMA model material requires the reviewed transport")
-        rdma_model_material(body["rdma_model"])
+        rdma_model_material(body["rdma_model"], scope["role"])
         required.add("rdma_model")
     if "head_slice_sources" in body:
         if body.get("transport") != "ssh_tcp" or body["head_slice_sources"] != head_slice_sources(scope["role"]):

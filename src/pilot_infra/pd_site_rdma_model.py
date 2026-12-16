@@ -12,11 +12,13 @@ from . import pd_site_rdma_runtime as qualification
 from .pd_site_protocol import rdma_model_layout, rdma_model_material
 
 
-def role_sources(role):
-    from .pd_site_decode import RDMA_PAIR_SOURCES
+def role_sources(role, model=None):
+    from .pd_site_decode import approved_rdma_sources
     from .pd_site_prefill import RDMA_SOURCES
 
-    return {"prefill": RDMA_SOURCES, "decode": RDMA_PAIR_SOURCES}[role]
+    if model:
+        rdma_model_material(model, role)
+    return {"prefill": RDMA_SOURCES, "decode": approved_rdma_sources(model)}[role]
 
 
 def enrollment(state, profile, node, lease):
@@ -99,7 +101,7 @@ def guard(profile, record, argv):
     model = profile["rdma_model"]
     role = record["scope"]["role"]
     state = record["rdma"]
-    args = overlay.guard({"package": model["sglang_package"], "pins": role_sources(role)}, argv)
+    args = overlay.guard({"package": model["sglang_package"], "pins": role_sources(role, model)}, argv)
     params = {"verbs": state["verbs"], "namespace": state["namespace"], "elf_sha256": model["native_elf_sha256"],
               "challenge": record["claim"], "required_capture": qualification.PEER_CAPTURE_ABI}
     verify = qualification.VERIFY_RUNTIME + "os.execv(sys.executable, [sys.executable, *sys.argv[2:]])\n"

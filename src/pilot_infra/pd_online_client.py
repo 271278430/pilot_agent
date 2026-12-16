@@ -16,7 +16,7 @@ from .store import digest
 
 
 class PDOnlineClient:
-    def online_identity(self, task, *, sealed=True, deadline=None):
+    def online_identity(self, task, *, sealed=True, deadline=None, capture_roles=None):
         from .distributed_service import DistributedService
 
         evidence = task.get("evidence")
@@ -36,10 +36,52 @@ class PDOnlineClient:
             else:
                 body["runtime_only"] = True
             result = self._call(task, node, "serving_identity", body, call_deadline=deadline)
-            if result != {"components": expected}:
+            if result == {"components": expected, "rank_capture": True}:
+                if capture_roles is not None:
+                    capture_roles.add(node["role"])
+            elif result != {"components": expected}:
                 raise ValueError("Original PD router or engine identity changed")
             identities[node["role"]] = expected
         return identities
+
+    def online_transfer(self, task, service_id, request_id, attempt, *, arm=False, deadline=None):
+        from .pd_site_adapter import SiteReceiptUnavailable
+        from .pd_site_collection import check_decode_receipt, check_prefill_diagnostic
+
+        collection = {"run_id": task["run_id"], "review_digest": task["review"]["digest"], "request_id": attempt,
+                      "service_id": service_id, "serving_request_id": request_id}
+        arm_deadline = (self.clock() + deadline) / 2 if arm else None
+        for node in task["plan"]["nodes"]:
+            role = node["role"]
+            body = {"plan": task["plan"], "engine_identity": ready_component_identity(task, node, "engine"),
+                    "receipt_sha256": digest(task["site_collection"][role]["receipt"]),
+                    "service_id": service_id, "request_id": request_id, "attempt": attempt}
+            try:
+                if arm:
+                    response = self._call(task, node, "serving_arm_transfer", {**body, "deadline": deadline}, call_deadline=arm_deadline)
+                    collection[role] = {"status": "armed" if response == {"armed": True} else "unconfirmed"}
+                else:
+                    try:
+                        response = self._call(task, node, "serving_collect_transfer", body, call_deadline=deadline)
+                    except (SiteReceiptUnavailable, TimeoutError):
+                        response = self._call(task, node, "serving_collect_transfer", body, call_deadline=deadline)
+                    if type(response) is not dict or response.get("engine_identity") != body["engine_identity"]:
+                        raise ValueError("Original online capture identity changed")
+                    if role == "prefill":
+                        if set(response) != {"diagnostic", "engine_identity"}:
+                            raise ValueError("Invalid original online Prefill receipt")
+                        check_prefill_diagnostic({**task, "acceptance_probe_id": attempt}, node, response["diagnostic"])
+                    else:
+                        check_decode_receipt(response)
+                        if (response["route"]["observed_marker"] != attempt or any(row["request_id"] != attempt for row in response["ranks"])
+                                or "model_elf_sha256" in response):
+                            raise ValueError("Invalid original online Decode receipt")
+                    collection[role] = {"status": "collected", "receipt": response}
+            except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+                collection[role] = {"status": "unconfirmed"}
+        if arm:
+            return all(collection[role]["status"] == "armed" for role in ("prefill", "decode"))
+        return {"collection": collection, "collection_sha256": digest(collection)}
 
     def online_attempt(self, task, service_id, request_id, attempt, *, cancel=False, renew=False, deadline=None):
         prefill = next(node for node in task["plan"]["nodes"] if node["role"] == "prefill")
@@ -67,7 +109,8 @@ class PDOnlineClient:
         if (not re.fullmatch("[a-f0-9]{32}", attempt) or not 0 < end - self.clock() <= 300 or cancelled()
                 or not 0 < len(request.prompt.encode()) <= 65536 or not 1 <= request.max_tokens <= task["plan"]["max_new_tokens"]):
             raise ValueError("Online PD attempt expired before dispatch")
-        identities = self.online_identity(task, deadline=end)
+        capture_roles = set()
+        identities = self.online_identity(task, deadline=end, capture_roles=capture_roles)
         payload = generation_body(task["plan"]["served_model_name"], attempt, request.prompt, request.max_tokens, stream=True)
         expected = generation_protocol(payload, encode_generation(payload))
         prefill = next(node for node in task["plan"]["nodes"] if node["role"] == "prefill")
@@ -82,8 +125,16 @@ class PDOnlineClient:
         refresh = time.monotonic() + 3
         pause = .15
         retry_read = True
-        progress({"identity_before_send": True, "pd_dispatch_intent": True, "pd_expected_protocol_sha256": digest(expected)})
+        capture = capture_roles == {"prefill", "decode"}
+        submitted = False
         try:
+            if capture:
+                self.online_transfer(*key, arm=True, deadline=end)
+                progress({"pd_transfer": {"decision": {"status": "unconfirmed", "reason": "observation_missing"}}})
+                if self.clock() >= end or cancelled():
+                    raise InterruptedError("Online PD attempt expired before generation")
+            progress({"identity_before_send": True, "pd_dispatch_intent": True, "pd_expected_protocol_sha256": digest(expected)})
+            submitted = True
             try:
                 self._call(task, prefill, "serving_begin", body)
             except (SiteReceiptUnavailable, TimeoutError):
@@ -127,7 +178,7 @@ class PDOnlineClient:
                 pause = min(1, pause * 1.5)
             raise InterruptedError("Online PD request cancelled or expired")
         finally:
-            if not success:
+            if submitted and not success:
                 try:
                     receipt = self.online_attempt(*key, cancel=True)
                     measured = receipt.get("sample")

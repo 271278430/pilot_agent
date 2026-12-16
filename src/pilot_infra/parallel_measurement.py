@@ -63,6 +63,53 @@ def integer(value, low=0):
     return type(value) is int and value >= low
 
 
+def _expert_histogram(peers, pipeline_rank, phase, tokens):
+    counts = peers[0]["counts"]
+    summary = {"pipeline_rank": pipeline_rank, "phase": "decode" if phase else "prefill", "layer": peers[0]["layer"]}
+    if any(peer["counts"] != counts for peer in peers):
+        return {**summary, "status": "unconfirmed", "reason": "different_router_counts"}
+    total, maximum = sum(counts), max(counts)
+    if total < tokens or total % tokens or maximum > tokens:
+        return {**summary, "status": "unconfirmed", "reason": "router_sample_coverage"}
+    hottest = [i for i, value in enumerate(counts) if value == maximum]
+    return {**summary, "status": "observed", "expert_count": len(counts), "active_experts": sum(value > 0 for value in counts),
+            "assignments": total, "max_expert_assignments": maximum, "hottest_expert_count": len(hottest),
+            "hottest_expert_ids": hottest[:8],
+            "ranks": [{"rank": peer["rank"], "gpu_id": peer["gpu_id"], "assignments": sum(counts[i] for i in peer["owned"])}
+                      for peer in peers]}
+
+
+def expert_routing_observation(peers, pipeline_rank, phase, tokens):
+    summary = {"pipeline_rank": pipeline_rank, "phase": "decode" if phase else "prefill", "layer": peers[0]["layer"],
+               "status": "unconfirmed"}
+    if any("selection" not in peer for peer in peers):
+        return {**summary, "reason": "router_detail_missing"}
+    details = [peer["selection"] for peer in peers]
+    if any(type(detail) is not dict or type(detail.get("calls")) is not int or not 0 <= detail["calls"] <= 128
+           or "overflow" in detail and (detail["overflow"] is not True or detail["calls"] != 128) for detail in details):
+        return {**summary, "reason": "invalid_router_selection"}
+    if any(detail["calls"] != 1 for detail in details):
+        return {**summary, "reason": "router_selection_calls"}
+    for detail in details:
+        shape = detail.get("shape")
+        if (set(detail) != {"calls", "shape", "routes_sha256"} or type(shape) is not list or len(shape) != 2
+                or not all(integer(n, 1) for n in shape) or shape[0] > 128 or shape[1] > len(peers[0]["counts"]) or shape[0] * shape[1] > 8192
+                or type(detail["routes_sha256"]) is not str or not re.fullmatch("[0-9a-f]{64}", detail["routes_sha256"])):
+            return {**summary, "reason": "invalid_router_selection"}
+    rows, width = details[0]["shape"]
+    if any(detail["shape"] != [rows, width] for detail in details) or rows != tokens:
+        return {**summary, "reason": "router_sample_coverage"}
+    observed = _expert_histogram(peers, pipeline_rank, phase, tokens)
+    if observed["status"] != "observed":
+        return observed
+    if observed["assignments"] != rows * width:
+        return {**summary, "reason": "router_sample_coverage"}
+    routes = details[0]["routes_sha256"]
+    if any(detail["routes_sha256"] != routes for detail in details):
+        return {**summary, "reason": "different_token_routes"}
+    return {**observed, "tokens": rows, "top_k": width, "routes_sha256": routes}
+
+
 def verified_cuda_activity(raw, gpu_uuid, outer_window_ns):
     require(isinstance(raw, dict), "invalid_cuda_timeline")
     if raw.get("status") == "unavailable":
@@ -145,7 +192,7 @@ def verify_prefill(plan, geometry, candidate, sample_id, capture, prompt):
     return {"status": "captured", "ranks": ranks, "prefill_measurement": summary}
 
 
-def verify_layout(plan, geometry, candidate, sample, capture, vocabulary=None):
+def verify_layout(plan, geometry, candidate, sample, capture, vocabulary=None, *, archived_routing=None):
     settings = plan["serving"]["parallel"]
     sample_id, tokens = sample["client_request_id"], sample["input_tokens"]
     chunked = plan["serving"].get("prefill_token_budget") is not None
@@ -231,7 +278,9 @@ def verify_layout(plan, geometry, candidate, sample, capture, vocabulary=None):
                     for item in exchange), "expert_exchange_unverified")
                 summary["phases"][-1]["expert_exchange"] = {"layer": stage["expert_layer"],
                     "scope": "collective_tensor_payload_per_rank", "calls": exchange}
-                experts.setdefault((pp, phase), []).append((stage["expert_layer"], ids, exchange))
+                experts.setdefault((pp, phase), []).append({"layer": stage["expert_layer"], "owned": ids, "exchange": exchange,
+                                                           "counts": loads, "rank": slot, "gpu_id": rank["gpu_id"],
+                                                           **({"selection": stage["expert_selection"]} if "expert_selection" in stage else {})})
         observed.append(summary)
     for (phase, _), group in contexts.items():
         require(sorted(group) == (list(range(tokens)) if phase == 0 else [tokens]), "incomplete_or_overlapping_kv_shard")
@@ -239,17 +288,30 @@ def verify_layout(plan, geometry, candidate, sample, capture, vocabulary=None):
         for left, right in pairwise(sorted(lane)):
             require(isinstance(left[2], str) and re.fullmatch("[a-f0-9]{64}", left[2]) and left[2] == right[1],
                     "pipeline_stage_activation_mismatch")
-    for routing in experts.values():
-        require(len({r[0] for r in routing}) == 1 and sorted(n for _, ids, _ in routing for n in ids) == list(range(geometry["expert_count"])),
+    observations = []
+    require(archived_routing is None or type(archived_routing) is list and len(archived_routing) == len(experts), "archived_expert_routing")
+    for (pp, phase), routing in sorted(experts.items()):
+        require(len({r["layer"] for r in routing}) == 1 and sorted(n for row in routing for n in row["owned"]) == list(range(geometry["expert_count"])),
                 "incomplete_expert_ownership")
-        require(all(row[2] == routing[0][2] for row in routing), "expert_collective_peer_mismatch")
+        require(all(row["exchange"] == routing[0]["exchange"] for row in routing), "expert_collective_peer_mismatch")
+        phase_tokens = 1 if phase else tokens
+        checked = expert_routing_observation(routing, pp, phase, phase_tokens)
+        if archived_routing is not None:
+            saved = archived_routing[len(observations)]
+            saved_hash = digest(saved)
+            require(saved_hash == digest(checked) or all("selection" not in peer for peer in routing)
+                    and saved_hash == digest(_expert_histogram(routing, pp, phase, phase_tokens)), "archived_expert_routing")
+        observations.append(checked)
     recommendation = balanced_layers([layers[n] for n in sorted(layers)], [budgets[n] for n in sorted(budgets)])
-    return {"status": "captured", "ranks": observed, "pipeline_recommendation": recommendation}
+    return {"status": "captured", "ranks": observed, "pipeline_recommendation": recommendation,
+            **({"expert_routing": observations} if observations else {})}
 
 
 def measure_layout(engine, identity, guard, vocabulary, test_plan=None):
     candidate = engine.candidate
     settings = candidate["serving"]
+    if (settings.get("parallel") or {}).get("prefill_context_parallel_size", 1) > 1:
+        return {"status": "unconfirmed", "reason": "prefill_context_observer_unavailable"}
     if not layout_observer_available(engine.image, settings):
         return {"status": "unconfirmed", "reason": "requires_cuda_vllm_0_10_2_eager_observer"}
     plan = {**(test_plan or engine.task["plan"]), "serving": settings}

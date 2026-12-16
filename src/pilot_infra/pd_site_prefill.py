@@ -1,5 +1,6 @@
 """Pinned Mooncake Prefill KV, extra-state and auxiliary transfer diagnostics."""
 
+import base64
 import hashlib
 import inspect
 import math
@@ -39,9 +40,10 @@ ALIGNED_SLICE_SOURCES = {**PREFILL_CANDIDATE, CONNECTOR: "195871fa9630f4d4101f72
                  SCHEDULER: "3c16307ec25b45c75531929caad2cc26dbab5821796912b397c118b55719af0f"}
 DECODE_REPLICA_SLICE_SOURCES = {**PREFILL_CANDIDATE, CONNECTOR: "ea989f5558423c101bc493b8c95e79d4bb4e3a35212ce8e1d648ef3509d412d5",
                  SCHEDULER: "8c6c3836257c5513a4def1ebf9e86228fd5f2387f2351871909bd63071c7752b"}
-SLICE_SOURCES = {**PREFILL_CANDIDATE, CONNECTOR: "769cdbaa4ce45aa15ec01d308f6d9801641bb44a5ec052dfd3cf02f2535ed17d",
+TOKEN_SLICE_SOURCES = {**PREFILL_CANDIDATE, CONNECTOR: "769cdbaa4ce45aa15ec01d308f6d9801641bb44a5ec052dfd3cf02f2535ed17d",
                  SCHEDULER: "241cd3d75308d5afa0623059fd2b3427a7ccb5806fba68d9452b1f485b29fb05"}
-SLICE_VERSIONS = (SLICE_SOURCES, DECODE_REPLICA_SLICE_SOURCES, ALIGNED_SLICE_SOURCES, TP2_TP4_SLICE_SOURCES)
+SLICE_SOURCES = {**TOKEN_SLICE_SOURCES, SCHEDULER: "7c63ab7ad9e34ce1067d71d0f51f440acdfe61e0bf78fe42a744339f39a272b3"}
+SLICE_VERSIONS = (SLICE_SOURCES, TOKEN_SLICE_SOURCES, DECODE_REPLICA_SLICE_SOURCES, ALIGNED_SLICE_SOURCES, TP2_TP4_SLICE_SOURCES)
 SLICE_CONNECTORS = tuple(pins[CONNECTOR] for pins in SLICE_VERSIONS)
 FULL_TRANSFER_SOURCES = {**PREFILL_CANDIDATE, SCHEDULER: "ec34c27fadc546a4efe5c09f4122537be00bb05386f8ef134d31e28d1c7364f1"}
 SINGLE_CHUNK_SOURCES = {**PREFILL_CANDIDATE, SCHEDULER: "23039da8c386fa56b56b41ea4804de8320c4494eff53a07a179a98813a2e5b37",
@@ -685,6 +687,7 @@ def _pilot_aux_target(manager, req):
 
 def _pilot_slice_payloads(manager, pool, req, args, pages, layers):
     try:
+        import base64
         import hashlib
         import json
 
@@ -726,9 +729,16 @@ def _pilot_slice_payloads(manager, pool, req, args, pages, layers):
             return {}
         offsets = {dst: dst // replicas * target_heads - rank // max(1, p // heads) * local for dst in peers}
         digests = {offset: hashlib.sha256() for offset in set(offsets.values())}
+        page = args.page_size
+        if type(page) is not int or page not in (1, 2, 4):
+            return {}
+        tokens = len(req.origin_input_ids) if page > 1 else len(pages)
+        if not (len(pages) - 1) * page < tokens <= len(pages) * page:
+            return {}
+        logical = {offset: hashlib.sha256() for offset in digests} if page > 1 else {}
         layout = []
         item = args.kv_item_lens[0]
-        layout_matches = (args.page_size == 1 and len(args.kv_item_lens) == len(buffers)
+        layout_matches = (len(args.kv_item_lens) == len(buffers)
                           and all(size == item for size in args.kv_item_lens)
                           and all(entry.dst_kv_item_len * local == item * target_heads and len(entry.dst_kv_ptrs) == len(buffers)
                                   and list(entry.dst_kv_layer_ids) == list(args.kv_layer_ids or []) for entry in registrations.values()))
@@ -736,11 +746,11 @@ def _pilot_slice_payloads(manager, pool, req, args, pages, layers):
             if (tensor.ndim != 3 or tensor.shape[1] != local or tensor.data_ptr() != args.kv_data_ptrs[i]
                     or not tensor.is_contiguous() or tensor[0].nbytes * args.page_size != args.kv_item_lens[i]):
                 return {}
-            if layout_matches and str(tensor.dtype) == "torch.bfloat16" and int(tensor.shape[2]) * local * 2 == item:
+            if layout_matches and str(tensor.dtype) == "torch.bfloat16" and int(tensor.shape[2]) * local * 2 * page == item:
                 layer_id = args.kv_layer_ids[i] if args.kv_layer_ids else None
                 layout.append(["k" if i < layers else "v", i % layers, layer_id, "torch.bfloat16",
-                               [target_heads, int(tensor.shape[2])], 1, len(pages), item // local * target_heads])
-            for index in pages:
+                               [target_heads, int(tensor.shape[2])], page, len(pages), item // local * target_heads])
+            for position, index in enumerate(pages):
                 block = tensor[index * args.page_size:(index + 1) * args.page_size].detach().view(torch.uint8).cpu().numpy()
                 if block.nbytes != args.kv_item_lens[i] or block.nbytes % (args.page_size * local):
                     return {}
@@ -751,11 +761,16 @@ def _pilot_slice_payloads(manager, pool, req, args, pages, layers):
                 for offset, measurement in digests.items():
                     start = offset * head_bytes
                     part = hashlib.sha256()
-                    for token in range(args.page_size):
+                    for token in range(page):
                         begin = token * stride + start
                         part.update(raw[begin:begin + size])
+                        if logical and token + 1 == min(page, tokens - position * page):
+                            logical[offset].update(part.digest())
                     measurement.update(part.digest())
         details = {}
+        if logical:
+            details.update(input_tokens=tokens, request_payloads=base64.b64encode(
+                b"".join(logical[offsets[dst]].digest() for dst in peers)).decode("ascii"))
         if len(layout) == len(buffers) and len({tuple(row[4]) for row in layout}) == 1:
             data = json.dumps(layout, separators=(",", ":"), allow_nan=False).encode()
             details["target_layout_sha256"] = hashlib.sha256(data).hexdigest()
@@ -1030,14 +1045,15 @@ def _transfer_source(events, room, row, required):
 def valid_head_transfer(item, rank, p):
     fields = {"target", "target_tp", "heads", "head_start", "head_end", "pages", "page_size", "buffers", "head_bytes",
               "completed_bytes", "source_location_sha256", "destination_location_sha256"}
-    if (type(item) is not dict or set(item) - {"payload_sha256", "target_layout_sha256", "aux_sends"} != fields or not 1 <= p <= 8 or not 0 <= rank < p
+    proof = {"payload_sha256", "target_layout_sha256", "aux_sends", "input_tokens", "request_payload_sha256"}
+    if (type(item) is not dict or set(item) - proof != fields or not 1 <= p <= 8 or not 0 <= rank < p
             or any(type(v) is not str or not re.fullmatch("[a-f0-9]{64}", v) for k,v in item.items() if k.endswith("sha256"))
             or any(type(v) is not int for k,v in item.items() if not k.endswith("sha256") and k != "aux_sends")):
         return False
     d, heads, target = item["target_tp"], item["heads"], item["target"]
     geometry = head_slice_geometry(heads, p, d)
     if (not geometry or not 0 <= target < d or {"payload_sha256", "aux_sends"} & item.keys() and p > d
-            or "target_layout_sha256" in item and (p >= d or item["page_size"] != 1 or "payload_sha256" not in item)):
+            or "target_layout_sha256" in item and (p >= d or item["page_size"] not in (1, 2, 4) or "payload_sha256" not in item)):
         return False
     source_heads, target_heads, replicas = geometry
     target_start = target // replicas * target_heads
@@ -1046,6 +1062,13 @@ def valid_head_transfer(item, rank, p):
         return False
     start, end = max(source_start, target_start), min(source_start + source_heads, target_start + target_heads)
     pages, page, buffers, unit = (item[k] for k in ("pages", "page_size", "buffers", "head_bytes"))
+    if "input_tokens" in item or "request_payload_sha256" in item:
+        if (page not in (2, 4) or "request_payload_sha256" not in item or "payload_sha256" not in item or p > d
+                or not (pages - 1) * page < item.get("input_tokens", 0) <= pages * page
+                or item["input_tokens"] == pages * page and item["request_payload_sha256"] != item["payload_sha256"]):
+            return False
+    elif page > 1 and "target_layout_sha256" in item:
+        return False
     return (end > start and (item["head_start"], item["head_end"]) == (start, end) and 1 <= pages <= 2048
             and 1 <= page <= 65536 // pages and 2 <= buffers <= 4096 // pages and buffers % 2 == 0
             and unit > 0 and 0 < pages * page * buffers * unit * (end - start) == item["completed_bytes"] <= 64 * 1024**2)
@@ -1075,7 +1098,7 @@ def _completed_slices(events, room, rank, p, required):
         if event["kind"] != "slice_complete":
             continue
         edge = event.get("transfer")
-        if (not valid_head_transfer(edge, rank, p) or {"payload_sha256", "target_layout_sha256", "aux_sends"} & edge.keys()
+        if (not valid_head_transfer(edge, rank, p) or {"payload_sha256", "target_layout_sha256", "aux_sends", "input_tokens", "request_payload_sha256"} & edge.keys()
                 or [e["kind"] for e in selected[max(0,i-2):i]] != ["peer", "slice"] or selected[i-2]["dummy"]
                 or any(event[k] != schedule[k] for k in ("final", "start", "stop", "step"))
                 or event["seq"] <= schedule["seq"] or sample["location_sha256"] != edge["source_location_sha256"]
@@ -1083,9 +1106,28 @@ def _completed_slices(events, room, rank, p, required):
                 or edge["pages"] * edge["buffers"] * edge["page_size"] * edge["head_bytes"] * max(1, edge["heads"] // p) != summary["kv_bytes"]):
             return []
         payloads = sample.get("head_slices", {})
-        if payloads.get("target_tp") == edge["target_tp"] and str(edge["target"]) in payloads.get("payloads", {}):
-            edge = {**edge, "payload_sha256": payloads["payloads"][str(edge["target"])]}
+        if type(payloads) is not dict or type(by_target := payloads.get("payloads", {})) is not dict:
+            return []
+        if payloads.get("target_tp") == edge["target_tp"] and str(edge["target"]) in by_target:
+            edge = {**edge, "payload_sha256": by_target[str(edge["target"])]}
         if p < edge["target_tp"]:
+            fields = {"target_tp", "payloads", "target_layout_sha256"}
+            if edge["page_size"] > 1:
+                fields |= {"input_tokens", "request_payloads"}
+                if fields == set(payloads):
+                    fanout = edge["target_tp"] // p
+                    encoded = payloads["request_payloads"]
+                    if type(encoded) is not str or len(encoded) != 4 * ((32 * fanout + 2) // 3):
+                        return []
+                    try:
+                        hashes = base64.b64decode(encoded, validate=True)
+                    except ValueError:
+                        return []
+                    if len(hashes) != 32 * fanout or set(by_target) != {
+                            str(target) for target in range(rank * fanout, (rank + 1) * fanout)}:
+                        return []
+                    offset = 32 * (edge["target"] % fanout)
+                    edge = {**edge, "input_tokens": payloads["input_tokens"], "request_payload_sha256": hashes[offset:offset + 32].hex()}
             end = next((j for j in range(i+1, len(selected)) if selected[j]["kind"] == "peer"), len(selected))
             aux = [e for e in selected[i+1:end] if e["kind"].startswith("aux_")]
             if all(e.get("target_rank") == edge["target"] and e.get("target_tp") == edge["target_tp"]
@@ -1094,7 +1136,7 @@ def _completed_slices(events, room, rank, p, required):
                 if sends:
                     edge = {**edge, "aux_sends": [{**s, "rank": edge["target"]} for s in sends]}
             rest = selected[i+1:end]
-            if (complete_window and set(payloads) == {"target_tp", "payloads", "target_layout_sha256"} and len(rest) >= 6
+            if (complete_window and set(payloads) == fields and len(rest) >= 6
                     and [e["kind"] for e in rest[:2]] == ["state_layout", "state_skipped"] and not rest[0].get("types")
                     and len(aux) == len(rest) - 2 and rest[2:] == aux and "aux_sends" in edge):
                 edge = {**edge, "target_layout_sha256": payloads["target_layout_sha256"]}
@@ -1192,8 +1234,9 @@ def inspect_site_prefill(frozen, room, read_window):
         if pins in SLICE_VERSIONS and frozen["loaded_connector_sha256"] == pins[CONNECTOR]:
             if slices := _completed_slices(events, room, rank, len(gpus), required.get(rank)):
                 for edge in slices:
-                    if (pins != SLICE_SOURCES and edge["heads"] < len(gpus)
-                            or pins not in (SLICE_SOURCES, DECODE_REPLICA_SLICE_SOURCES) and edge["heads"] < edge["target_tp"]
+                    if (pins != SLICE_SOURCES and edge["page_size"] != 1
+                            or pins not in (SLICE_SOURCES, TOKEN_SLICE_SOURCES) and edge["heads"] < len(gpus)
+                            or pins not in (SLICE_SOURCES, TOKEN_SLICE_SOURCES, DECODE_REPLICA_SLICE_SOURCES) and edge["heads"] < edge["target_tp"]
                             or pins == TP2_TP4_SLICE_SOURCES and (len(gpus), edge["target_tp"]) != (2, 4)):
                         edge.pop("target_layout_sha256", None)
                 result[-1]["completed_slices"] = slices

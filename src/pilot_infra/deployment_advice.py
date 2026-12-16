@@ -7,12 +7,20 @@ from .contracts import Workload, target_tokens
 from .distributed_preparation import runtime_preparation
 from .fleet_worker import layout_observer_available
 from .node_authority import allowed_operations
-from .parallel_layout import candidate_layouts, layout_reference, single_layout
+from .parallel_layout import (
+    candidate_layouts,
+    layout_reference,
+    prefill_context_readiness,
+    single_layout,
+)
 from .resource_assessment import (
+    balanced_pipeline_partition,
     check_capacity,
     hybrid_capacity,
     layout_memory,
     model_requirements,
+    pipeline_costs,
+    pipeline_partition_with_budgets,
     rank_static_mib,
     suggested_fraction_bounds,
     suggested_host_limits,
@@ -111,11 +119,36 @@ def _gpu_group(image, devices, statics):
     return (-best[1], best[2], best[3]) if best else None
 
 
+def _pipeline_partitions(devices, requirements, layout):
+    tp, stages = layout["tensor_parallel_size"], layout["pipeline_parallel_size"]
+    costs = pipeline_costs(requirements, tp)
+    balanced = balanced_pipeline_partition(costs, stages)
+    yield {**layout, "pipeline_layers": balanced}
+    cards = [(gpu["total_mib"], min(600, math.floor(gpu["free_mib"] / gpu["total_mib"] * 1000))) for gpu in devices
+             if all(type(gpu.get(k)) in (int, float) and math.isfinite(gpu[k]) for k in ("free_mib", "total_mib"))
+             and 2048 < gpu["free_mib"] <= gpu["total_mib"]]
+    if len({total for total, _ in cards}) < 2:
+        return
+    seen = {tuple(balanced)}
+    for fraction in sorted({upper for _, upper in cards if upper >= 50}):
+        totals = sorted((total for total, upper in cards if upper >= fraction), reverse=True)
+        if len(totals) < stages * tp:
+            continue
+        budgets = [math.floor((total * (fraction / 1000) - 2048) * 1024**2 / 1.1)
+                   for total in totals[tp - 1:stages * tp:tp]]
+        lengths = pipeline_partition_with_budgets(costs, budgets)
+        if lengths and tuple(lengths) not in seen:
+            seen.add(tuple(lengths))
+            yield {**layout, "pipeline_layers": lengths}
+
+
 def _placement_for_layout(image, devices, requirements, ranks, layout):
     layouts = [layout]
     if layout and layout.get("pipeline_parallel_size") == 2 and requirements.get("pipeline_weights"):
         layers = requirements["layer_count"]
         layouts = ({**layout, "pipeline_layers": [cut, layers - cut]} for cut in range(1, layers))
+    elif layout and layout.get("pipeline_parallel_size", 1) > 2 and requirements.get("pipeline_weights"):
+        layouts = _pipeline_partitions(devices, requirements, layout)
     best = None
     for choice in layouts:
         try:
@@ -297,7 +330,7 @@ def calibrated_trial(target, model, observation, ttft_slo_ms):
                                   "reason": "Run an independent serving trial at the calibrated placement and workload."}}, None
 
 
-def single_node_candidates(request, server, row, observation, executor, matches, images, local_root):
+def single_node_candidates(request, server, row, observation, executor, matches, images, local_root, *, prefill_context_checks=None):
     policy = server["policy"]
     gaps = set(row["next_checks"]) & {"prepare_executor", "verify_node", "refresh_observation", "no_available_devices"}
     if observation and not re.fullmatch(r"[a-f0-9]{64}", str(observation.get("digest"))):
@@ -319,6 +352,21 @@ def single_node_candidates(request, server, row, observation, executor, matches,
     if observation["accelerator_platform"] != "cuda":
         requirements.pop("pipeline_weights", None)
     capacity = hybrid_capacity(model, context, concurrency) if requirements.get("attention_geometry") else None
+    eligible = [g for g in observation["gpus"] if g["index"] in row["idle_authorized_gpu_ids"]
+                and g.get("platform") == observation["accelerator_platform"]]
+    verified = [(i, devices) for i in images if i["server_id"] == server["id"] and (devices := supported_devices(i, eligible))
+                and _compatible_image(i, {**observation, "gpus": devices}, config, model["manifest"]["digest"])]
+    if context >= 8192 and prefill_context_checks is not None and observation["accelerator_platform"] == "cuda":
+        for image, devices in verified:
+            if image["engine"] != "vllm" or "tensor_parallel" not in image["stack_recipe"]["capabilities"]:
+                continue
+            limit = min(8, len(devices))
+            ranks = [n for n in range(2, limit + 1, 2) if request.single_node_gpu_count in (None, n)]
+            if ranks:
+                prefill_context_checks.append({"server_id": server["id"], "model_asset": asset, "image_asset": image["id"],
+                    "engine_version": (image["environment"].get("packages") or {}).get("vllm"),
+                    "reason": prefill_context_readiness(image, config), "topologies": [
+                        "single_node_pcp", *(["single_node_mixed"] if any(n % 4 == 0 for n in ranks) else [])]})
     if not requirements["known"] and not capacity:
         return [], {requirements.get("check") or ("measure_state_pool" if requirements.get("attention_geometry") else "inspect_cache_layout")}, []
     root = local_root if server["connection"]["transport"] == "local" else executor["root"]
@@ -328,10 +376,6 @@ def single_node_candidates(request, server, row, observation, executor, matches,
         return [], {"verify_host_limits"}, []
     if policy.get("max_pid_limit") is not None and policy["max_pid_limit"] < 512:
         limits["pid_limit"] = policy["max_pid_limit"]
-    eligible = [g for g in observation["gpus"] if g["index"] in row["idle_authorized_gpu_ids"]
-                and g.get("platform") == observation["accelerator_platform"]]
-    verified = [(i, devices) for i in images if i["server_id"] == server["id"] and (devices := supported_devices(i, eligible))
-                and _compatible_image(i, {**observation, "gpus": devices}, config, model["manifest"]["digest"])]
     if not verified:
         return [], {"verify_serving_image"}, []
     results, calibrations = [], []
@@ -362,7 +406,7 @@ def single_node_candidates(request, server, row, observation, executor, matches,
         observe_ranks = image["environment"].get("cli_checks", {}).get("vllm_server_help") is True and layout_observer_available(
             image, {"parallel": {"tensor_parallel_size": 1}, "disable_cuda_graph": True})
         layouts = ((ranks, topology, layout) for ranks in range(1, max_ranks + 1) if request.single_node_gpu_count in (None, ranks)
-                   for topology, layout in candidate_layouts(ranks, config, context)
+                   for topology, layout in candidate_layouts(ranks, config, context, verified_pipeline=bool(requirements.get("pipeline_weights")))
                    if layout is None or (image["engine"] == "vllm" and image.get("environment", {}).get("cli_checks", {}).get("vllm_server_help") is True))
         for ranks, topology, layout in layouts:
             tensor_ranks = layout["tensor_parallel_size"] if layout else ranks
@@ -399,7 +443,7 @@ def single_node_candidates(request, server, row, observation, executor, matches,
             if geometry:
                 reference = layout_reference(plan["serving"]["parallel"], geometry)
                 plan["serving"]["parallel"] = reference["parallel"]
-                reference.update(parallel_layout=geometry, rank_capture_available=observe_ranks and reference["parallel"]["prefill_context_parallel_size"] == 1)
+                reference.update(parallel_layout=geometry, rank_capture_available=observe_ranks)
             if pipeline:
                 reference["pipeline_memory"] = pipeline
             try:

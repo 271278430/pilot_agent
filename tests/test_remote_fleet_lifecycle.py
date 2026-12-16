@@ -4,9 +4,11 @@ import base64
 import copy
 import hashlib
 import json
+import multiprocessing
 import os
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -21,6 +23,22 @@ from pilot_infra.calibration_evidence import (
     failure_log_summary,
 )
 from pilot_infra.remote_engine import RemoteEngine, launch_cgroup_receipt
+
+
+def use_node_file_locks(patch):
+    if os.name == "nt":
+        import msvcrt
+
+        def lock_file(stream, _mode):
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+
+        patch.setattr(worker, "fcntl", SimpleNamespace(flock=lock_file, LOCK_EX=1))
+
+
+@pytest.fixture
+def node_file_locks(monkeypatch):
+    use_node_file_locks(monkeypatch)
 
 
 @pytest.mark.parametrize(("value", "changed", "expected"), [
@@ -175,7 +193,7 @@ def test_remote_identity_requires_exact_types_for_approved_cpu_settings(cpus, jo
 @pytest.mark.parametrize(("cores", "expected", "jobs"), [(2, "1", None), (8, "4", None), (4, "2", 1)])
 @pytest.mark.parametrize("calibration", [False, True])
 @pytest.mark.parametrize("serial_load", [False, True])
-def test_launch_bounds_each_rank_blas_threads_to_the_cpu_allocation(tmp_path, monkeypatch, cores, expected, jobs, calibration, serial_load):
+def test_launch_bounds_each_rank_blas_threads_to_the_cpu_allocation(tmp_path, monkeypatch, node_file_locks, cores, expected, jobs, calibration, serial_load):
     """The saved launch contract must constrain pools before any container is created."""
     task, op = uuid.uuid4().hex, uuid.uuid4().hex
     image_id = "sha256:" + "a" * 64
@@ -227,7 +245,9 @@ def test_launch_bounds_each_rank_blas_threads_to_the_cpu_allocation(tmp_path, mo
 
     records = []
 
-    def capture(_path, value):
+    writes = []
+    def capture(path, value):
+        writes.append((path.name, "watchdog" in value))
         if "environment" in value:
             records.append(copy.deepcopy(value))
 
@@ -258,6 +278,7 @@ def test_launch_bounds_each_rank_blas_threads_to_the_cpu_allocation(tmp_path, mo
     assert records[0]["environment"]["MAX_JOBS"] == str(jobs or min(cores, 4))
     assert records[0].get("jit_compile_jobs") == jobs
     if calibration:
+        assert writes[:4] == [(task + ".json", False), (task + ".json", True), ("cuda-0.json", False), ("cuda-1.json", False)]
         args = effects[-1]
         assert args[args.index("--network") + 1] == "none" and "-p" not in args
         assert all("network" != line[0] for line in effects)
@@ -434,7 +455,7 @@ def contract(root, monkeypatch):
 
 
 @pytest.fixture
-def failed_calibration(tmp_path, monkeypatch):
+def failed_calibration(tmp_path, monkeypatch, node_file_locks):
     task, obj, record, _ = contract(tmp_path, monkeypatch)
     operation = record["labels"]["pilot.infra.launch"]
     request = {"action": "calibrate", "task_id": task, "candidate": {"id": "sample", "digest": "a" * 64},
@@ -451,8 +472,208 @@ def failed_calibration(tmp_path, monkeypatch):
     row = {"operation_id": operation, "request_digest": worker.digest(request), "request": request, "status": "submitted", "pid": 88}
     worker.atomic(worker.journal(tmp_path, operation), row)
     worker.atomic(tmp_path / "pilot-executor.json", {"executor_epoch": "c" * 32})
-    monkeypatch.setattr(worker, "fcntl", SimpleNamespace(flock=lambda *_: None, LOCK_EX=1))
     return request, row, record, obj
+
+
+def run_fixture_watchdog(root, task, operation, waiting=None):
+    container_file = root / "fixture-container.json"
+    def inspect(_name):
+        return json.loads(container_file.read_bytes()) if container_file.is_file() else None
+    def docker(args, **_options):
+        obj = inspect(None)
+        assert obj and args[-1] == obj["Id"]
+        if args[0] == "logs":
+            return SimpleNamespace(returncode=0, stdout="", stderr="model diagnostics")
+        if args[0] == "stop":
+            obj["State"]["Running"] = False
+            worker.atomic(container_file, obj)
+        elif args[0] == "rm":
+            assert not obj["State"]["Running"]
+            container_file.unlink()
+        else:
+            raise AssertionError(args)
+
+    with pytest.MonkeyPatch.context() as patch:
+        use_node_file_locks(patch)
+        wall_clock = time.time
+        deadline = json.loads(worker.state_path(root, task).read_bytes())["deadline"]
+        patch.setattr(worker.time, "time", lambda: deadline + 1 if (root / "fixture-expired").exists() else wall_clock())
+        patch.setattr(worker, "identity", lambda: "machine")
+        patch.setattr(worker, "boot", lambda: "boot")
+        patch.setattr(worker, "alive", lambda row: bool(row))
+        patch.setattr(worker, "inspect", inspect)
+        patch.setattr(worker, "docker", docker)
+        if waiting is not None:
+            lock = worker.mutation_lock
+            def announce_lock(root):
+                waiting.set()
+                return lock(root)
+            patch.setattr(worker, "mutation_lock", announce_lock)
+        worker.watch_service(root, task, operation)
+
+
+@pytest.mark.parametrize("claimed", [0, 1])
+def test_calibration_watchdog_precedes_and_reconciles_partial_device_claims(tmp_path, monkeypatch, node_file_locks, claimed):
+    task, op, image = uuid.uuid4().hex, uuid.uuid4().hex, "sha256:" + "a" * 64
+    request = {"task_id": task, "action": "calibrate", "gpu_ids": [0, 1], "workload": {"input_tokens": 16, "output_tokens": 8, "concurrency": 1},
+               "machine_identity": "machine", "boot_id": "boot", "deadline": time.time() + 60,
+               "recipe": {"platform": "cuda", "engine": "sglang", "attention_backends": ["torch_native"]},
+               "candidate": {"id": "c1", "kind": "capacity_calibration", "digest": "b" * 64, "image_digest": image, "model_manifest_digest": "m",
+                             "serving": {"attention_backend": "torch_native", "context_length": 512, "mem_fraction_static": 0.2, "disable_cuda_graph": True}},
+               "model": {"path": "/fixture"}, "image": {"digest": image, "backend": "docker", "environment": {}},
+               "limits": {"cpu_cores": 2, "memory_gib": 2, "disk_gib": 0.2}}
+    row = {"operation_id": op, "request": request, "request_digest": worker.digest(request), "status": "submitted", "pid": 88}
+    worker.atomic(worker.journal(tmp_path, op), row)
+    state = worker.state_path(tmp_path, task)
+    own, foreign = (tmp_path / "locks" / ("cuda-" + str(i) + ".json") for i in [0, 1])
+    other = {"task_id": uuid.uuid4().hex, "operation_id": uuid.uuid4().hex}
+    context = multiprocessing.get_context("spawn")
+    waiting = context.Event()
+    watcher = context.Process(target=run_fixture_watchdog, args=(tmp_path, task, op, waiting))
+    class WorkerExited(BaseException):
+        pass
+    atomic = worker.atomic
+    def write(path, value, **kwargs):
+        atomic(path, value, **kwargs)
+        if path == (own if claimed else state) and (claimed or value.get("watchdog")):
+            assert json.loads(state.read_bytes())["watchdog"]["pid"] == watcher.pid
+            assert own.exists() is bool(claimed) and not foreign.exists()
+            worker.path_in(tmp_path, "operations/" + op + ".cancel").touch()
+            assert waiting.wait(5) and not json.loads(state.read_bytes()).get("stopped")
+            atomic(foreign, other)
+            raise WorkerExited
+    def start(root, task_id, operation):
+        assert (root, task_id, operation) == (tmp_path, task, op)
+        assert json.loads(state.read_bytes())["resources"] == ["cuda-0", "cuda-1"] and not own.exists() and not foreign.exists()
+        watcher.start()
+        return {"pid": watcher.pid, "boot_id": "boot", "start_ticks": "fixture"}
+    def docker(args, **_):
+        assert args == ["image", "inspect", image]
+        return SimpleNamespace(stdout=json.dumps([{"Id": image, "Config": {}}]))
+    def command(args, **_):
+        return SimpleNamespace(stdout="" if "compute-apps" in args[1] else "0, GPU-0, 32000\n1, GPU-1, 32000")
+    monkeypatch.setattr(worker, "identity", lambda: "machine")
+    monkeypatch.setattr(worker, "boot", lambda: "boot")
+    monkeypatch.setattr(worker, "alive", lambda _: True)
+    monkeypatch.setattr(worker, "inspect", lambda _: None)
+    monkeypatch.setattr(worker, "model_manifest", lambda *_a, **_kw: {"digest": "m", "bytes": 1024})
+    monkeypatch.setattr(worker, "command", command)
+    monkeypatch.setattr(worker, "docker", docker)
+    monkeypatch.setattr(worker, "atomic", write)
+    monkeypatch.setattr(worker, "start_service_watchdog", start)
+    try:
+        with pytest.raises(WorkerExited):
+            worker.run_operation(tmp_path, op)
+        watcher.join(8)
+        assert watcher.exitcode == 0 and json.loads(state.read_bytes())["stopped"]
+        assert not own.exists() and json.loads(foreign.read_bytes()) == other
+    finally:
+        if watcher.is_alive():
+            watcher.terminate()
+            watcher.join(5)
+    monkeypatch.setattr(worker, "atomic", atomic)
+    disputed = {**request, "gpu_ids": [2, 3]}
+    other_op = uuid.uuid4().hex
+    for stopped in (False, True):
+        original = {**json.loads(state.read_bytes()), "stopped": stopped}
+        atomic(state, original)
+        atomic(worker.journal(tmp_path, other_op), {**row, "operation_id": other_op, "request": disputed, "request_digest": worker.digest(disputed)})
+        worker.run_operation(tmp_path, other_op)
+        rejected = json.loads(worker.journal(tmp_path, other_op).read_bytes())
+        assert rejected["status"] == "failed" and rejected["cleanup_confirmed"] and rejected["error_type"] == "ServiceAlreadyOwned"
+        assert json.loads(state.read_bytes()) == original and json.loads(foreign.read_bytes()) == other
+    monkeypatch.setattr(worker, "alive", lambda _: False)
+    recovered = worker.dispatch(tmp_path, "recover_calibration", {"operation_id": op, "request_sha256": row["request_digest"]})
+    assert recovered["status"] == "cancelled" and recovered["cleanup_confirmed"] and json.loads(foreign.read_bytes()) == other
+
+
+@pytest.mark.parametrize("trigger", ["cancel", "deadline"])
+def test_node_watchdog_reclaims_original_while_calibration_worker_is_blocked(tmp_path, monkeypatch, failed_calibration, trigger):
+    request, row, record, obj = failed_calibration
+    task, op, container = request["task_id"], row["operation_id"], record["container_id"]
+    request.update(gpu_uuids=["GPU-7"], workload={"input_tokens": 16, "output_tokens": 8, "concurrency": 1})
+    record["deadline"] = request["deadline"]
+    row["request_digest"] = worker.digest(request)
+    worker.atomic(worker.journal(tmp_path, op), row)
+    record["resources"] = ["cuda-7", "cuda-8"]
+    worker.atomic(worker.state_path(tmp_path, task), record)
+    own_claim, other_claim = (tmp_path / "locks" / (name + ".json") for name in record["resources"])
+    worker.atomic(own_claim, {"task_id": task, "operation_id": op})
+    foreign = {"task_id": uuid.uuid4().hex, "operation_id": uuid.uuid4().hex}
+    worker.atomic(other_claim, foreign)
+    container_file = tmp_path / "fixture-container.json"
+    obj["State"].update(Running=False, Status="created")
+    worker.atomic(container_file, obj)
+    observed, resume = threading.Event(), threading.Event()
+    def sample(*_):
+        observed.set()
+        assert resume.wait(25)
+        return {"container_id": container, "started_at": "first-start"}, {"observed_at": time.time()}
+    def docker(args, **_):
+        if args == ["start", container]:
+            obj["State"].update(Running=True, Status="running", OOMKilled=False)
+            worker.atomic(container_file, obj)
+        else:
+            assert args[0] == "exec" and args[1] == container and not container_file.exists()
+            return SimpleNamespace(returncode=1, stdout="")
+    monkeypatch.setattr(worker, "create_service", lambda *_: record)
+    monkeypatch.setattr(worker, "inspect", lambda _: json.loads(container_file.read_bytes()) if container_file.is_file() else None)
+    monkeypatch.setattr(worker, "docker", docker)
+    monkeypatch.setattr(worker, "calibration_idle", lambda *_: [8192])
+    monkeypatch.setattr(worker.CalibrationMemorySampler, "__enter__", lambda sampler: sampler)
+    monkeypatch.setattr(worker, "startup_cgroup_sample", sample)
+    expired = tmp_path / "fixture-expired"
+    wall_clock = time.time
+    monkeypatch.setattr(worker.time, "time", lambda: request["deadline"] + 1 if expired.exists() else wall_clock())
+    runner = threading.Thread(target=worker.run_operation, args=(tmp_path, op))
+    watcher = multiprocessing.get_context("spawn").Process(target=run_fixture_watchdog, args=(tmp_path, task, op))
+    runner.start()
+    try:
+        assert observed.wait(5)
+        assert worker.dispatch(tmp_path, "submit", {"operation_id": op, "request": request})["status"] == "running"
+        with pytest.raises(ValueError, match="different effects"):
+            worker.dispatch(tmp_path, "submit", {"operation_id": op, "request": {**request, "gpu_ids": [8]}})
+        recovery = {"operation_id": op, "request_sha256": row["request_digest"]}
+        if trigger == "cancel":
+            with pytest.raises(ValueError, match="is stopping"):
+                worker.dispatch(tmp_path, "recover_calibration", recovery)
+        else:
+            expired.touch()
+        watcher.start()
+        watcher.join(8)
+        assert watcher.exitcode == 0 and runner.is_alive()
+        assert not own_claim.exists() and not container_file.exists()
+        assert json.loads(other_claim.read_bytes()) == foreign
+        assert json.loads(worker.state_path(tmp_path, task).read_bytes())["stopped"]
+        assert json.loads(worker.journal(tmp_path, op).read_bytes())["failure_log"]["status"] == "captured"
+        assert (tmp_path / "operations" / (op + ".cancel")).exists() is (trigger == "cancel")
+    finally:
+        resume.set()
+        runner.join(8)
+        if watcher.is_alive():
+            watcher.terminate()
+            watcher.join(5)
+    assert not runner.is_alive()
+    recovered = worker.dispatch(tmp_path, "recover_calibration", {**recovery, "include_failure_log": True})
+    assert recovered["status"] == "cancelled" and recovered["cleanup_confirmed"]
+    assert recovered["failure_archive"]["container_id"] == container and not recovered.get("startup_cgroup_v2")
+
+
+@pytest.mark.parametrize("reconciled", [False, True])
+def test_dead_calibration_status_preserves_concurrent_failure_receipt(tmp_path, monkeypatch, failed_calibration, reconciled):
+    _, row, _, _ = failed_calibration
+    path = worker.journal(tmp_path, row["operation_id"])
+    checkpoint = {**row, "failure_log": {"status": "captured", "sha256": "a" * 64}}
+    if reconciled:
+        checkpoint.update(status="cancelled", cleanup_confirmed=True)
+    def absent(receipt):
+        if "failure_log" not in receipt:
+            worker.atomic(path, checkpoint)
+        return False
+    monkeypatch.setattr(worker, "alive", absent)
+    status = worker.dispatch(tmp_path, "status", {"operation_id": row["operation_id"]})
+    assert status["status"] == ("cancelled" if reconciled else "unknown")
+    assert json.loads(path.read_bytes()) == status and status["failure_log"] == checkpoint["failure_log"]
 
 
 @pytest.mark.parametrize("mode", ["exit", "empty", "running", "expired_watchdog", "recovery", "docker_failure", "foreign", "restart", "changed_state"])
@@ -1053,7 +1274,7 @@ def test_calibration_program_checks_exact_token_batch_and_shuts_down(monkeypatch
 
 @pytest.mark.parametrize("mode", ["success", "ranked", "allocator", "allocator_missing", "musa_allocator", "musa_source_changed", "accounting", "accounting_disabled", "accounting_denied",
                                   "port", "volume", "compressed_log", "expired", "replacement", "cancel_during_sample", "timed_out"])
-def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp_path, monkeypatch, mode):
+def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp_path, monkeypatch, node_file_locks, mode):
     task, obj, record, _ = contract(tmp_path, monkeypatch)
     op, container = record["labels"]["pilot.infra.launch"], "a" * 64
     shape = {"concurrency": 1, "input_tokens": 16, "output_tokens": 8}
@@ -1685,7 +1906,7 @@ def test_legacy_node_pid_limit_requires_only_the_original_docker_check(tmp_path,
 
 
 @pytest.mark.parametrize("defect", [None, "reset", "different_container", "different_root", "same_time"])
-def test_calibration_failure_preserves_only_bound_container_event_deltas(tmp_path, startup_node, monkeypatch, defect):
+def test_calibration_failure_preserves_only_bound_container_event_deltas(tmp_path, startup_node, monkeypatch, node_file_locks, defect):
     from pilot_infra.calibration_evidence import failure_log_summary
 
     node = startup_node

@@ -207,7 +207,7 @@ def review_material(raw, *, commands=None, environment=None, site=False):
         material["environment"] = {**base, **{role: {**base.get(role, {}), AUX_TCP_ENV: "1"} for role in ("prefill", "decode")}}
         if head_slice_fanout(raw):
             commands = material["commands"]
-            material["commands"] = {**commands, **{role: [*commands[role], "--page-size", "1", "--dtype", "bfloat16"]
+            material["commands"] = {**commands, **{role: [*commands[role], "--page-size", str(raw.get("pd_page_size", 1)), "--dtype", "bfloat16"]
                                                    for role in ("prefill", "decode")}}
     if raw.get("ray_site"):
         from .ray_site import source_digests

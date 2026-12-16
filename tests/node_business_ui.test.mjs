@@ -11,7 +11,7 @@ const english=JSON.parse(readFileSync(new URL('../harness/runtime/plugins/brand/
 function fixture(handler,component,props={},language,timing={}){
  const values=[],effects=[],cleanups=[],calls=[],downloads=[],timers=new Set(),storage=new Map();let cursor=0,plugin,components,subscriptions=0,previousSubscriptions
  const React={createElement:(type,props,...children)=>({type,props:props??{},children}),useState:initial=>{const i=cursor++;if(!(i in values))values[i]=initial;return [values[i],v=>{values[i]=typeof v==='function'?v(values[i]):v}]},useRef:initial=>{const i=cursor++;return values[i]??={current:initial}},useEffect:(fn,deps)=>{const i=cursor++;if(!values[i]||deps.some((v,j)=>v!==values[i][j])){values[i]=deps;effects.push(()=>{cleanups[i]?.();cleanups[i]=fn()})}},useSyncExternalStore:(_subscribe,read)=>{subscriptions++;return read()}}
-const code=readFileSync(new URL('../harness/runtime/plugins/infra-domain/client.js',import.meta.url),'utf8').replace('function BuildWorkbench(', 'window.capture({OnlineServiceComparison,DistributedStandbyEnrollment,PairDraftAdoption,OnlineRequest,OrdinaryCandidatePicker,DistributedOnlineOperations,ServiceControlPanel,ServingObservation,RankActivity,WorkloadEfficiency,comparisonDetails,SoftwareRecipeForm,ServiceProfileEvidence,DockerControl,AssetWorkbench,NetworkWorkbench,DistributedWorkbench,DistributedPreparation,DistributedLiveProbe,PDSiteCheck,PDRecommendation,SavedLayoutDecisions,PairRetestPreview,ProfileResults,BuildWorkbench,Resources,CalibrationTask,Body});function BuildWorkbench(')
+const code=readFileSync(new URL('../harness/runtime/plugins/infra-domain/client.js',import.meta.url),'utf8').replace('function BuildWorkbench(', 'window.capture({OnlineServiceComparison,DistributedStandbyEnrollment,PairDraftAdoption,OnlineRequest,OrdinaryCandidatePicker,DistributedOnlineOperations,ServiceControlPanel,ServingObservation,ExpertRouting,RankActivity,WorkloadEfficiency,comparisonDetails,SoftwareRecipeForm,ServiceProfileEvidence,DockerControl,AssetWorkbench,NetworkWorkbench,DistributedWorkbench,DistributedPreparation,DistributedLiveProbe,PDSiteCheck,PDRecommendation,SavedLayoutDecisions,PairRetestPreview,ProfileResults,BuildWorkbench,Resources,CalibrationTask,Body});function BuildWorkbench(')
  vm.runInNewContext(code,{window:{__pilotEnglish:english,__ModuleLoader__:{load:p=>{plugin=p}},capture:v=>{components=v}},localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},document:{addEventListener(){},removeEventListener(){},createElement:()=>({remove(){},click(){downloads.push({filename:this.download,href:this.href,blob:resolveObjectURL(this.href)})}}),head:{append(){}}},crypto:globalThis.crypto,setInterval:fn=>{timers.add(fn);return fn},clearInterval:fn=>timers.delete(fn),setTimeout:fn=>fn(),clearTimeout(){},atob:globalThis.atob,structuredClone,Uint8Array,Date,Blob,URL,...timing})
  plugin.factory(()=>React).apply({locale:language?{getSnapshot:()=>({active:language}),subscribe:()=>()=>{}}:undefined,effect:fn=>fn(),slots:{inject:(_s,fn)=>fn(),register(){}},sidebarRightTabs:{register(){}},uiConversation:{events:{register(){}}},connection:{rpc:{call:async(_p,op,payload)=>{calls.push({op,payload});return handler(op,payload)}}}})
  return {calls,downloads,tick:()=>{for(const fn of timers)fn()},render:()=>{
@@ -341,16 +341,21 @@ test('a previous online goodput forecast uses a new batch and rejects inconsiste
 })
 
 test('dedicated lifecycle cost uses the reviewed exposure and the correct timed denominator in both languages',async()=>{
- for(const language of ['zh','en']){
+ for(const language of ['zh','en'])for(const priced of [false,true]){
    const {pair,result}=onlineServicePair(false),tr=k=>language==='zh'?k:english[k]
    const label='整项成本对照允许的预留与归还时间差（秒，可留空）'
-   let skew,retired=false,damage
+   pair[0].members[0].machine_id='alpha'
+   pair[0].members[0].gpu_ids=[7]
+   pair[1].members[0].allocated_nodes=[{server_id:'beta',gpu_ids:[0]},{server_id:'alpha',gpu_ids:[5]}]
+   const cards={single:['alpha:gpu:7'],pd:['alpha:gpu:5','beta:gpu:0']}
+   let skew,pricing,retired=false,damage
    const ui=fixture((op,args)=>{
      if(op==='serving-list')return {ok:true,value:{services:pair}}
      if(op==='serving-compare-list')return {ok:true,value:{comparisons:[]}}
-     if(op==='serving-compare')skew=args.lifecycle_skew_seconds
+     if(op==='serving-compare'){skew=args.lifecycle_skew_seconds;pricing=args.gpu_pricing}
      const row=result(args.comparison_id,op==='serving-compare'?0:op==='serving-compare-get'?6:args.step+1)
      row.workload.lifecycle_skew_seconds=skew
+     if(pricing)Object.assign(row.workload,{gpu_pricing:pricing,gpu_resources_by_side:structuredClone(cards)})
      const cost=row.lifecycle_allocation={scope:'dedicated_pilot_task_reservations',reason:row.status==='measured'?'retirement_unconfirmed':'fixed_load_unverified',sides:{}}
      if(retired){
        cost.reason=null
@@ -360,6 +365,8 @@ test('dedicated lifecycle cost uses the reviewed exposure and the correct timed 
            online_requests:{assigned:3,succeeded:3,unsuccessful:0,unresolved:0,quality_checked:3,quality_passed:3,gpu_seconds_per_success:gpus*40}}
          stats.timed_allocation={scope:'host_timed_calls',gpus,successful:2,window_seconds:.02,gpu_seconds:.02*gpus,gpu_seconds_per_success:.01*gpus}
          cost.sides[side]={reservation_windows:Array.from({length:gpus},()=>[100,220]),gpus,gpu_seconds:120*gpus,correct_timed_replies:2,gpu_seconds_per_correct_reply:60*gpus}
+         if(pricing)cost.sides[side].estimated_charge={currency:'USD',resources_in_window_order:[...cards[side]],
+           total:side==='single'?0:1,per_correct_reply:side==='single'?0:.5}
        }
      }
      damage?.(row)
@@ -371,10 +378,34 @@ test('dedicated lifecycle cost uses the reviewed exposure and the correct timed 
    change('普通单机服务','single-service');change('PD 服务','pd-service');change('对照输入','test')
    change('参考输出（须完全一致）','ok');change('本次请求输出 token 上限','4')
    change(label,'-1');assert.equal(button('运行六次对照请求').props.disabled,true)
-   change(label,'60');await button('运行六次对照请求').props.onClick()
+   change(label,'60')
+   if(priced){
+     tree().find(n=>n.type==='label'&&n.children[0]===tr('按节点单价估算 GPU 费用')).children[1].props.onChange({target:{checked:true}})
+     assert.equal(button('运行六次对照请求').props.disabled,true)
+     change('计价币种','usd')
+     for(const [id,rate] of [['alpha','0'],['beta','30']])
+       tree().find(n=>n.type==='label'&&n.children[0]===tr('每卡每小时单价')+' · '+id).children[1].props.onChange({target:{value:rate}})
+     assert.equal(button('运行六次对照请求').props.disabled,false)
+   }
+   await button('运行六次对照请求').props.onClick()
    assert.equal(skew,60);assert.ok(text(ui.render()).includes(tr('等待所有服务退役并确认回收')))
    const read=()=>button('读取当前对照回执').props.onClick()
    retired=true;await read();assert.ok(text(ui.render()).includes(tr('整项 GPU·秒 / 正确计时回复')+' · 120'))
+   if(priced){
+     assert.ok(text(ui.render()).includes(tr('预估 GPU 费用')+' · 1 USD'))
+     assert.ok(text(ui.render()).includes(tr('每个正确计时回复')+' 0.5 USD'))
+     const swapCharges=r=>{
+       const sides=r.lifecycle_allocation.sides
+       Object.assign(sides.single.estimated_charge,{resources_in_window_order:['beta:gpu:0'],total:1,per_correct_reply:.5})
+       Object.assign(sides.pd.estimated_charge,{resources_in_window_order:['alpha:gpu:5','alpha:gpu:7'],total:0,per_correct_reply:0})
+     }
+     for(const change of [r=>{r.lifecycle_allocation.sides.pd.estimated_charge.total=2},r=>{r.lifecycle_allocation.sides.pd.estimated_charge.resources_in_window_order=['alpha:gpu:5','alpha:gpu:7']},
+       swapCharges,r=>{swapCharges(r);r.workload.gpu_resources_by_side={single:['beta:gpu:0'],pd:['alpha:gpu:5','alpha:gpu:7']}},
+       r=>{r.lifecycle_allocation.sides.single.estimated_charge.resources_in_window_order=['alpha:gpu:5']},
+       r=>{r.workload.gpu_pricing={...pricing,currency:'CNY'}}]){
+       damage=change;await read();assert.ok(text(ui.render()).includes(tr('回执与当前操作不符')))
+     }
+   }
    for(const mutate of [r=>{r.lifecycle_allocation.sides.pd.gpu_seconds_per_correct_reply=80},r=>{r.lifecycle_allocation.sides.single.reservation_windows[0][0]=1},
      r=>{r.summary.single.task_allocation.online_requests.assigned=4},r=>{delete r.lifecycle_allocation.sides.pd},r=>{r.workload.lifecycle_skew_seconds=0}]){
      damage=mutate;await read();assert.ok(text(ui.render()).includes(tr('回执与当前操作不符')))
@@ -665,6 +696,35 @@ test('rank activity reports only measured forward windows and keeps older receip
   let body=text(ui.render());assert.ok(body.includes(language==='en'?'CUDA activity by rank':'逐 rank 的 CUDA 活动'))
   for(const value of ['Rank 1 / GPU 4 / decode','10.000','7.500','2.500','25.0%'])assert.ok(body.includes(value))
   phase.cuda_activity.gap_ns=5000000;body=text(ui.render());assert.ok(!body.includes('%')&&body.includes(language==='en'?english['缺测']:'缺测'))
+ }
+})
+test('expert routing shows per-token agreement and gaps for old or inconsistent receipts in both languages',()=>{
+ for(const language of ['zh','en']){
+  const rows=[],ui=fixture(()=>{},'ExpertRouting',{rows},language)
+  assert.equal(ui.render(),null)
+  rows.push({status:'observed',phase:'prefill',pipeline_rank:0,layer:2,expert_count:8,active_experts:3,
+   tokens:32,top_k:2,routes_sha256:'1'.repeat(64),
+   assignments:64,max_expert_assignments:32,hottest_expert_ids:[0],hottest_expert_count:1,
+   ranks:[{rank:0,gpu_id:3,assignments:62},{rank:1,gpu_id:5,assignments:2}]})
+  const body=text(ui.render())
+  for(const expected of ['32 / 64','3 / 8','Rank 0 / GPU 3 · 62',language==='en'?'Experts selected per token 2':'每个 token 选择的专家数 2'])assert.ok(body.includes(expected))
+  const observed=rows[0]
+  for(const change of [{active_experts:0},{routes_sha256:'invalid'},{tokens:16},{hottest_expert_ids:[8]},
+   {ranks:[{rank:0,gpu_id:3,assignments:-1},{rank:1,gpu_id:5,assignments:65}]}]){
+   rows[0]={...observed,...change}
+   assert.ok(!text(ui.render()).includes('32 / 64'))
+  }
+  rows[0]=observed
+  delete rows[0].routes_sha256
+  assert.ok(text(ui.render()).includes(language==='en'?'The receipt lacks per-token expert selection details':'回执缺少逐 token 的专家选择明细'))
+  for(const [reason,zh] of [['different_token_routes','各 rank 为同一 token 选择的专家不同'],['router_selection_calls','采样阶段未观测到唯一一次专家选择'],
+   ['invalid_router_selection','专家选择的形状或逐 token 摘要无效']]){
+   Object.assign(rows[0],{status:'unconfirmed',reason})
+   assert.ok(text(ui.render()).includes(language==='en'?english[zh]:zh)&&!text(ui.render()).includes('32 / 64'))
+  }
+  rows[0]={status:'unconfirmed',phase:'prefill',pipeline_rank:0,layer:2,reason:'different_router_counts'}
+  assert.ok(text(ui.render()).includes(language==='en'?'Ranks reported different router counts':'各 rank 的路由计数不一致'))
+  assert.ok(!text(ui.render()).includes('32 / 64'))
  }
 })
 test('PD site checks are explicit, scoped to the selected node and translated',async()=>{
@@ -996,6 +1056,9 @@ test('owner completes only private site fields for a PD recommendation and retri
   assert.ok(text(child.render()).includes(tr('采纳双机建议')))
   await submit();assert.equal(child.calls.length,0)
   set(input(tr('统一服务模型名')),'my-model')
+  const page=tree().find(n=>n.type==='label'&&text(n).includes(tr('每个 KV 页的 token 数')))
+  assert.equal(Boolean(page),unequal)
+  if(page)set(nodes(page).find(n=>n.type==='select'),'4')
   const online=input(tr('验收通过后允许在线请求'))
   if(proposal.proposed_transport==='ssh_tcp'&&!unequal){
     assert.equal(online.props.checked,false);online.props.onChange({target:{checked:true}})
@@ -1015,6 +1078,7 @@ test('owner completes only private site fields for a PD recommendation and retri
   assert.equal(sent.expected_digest,proposal.adoption_sha256)
   assert.equal(sent.plan.pd_online_serving,proposal.proposed_transport==='ssh_tcp'&&!unequal?true:undefined)
   assert.equal(sent.plan.pd_decode_radix_cache,undefined)
+  assert.equal(sent.plan.pd_page_size,unequal?4:undefined)
   assert.equal(sent.plan.pd_memory_fraction,0.45);assert.equal(sent.plan.max_concurrency,1);assert.equal(sent.plan.duration_seconds,600)
   assert.deepEqual(Array.from(sent.plan.nodes,n=>[n.server_id,...n.gpu_ids,n.model_asset,n.image_asset,n.limits.memory_gib]),[['left',2,4,'m0','i0',12],['right',...(unequal?[0,2,3,6]:[3,5]),'m1','i1',12]])
   assert.equal(sent.plan.nodes[0].rdma_devices.length,proposal.proposed_transport==='rdma'?2:0)
@@ -1022,6 +1086,26 @@ test('owner completes only private site fields for a PD recommendation and retri
   assert.deepEqual(jumps,['a'.repeat(32)])
   assert.ok(text(child.render()).includes(tr('已保存待审阅的双机草稿')))
   assert.ok(!JSON.stringify(selection.calls).includes('10.6.0.'))
+ }
+})
+
+test('resource selection shows scoped PCP eligibility without creating an executable placement',async()=>{
+ for(const language of ['en','zh']){
+  const tr=key=>language==='en'?english[key]:key
+  const checks=[{server_id:'node-a',model_asset:'mla',image_asset:'pcp-image',engine_version:'0.35.0',reason:'pcp_mla_capacity_and_capture_unverified'},
+   {server_id:'outside-site',model_asset:'other-model',image_asset:'outside-image',reason:'pcp_version_unsupported'}]
+  const ui=fixture((_,args)=>({ok:true,value:{model_asset:args.model_asset,deployment_advice:{model_asset:'mla',objective:args.objective,
+   context_length:args.context_length,concurrency:1,preferred:null,alternatives:[],status:'needs_evidence',blocking_checks:[],next_experiment:'verify_capacity',
+   experiment_protocol:{ttft_slo_ms:null},prefill_context_checks:checks}}}),'PDRecommendation',
+   {tasks:[],models:[{id:'mla'}],servers:[{id:'node-a'}],openDraft(){}},language)
+  const tree=()=>nodes(ui.render())
+  tree().find(n=>n.type==='input'&&n.props.list).props.onChange({target:{value:'mla'}})
+  tree().find(n=>n.type==='input'&&n.props.min===512&&n.props.max===262144).props.onChange({target:{value:'8192'}})
+  await tree().find(n=>n.type==='button'&&text(n)===tr('比较当前条件')).props.onClick()
+  const rendered=text(ui.render())
+  assert.ok(rendered.includes(tr('Prefill 上下文并行适用范围'))&&rendered.includes('node-a · mla · pcp-image · vLLM 0.35.0'))
+  assert.ok(rendered.includes(tr('模型和镜像参数满足已核对的 MLA 静态条件，仍缺 MLA 缓存容量及逐 rank 切分与通信实测。')))
+  assert.ok(!rendered.includes('outside-image')&&!rendered.includes(tr('资源申请草案')))
  }
 })
 
@@ -1208,12 +1292,15 @@ test('single-node capacity estimates submit the reviewed workload once and open 
   assert.equal(button('提交部署试跑申请'),undefined)
   assert.deepEqual(JSON.parse(await ui.downloads[0].blob.text()),candidate.proposal_template)
   if(engine==='vllm'){
-   const layout={tensor_parallel_size:1,pipeline_parallel_size:2,pipeline_layers:[5,6]}
-   const gpu_ids=[4,2],ppPlan={...plan,gpu_ids,serving:{...serving,parallel:layout}}
-   const geometry={placement:'planned',world_size:2,pipeline_layers:[5,6],ranks:gpu_ids.map((gpu_id,rank)=>({rank,gpu_id,server_id:node.server_id,
-    pipeline_rank:rank,layer_start:rank?5:0,layer_end:rank?11:5}))}
-   const budget={basis:'dense_safetensors_v1',profile_sha256:'f'.repeat(64),static_mib_by_rank:[1800.375,2600.75]}
-   const pp={...candidate,nodes:[{...node,gpu_ids}],topology:'single_node_pp',tensor_parallel_size:1,parallel_layout:geometry,
+   const layers=custom?[5,2,4]:[5,6],gpu_ids=custom?[4,2,7]:[4,2]
+   const layout={tensor_parallel_size:1,pipeline_parallel_size:layers.length,pipeline_layers:layers}
+   const ppPlan={...plan,gpu_ids,serving:{...serving,parallel:layout}}
+   const boundaries=[0]
+   for(const length of layers)boundaries.push(boundaries.at(-1)+length)
+   const geometry={placement:'planned',world_size:layers.length,pipeline_layers:layers,ranks:gpu_ids.map((gpu_id,rank)=>({rank,gpu_id,server_id:node.server_id,
+    pipeline_rank:rank,layer_start:boundaries[rank],layer_end:boundaries[rank+1]}))}
+   const budget={basis:'dense_safetensors_v1',profile_sha256:'f'.repeat(64),static_mib_by_rank:custom?[1800.375,2600.75,1700]:[1800.375,2600.75]}
+   const pp={...candidate,total_gpus:gpu_ids.length,nodes:[{...node,gpu_ids}],topology:'single_node_pp',tensor_parallel_size:1,parallel_layout:geometry,
     pipeline_memory:budget,proposal_template:{...proposal,plan:ppPlan}}
    const frozen={...saved,plan:ppPlan,assets:{image:{engine},parallel_layout:geometry},pipeline_memory:budget}
    const catalog={assets:{models:[],images:[],machines:[]},servers:[],proposals:[frozen],audit:[]}
@@ -1223,13 +1310,14 @@ test('single-node capacity estimates submit the reviewed workload once and open 
    const verifyText=(tree,expected)=>{const panel=detail(tree);assert.ok(panel);for(const value of expected)assert.ok(text(panel).includes(value),value)}
    advice.preferred=pp;await compare();assert.ok(button('提交部署试跑申请'))
    for(const tree of [ui.render(),review.render()])verifyText(tree,[tr('依据权重张量头和流水线分层估算。'),'Rank 0 · GPU 4 · PP 0 · 1800.38 MiB','Rank 1 · GPU 2 · PP 1 · 2600.75 MiB'])
+   if(custom)for(const tree of [ui.render(),review.render()])verifyText(tree,['Rank 2 · GPU 7 · PP 2 · 1700.00 MiB'])
    for(const bad of [{...budget,static_mib_by_rank:[9]}, {...budget,profile_sha256:'bad'}, {...budget,basis:'unknown'}]){
     pp.pipeline_memory=bad;frozen.pipeline_memory=bad;await compare()
     assert.equal(button('提交部署试跑申请'),undefined)
     for(const tree of [ui.render(),review.render()])verifyText(tree,[tr('预算与当前卡序或分层无法核对。')])
     assert.equal(nodes(review.render()).find(n=>n.type==='button'&&text(n)===tr('批准此方案一次')).props.disabled,true)
    }
-   frozen.pipeline_memory=pp.pipeline_memory={basis:'whole_model_fallback',static_mib_by_rank:[999,999]};await compare()
+   frozen.pipeline_memory=pp.pipeline_memory={basis:'whole_model_fallback',static_mib_by_rank:gpu_ids.map(()=>999)};await compare()
    for(const tree of [ui.render(),review.render()])verifyText(tree,[tr('缺少逐层权重记录，沿用整模型的保守估算。'),'GPU 2 · PP 1 · 999.00 MiB'])
    delete pp.pipeline_memory;delete frozen.pipeline_memory;await compare()
    assert.ok(button('提交部署试跑申请'))
@@ -1729,6 +1817,11 @@ test('calibration tasks distinguish observations from capacity and keep recovery
   assert.ok(!text(ui.render()).includes(tr('已核验的 TP 设备')));event.data.evidence=path
   Object.assign(state,{status:'paused',phase:'recover',active_job:job,outcome:null});view.actions=['open','recover']
   assert.ok(text(ui.render()).includes(tr('容器回收尚待核对。请从原任务恢复。')));assert.equal(button('下载校准报告'),undefined)
+  state.recovery_check={job_id:job,action:'probe',reason:'timeout',checked_at:1700000000}
+  assert.ok(text(ui.render()).includes(tr('核对原执行器身份'))&&text(ui.render()).includes(tr('连接检查超时')))
+  assert.ok(nodes(ui.render()).some(n=>n.type==='time'&&n.props.dateTime==='2023-11-14T22:13:20.000Z'))
+  state.recovery_check.job_id='stale'
+  assert.ok(!text(ui.render()).includes(tr('连接检查超时')))
   props.sessionId='another';assert.equal(button('核对并回收本次校准容器').props.disabled,true)
   assert.equal(button('查看原始结果'),undefined);props.sessionId='root'
   button('核对并回收本次校准容器').props.onClick();assert.equal(inspected[1][0],'recover');assert.equal(inspected[1][1].expected_revision,4)
@@ -2992,6 +3085,7 @@ test('site enrollment downloads each reviewed node in the selected language and 
    for(const [i,profile] of deployment.site_enrollment.nodes.entries()){
      profile.purpose=modelPurpose
      profile.rdma_model={holder_profile_sha256:String(i+1).repeat(64),native_elf_sha256:String(i+3).repeat(64),sglang_package:'/opt/site/sglang'}
+     if(profile.role==='decode')profile.rdma_model.decode_source_sha256='5'.repeat(64)
      profile.recipe.rdma_model=structuredClone(profile.rdma_model)
    }
    reply=deployment;await review()
@@ -3511,9 +3605,12 @@ test('only opted-in managed PD runs expose the online entry and request receipts
  assert.ok(workbench.calls.every(call=>['distributed-catalog','resource-catalog'].includes(call.op)))
  for(const language of ['zh','en']){
   const request_id='original-request',service_id=group.service_id
+  const tr=k=>language==='zh'?k:english[k],attempt_id='a'.repeat(32),scope={run_id:'b'.repeat(32),review_digest:'c'.repeat(64)}
+  const receipt={request_id,service_id,status:'succeeded',attempt_id,deployment:{backend:'pd_site_v1',allocated_nodes:target.allocated_nodes,
+    run_id:scope.run_id,digest:scope.review_digest}}
   const ui=fixture((op,args)=>{
    assert.equal(op,'serving-view');assert.equal(args.service_id,service_id);assert.equal(args.request_id,request_id)
-   return {ok:true,value:{service_id,receipt:{request_id,service_id,status:'succeeded',deployment:{backend:'pd_site_v1',allocated_nodes:target.allocated_nodes}}}}
+   return {ok:true,value:{service_id,receipt}}
   },'ServingObservation',{service:group},language)
   const tree=()=>nodes(ui.render())
   tree().find(n=>n.type==='input').props.onChange({target:{value:request_id}})
@@ -3521,6 +3618,25 @@ test('only opted-in managed PD runs expose the online entry and request receipts
   const list=tree().find(n=>n.type==='ul')
   assert.deepEqual(nodes(list).filter(n=>n.type==='li').map(text),['prefill · left · GPU 1, 3','decode · right · GPU 2, 4'])
   assert.ok(!text(ui.render()).includes('undefined'))
+  assert.ok(text(ui.render()).includes(tr('此在线请求未记录逐 rank 传输原件。')))
+  const rows=ids=>ids.map((gpu_id,rank)=>({rank,gpu_id,request_id:attempt_id,status:'committed'}))
+  const collection={...scope,serving_request_id:request_id,service_id,request_id:attempt_id,
+    prefill:{status:'collected',receipt:{diagnostic:{status:'observed',request_id:attempt_id,ranks:rows([1,3])}}},
+    decode:{status:'collected',receipt:{route:{observed_marker:attempt_id},ranks:rows([2,4])}}}
+  receipt.pd_transfer={collection_sha256:'d'.repeat(64),collection,decision:{status:'verified',verified_ranks:2}}
+  const lookup=async()=>{await tree().find(n=>n.type==='button').props.onClick();return text(ui.render())}
+  assert.ok((await lookup()).includes(tr('逐 rank 传输已核验')))
+  for(const alter of [c=>{c.serving_request_id='other'},c=>{c.prefill.receipt.diagnostic.request_id='other'},c=>{c.decode.receipt.ranks[1].gpu_id=3}]){
+   const changed=structuredClone(collection);alter(changed);receipt.pd_transfer.collection=changed
+   assert.ok((await lookup()).includes(tr('逐 rank 传输待核验')))
+   assert.ok(!text(ui.render()).includes(tr('逐 rank 传输已核验')))
+  }
+  receipt.pd_transfer={decision:{status:'verified',verified_ranks:2},attempt_id,run_id:scope.run_id,collection_sha256:'d'.repeat(64)}
+  assert.ok((await lookup()).includes(tr('Host 已核验的 rank 数')+' 2'))
+  receipt.pd_transfer.attempt_id='e'.repeat(32)
+  assert.ok((await lookup()).includes(tr('逐 rank 传输待核验')))
+  receipt.pd_transfer={decision:{status:'unconfirmed',reason:'observation_missing'}}
+  assert.ok((await lookup()).includes(tr('缺少本次请求的站点观察')))
  }
 })
 
@@ -3667,7 +3783,11 @@ test('formal request acceptance, per-rank transfers and node restoration remain 
    reload();ui.render();await settle()
    const copies=label('每个 KV 头的 Prefill / Decode 副本数')
    assert.ok(verdict().includes('P1 → D2 [0, 1)')&&verdict().includes('P3 → D7 [1, 2)')&&verdict().includes(copies+' 2 / 4')&&verdict().includes(matched+' 8'))
-   for(const defect of [{prefill_head_replicas:undefined},{prefill_head_replicas:1},{prefill_head_replicas:4},{decode_head_replicas:undefined},
+   run.transfer_verification={...replicated,page_size:4,input_tokens:5,padding_slots:3}
+   reload();ui.render();await settle()
+   assert.ok(verdict().includes(label('有效输入 token 数')+' 5')&&verdict().includes(label('末页填充槽数')+' 3'))
+   for(const defect of [{page_size:2,input_tokens:5,padding_slots:2},{page_size:4,padding_slots:3},
+     {prefill_head_replicas:undefined},{prefill_head_replicas:1},{prefill_head_replicas:4},{decode_head_replicas:undefined},
      {decode_head_replicas:2},{auxiliary_matched_ranks:targets.slice(1)},{target_layout_matched_ranks:targets.toReversed()},
      {completed_slices:replicated.completed_slices.map(e=>e.decode_rank===2?{...e,prefill_rank:0}:e)},
      {completed_slices:replicated.completed_slices.map(e=>e.decode_rank===3?{...e,decode_rank:2}:e)},
@@ -3706,7 +3826,12 @@ test('formal request acceptance, per-rank transfers and node restoration remain 
    for(const [key,fact] of [['已核对双端队列和接收内存的 rank','0, 1'],['RDMA 已完成写请求数','16'],['RDMA 已写入 KV 字节数','8192 B']])
      assert.ok(verdict().includes(label(key)+' '+fact))
    assert.ok(verdict().includes(label('本次模型请求已通过验收')))
-   for(const corrupt of [{paired_queue_ranks:[1,1]},{sender_work_requests:1},{sender_kv_bytes:0},{transport:undefined}]){
+   run.transfer_verification={...rdma,matched_state_ranks:[0,1],sender_state_bytes:2048}
+   reload();ui.render();await settle()
+   assert.ok(verdict().includes(label('已核对的 Mamba 状态写入')+' 2048 B · Rank 0, 1'))
+   for(const corrupt of [{paired_queue_ranks:[1,1]},{sender_work_requests:1},{sender_kv_bytes:0},{transport:undefined},
+                         {matched_state_ranks:[1,1],sender_state_bytes:2048},{sender_state_bytes:2048},
+                         {matched_state_ranks:[0,1],sender_state_bytes:2048,sender_work_requests:2}]){
      run.transfer_verification={...rdma,...corrupt}
      reload();ui.render();await settle()
      assert.ok(verdict().includes(label('本次模型请求待验收'))&&verdict().includes(label('逐 rank 传输待核验')))

@@ -22,6 +22,7 @@ from .pd_site_probe import (
     generation_protocol,
     verified_probe_reply,
 )
+from .pd_site_protocol import online_rank_capture
 from .pd_site_runtime import observe_runtime, verify_router_connection
 
 
@@ -275,7 +276,11 @@ class PDOnlineRequests:
         if action == "serving_identity" and (set(body) == {"plan", "receipt_sha256"} and type(body["receipt_sha256"]) is str
                                              or set(body) == {"plan", "runtime_only"} and body["runtime_only"] is True):
             identities, _ = _components(self.observer, scope, body["plan"], receipt=body.get("receipt_sha256"))
-            return {"components": identities}
+            capture = self.observer._captures.get(scope["run_id"])
+            return {"components": identities, **({"rank_capture": True} if capture and capture.keep_channel and not capture.closed
+                                                  and online_rank_capture(body["plan"]) else {})}
+        if action in {"serving_arm_transfer", "serving_collect_transfer"}:
+            return self.transfer(request)
         if scope["role"] != "prefill":
             raise ValueError("Online requests require the original Prefill router")
         key = _key(scope, body)
@@ -315,6 +320,38 @@ class PDOnlineRequests:
                     return {"status": row["status"], "sample": stream.sample(), **({"text": stream.stream.output} if renew else {})}
             return {"status": "unknown" if row["status"] == "running" else row["status"],
                     **({"sample": json.loads(row["result"])} if row["result"] else {})}
+
+    def transfer(self, request):
+        scope, body = request["scope"], request["body"]
+        key = _key(scope, body)
+        arm = request["action"] == "serving_arm_transfer"
+        fields = {"plan", "service_id", "request_id", "attempt", "receipt_sha256", "engine_identity"}
+        if set(body) != (fields | {"deadline"} if arm else fields) or not online_rank_capture(body["plan"]):
+            raise ValueError("Invalid online transfer capture")
+        components, frozen = _components(self.observer, scope, body["plan"], receipt=body["receipt_sha256"])
+        if body["engine_identity"] != components["engine"] or key[-1] == frozen["acceptance_probe_id"]:
+            raise ValueError("Original online transfer engine or attempt differs")
+        capture = self.observer._captures.get(scope["run_id"])
+        observe = {"request_id": key[-1], "engine_identity": components["engine"]}
+        if capture and capture.keep_channel and not capture.closed:
+            self.observer._readiness(scope)
+            with capture.lock:
+                if arm or capture.online_key == key:
+                    if arm:
+                        deadline = body["deadline"]
+                        if type(deadline) not in (int, float) or not math.isfinite(deadline) or deadline > time.time() + 300:
+                            raise ValueError("Invalid online transfer deadline")
+                        capture.start_online(key, deadline)
+                        return {"armed": True}
+                    collect = {**request, "action": "collect", "body": observe}
+                    if scope["role"] == "prefill":
+                        capture.collect_diagnostic(collect)
+                    else:
+                        capture.collect(collect)
+        if arm:
+            raise ValueError("Original online capture channel is unavailable")
+        read = self.observer._sealed_prefill if scope["role"] == "prefill" else self.observer._sealed_decode
+        return read(scope, observe, frozen, key)
 
     def capacity(self, db, run_id, concurrency):
         count, active = db.execute("SELECT count(*),count(*) FILTER (WHERE status='running' AND deadline>?) "

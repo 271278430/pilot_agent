@@ -99,6 +99,9 @@ class PDReplica:
     def generate(self, *args):
         return self.service.adapter.online_generate(self.task, *args)
 
+    def collect_transfer(self, sid, rid, attempt, deadline):
+        return self.service.adapter.online_transfer(self.task, sid, rid, attempt, deadline=deadline)
+
     def confirm_attempts(self, member):
         with self.service.store.db() as db:
             rows = db.execute("SELECT request_id,attempt_id,status,evidence FROM serving_requests WHERE service_id=? AND task_id=? "
@@ -122,11 +125,88 @@ class PDReplica:
             patch = {"pd_attempt_settled": True, "pd_settlement": settled}
             if "generation_protocol" in sample:
                 patch["generation_protocol"] = sample["generation_protocol"]
+            proof = (self.collect_transfer(member["service_id"], row["request_id"], row["attempt_id"], self.task["deadline"])
+                     if "pd_transfer" in prior and callable(getattr(self.service.adapter, "online_transfer", None)) else None)
             with self.service.store.db() as db:
+                if proof:
+                    db.execute("BEGIN IMMEDIATE")
+                    patch["pd_transfer"] = archive_online_transfer(db, self.task, member["service_id"], row["request_id"], row["attempt_id"], proof)
                 db.execute("UPDATE serving_requests SET evidence=json_patch(evidence,?) "
                            "WHERE service_id=? AND request_id=? AND attempt_id=? AND status=?",
                            (json.dumps(patch), member["service_id"], row["request_id"], row["attempt_id"], row["status"]))
         return True
+
+
+def _transfer_decision(value):
+    if type(value) is dict:
+        if value.get("status") == "verified" and type(value.get("verified_ranks")) is int and 1 <= value["verified_ranks"] <= 8:
+            return {"status": "verified", "verified_ranks": value["verified_ranks"]}
+        if value.get("status") == "unconfirmed" and type(value.get("reason")) is str and re.fullmatch("[a-z_]{1,54}", value["reason"]):
+            return {"status": "unconfirmed", "reason": value["reason"]}
+    return {"status": "unconfirmed", "reason": "observation_missing"}
+
+
+def archive_online_transfer(db, task, service_id, request_id, attempt, proof):
+    from .pd_site_collection import transfer_verification
+
+    collection = proof["collection"]
+    if ((collection["service_id"], collection["serving_request_id"], collection["request_id"]) != (service_id, request_id, attempt)
+            or collection["run_id"] != task["run_id"] or collection["review_digest"] != task["review"]["digest"]
+            or proof["collection_sha256"] != digest(collection)):
+        raise ValueError("Online transfer archive differs from the original request")
+    key = (service_id, request_id, attempt)
+    earlier = db.execute("SELECT summary,collection FROM serving_pd_transfers WHERE service_id=? AND request_id=? AND attempt_id=?", key).fetchone()
+    if earlier:
+        old_index, old = json.loads(earlier[0]), json.loads(earlier[1])
+        old_roles = {role for role in ("prefill", "decode") if old[role]["status"] == "collected"}
+        new_roles = {role for role in ("prefill", "decode") if collection[role]["status"] == "collected"}
+        if (digest(old) != old_index["collection_sha256"]
+                or any(old[k] != collection[k] for k in ("service_id", "serving_request_id", "request_id", "run_id", "review_digest"))):
+            raise ValueError("Stored online transfer binding or digest changed")
+        if not new_roles - old_roles or any(old[role] != collection[role] for role in old_roles & new_roles):
+            return old_index
+        collection = {**collection, **{role: old[role] for role in old_roles}}
+    index = {"attempt_id": attempt, "run_id": collection["run_id"], "collection_sha256": digest(collection),
+             "decision": _transfer_decision(transfer_verification(task, collection, online_attempt=attempt))}
+    if earlier:
+        db.execute("UPDATE serving_pd_transfers SET summary=?,collection=? WHERE service_id=? AND request_id=? AND attempt_id=?",
+                   (json.dumps(index), json.dumps(collection), *key))
+        return index
+    db.execute("INSERT INTO serving_pd_transfers VALUES(?,?,?,?,?)",
+               (service_id, request_id, attempt, json.dumps(index), json.dumps(collection)))
+    return index
+
+
+def online_transfer_receipt(db, row, evidence, cache, details):
+    from .pd_site_collection import transfer_verification
+
+    missing = {"decision": {"status": "unconfirmed", "reason": "observation_missing"}}
+    index = evidence.get("pd_transfer")
+    dep = evidence.get("deployment") or {}
+    if (type(index) is not dict or set(index) != {"decision", "attempt_id", "run_id", "collection_sha256"}
+            or dep.get("backend") != "pd_site_v1" or index["attempt_id"] != row["attempt_id"] or index["run_id"] != dep.get("run_id")
+            or type(index["collection_sha256"]) is not str or not re.fullmatch("[0-9a-f]{64}", index["collection_sha256"])):
+        return missing
+    if db is None:
+        return {**index, "decision": _transfer_decision(index["decision"])}
+    raw = db.execute("SELECT collection FROM serving_pd_transfers WHERE service_id=? AND request_id=? AND attempt_id=?",
+                     (row["service_id"], row["request_id"], row["attempt_id"])).fetchone()
+    try:
+        collection = json.loads(raw[0]) if raw else None
+        if (type(collection) is not dict or digest(collection) != index["collection_sha256"] or collection["run_id"] != dep["run_id"]
+                or collection["review_digest"] != dep["digest"] or collection["service_id"] != row["service_id"]
+                or collection["serving_request_id"] != row["request_id"] or collection["request_id"] != row["attempt_id"]):
+            return missing
+        key = ("online_pd_task", row["task_id"])
+        if key not in cache:
+            task = db.execute("SELECT data FROM pd_tasks WHERE id=?", (row["task_id"],)).fetchone()
+            cache[key] = json.loads(task[0]) if task else None
+        if not cache[key]:
+            return missing
+        decision = transfer_verification(cache[key], collection, online_attempt=row["attempt_id"])
+        return {**index, "decision": decision if details else _transfer_decision(decision), **({"collection": collection} if details else {})}
+    except (KeyError, TypeError, ValueError):
+        return missing
 
 
 def restored(task, frozen):

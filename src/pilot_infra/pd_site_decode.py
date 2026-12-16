@@ -13,7 +13,13 @@ import time
 
 from . import pd_site_aux
 from .pd_rdma_targets import unpack_queues, valid_queues, valid_receiver
-from .pd_site_content import _pilot_pd_content, _pilot_pd_ranges, valid_content, valid_reuse
+from .pd_site_content import (
+    _pilot_pd_content,
+    _pilot_pd_ranges,
+    valid_content,
+    valid_received_tokens,
+    valid_reuse,
+)
 from .pd_site_runtime import observe_runtime, validate_watch
 
 CHAT = "srt/entrypoints/openai/serving_chat.py"
@@ -31,16 +37,23 @@ CANDIDATE = {**LEGACY_CANDIDATE, DECODE: "a16025cda7495e49d3345ad268f85b088299c0
 RDMA_SOURCES = {**CANDIDATE, DECODE: "dbea4225a1d7c728eb6417381ab5a4ab7c7ff00330a95b6062129ac8eeee4f7b"}
 RDMA_PAIR_SOURCES = {**CANDIDATE, DECODE: "d91d70448f94bb5d3e8c4a292ac6483b4fa629b965c9beb02c551ea27ae0374a",
                      pd_site_aux.CONNECTOR: pd_site_aux.RECEIVER_PIN, pd_site_aux.CODEC: pd_site_aux.ORIGINAL_CODEC}
-RDMA_PINS = (RDMA_SOURCES, RDMA_PAIR_SOURCES)
+RDMA_STATE_SOURCES = {**RDMA_PAIR_SOURCES, DECODE: "a5b05531a4450dfad338d52c44a103221d05c04dabf75c1ab50d98f95f79b2d6"}
+RDMA_QUEUE_PINS = (RDMA_PAIR_SOURCES, RDMA_STATE_SOURCES)
+RDMA_PINS = (RDMA_SOURCES, *RDMA_QUEUE_PINS)
 LEGACY_AUX_SOURCES = {**LEGACY_CANDIDATE, pd_site_aux.CONNECTOR: pd_site_aux.RECEIVER_PIN,
                       pd_site_aux.CODEC: pd_site_aux.ORIGINAL_CODEC}
 AUX_SOURCES = {**CANDIDATE, pd_site_aux.CONNECTOR: pd_site_aux.RECEIVER_PIN,
                pd_site_aux.CODEC: pd_site_aux.ORIGINAL_CODEC}
+PAGED_AUX_SOURCES = {**AUX_SOURCES, DECODE: "c3c5bb70fb7866884a345375dd296be84301048ae61b929dcc61fdee74c58375"}
 FULL_TRANSFER_AUX = {**FULL_TRANSFER_CANDIDATE, pd_site_aux.CONNECTOR: pd_site_aux.RECEIVER_PIN,
                      pd_site_aux.CODEC: pd_site_aux.ORIGINAL_CODEC}
-CONTENT_PINS = (CANDIDATE, AUX_SOURCES, FULL_TRANSFER_CANDIDATE, FULL_TRANSFER_AUX, *RDMA_PINS)
-AUX_PINS = (AUX_SOURCES, FULL_TRANSFER_AUX, LEGACY_AUX_SOURCES, RDMA_PAIR_SOURCES)
+CONTENT_PINS = (CANDIDATE, AUX_SOURCES, PAGED_AUX_SOURCES, FULL_TRANSFER_CANDIDATE, FULL_TRANSFER_AUX, *RDMA_PINS)
+AUX_PINS = (AUX_SOURCES, PAGED_AUX_SOURCES, FULL_TRANSFER_AUX, LEGACY_AUX_SOURCES, *RDMA_QUEUE_PINS)
 DECODE_PINS = (*CONTENT_PINS, LEGACY_CANDIDATE, LEGACY_AUX_SOURCES)
+
+
+def approved_rdma_sources(model):
+    return RDMA_STATE_SOURCES if model and "decode_source_sha256" in model else RDMA_PAIR_SOURCES
 
 
 def _pilot_emit_site_decode(slot, event):
@@ -237,7 +250,32 @@ def _pilot_decode_after(transfer_queue, dr, metadata_room):
         return
 
 
-def build_site_decode_sources(originals):
+def _pilot_slice_leaf(block, leaves, request, pages, page_size):
+    import hashlib
+
+    raw = memoryview(block).cast("B")
+    full = hashlib.sha256(raw).digest()
+    if request is not None:
+        tokens, logical = request
+        used = min(page_size, tokens - len(leaves) % pages * page_size)
+        if not 0 < used <= page_size or len(raw) % page_size:
+            raise ValueError("Invalid Decode token-slot geometry")
+        logical.append(full if used == page_size else hashlib.sha256(raw[:len(raw) // page_size * used]).digest())
+    leaves.append(full)
+
+
+def _pilot_slice_received(pool, args, pages, slot, layers, prefix_len, input_ids):
+    import hashlib
+
+    if (args.page_size not in (2, 4) or slot is not None or prefix_len or args.state_types
+            or pool is not getattr(pool, "full_kv_pool", pool)):
+        return _pilot_pd_ranges(pool, args, pages, slot, layers, prefix_len, input_ids), {}
+    logical = []
+    measurement = _pilot_pd_content(pool, args, pages, slot, layers, (len(input_ids), logical))
+    return (measurement, None, None), {"request_payload_sha256":hashlib.sha256(b"".join(logical)).hexdigest()}
+
+
+def build_site_decode_sources(originals, *, paged=False):
     """Generate two new task-owned files, refusing a different engine or an old trace candidate."""
     if (type(originals) is not dict or set(originals) != set(ORIGINAL)
             or any(not isinstance(s, str) or len(s) > 2_000_000 for s in originals.values())
@@ -264,6 +302,24 @@ def build_site_decode_sources(originals):
                         (_pilot_pd_content, _pilot_pd_ranges, _pilot_decode_active, _pilot_decode_mapping, _pilot_decode_before, _pilot_decode_after))
         if hashlib.sha256(source.encode()).hexdigest() != CANDIDATE[path]:
             raise ValueError("PD site Decode candidate differs from the published source pin")
+        if paged and path == DECODE:
+            after_args = "(\n            pool, args, pages, slot, queue.scheduler.model_config.num_hidden_layers, prefix_len, req.origin_input_ids)"
+            changed = "        changed = sum(a != b for a, b in zip(leaves, original_leaves, strict=True))"
+            patches = {
+                "def _pilot_pd_content(pool, kv_args, pages, state_slot, num_layers):":
+                    "def _pilot_pd_content(pool, kv_args, pages, state_slot, num_layers, request=None):",
+                'leaves.append(hashlib.sha256(memoryview(block).cast("B")).digest())':
+                    "_pilot_slice_leaf(block, leaves, request, len(pages), page_size)",
+                "(content, location, leaves), reuse, prefix_location = _pilot_pd_ranges" + after_args:
+                    "((content, location, leaves), reuse, prefix_location), token_content = _pilot_slice_received" + after_args,
+                changed: "        event.update(token_content)\n" + changed}
+            for old, new in patches.items():
+                if source.count(old) != 1:
+                    raise ValueError("Unexpected Decode page measurement boundary")
+                source = source.replace(old, new)
+            source += "\n\n" + inspect.getsource(_pilot_slice_leaf) + "\n\n" + inspect.getsource(_pilot_slice_received)
+            if hashlib.sha256(source.encode()).hexdigest() != PAGED_AUX_SOURCES[path]:
+                raise ValueError("Paged Decode observations differ from the reviewed source")
         compile(source, path, "exec")
         sources[path] = source
     return sources
@@ -330,6 +386,11 @@ def _receive_event(event, rank):
     after = event["kind"] == "receive_after"
     if after:
         fields |= {"changed_segments", "metadata_room"}
+    if "request_payload_sha256" in event:
+        tokens = {k:event.get(k) for k in ("input_tokens", "page_size", "request_payload_sha256")}
+        if not after or "reused_prefix" in event or not valid_received_tokens(tokens, event.get("content")):
+            raise ValueError("Invalid Decode request token content")
+        fields.add("request_payload_sha256")
     reuse = event.get("reused_prefix", {})
     if (set(event) - {"receiver_mr", "receiver_queues", "receiver_route_pristine"} not in (fields, fields | {"reused_prefix", "prefix_location_sha256"})
             or "receiver_mr" in event and not valid_receiver(event["receiver_mr"], event["content"])
@@ -368,6 +429,8 @@ def _received_content(events, sequence, commit, writes):
             or after["changed_segments"] != after["content"]["segments"]):
         return {}
     result = {"received_content": after["content"], "received_location_sha256": after["location_sha256"]}
+    if "request_payload_sha256" in after:
+        result["received_tokens"] = {k: after[k] for k in ("input_tokens", "page_size", "request_payload_sha256")}
     if "reused_prefix" in after:
         result["reused_prefix"] = after["reused_prefix"]
     if after.get("receiver_mr") and before.get("receiver_mr") == after["receiver_mr"]:
@@ -433,9 +496,11 @@ def collect_site_decode(request, lookup_run, read_window):
             commits.append((pids.index(pid), packet["sequence"], event))
         elif (event.get("kind") in ("receive_before", "receive_after") and pid in pids
               and frozen["loaded_sources"] in CONTENT_PINS
+              and ("request_payload_sha256" not in event or frozen["loaded_sources"] == PAGED_AUX_SOURCES)
               and ("receiver_mr" not in event or frozen["loaded_sources"] in RDMA_PINS)
-              and (not {"receiver_queues", "receiver_route_pristine"}.intersection(event) or frozen["loaded_sources"] == RDMA_PAIR_SOURCES)
-              and ("reused_prefix" not in event or frozen["loaded_sources"] in (CANDIDATE, AUX_SOURCES, *RDMA_PINS))):
+              and (not isinstance(event.get("receiver_mr"), dict) or "state" not in event["receiver_mr"] or frozen["loaded_sources"] == RDMA_STATE_SOURCES)
+              and (not {"receiver_queues", "receiver_route_pristine"}.intersection(event) or frozen["loaded_sources"] in RDMA_QUEUE_PINS)
+              and ("reused_prefix" not in event or frozen["loaded_sources"] in (CANDIDATE, AUX_SOURCES, PAGED_AUX_SOURCES, *RDMA_PINS))):
             if type(event.get("receiver_queues")) is list:
                 event = {**event, "receiver_queues": unpack_queues(event["receiver_queues"])}
             _receive_event(event, pids.index(pid))
@@ -481,7 +546,7 @@ def collect_site_decode(request, lookup_run, read_window):
         if "receiver_vf" in window:
             from .rdma_topology import sender_vf_profile
 
-            if frozen["loaded_sources"] != RDMA_PAIR_SOURCES or window["receiver_vf"] != sender_vf_profile(frozen.get("rdma_receiver_vf")):
+            if frozen["loaded_sources"] not in RDMA_QUEUE_PINS or window["receiver_vf"] != sender_vf_profile(frozen.get("rdma_receiver_vf")):
                 raise ValueError("Receiver VF differs from the original model registration")
             result["receiver_vf"] = window["receiver_vf"]
     if frozen["loaded_sources"] in AUX_PINS:

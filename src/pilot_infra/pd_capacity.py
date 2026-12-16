@@ -121,8 +121,10 @@ def head_slice_eligible(plan, layout):
         p, d = (roles[r]["gpu_ids"] for r in ("prefill", "decode"))
         heads, dim = layout["kv_heads"], layout["connector"]["head_dim"]
         fanout = head_slice_fanout(plan)
+        page = plan.get("pd_page_size", 1)
         geometry = head_slice_geometry(heads, len(p), len(d))
-        if not fanout or not geometry or type(dim) is not int or not 1 <= dim <= 65536:
+        if (not fanout or not geometry or type(dim) is not int or not 1 <= dim <= 65536 or type(page) is not int
+                or page not in (1, 2, 4) or type(layout.get("page_size", 1)) is not int or layout.get("page_size", 1) != page):
             return False
         source_heads, target_heads, replicas = geometry
         source_replicas = max(1, len(p) // heads)
@@ -206,7 +208,10 @@ def pd_kv_shard_layout(plan, models, images):
         image = next((i for i in images if i.get("server_id") == node.server_id and i["id"] == node.image_asset), None)
         roles[node.role] = {"server_id": node.server_id, "gpu_ids": node.gpu_ids}
         assets[node.role] = (model, image, role_capacity_inputs(plan, node)["attention_tp_size"])
-    return asset_kv_shard_layout(plan.context_length, plan.pd_transport, roles, assets)
+    layout = asset_kv_shard_layout(plan.context_length, plan.pd_transport, roles, assets)
+    if plan.pd_page_size != 1:
+        layout["page_size"] = plan.pd_page_size
+    return layout
 
 
 def asset_kv_shard_layout(context_length, transport, roles, assets):

@@ -206,7 +206,8 @@ def test_pinned_release_reproducible_cli_export_applies_to_upstream(tmp_path, re
         assert sha(bundle.read("manifest.json")) == receipt["manifest_sha256"]
         assert manifest["decode_required_originals"] == {rdma.aux.CODEC: rdma.aux.ORIGINAL_CODEC}
         assert {**{name: item["candidate"] for name, item in manifest["decode_sources"].items()},
-                **manifest["decode_required_originals"]} == rdma.decode.RDMA_PAIR_SOURCES
+                **manifest["decode_required_originals"]} == rdma.decode.RDMA_STATE_SOURCES
+        assert manifest["application_capture"]["decode_source_sha256"] == rdma.decode.RDMA_STATE_SOURCES[rdma.decode.DECODE]
         assert not any(manifest[k] for k in ("formal_acceptance", "verified_elf", "observed_model_process", "receiver_registration_verified"))
         assert manifest["probes"]["operand_bytes"] == {name: list(widths) for name, widths in rdma.OPERANDS.items()}
         receiver = tmp_path / "receiver"
@@ -402,7 +403,7 @@ def test_decode_observer_reads_only_selected_suffix_and_rejects_foreign_sizes(mo
     assert not sample()
 
 
-@pytest.mark.parametrize("case", ["first", "warm", "legacy", "nine", "mixed", "other_context"])
+@pytest.mark.parametrize("case", ["first", "warm", "legacy", "nine", "mixed", "other_context", "hybrid", "state_generation", "wrong_slot"])
 def test_exported_decode_measures_the_original_request_and_socket_inventory(sglang, monkeypatch, case):
     from pilot_infra.pd_rdma_targets import unpack_queues
     from tests.test_pd_site_content import Buffer, _request
@@ -444,19 +445,25 @@ def test_exported_decode_measures_the_original_request_and_socket_inventory(sgla
             else:
                 queues.extend((231, 48 + int(case == "other_context" and i == 0), 1, 4, 200, sha(bytes([i])),
                                sha(bytes([128 + i])), count + int(case == "mixed" and i == 0)) for i in range(count))
-        return [("a" * 64, address, length, 5) for address, length in ranges]
+        return [("a" * 64, address, length, 5 + int(case == "state_generation" and len(calls) == 2 and i == len(ranges) - 1))
+                for i, (address, length) in enumerate(ranges)]
 
     class Engine:
         pilot_receiver_regions = staticmethod(regions if case != "legacy" else lambda room, rank, ranges: regions(room, rank, ranges))
 
     monkeypatch.setitem(sys.modules, "mooncake.engine", SimpleNamespace(TransferEngine=Engine))
-    _, _, _, _, payload = _request(0, room, rid, source=True, hybrid=False)
-    dst, dr, pages, _, blocks = _request(0, room, rid, source=False, hybrid=False)
+    hybrid = case in {"hybrid", "state_generation", "wrong_slot"}
+    _, _, _, _, payload = _request(0, room, rid, source=True, hybrid=hybrid)
+    dst, dr, pages, slot, blocks = _request(0, room, rid, source=False, hybrid=hybrid)
     dst.kv_manager.engine = SimpleNamespace(engine=Engine())
-    env["_pilot_decode_before"](dst, dr, pages, [], 0)
+    state = [[SimpleNamespace(item=lambda: slot + int(case == "wrong_slot"))]] if hybrid else []
+    env["_pilot_decode_before"](dst, dr, pages, state, 0)
     for source, target in zip(payload, blocks, strict=True):
         target.numpy()[:] = source.numpy()
     env["_pilot_decode_after"](dst.transfer_queue, dr, room)
+    if case == "wrong_slot":
+        assert not calls and not received
+        return
     assert len(calls) == 2 and calls[0] == calls[1] and calls[0][:2] == (room, 0)
     assert [e["kind"] for e in received] == ["receive_before", "receive_after"]
     for e in received:
@@ -465,8 +472,15 @@ def test_exported_decode_measures_the_original_request_and_socket_inventory(sgla
         rdma.decode._receive_event(e, 0)
     assert bool(received[0].get("receiver_route_pristine")) == (case == "first")
     rank = rdma.decode._received_content(list(enumerate(received, 1)), 3, {"room": room, "rid": rid, "rank": 0}, [])
+    if case == "state_generation":
+        assert "received_content" in rank and "receiver_mr" not in rank and "receiver_queues" not in rank
+        return
+    if hybrid:
+        args = dst.kv_manager.kv_args
+        assert calls[0][2][-2:] == [(ptr + slot * size, size) for ptr, size in zip(args.state_data_ptrs[0], args.state_item_lens[0], strict=True)]
+        assert rank["receiver_mr"]["state"]["bytes"] == rank["received_content"]["state_bytes"] > 0
     assert rank["received_content"]["kv_bytes"] == rank["receiver_mr"]["bytes"]
-    assert len(rank.get("receiver_queues", {}).get("peers", [])) == (8 if case in {"first", "warm"} else 0)
+    assert len(rank.get("receiver_queues", {}).get("peers", [])) == (8 if case in {"first", "warm", "hybrid"} else 0)
 
 
 @pytest.mark.parametrize("defect", ["none", "lost", "read", "partial_post", "post_failure", "false_anchor", "foreign_anchor",

@@ -2,6 +2,7 @@ import hashlib
 import json
 import math
 import os
+import sqlite3
 import time
 import uuid
 
@@ -83,15 +84,65 @@ class ServingRequests:
                            "WHERE service_id=? AND task_id=? AND (phase='ready' OR "
                            "(phase='unhealthy' AND json_extract(snapshot,'$.backend') IN ('pd_site_v1','vllm_ray_cuda_v1')))", (service_id, row["task_id"]))
 
-    @staticmethod
-    def receipt(row):
+    def receipt(self, row, *, db=None, transfer_cache=None, transfer_details=False, transfer_reference=False):
         evidence = json.loads(row["evidence"])
+        if "pd_transfer" in evidence:
+            from .serving_pd import online_transfer_receipt
+
+            evidence["pd_transfer"] = online_transfer_receipt(db, row, evidence, {} if transfer_cache is None else transfer_cache, transfer_details)
+            if transfer_reference and "collection_sha256" in evidence["pd_transfer"]:
+                evidence["pd_transfer"].pop("decision")
         if "output_chars" in evidence:
             evidence["output_scope"] = "complete" if row["status"] == "succeeded" else "confirmed_prefix"
         return {**{k: row[k] for k in ("service_id", "request_id", "status", "attempt_id", "task_id", "lane", "revision",
                                         "created", "started", "ended", "reason")},
                 "cancel_requested": bool(row["cancel"]), **evidence,
                 "quality_passed": None if row["quality"] is None else bool(row["quality"])}
+
+    @staticmethod
+    def rollback_observation(db, group):
+        sid = group["service_id"]
+        change = db.execute("SELECT revision,detail FROM serving_changes WHERE service_id=? AND action='rollback' "
+                            "ORDER BY revision DESC LIMIT 1", (sid,)).fetchone()
+        if change is None:
+            return None
+        revision = change["revision"]
+        recovery = json.loads(change["detail"]).get("recovery")
+        if recovery is None:
+            return {"revision": revision, "status": "unrecorded"}
+        inflight = db.execute("""
+            SELECT p.value,r.status,r.ended,r.reason,r.quality FROM json_each(?) p
+            LEFT JOIN serving_requests r ON r.service_id=? AND r.request_id=json_extract(p.value,'$.request_id')
+                AND r.attempt_id=json_extract(p.value,'$.attempt_id') AND r.task_id=json_extract(p.value,'$.task_id')
+            ORDER BY p.key
+        """, (json.dumps(recovery["inflight"]), sid))
+        outcomes = [{**json.loads(r["value"]), "status": r["status"], "ended": r["ended"], "reason": r["reason"],
+                     "quality_passed": None if r["quality"] is None else bool(r["quality"])} for r in inflight]
+        reply = db.execute("""
+            SELECT r.request_id,r.attempt_id,r.task_id,r.ended,r.quality FROM serving_requests r
+            WHERE r.service_id=? AND r.revision=? AND r.lane='baseline' AND r.status='succeeded'
+                AND r.attempt_id IS NOT NULL AND r.ended IS NOT NULL AND r.quality IS NOT 0
+                AND (?=0 OR r.quality=1) AND json_extract(r.evidence,'$.identity_before_send')=1
+                AND json_extract(r.evidence,'$.identity_after_stream')=1
+                AND EXISTS (SELECT 1 FROM json_each(?) b WHERE b.key=r.task_id
+                    AND b.value=json_extract(r.evidence,'$.deployment.launch_id'))
+            ORDER BY r.ended,r.rowid LIMIT 1
+        """, (sid, revision, recovery["reference_required"], json.dumps(recovery["baseline_launches"]))).fetchone()
+        detected, routed = recovery["detected_at"], recovery["routed_at"]
+        report = {"revision": revision, "status": "awaiting_reply", "trigger": recovery["trigger"], "detected_at": detected,
+                  "routed_at": routed, "candidate_task_id": recovery["candidate_task_id"],
+                  "from_percent": recovery["from_percent"], "reference_required": recovery["reference_required"], "inflight": outcomes,
+                  "route_switch_ms": (routed - detected) * 1000 if detected is not None and routed >= detected else None}
+        if reply is not None:
+            ended = reply["ended"]
+            report.update(status="observed", first_baseline_reply={k: reply[k] for k in ("request_id", "attempt_id", "task_id", "ended")},
+                          recovery_ms=(ended - detected) * 1000 if report["route_switch_ms"] is not None and ended >= routed else None)
+            report["first_baseline_reply"]["quality_passed"] = None if reply["quality"] is None else bool(reply["quality"])
+        elif group["revision"] > revision and not db.execute(
+                "SELECT 1 FROM serving_requests WHERE service_id=? AND revision=? AND lane='baseline' AND status='running' LIMIT 1",
+                (sid, revision)).fetchone():
+            report["status"] = "closed_without_reply"
+        return report
 
     @staticmethod
     def alerts(db, service_id, task_id, since):
@@ -198,7 +249,7 @@ class ServingRequests:
             elif row["status"] == "running":
                 db.execute("UPDATE serving_requests SET cancel=1 WHERE service_id=? AND request_id=?",
                            (request.service_id, request.request_id))
-            return self.receipt(self.lookup(db, request.service_id, request.request_id))
+            return self.receipt(self.lookup(db, request.service_id, request.request_id), db=db)
 
     @staticmethod
     def lookup(db, sid, rid):
@@ -217,7 +268,7 @@ class ServingRequests:
             if old:
                 if old["fingerprint"] != fingerprint:
                     raise ValueError("Request ID already used for different generation inputs")
-                return self.receipt(old)
+                return self.receipt(old, db=db)
             policy, stamp = json.loads(group["policy"]), time.time()
             deadline = stamp + request.timeout_seconds
             reason = None
@@ -233,7 +284,7 @@ class ServingRequests:
             row = self.lookup(db, sid, rid)
             frozen = None if reason else self.claim(db, row, group, allowed, request.max_tokens, route)
             if route is not None and not frozen and (current := self.lookup(db, sid, rid))["status"] != "queued":
-                return self.receipt(current)
+                return self.receipt(current, db=db)
             if not reason and not frozen:
                 pending = db.execute("SELECT count(*) FROM serving_requests WHERE service_id=? AND status='queued'", (sid,)).fetchone()[0]
                 capacity = db.execute("SELECT max(json_extract(snapshot,'$.max_output_tokens')) FROM serving_members WHERE service_id=? "
@@ -248,7 +299,7 @@ class ServingRequests:
             if reason:
                 db.execute("UPDATE serving_requests SET status='rejected',reason=?,ended=? WHERE service_id=? AND request_id=?",
                            (reason, stamp, sid, rid))
-                return self.receipt(self.lookup(db, sid, rid))
+                return self.receipt(self.lookup(db, sid, rid), db=db)
         while not frozen:
             time.sleep(min(.06, max(.005, deadline - time.time())))
             with self.store.db() as db:
@@ -256,7 +307,7 @@ class ServingRequests:
                 self.sweep(db, sid)
                 row = self.lookup(db, sid, rid)
                 if row["status"] != "queued":
-                    return self.receipt(row)
+                    return self.receipt(row, db=db)
                 frozen = self.claim(db, row, self.control.group(db, sid), allowed, request.max_tokens, route)
         return self.execute(request, frozen, deadline, received)
 
@@ -351,6 +402,19 @@ class ServingRequests:
                 db.execute("UPDATE serving_members SET snapshot=? WHERE service_id=? AND task_id=? AND phase='ready' AND json(snapshot)=json(?)",
                            (json.dumps({**frozen, "chat_generation": profile}), sid, frozen["task_id"], json.dumps(frozen)))
             result = self.receipt(self.lookup(db, sid, rid))
+        if "pd_transfer" in evidence and evidence.get("pd_dispatch_intent") and time.time() < deadline:
+            from .serving_pd import archive_online_transfer
+
+            try:
+                proof = engine.collect_transfer(sid, rid, attempt, deadline)
+                with self.store.db() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    index = archive_online_transfer(db, engine.task, sid, rid, attempt, proof)
+                    db.execute("UPDATE serving_requests SET evidence=json_set(evidence,'$.pd_transfer',json(?)) "
+                               "WHERE service_id=? AND request_id=? AND attempt_id=?", (json.dumps(index), sid, rid, attempt))
+                    result = self.receipt(self.lookup(db, sid, rid))
+            except (LookupError, OSError, RuntimeError, TypeError, ValueError, sqlite3.Error):
+                pass
         if result["status"] == "succeeded":
             result["text"] = text
         return result

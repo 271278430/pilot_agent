@@ -140,6 +140,7 @@ class DistributedPlan(Contract):
     title: str = Field(min_length=2, max_length=100)
     mode: Literal["sglang_pd", "sglang_ray", "vllm_ray"]
     pd_transport: Literal["rdma", "ssh_tcp"] = "rdma"
+    pd_page_size: int = Field(default=1, strict=True)
     pd_memory_fraction: float | None = Field(default=None, strict=True, gt=0, lt=1, allow_inf_nan=False)
     pd_decode_radix_cache: bool = Field(default=False, strict=True)
     pd_online_serving: bool = Field(default=False, strict=True)
@@ -172,6 +173,8 @@ class DistributedPlan(Contract):
                 fields.pop(key, None)
         if not self.pd_decode_radix_cache:
             fields.pop("pd_decode_radix_cache", None)
+        if self.pd_page_size == 1:
+            fields.pop("pd_page_size", None)
         if not self.pd_online_serving:
             fields.pop("pd_online_serving", None)
         if not self.ray_online_serving:
@@ -192,6 +195,11 @@ class DistributedPlan(Contract):
 
     @model_validator(mode="after")
     def topology(self):
+        if self.pd_page_size != 1:
+            from .pd_site_protocol import head_slice_fanout
+
+            if self.pd_page_size not in (2, 4) or not head_slice_fanout(self.model_dump()):
+                raise ValueError("KV pages of 2 or 4 tokens require single-group SSH/TCP head slicing")
         if self.pd_online_protocol and not self.pd_online_serving:
             raise ValueError("An online PD protocol requires online serving approval")
         if self.pd_online_serving and (self.mode != "sglang_pd" or self.pd_transport != "ssh_tcp"

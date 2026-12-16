@@ -574,7 +574,7 @@ def test_unequal_tp_requires_the_reviewed_slice_sources_at_admission_and_launch(
         f.backend.admit(f.scope, f.recipe)
 
 
-def rdma_model_fixture(tmp_path, monkeypatch, role="prefill"):
+def rdma_model_fixture(tmp_path, monkeypatch, role="prefill", *, hybrid=False):
     from pilot_infra import pd_site_rdma_holder as holder
     from pilot_infra import pd_site_rdma_model as model
     from pilot_infra.distributed_contracts import DistributedPlan
@@ -590,6 +590,10 @@ def rdma_model_fixture(tmp_path, monkeypatch, role="prefill"):
           "namespace": namespace, "verbs": {"mlx5_0": {"name": "uverbs2", "major_minor": "231:48"}}}
     material = {"holder_profile_sha256": site.worker.digest(vf), "native_elf_sha256": "b" * 64,
                 "sglang_package": "/opt/fixed/sglang"}
+    if hybrid:
+        from pilot_infra.pd_site_decode import DECODE, RDMA_STATE_SOURCES
+
+        material["decode_source_sha256"] = RDMA_STATE_SOURCES[DECODE]
     package = site.freeze_recipe(raw, role, "/srv/model", rdma_model=material)
     f.profile.update(package, purpose="rdma_model_deployment", expires_at=int(time.time()) + 7200,
                      capture={"root": "/published", "observer_uid": 5001, "writer_gid": 5002},
@@ -644,12 +648,12 @@ def rdma_model_fixture(tmp_path, monkeypatch, role="prefill"):
 
 
 @pytest.mark.pilot_scenario("cross_node")
-@pytest.mark.parametrize("role", ["prefill", "decode"])
-def test_formal_rdma_model_starts_scoped_components_and_recovers_original_holder(tmp_path, monkeypatch, role):
+@pytest.mark.parametrize(("role", "hybrid"), [("prefill", False), ("decode", False), ("decode", True)])
+def test_formal_rdma_model_starts_scoped_components_and_recovers_original_holder(tmp_path, monkeypatch, role, hybrid):
     from pilot_infra import pd_site_overlay as overlay
     from pilot_infra import pd_site_rdma_model as model
 
-    f = rdma_model_fixture(tmp_path, monkeypatch, role)
+    f = rdma_model_fixture(tmp_path, monkeypatch, role, hybrid=hybrid)
     assert all(f.call("admit").values())
     receipt = f.call("launch")
     assert receipt == f.call("launch") and receipt["submitted"] and receipt["baseline_sha256"] == "a"*64
@@ -665,7 +669,9 @@ def test_formal_rdma_model_starts_scoped_components_and_recovers_original_holder
         assert {d["PathOnHost"] for d in row["HostConfig"]["Devices"]} == {"/dev/infiniband/uverbs2", f"/dev/musa{f.recipe['node']['gpu_ids'][0]}"}
         assert row["HostConfig"]["Ulimits"] == [{"Name": "memlock", "Hard": row["HostConfig"]["Memory"], "Soft": row["HostConfig"]["Memory"]}]
         argv = row["Config"]["Cmd"]
-        assert json.loads(argv[argv.index(overlay.INSPECT) + 1]) == model.role_sources(role)
+        assert json.loads(argv[argv.index(overlay.INSPECT) + 1]) == model.role_sources(role, f.recipe["rdma_model"])
+        if hybrid:
+            assert model.role_sources(role) != model.role_sources(role, f.recipe["rdma_model"])
         guest = next(i for i, a in enumerate(argv) if "verify_mapping(path, handle, before)" in a)
         assert json.loads(argv[guest + 1])["elf_sha256"] == f.recipe["rdma_model"]["native_elf_sha256"]
     assert len(f.docker.started) == (2 if role == "prefill" else 1)

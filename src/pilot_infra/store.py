@@ -601,7 +601,10 @@ class InfraStore:
                             status = "cancelled"
                     state.update(status="paused" if status == "unknown" else status,
                                  phase="recover" if status == "unknown" else status, error=result.get("error"))
+                    if status == "unknown" and "recovery_check" in result:
+                        state["recovery_check"] = result["recovery_check"]
                     if status != "unknown":
+                        state.pop("recovery_check", None)
                         state["outcome"] = {"task_id": task_id, "kind": "capacity_calibration", "job_id": operation_id,
                                             "passed": status == "completed", "capacity_verified": False, "cleanup_confirmed": True,
                                             "evidence": f"jobs/{operation_id}/result.json",

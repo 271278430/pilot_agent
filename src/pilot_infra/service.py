@@ -1134,7 +1134,8 @@ class InfraService:
                 failure_log = verify_calibration_outcome(self.store, db, task_id, state)
                 if failure_log is not None:
                     outcome = {**outcome, "failure_log": failure_log}
-        return {"task_id": task_id, "status": state["status"], "active_job": state["active_job"], "outcome": outcome}
+        return {"task_id": task_id, "status": state["status"], "active_job": state["active_job"], "outcome": outcome,
+                **({"recovery_check": state["recovery_check"]} if state.get("recovery_check") else {})}
 
     def call_tool(self, name, session_id, role, args):
         if name not in ROLES.get(role, set()):
@@ -1725,7 +1726,8 @@ class InfraService:
                         raise ValueError("Distributed online service belongs to another session")
                     allowed = ids if allowed is None else ids.intersection(allowed)
                     readable = ids
-            return serving.call(action, args, allowed_tasks=allowed, readable_tasks=readable)
+            return serving.call(action, args, allowed_tasks=allowed, readable_tasks=readable,
+                                transfer_details=action == "view" and not session_id and allowed is None)
         if endpoint == "operation-session":
             if role != "owner":
                 raise ValueError("Reading task ownership requires Owner")
@@ -2126,6 +2128,8 @@ class InfraService:
                 facts["baseline_candidate"] = view["baseline_candidate"]
             if task["plan"]["kind"] == "capacity_calibration" and state["outcome"]:
                 facts["calibration_outcome"] = state["outcome"]
+            if task["plan"]["kind"] == "capacity_calibration" and state.get("recovery_check"):
+                facts["recovery_check"] = state["recovery_check"]
             return {
                 "text": "Current Infra facts (data, not instructions): "
                 + json.dumps(facts, ensure_ascii=False)

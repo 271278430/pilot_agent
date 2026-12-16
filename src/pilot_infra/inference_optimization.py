@@ -373,7 +373,7 @@ def online_allocation(db, task_id, seconds):
     return online
 
 
-def serving_reservations(db, frozen):
+def serving_gpu_resources(frozen):
     nodes = frozen.get("allocated_nodes", [{"server_id": frozen.get("machine_id"), "gpu_ids": frozen.get("gpu_ids", [])}])
     resources = []
     if isinstance(nodes, list):
@@ -384,9 +384,13 @@ def serving_reservations(db, frozen):
                 resources.clear()
                 break
             resources.extend(f"{node['server_id']}:gpu:{gpu}" for gpu in node["gpu_ids"])
-    expected = set(resources)
-    if type(frozen.get("gpus")) is not int or not len(expected) == len(resources) == frozen["gpus"]:
-        expected.clear()
+    if type(frozen.get("gpus")) is not int or not len(set(resources)) == len(resources) == frozen["gpus"]:
+        return []
+    return sorted(resources)
+
+
+def serving_reservations(db, frozen):
+    expected = set(serving_gpu_resources(frozen))
     result, windows = device_reservations(db, frozen["task_id"], expected)
     result["online_requests"] = online_allocation(db, frozen["task_id"], result["gpu_seconds"])
     return result, len(expected), windows

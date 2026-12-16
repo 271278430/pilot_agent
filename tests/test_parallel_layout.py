@@ -1,10 +1,14 @@
 import copy
+import hashlib
 import importlib.util
 import json
 import math
+import random
 import sys
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from itertools import accumulate, combinations, pairwise
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -32,11 +36,11 @@ from tests.test_pilot_infra import plan as single_plan
 from tests.test_resource_authority import approved, fixture, proposal
 
 
-def pipeline_checkpoint(root, *, tied=False):
+def pipeline_checkpoint(root, *, tied=False, layers=3):
     from pilot_infra.fleet_worker import model_manifest
 
     root.mkdir()
-    config = {"model_type": "llama", "architectures": ["LlamaForCausalLM"], "num_hidden_layers": 3,
+    config = {"model_type": "llama", "architectures": ["LlamaForCausalLM"], "num_hidden_layers": layers,
               "hidden_size": 256, "intermediate_size": 2048, "vocab_size": 4096, "num_key_value_heads": 2,
               "num_attention_heads": 8, "tie_word_embeddings": tied, "torch_dtype": "bfloat16"}
     (root / "config.json").write_text(json.dumps(config))
@@ -44,7 +48,7 @@ def pipeline_checkpoint(root, *, tied=False):
     shapes = {"model.embed_tokens.weight": [4096, 256], "model.norm.weight": [256]}
     if not tied:
         shapes["lm_head.weight"] = [4096, 256]
-    for i in range(3):
+    for i in range(layers):
         fields = {"self_attn.q_proj": [256, 256], "self_attn.k_proj": [64, 256], "self_attn.v_proj": [64, 256],
                   "self_attn.o_proj": [256, 256], "mlp.up_proj": [2048, 256], "mlp.gate_proj": [2048, 256],
                   "mlp.down_proj": [256, 2048], "input_layernorm": [256], "post_attention_layernorm": [256]}
@@ -62,13 +66,11 @@ def pipeline_checkpoint(root, *, tied=False):
     return model_manifest(root)
 
 
-@pytest.mark.pilot_scenario("resource_selection", workflow="pipeline_capacity_admission")
-def test_pipeline_recommendation_binds_rank_budgets_to_cards_and_rechecks_before_approval(tmp_path, monkeypatch):
-    from pilot_infra.resource_assessment import check_capacity
+def pipeline_fleet(tmp_path, monkeypatch, ids, layers):
     from tests.test_deployment_advice import calibration_fleet
 
-    domain, _, observation, model, engine, resources = calibration_fleet(tmp_path, monkeypatch, [1, 3], platform="cuda")
-    manifest = pipeline_checkpoint(tmp_path / "checkpoint")
+    domain, _, observation, model, engine, resources = calibration_fleet(tmp_path, monkeypatch, ids, platform="cuda")
+    manifest = pipeline_checkpoint(tmp_path / "checkpoint", layers=layers)
     with domain.registry.db() as db:
         stack = engine["stack_recipe"]
         stack.update(engine="vllm", platform="cuda", model_types=["llama"], capabilities=["chat", "completions", "tensor_parallel"],
@@ -80,6 +82,14 @@ def test_pipeline_recommendation_binds_rank_budgets_to_cards_and_rechecks_before
             asset = json.loads(db.execute("SELECT data FROM fleet_assets WHERE id=?", (asset_id,)).fetchone()[0])
             asset["prepared"][key] = value
             db.execute("UPDATE fleet_assets SET data=? WHERE id=?", (json.dumps(asset), asset_id))
+    return domain, observation, model, resources, manifest
+
+
+@pytest.mark.pilot_scenario("resource_selection", workflow="pipeline_capacity_admission")
+def test_pipeline_recommendation_binds_rank_budgets_to_cards_and_rechecks_before_approval(tmp_path, monkeypatch):
+    from pilot_infra.resource_assessment import check_capacity
+
+    domain, observation, model, resources, manifest = pipeline_fleet(tmp_path, monkeypatch, [1, 3], 3)
     for gpu, mib in zip(observation["gpus"], [3429, 3432], strict=True):
         gpu.update(total_mib=mib, free_mib=mib, driver="550", uuid="GPU-" + str(uuid.UUID(int=gpu["index"] + 1)))
     resources.observe({"server_id": "node-0"})
@@ -114,6 +124,70 @@ def test_pipeline_recommendation_binds_rank_budgets_to_cards_and_rechecks_before
     resources.decide({**args, "decision": "allowed-once"}, owner=True)
     task = resources.activate(args, owner=True)["task"]
     assert task["plan"]["gpu_ids"] == plan["gpu_ids"] and task["plan"]["serving"]["parallel"] == plan["serving"]["parallel"]
+
+
+@pytest.mark.pilot_scenario("resource_selection", workflow="pipeline_capacity_admission")
+def test_three_stage_placement_finds_uneven_cuts_for_mixed_cards_and_freezes_them(tmp_path, monkeypatch):
+    from pilot_infra.fleet_worker import parallel_environment
+    from pilot_infra.resource_assessment import layout_memory, model_requirements
+
+    ids = [5, 1, 3]
+    domain, observation, model, resources, manifest = pipeline_fleet(tmp_path, monkeypatch, ids, 7)
+    requirements = model_requirements({"server_id": "node-0", "manifest": manifest}, 512, 1, pipeline=True)
+    manual = {"tensor_parallel_size": 1, "pipeline_parallel_size": 3, "pipeline_layers": [1, 5, 1]}
+    budgets, _ = layout_memory(requirements, 3, manual)
+    for gpu, static in zip(observation["gpus"], budgets, strict=True):
+        mib = math.ceil((2048 + static) / 0.6)
+        gpu.update(total_mib=mib, free_mib=mib, driver="550", uuid="GPU-" + str(uuid.UUID(int=gpu["index"] + 1)))
+    resources.observe({"server_id": "node-0"})
+    query = {"model_asset": model["id"], "server_ids": ["node-0"], "context_length": 512, "single_node_gpu_count": 3}
+    advice = domain.readiness(query, owner=True)["deployment_advice"]
+    candidate = advice["preferred"]
+    assert candidate["topology"] == "single_node_pp" and candidate["parallel"]["pipeline_layers"] == [1, 5, 1]
+    geometry = candidate["parallel_layout"]["ranks"]
+    assert [r["gpu_id"] for r in geometry][1] == ids[1]
+    assert [(r["layer_start"], r["layer_end"]) for r in geometry] == [(0, 1), (1, 6), (6, 7)]
+    item = resources.propose({"request_id": "mixed-pp", **candidate["proposal_template"]}, "pipeline-session")
+    args = {"proposal_id": item["id"], "expected_digest": item["digest"]}
+    observation["gpus"][1]["free_mib"] = 2049
+    resources.observe({"server_id": "node-0"})
+    with pytest.raises(ValueError, match="可用显存不足"):
+        resources.decide({**args, "decision": "allowed-once"}, owner=True)
+    observation["gpus"][1]["free_mib"] = observation["gpus"][1]["total_mib"]
+    resources.observe({"server_id": "node-0"})
+    resources.decide({**args, "decision": "allowed-once"}, owner=True)
+    plan = resources.activate(args, owner=True)["task"]["plan"]
+    assert plan["gpu_ids"] == [r["gpu_id"] for r in geometry]
+    assert parallel_environment(plan["serving"]["parallel"]) == {"VLLM_PP_LAYER_PARTITION": "1,5,1"}
+
+
+def test_multistage_memory_partitions_agree_with_exhaustive_contiguous_cuts():
+    from pilot_infra.resource_assessment import (
+        balanced_pipeline_partition,
+        pipeline_partition_with_budgets,
+    )
+
+    def loads(offsets, cuts):
+        return sorted(offsets[b] - offsets[a] for a, b in pairwise((0, *cuts, len(offsets) - 1)))
+
+    generator = random.Random(142)
+    for _ in range(180):
+        layers = generator.randint(3, 10)
+        stages = generator.randint(3, min(layers, 8))
+        costs = [generator.randint(1, 12) for _ in range(layers)]
+        budgets = sorted(generator.choices(range(2, 26), k=stages))
+        offsets = list(accumulate(costs, initial=0))
+
+        possibilities = [loads(offsets, cuts) for cuts in combinations(range(1, layers), stages - 1)]
+        balanced = balanced_pipeline_partition(costs, stages)
+        assert len(balanced) == stages and sum(balanced) == layers
+        assert max(loads(offsets, list(accumulate(balanced))[:-1])) == min(max(row) for row in possibilities)
+        feasible = any(all(load <= limit for load, limit in zip(row, budgets, strict=True)) for row in possibilities)
+        selected = pipeline_partition_with_budgets(costs, budgets)
+        assert bool(selected) == feasible
+        if selected:
+            assert len(selected) == stages and sum(selected) == layers
+            assert all(load <= limit for load, limit in zip(loads(offsets, list(accumulate(selected))[:-1]), budgets, strict=True))
 
 
 @pytest.mark.parametrize("issue", ["legacy", "digest", "config", "scope", "bad_header", "source_profile"])
@@ -296,6 +370,96 @@ def test_explicit_layout_fails_closed_on_unprobed_flags_and_dense_weights():
         compile_layout(LAYOUT, [("a", n) for n in range(4)], MODEL, {"engine": "sglang"})
 
 
+@pytest.mark.pilot_scenario("resource_selection", workflow="hybrid_rank_evidence")
+def test_cuda_0102_cli_claim_cannot_approve_or_launch_prefill_context_parallelism(tmp_path):
+    from pilot_infra.fleet_worker import layout_observer_available
+    from pilot_infra.parallel_measurement import measure_layout
+
+    _, resources, _ = fixture(tmp_path)
+    asset = ordinary_scope({"tensor_parallel_size": 4})[2]
+    assert "--prefill-context-parallel-size" in asset["environment"]["cli_diagnostics"]["vllm_server_help"]["available_flags"]
+    path = tmp_path / ".local/infra-assets.json"
+    catalog = json.loads(path.read_text())
+    catalog["images"][0].update(asset)
+    path.write_text(json.dumps(catalog))
+    server = resources.registry.get("a100-server")
+    resources.registry.policy({"server_id": server["id"], "expected_revision": server["revision"],
+                               "policy": {**server["policy"], "approvable_gpu_ids": [2, 7]}})
+    resources.observe({"server_id": server["id"]})
+    plan = single_plan(gpu_ids=[2, 7], serving={"parallel": {"tensor_parallel_size": 1, "prefill_context_parallel_size": 2},
+                                                "attention_backend": "auto"})
+    serving = InfraPlan.model_validate(plan).serving.model_dump()
+    engine = SimpleNamespace(image=asset, candidate={"serving": serving}, task={"plan": plan}, model={"id": "fixture"})
+    with pytest.raises(ValueError, match="0.10.2"):
+        proposal(resources, plan=plan)
+    with pytest.raises(ValueError, match="0.10.2"):
+        VLLMEngine.command(engine)
+    with pytest.raises(ValueError, match="0.10.2"):
+        node_engine_command({"candidate": engine.candidate, "image": asset, "gpu_ids": plan["gpu_ids"], "recipe": {"engine": "vllm"},
+                             "model": engine.model}, "job", None)
+    assert not layout_observer_available(asset, serving)
+    assert measure_layout(engine, {}, None, 128) == {"status": "unconfirmed", "reason": "prefill_context_observer_unavailable"}
+
+
+@pytest.mark.parametrize("config,dcp,reason", [
+    ({"model_type": "qwen3"}, 1, "pcp_requires_causal_mla"),
+    ({"model_type": "deepseek_v3", "is_causal": False}, 1, "pcp_requires_causal_mla"),
+    ({"model_type": "deepseek_v2", "vision_config": {}}, 1, "pcp_multimodal_unsupported"),
+    ({"model_type": "deepseek_v3", "architectures": ["DeepseekV3ForCausalLM"], "kv_lora_rank": 512, "qk_rope_head_dim": 64},
+     2, "pcp_dense_mla_dcp_unsupported")])
+def test_cuda_035_rejects_known_incompatible_prefill_context_models_despite_the_cli_flag(config, dcp, reason):
+    asset = image()
+    asset.update(platform="cuda")
+    asset["environment"]["packages"] = {"vllm": "0.35.0"}
+    manifest = {"config": {**MODEL["manifest"]["config"], **config}}
+    with pytest.raises(ValueError, match=reason):
+        compile_layout({"tensor_parallel_size": 1, "prefill_context_parallel_size": 2, "decode_context_parallel_size": dcp},
+                       [("a", 0), ("a", 1)], {"manifest": manifest}, asset)
+
+
+@pytest.mark.pilot_scenario("resource_selection", workflow="hybrid_rank_evidence")
+def test_long_context_planner_checks_fixed_cuda_mla_eligibility_and_omits_unmeasurable_pcp_drafts(tmp_path, monkeypatch):
+    from tests.test_pd_runtime_recipe import make_plan_catalog
+
+    domain, servers, observations, models, images = make_plan_catalog(tmp_path, monkeypatch, transport="ssh")
+    server, observation, model, asset = servers["node-0"], observations["node-0"], models[0], images[0]
+    server["policy"]["approvable_gpu_ids"] = [0, 1]
+    cards = observation["gpus"]
+    cards[0].update(platform="cuda", name="CUDA fixture", uuid="GPU-" + str(uuid.UUID(int=1)))
+    cards.append({**cards[0], "index": 1, "uuid": "GPU-" + str(uuid.UUID(int=2))})
+    observation.update(accelerator_platform="cuda", digest="a" * 64)
+    domain.assets.executor("node-0")["platform"] = "cuda"
+    asset.update(engine="vllm", platform="cuda")
+    asset["stack_recipe"].update(engine="vllm", platform="cuda", model_types=["qwen3", "deepseek_v3"])
+    env = asset["environment"]
+    env.pop("probe_model", None)
+    env.update(**image()["environment"], packages={"vllm": "0.10.2"}, modules={"vllm": True})
+    flags = env["cli_diagnostics"]["vllm_server_help"]["available_flags"]
+    config = model["manifest"]["config"]
+    config.update(model_type="qwen3", architectures=["Qwen3ForCausalLM"])
+    query = {"model_asset": model["id"], "server_ids": ["node-0"], "context_length": 8192, "single_node_gpu_count": 2}
+
+    def inspect(reason):
+        advice = domain.readiness(query, owner=True)["deployment_advice"]
+        check, = advice["prefill_context_checks"]
+        assert check == {"server_id": "node-0", "image_asset": asset["id"], "model_asset": model["id"],
+                         "engine_version": env["packages"]["vllm"], "topologies": ["single_node_pcp"], "reason": reason}
+        assert all((o.get("parallel") or {}).get("prefill_context_parallel_size", 1) == 1
+                   for o in (advice["preferred"], *advice["alternatives"]) if o)
+        return advice
+
+    assert inspect("pcp_version_unsupported")["preferred"]
+    env["packages"]["vllm"] = "0.35.0"
+    assert inspect("pcp_requires_causal_mla")["preferred"]
+    config.update(model_type="deepseek_v3", architectures=["DeepseekV3ForCausalLM"], kv_lora_rank=512, qk_rope_head_dim=64)
+    assert not inspect("pcp_cli_unverified")["preferred"]
+    flags.extend(["--worker-cls", "--enforce-eager"])
+    advice = inspect("pcp_mla_capacity_and_capture_unverified")
+    assert not advice["preferred"] and "inspect_cache_layout" in advice["blocking_checks"]
+    query["context_length"] = 1024
+    assert "prefill_context_checks" not in domain.readiness(query, owner=True)["deployment_advice"]
+
+
 def explicit_trace():
     task = evidence_task("vllm_ray")
     task["plan"]["ray_parallel"] = dict(LAYOUT)
@@ -346,6 +510,13 @@ def ordinary_scope(layout=None):
     return value, model, asset, geometry
 
 
+def expert_sample(routes):
+    ordered = [sorted(row) for row in routes]
+    counts = [sum(row.count(i) for row in ordered) for i in range(8)]
+    routes_hash = hashlib.sha256(json.dumps(ordered, separators=(",", ":")).encode()).hexdigest()
+    return {"token_counts": counts, "expert_selection": {"calls": 1, "shape": [len(routes), len(routes[0])], "routes_sha256": routes_hash}}
+
+
 def rank_trace(plan, geometry, candidate, request_id):
     workers = []
     uuids = ["GPU-" + str(uuid.UUID(int=i + 1)) for i in plan["gpu_ids"]]
@@ -363,7 +534,8 @@ def rank_trace(plan, geometry, candidate, request_id):
                 "input_hash": "b" * 64 if pp else None, "output_hash": "b" * 64,
                 "exchange": [{"operation": "all_reduce", "participants": [x["rank"] for x in geometry["ranks"] if x["pipeline_rank"] == pp],
                               "source_rank": None, "input_bytes": 256, "output_bytes": 256}],
-                "expert_layer": r["layer_start"], "expert_ids": list(range(tp * 4, tp * 4 + 4)), "token_counts": [1] * 8})
+                "expert_layer": r["layer_start"], "expert_ids": list(range(tp * 4, tp * 4 + 4)),
+                **expert_sample([[i % 8, (i + 1) % 8] for i in positions])})
         workers.append({"rank": slot, "gpu_uuid": uuids[slot], "device_capacity_bytes": 1000, "pp_rank": pp, "tp_rank": tp,
             "tp_group": [x["rank"] for x in geometry["ranks"] if x["pipeline_rank"] == pp],
             "pp_group": [x["rank"] for x in geometry["ranks"] if x["tensor_rank"] == tp], "dcp_group": dcp_group,
@@ -388,6 +560,91 @@ def record_layout_probe(plan, geometry, result, launch):
         **verify_layout(plan, geometry, candidate, sample, raw, 100)}
     result["gates"]["parallel_layout"] = True
     return result["parallel_measurement"]
+
+
+@pytest.mark.pilot_scenario("resource_selection", workflow="hybrid_rank_evidence")
+def test_four_pipeline_stages_require_all_three_activation_handoffs_on_the_same_request():
+    plan, _, _, geometry = ordinary_scope({"tensor_parallel_size": 1, "pipeline_parallel_size": 4, "pipeline_layers": [1] * 4})
+    candidate = "8" * 64
+    report = record_layout_probe(plan, geometry, {"candidate_digest": candidate, "job_id": "pp4-test", "gates": {}},
+                                 {"container_id": "pp4-container"})
+    assert report["status"] == "captured" and [r["gpu_id"] for r in report["ranks"]] == plan["gpu_ids"]
+    for downstream in (1, 2, 3):
+        for phase in (0, 1):
+            damaged = copy.deepcopy(report["raw"])
+            damaged["workers"][downstream]["stages"][phase]["input_hash"] = "4" * 64
+            with pytest.raises(ValueError, match="pipeline_stage_activation_mismatch"):
+                verify_layout(plan, geometry, candidate, report["sample"], damaged, 100)
+
+
+@pytest.mark.pilot_scenario("resource_selection", workflow="hybrid_rank_evidence")
+def test_sampled_expert_assignments_are_counted_once_and_inconsistent_phases_stay_unconfirmed():
+    plan, _, _, geometry = ordinary_scope()
+    candidate = "8" * 64
+    report = record_layout_probe(plan, geometry, {"candidate_digest": candidate, "job_id": "ep-test", "gates": {}},
+                                 {"container_id": "ep-container"})
+    raw = report["raw"]
+    for worker in raw["workers"]:
+        worker["stages"][0].update(expert_sample([[0, 1]] * 30 + [[0, 4]] * 2))
+        worker["stages"][1].update(expert_sample([[5, 7]]))
+
+    def verify():
+        return verify_layout(plan, geometry, candidate, report["sample"], raw)["expert_routing"]
+
+    prefill, decode, second_prefill, second_decode = verify()
+    assert prefill["assignments"] == 64 and prefill["active_experts"] == 3 and prefill["hottest_expert_ids"] == [0]
+    assert prefill["max_expert_assignments"] == 32 and prefill["ranks"] == [
+        {"rank": 0, "gpu_id": 0, "assignments": 62}, {"rank": 1, "gpu_id": 1, "assignments": 2}]
+    assert decode["hottest_expert_ids"] == [5, 7] and decode["assignments"] == 2
+    assert (prefill["tokens"], prefill["top_k"], decode["tokens"], decode["top_k"]) == (32, 2, 1, 2)
+    assert second_prefill["layer"] == 2 and second_decode["phase"] == "decode"
+    raw["workers"][1]["stages"][0]["token_counts"] = [30, 32, 0, 0, 2, 0, 0, 0]
+    for worker in raw["workers"][2:]:
+        worker["stages"][1]["token_counts"] = [2] * 8
+    first, intact_decode, intact_prefill, last = verify()
+    assert first["reason"] == "different_router_counts" and "hottest_expert_ids" not in first
+    assert last["reason"] == "router_sample_coverage" and "assignments" not in last
+    assert (intact_decode, intact_prefill) == (decode, second_prefill)
+
+
+@pytest.mark.parametrize("defect,reason", [
+    ("missing", "router_detail_missing"), ("same_histogram", "different_token_routes"),
+    ("repeated", "router_selection_calls"), ("zero", "router_selection_calls"), ("overflow", "router_selection_calls"),
+    ("partial_rows", "router_sample_coverage"), ("partial_width", "router_sample_coverage"), ("overcount", "router_sample_coverage"),
+    ("invalid_hash", "invalid_router_selection"), ("no_hash", "invalid_router_selection"), ("boolean", "invalid_router_selection"),
+    ("excessive", "invalid_router_selection")])
+def test_expert_routing_requires_one_complete_ordered_set_per_token_across_peers(defect, reason):
+    plan, _, _, geometry = ordinary_scope()
+    candidate = "a" * 64
+    report = record_layout_probe(plan, geometry, {"candidate_digest": candidate, "job_id": "job", "gates": {}}, {"container_id": "runtime"})
+    raw = report["raw"]
+    baseline = verify_layout(plan, geometry, candidate, report["sample"], raw)
+    stage = raw["workers"][1]["stages"][0]
+    selection = stage["expert_selection"]
+    if defect == "missing":
+        del stage["expert_selection"]
+    elif defect == "same_histogram":
+        rows = [[i % 8, (i + 1) % 8] for i in reversed(range(32))]
+        different = expert_sample(rows)
+        assert stage["token_counts"] == different["token_counts"] and selection != different["expert_selection"]
+        stage.update(different)
+    elif defect in ("repeated", "zero", "overflow", "boolean"):
+        selection["calls"] = {"zero": 0, "repeated": 2, "overflow": 128, "boolean": True}[defect]
+        if defect == "overflow":
+            selection["overflow"] = True
+    elif defect in ("partial_rows", "partial_width", "excessive"):
+        selection["shape"] = {"partial_rows": [16, 4], "partial_width": [32, 1], "excessive": [32, 9]}[defect]
+    elif defect == "overcount":
+        for row in raw["workers"][:2]:
+            row["stages"][0]["expert_selection"]["shape"] = [32, 3]
+    elif defect == "invalid_hash":
+        selection["routes_sha256"] = "x" * 64
+    else:
+        del selection["routes_sha256"]
+    result = verify_layout(plan, geometry, candidate, report["sample"], raw)
+    first, *others = result["expert_routing"]
+    assert first == {"status": "unconfirmed", "pipeline_rank": 0, "layer": 0, "phase": "prefill", "reason": reason}
+    assert result["ranks"] == baseline["ranks"] and others == baseline["expert_routing"][1:]
 
 
 def prefill_trace(plan, geometry, candidate, nonce):
@@ -747,9 +1004,155 @@ def test_expert_collective_hook_records_completed_tensor_payload_and_restores_or
     assert not vars(group) and not vars(expert)
 
 
+@pytest.fixture
+def selection_probe(monkeypatch):
+    class Tensor:
+        def __init__(self, values, shape=None, *, device=0, cuda=True, dtype="int32", copy_error=False):
+            self.values = values
+            self.shape = shape if shape is not None else (len(values), len(values[0]))
+            self.ndim = len(self.shape)
+            self.device = SimpleNamespace(index=device)
+            self.is_cuda, self.dtype, self.copy_error = cuda, dtype, copy_error
+            self.copies = 0
+
+        def detach(self):
+            return self
+
+        def cpu(self):
+            self.copies += 1
+            if self.copy_error:
+                raise RuntimeError("copy failed")
+            return self
+
+        def tolist(self):
+            return self.values
+
+    calls = []
+
+    class Expert:
+        def __init__(self, count, top_k):
+            self.global_num_experts = count
+            self.top_k = top_k
+            self.expert_map = Tensor([i // 2 if i % 2 == 0 else -1 for i in range(count)], (count,))
+            self.hooks = {}
+
+        def register_forward_pre_hook(self, fn):
+            self.hooks["enter"] = fn
+            return SimpleNamespace(remove=lambda: self.hooks.pop("enter"))
+
+        def register_forward_hook(self, fn, *, always_call):
+            assert always_call is True
+            self.hooks["leave"] = fn
+            return SimpleNamespace(remove=lambda: self.hooks.pop("leave"))
+
+        @staticmethod
+        def select_experts(result):
+            calls.append(result)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        def __call__(self, forward):
+            self.hooks["enter"](self, ())
+            try:
+                return forward()
+            finally:
+                self.hooks["leave"](self, (), None)
+
+    torch = SimpleNamespace(is_tensor=lambda x: isinstance(x, Tensor), int32="int32", int64="int64", cuda=SimpleNamespace(current_device=lambda: 0))
+    groups = SimpleNamespace(get_tp_group=None, get_dp_group=None, get_pp_group=None, get_dcp_group=None)
+    runtime = load_layout_worker(monkeypatch, torch, groups)
+
+    @contextmanager
+    def probe(count=8, top_k=2):
+        expert, routing, active = Expert(count, top_k), {}, [False]
+        original = Expert.select_experts
+        with ExitStack() as scope:
+            runtime.track_expert_selection(scope, Expert, expert, 3, active, routing)
+            yield expert, routing
+        assert Expert.select_experts is original and not expert.hooks and not active[0]
+
+    return Tensor, probe, calls
+
+
+def test_expert_selection_hook_binds_choices_to_token_rows_and_returns_original_tensor_tuple(selection_probe):
+    tensor, probe, calls = selection_probe
+    first_routes = [[2, 0], [3, 1], [2, 0]]
+    samples = []
+    for routes in (first_routes, [row[::-1] for row in first_routes], first_routes[1:] + first_routes[:1]):
+        result = (object(), tensor(routes, dtype="int64"), object())
+        with probe() as (expert, routing):
+            assert expert(lambda result=result: expert.select_experts(result)) is result
+        assert routing == {"expert_layer": 3, "expert_ids": [0, 2, 4, 6], **expert_sample(routes)}
+        samples.append(routing)
+    assert len(calls) == 3 and samples[0] == samples[1]
+    assert samples[0]["token_counts"] == samples[2]["token_counts"] and samples[0]["expert_selection"] != samples[2]["expert_selection"]
+
+
+def test_expert_selection_hook_bounds_calls_and_ignores_other_threads_and_layers(selection_probe):
+    tensor, probe, calls = selection_probe
+    first, later = (None, tensor([[2, 0]])), (None, tensor([[3, 4]]))
+    with probe() as (expert, routing), ThreadPoolExecutor(max_workers=1) as thread:
+        assert expert.select_experts(later) is later
+
+        def forward():
+            assert thread.submit(expert.select_experts, later).result() is later
+            assert routing["expert_selection"] == {"calls": 0}
+            assert expert.select_experts(first) is first
+            for _ in range(128):
+                assert expert.select_experts(later) is later
+
+        expert(forward)
+        assert expert.select_experts(later) is later
+    expected = expert_sample([[2, 0]])
+    assert routing["expert_selection"] == {**expected["expert_selection"], "calls": 128, "overflow": True}
+    assert routing["token_counts"] == expected["token_counts"] and len(calls) == 132
+    assert first[1].copies == 1 and later[1].copies == 0
+
+
+@pytest.mark.parametrize("values,options,count,copies", [
+    ([[3, 3]], {}, 8, 1), ([[-1]], {}, 8, 1), ([[8]], {}, 8, 1), ([[True]], {}, 8, 1),
+    ([[1], [2, 3]], {}, 8, 1), ([[1]], {"shape": (2, 1)}, 8, 1), ([[1]], {"copy_error": True}, 8, 1),
+    ([[1]], {"shape": (1,)}, 8, 0), ([[1]], {"shape": (129, 1)}, 8, 0), ([[1]], {"shape": (128, 65)}, 65, 0),
+    ([[1]], {"shape": (1, 9)}, 8, 0), ([[1]], {"cuda": False}, 8, 0), ([[1]], {"device": 1}, 8, 0),
+    ([[1]], {"dtype": "float16"}, 8, 0)])
+def test_expert_selection_hook_returns_results_with_incomplete_evidence(values, options, count, copies, selection_probe):
+    tensor, probe, calls = selection_probe
+    ids = tensor(values, **options)
+    result = (object(), ids)
+    with probe(count) as (expert, routing):
+        assert expert(lambda: expert.select_experts(result)) is result
+    assert calls == [result] and ids.copies == copies
+    assert routing["expert_selection"]["calls"] == 1 and "routes_sha256" not in routing["expert_selection"]
+    if values == [[3, 3]]:
+        assert routing["token_counts"] == [0, 0, 0, 2, 0, 0, 0, 0]
+    else:
+        assert "token_counts" not in routing
+
+
+def test_expert_selection_hook_propagates_original_model_error_once(selection_probe):
+    _, probe, calls = selection_probe
+    failure = RuntimeError("router failed")
+    with probe() as (expert, routing), pytest.raises(RuntimeError, match="router failed") as failed:
+        expert(lambda: expert.select_experts(failure))
+    assert failed.value is failure and calls == [failure] and routing["expert_selection"] == {"calls": 1}
+
+
+def test_expert_selection_hook_requires_the_sampled_layer_configured_top_k(selection_probe):
+    tensor, probe, _ = selection_probe
+    result = (None, tensor([[1], [4]]))
+    for top_k in (1, 2, True):
+        with probe(top_k=top_k) as (expert, routing):
+            assert expert(lambda: expert.select_experts(result)) is result
+        assert routing["token_counts"] == [0, 1, 0, 0, 1, 0, 0, 0]
+        assert ("routes_sha256" in routing["expert_selection"]) == (type(top_k) is int and top_k == 1)
+
+
 @pytest.mark.parametrize("defect,reason", [(None, None), ("wrong-job", "parallel_execution_unverified"),
     ("uuid", "parallel_execution_unverified"), ("stale-receipt", "parallel_execution_unverified"),
     ("activity-summary", "parallel_execution_unverified"), ("legacy-activity", None),
+    ("expert-summary", "parallel_execution_unverified"), ("legacy-experts", None), ("legacy-histogram", None),
+    ("legacy-histogram-edited", "parallel_execution_unverified"), ("legacy-histogram-mixed", "parallel_execution_unverified"),
     ("cache", "workload_mismatch"), ("model", "incomplete_measurements"), ("repeat", "same_layout"),
     ("memory", "configuration_mismatch"), ("rank-order", None), ("budget-pair", None),
     ("budget-peer", "parallel_execution_unverified"), ("budget-summary", "parallel_execution_unverified"),
@@ -767,6 +1170,8 @@ def test_ordinary_two_job_comparison_rechecks_raw_forward_for_different_layouts_
         chunked = (defect or "").startswith("budget-")
         if defect in ("repeat", "rank-order") or chunked:
             cfg = {"tensor_parallel_size": 4}
+        if number and (defect in ("expert-summary", "legacy-experts") or (defect or "").startswith("legacy-histogram")):
+            cfg = {**cfg, "enable_expert_parallel": True}
         value, model, image_asset, geometry = ordinary_scope(cfg)
         if chunked:
             value["serving"]["prefill_token_budget"] = 512 if number else 2048
@@ -820,6 +1225,22 @@ def test_ordinary_two_job_comparison_rechecks_raw_forward_for_different_layouts_
                 receipt["raw_sha256"] = digest(raw)
             if number and defect == "activity-summary":
                 receipt["ranks"][0]["phases"][0]["cuda_activity"]["active_ns"] += 1
+            if number and defect == "expert-summary":
+                receipt["expert_routing"][1]["assignments"] += 1
+            if number and (defect == "legacy-experts" or (defect or "").startswith("legacy-histogram")):
+                for worker in raw["workers"]:
+                    if defect != "legacy-histogram-mixed" or worker["rank"] != 0:
+                        for stage in worker["stages"]:
+                            stage.pop("expert_selection")
+                receipt["raw_sha256"] = digest(raw)
+                if defect == "legacy-experts":
+                    receipt.pop("expert_routing")
+                else:
+                    for summary in receipt["expert_routing"]:
+                        for field in ("tokens", "top_k", "routes_sha256"):
+                            summary.pop(field)
+                    if defect == "legacy-histogram-edited":
+                        receipt["expert_routing"][0]["assignments"] = float(receipt["expert_routing"][0]["assignments"])
             if number and chunked:
                 if defect == "budget-summary":
                     receipt["prefill_measurement"]["prefill_chunk_lengths"] = [1537]
@@ -842,6 +1263,8 @@ def test_ordinary_two_job_comparison_rechecks_raw_forward_for_different_layouts_
     if reason is None:
         assert result["status"] == "paired_observation" and result["rank_execution_scope"] == "dedicated_forward_probe"
         assert result["rank_execution_verified"] and result["baseline"]["tp_size"] == 4
+        if defect in ("legacy-experts", "legacy-histogram"):
+            assert all(row["reason"] == "router_detail_missing" and "assignments" not in row for row in result["candidate"]["expert_routing"])
         if chunked:
             assert result["baseline"]["prefill_measurement"]["prefill_chunk_lengths"] == [1537]
             assert result["candidate"]["prefill_measurement"]["prefill_chunk_lengths"] == [512, 512, 512, 1]

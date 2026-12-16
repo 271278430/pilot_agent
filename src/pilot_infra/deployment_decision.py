@@ -75,9 +75,11 @@ def attach_layout_comparison(advice, runs, *, server_ids=()):
         report.update(comparison_scope="across_servers", server_ids=sorted({k[0] for k in keys}), comparison_engine=advice.get("comparison_engine"))
     elif engine == "vllm":
         report["comparison_scope"] = "within_server"
-    unavailable = sorted({o["topology"] for o in options if o.get("rank_capture_available") is False})
+    unavailable = {o["topology"] for o in options if o.get("rank_capture_available") is False}
+    if engine == "vllm":
+        unavailable.update(t for check in advice.get("prefill_context_checks", []) for t in check["topologies"])
     if unavailable:
-        report["unmeasured_topologies"] = unavailable
+        report["unmeasured_topologies"] = sorted(unavailable)
     check_origin = site or engine == "vllm"
     if (calibration.get("target_count", 0) > len(calibration.get("targets", []))
             or advice["alternatives_total"] > len(advice["alternatives"])):

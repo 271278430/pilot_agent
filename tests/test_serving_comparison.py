@@ -167,17 +167,37 @@ def test_same_host_single_vs_pd_real_serving_calls_replay_and_archive(pair):
 
 
 @pytest.mark.pilot_scenario("online_optimization", workflow="retired_lifecycle_cost")
-def test_retired_dedicated_services_replay_cost_for_the_same_fixed_load(pair):
+@pytest.mark.parametrize("priced", [False, True], ids=["gpu-seconds", "node-rates"])
+def test_retired_dedicated_services_replay_cost_for_the_same_fixed_load(pair, priced):
     from pilot_infra.worker import run
 
     comp, args, _, _, _, _, _ = pair
     args = {**args, "lifecycle_skew_seconds": 120}
+    pricing = None
+    if priced:
+        nodes = set()
+        frozen_cards = {}
+        for side, sid in (("pd", args["pd_service_id"]), ("single", args["single_service_id"])):
+            member, = comp.control.call("view", {"service_id": sid})["members"]
+            allocation = member.get("allocated_nodes") or [{"server_id": member["machine_id"], "gpu_ids": member["gpu_ids"]}]
+            nodes.update(n["server_id"] for n in allocation)
+            frozen_cards[side] = sorted(f"{n['server_id']}:gpu:{gpu}" for n in allocation for gpu in n["gpu_ids"])
+        pricing = {"currency": "CNY", "hourly_by_node": {node: i * 2.75 for i, node in enumerate(sorted(nodes))}}
+        with pytest.raises(ValueError, match="one GPU hourly rate"):
+            comp.call("compare", {**args, "gpu_pricing": {**pricing, "hourly_by_node": {"unknown": 5}}})
+        args["gpu_pricing"] = pricing
     key = {"comparison_id": args["comparison_id"]}
     allowed = comp.scope("compare", args)
     def owner(action, data):
         return comp.control.infra.dispatch("serving-authorized", "", "owner", {"action": action, "input": data, "allowed_tasks": allowed})
     prepared = owner("compare", args)
     assert prepared["lifecycle_allocation"]["reason"] == "fixed_load_unverified"
+    if priced:
+        assert prepared["workload"]["gpu_resources_by_side"] == frozen_cards
+        entry, = comp.call("compare-list", {})["comparisons"]
+        assert entry["gpu_resources_by_side"] == frozen_cards
+    else:
+        assert "gpu_resources_by_side" not in prepared["workload"]
     with pytest.raises(ValueError, match="different inputs"):
         owner("compare", {**args, "lifecycle_skew_seconds": 10})
     for step in range(6):
@@ -200,6 +220,17 @@ def test_retired_dedicated_services_replay_cost_for_the_same_fixed_load(pair):
         assert sum(released - acquired for acquired, released in values["reservation_windows"]) == values["gpu_seconds"]
         assert values["correct_timed_replies"] == 2 and ledger["online_requests"]["quality_passed"] == 3
         assert values["gpu_seconds_per_correct_reply"] == values["gpu_seconds"] / 2
+        if priced:
+            with comp.store.db() as db:
+                leases = db.execute("SELECT resource,acquired,released FROM gpu_reservations WHERE task_id=? ORDER BY resource",
+                                    (original["services"][side]["task_id"],)).fetchall()
+            ids = [row["resource"].partition(":gpu:")[0] for row in leases]
+            amount = sum((row["released"] - row["acquired"]) * pricing["hourly_by_node"][node] / 3600 for node, row in zip(ids, leases, strict=True))
+            assert [row["resource"] for row in leases] == frozen_cards[side]
+            assert values["estimated_charge"] == {"currency": "CNY", "resources_in_window_order": frozen_cards[side], "total": pytest.approx(amount),
+                                                   "per_correct_reply": pytest.approx(amount / 2)}
+        else:
+            assert "estimated_charge" not in values
     mutations = [
         ("UPDATE gpu_reservations SET acquired=acquired-200 WHERE task_id=?", "exposure_mismatch"),
         ("INSERT INTO gpu_reservations SELECT 'foreign',resource,acquired,released FROM gpu_reservations WHERE task_id=?", "shared_deployment"),
@@ -215,7 +246,39 @@ def test_retired_dedicated_services_replay_cost_for_the_same_fixed_load(pair):
             changed = comp.report(db, comp.find(db, key["comparison_id"]))
             assert changed["lifecycle_allocation"] == {"scope": "dedicated_pilot_task_reservations", "reason": reason, "sides": {}}
             db.rollback()
+    if priced:
+        from pilot_infra.serving_comparison import definition_sha, lifecycle_allocation
+
+        with comp.store.db() as db:
+            db.execute("BEGIN")
+            saved = comp.find(db, key["comparison_id"])
+            workload = json.loads(saved["workload"])
+            resources = workload["gpu_resources_by_side"]
+            resources["single"][0], resources["pd"][0] = resources["pd"][0], resources["single"][0]
+            resources["pd"].sort()
+            pins = json.loads(saved["pins"])
+            reservations = {side: comp.task_reservations(db, pin) for side, pin in pins.items()}
+            steps = {r["step"]: r for r in db.execute("SELECT * FROM serving_comparison_steps WHERE comparison_id=?", (saved["id"],))}
+            quote = lifecycle_allocation(db, pins, steps, original["rows"], original["summary"], reservations,
+                                         original["status"], original.get("load_comparable"), workload["lifecycle_skew_seconds"], pricing, resources)
+            assert quote == {"scope": "dedicated_pilot_task_reservations", "reason": "reservation_unverified", "sides": {}}
+            workload["definition_sha256"] = definition_sha(saved["id"], saved["fingerprint"], pins, workload)
+            db.execute("UPDATE serving_comparisons SET workload=? WHERE id=?", (json.dumps(workload), saved["id"]))
+            changed = comp.report(db, comp.find(db, saved["id"]))
+            assert changed["lifecycle_allocation"] == {"scope": "dedicated_pilot_task_reservations", "reason": "fixed_load_unverified", "sides": {}}
+            db.rollback()
     assert ServingComparison(comp.control).call("compare-get", key, allowed) == original
+
+
+@pytest.mark.parametrize("currency,rate,window", [("CNY", True, 0), ("CNY", -1, 0), ("USD", float("nan"), 0),
+                                                  ("CNY", 1000001, 0), ("cny", 2, 0), ("USD", 0, None)])
+def test_node_price_requires_valid_currency_hourly_rate_and_dedicated_window(currency, rate, window):
+    from pilot_infra.serving_comparison import Prepare
+
+    with pytest.raises(ValueError):
+        Prepare(comparison_id="d" * 32, single_service_id="a", single_revision=1, pd_service_id="b", pd_revision=1,
+                prompt="q", expected_output="a", max_tokens=1, lifecycle_skew_seconds=window,
+                gpu_pricing={"currency": currency, "hourly_by_node": {"a": rate}})
 
 
 def test_changed_comparison_inputs_or_definition_never_dispatch(pair):
@@ -748,6 +811,11 @@ def test_prior_online_goodput_predicts_an_independent_batch_and_is_rechecked_on_
     with pytest.raises(ValueError, match="completed comparison"):
         comp.call("compare", repeat, allowed)
     baseline = finish(args)
+    nodes = set()
+    for side in ("single", "pd"):
+        member, = comp.control.call("view", {"service_id": args[side + "_service_id"]})["members"]
+        nodes.update(n["server_id"] for n in member.get("allocated_nodes", [{"server_id": member["machine_id"]}]))
+    repeat.update(lifecycle_skew_seconds=60, gpu_pricing={"currency": "CNY", "hourly_by_node": dict.fromkeys(nodes, 1.5)})
     for change in ({"prompt": "Other?"}, {"expected_output": "other"}, {"first_content_slo_ms": 3}, {"max_tokens": 8},
                    {"timed_calls_per_service": 3}, {"timeout_seconds": 11}, {"forecast_from": repeat["comparison_id"]}):
         with pytest.raises(ValueError, match="completed comparison"):

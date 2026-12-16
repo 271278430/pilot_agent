@@ -5,6 +5,7 @@ import re
 import time
 from contextlib import ExitStack
 from pathlib import Path
+from threading import get_ident
 
 import torch
 from vllm.distributed.parallel_state import get_dcp_group, get_dp_group, get_pp_group, get_tp_group
@@ -110,6 +111,70 @@ def track_expert_collectives(stack, active, moe, routing):
             setattr(group, name, exchange)
 
 
+def track_expert_selection(stack, fused, moe, index, active, routing):
+    experts = moe.global_num_experts
+    top_k = moe.top_k
+    if type(experts) is not int or not 1 <= experts <= 65536 or tuple(moe.expert_map.shape) != (experts,):
+        return
+    owned = [i for i, local in enumerate(moe.expert_map.detach().cpu().tolist()) if local >= 0]
+    detail = {"calls": 0}
+    routing.update(expert_layer=index, expert_ids=owned, expert_selection=detail)
+    select = fused.select_experts
+    owner, depth = get_ident(), 0
+
+    def enter(*_):
+        nonlocal depth
+        if get_ident() == owner:
+            depth += 1
+            active[0] = True
+
+    def leave(*_):
+        nonlocal depth
+        if get_ident() == owner:
+            depth -= 1
+            active[0] = depth > 0
+
+    def capture(*values, **options):
+        tracked = depth > 0 and get_ident() == owner
+        if tracked:
+            if detail["calls"] < 128:
+                detail["calls"] += 1
+            else:
+                detail["overflow"] = True
+        result = select(*values, **options)
+        if tracked and detail["calls"] == 1:
+            try:
+                ids = result[1]
+                if (not torch.is_tensor(ids) or not ids.is_cuda or ids.device.index != torch.cuda.current_device()
+                        or ids.dtype not in (torch.int32, torch.int64) or ids.ndim != 2):
+                    return result
+                rows, width = ids.shape
+                if not 1 <= rows <= 128 or not 1 <= width <= experts or rows * width > 8192:
+                    return result
+                detail["shape"] = [rows, width]
+                matrix = ids.detach().cpu().tolist()
+                counts, ordered = [0] * experts, []
+                if len(matrix) != rows:
+                    return result
+                for row in matrix:
+                    if len(row) != width or any(type(i) is not int or not 0 <= i < experts for i in row):
+                        return result
+                    ordered.append(sorted(row))
+                    for i in row:
+                        counts[i] += 1
+                routing["token_counts"] = counts
+                if type(top_k) is int and width == top_k and all(len(set(row)) == width for row in ordered):
+                    detail["routes_sha256"] = hashlib.sha256(json.dumps(ordered, separators=(",", ":")).encode()).hexdigest()
+            except Exception:
+                pass
+        return result
+
+    stack.callback(moe.register_forward_pre_hook(enter).remove)
+    stack.callback(moe.register_forward_hook(leave, always_call=True).remove)
+    stack.callback(setattr, fused, "select_experts", staticmethod(select))
+    fused.select_experts = staticmethod(capture)
+
+
 def observe_forward(runner, original, schedule, args, kwargs, enabled_ep):
     model = runner.model
     decoder = getattr(model, "model", None)
@@ -134,20 +199,7 @@ def observe_forward(runner, original, schedule, args, kwargs, enabled_ep):
             if moe is not None and moe.expert_map is not None:
                 active = [False]
                 track_expert_collectives(stack, active, moe, routing)
-                owned = [idx for idx, local in enumerate(moe.expert_map.cpu().tolist()) if local >= 0]
-                select = FusedMoE.select_experts
-
-                def capture(*values, **options):
-                    result = select(*values, **options)
-                    if active[0]:
-                        ids = result[1].detach().flatten().cpu()
-                        routing.update(expert_layer=index, expert_ids=owned, token_counts=torch.bincount(ids.long(), minlength=moe.global_num_experts).tolist())
-                    return result
-
-                stack.callback(moe.register_forward_pre_hook(lambda *_: active.__setitem__(0, True)).remove)
-                stack.callback(moe.register_forward_hook(lambda *_: active.__setitem__(0, False)).remove)
-                stack.callback(setattr, FusedMoE, "select_experts", staticmethod(select))
-                FusedMoE.select_experts = staticmethod(capture)
+                track_expert_selection(stack, FusedMoE, moe, index, active, routing)
         device = torch.cuda.current_device()
         gpu_uuid = device_uuid(device)
         torch.cuda.synchronize(device)
