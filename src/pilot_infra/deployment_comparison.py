@@ -10,11 +10,17 @@ from . import benchmark
 from .asset_service import validated_runtime_fingerprint
 from .container_runtime import runtime_digest
 from .engine import QUALITY, VLLMEngine
-from .fleet_worker import layout_observer_available, pid_limit_matches, scheduler_args
+from .fleet_worker import (
+    layout_observer_available,
+    pcp_cuda_device,
+    pid_limit_matches,
+    scheduler_args,
+    uses_mla_pcp,
+)
 from .inference_http import GenerationStream, cached_input_tokens
 from .metrics import allocated_gpu_count, gpu_seconds_per_success, summarize
 from .parallel_layout import layout_reference, single_layout
-from .parallel_measurement import layout_protocol, verify_layout
+from .parallel_measurement import layout_protocol, pcp_capacity_for_plan, verify_layout
 from .resource_contracts import PROPOSAL_SCOPE_FIELDS, check_cpu_affinity
 from .store import digest
 
@@ -73,6 +79,15 @@ def approved_environment(db, task_id, plan, observed):
             and (not grant["revoked"] or observed <= grant["revoked_at"]), "approval_mismatch")
     try:
         check_cpu_affinity(grant["limits"], observation.get("cpu"))
+        if uses_mla_pcp(assets["image"], plan.get("serving", {})):
+            from .resource_service import VLLM_MLA_PCP_CAPACITY_RULE, observed_pcp_placement
+
+            placement = observed_pcp_placement(observation, plan)
+            capacity = pcp_capacity_for_plan(plan, assets["model"], assets["image"])
+            require(proposal.get("capacity_rule") == VLLM_MLA_PCP_CAPACITY_RULE and capacity
+                    and digest(proposal.get("mla_pcp_capacity")) == digest(capacity)
+                    and digest(grant.get("mla_pcp_min_instance_mib")) == digest(capacity["planning_instance_mib_per_rank"])
+                    and digest(grant.get("mla_pcp_placement")) == digest(proposal.get("mla_pcp_placement")) == digest(placement), "approval_mismatch")
     except ValueError as exc:
         raise Incomparable("approval_mismatch") from exc
     return assets, grant["limits"], observation
@@ -361,10 +376,16 @@ def load_run(service, db, summary, *, max_bytes=None, optimization=None, operato
         geometry = single_layout(plan, assets["model"], assets["image"])
         require(assets.get("parallel_layout", geometry) == geometry, "configuration_mismatch")
         try:
-            if plan["serving"].get("prefill_token_budget") is not None:
+            pcp = layout.get("prefill_context_parallel_size", 1) > 1
+            if pcp:
+                selected = {g["uuid"]: g for g in observation["gpus"]}
+                workers = capture["raw"]["workers"]
+                require(all(pcp_cuda_device(selected[w["gpu_uuid"]]) and selected[w["gpu_uuid"]]["compute_capability"] == w["compute_capability"]
+                            for w in workers), "device_mismatch")
+            if pcp or plan["serving"].get("prefill_token_budget") is not None:
                 scheduler_args(plan["serving"], assets["image"]["engine"], assets["image"])
             checked = verify_layout(plan, geometry, candidate["digest"], capture["sample"], capture["raw"], benchmark.model_vocabulary(assets["model"]),
-                                    archived_routing=capture.get("expert_routing"))
+                                    archived_routing=capture.get("expert_routing"), capacity=pcp_capacity_for_plan(plan, assets["model"], assets["image"]))
         except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
             raise Incomparable("parallel_execution_unverified") from exc
         routing = checked.pop("expert_routing", None)
@@ -375,6 +396,11 @@ def load_run(service, db, summary, *, max_bytes=None, optimization=None, operato
             summary["expert_routing"] = routing
         summary.update(layout_reference(layout, geometry), rank_evidence_sha256=capture["raw_sha256"])
         conditions["layout_sha256"] = summary["layout_sha256"]
+        if "pcp_measurement" in checked:
+            capacities = {gpu["index"]: gpu["total_mib"] * 1024**2 for gpu in observation["gpus"]}
+            require(all(b["requested_bytes"] <= capacities[plan["gpu_ids"][b["rank"]]] for b in checked["rank_budgets"]),
+                    "parallel_execution_unverified")
+            summary.update(pcp_measurement=checked["pcp_measurement"], rank_budgets=checked["rank_budgets"])
         if "prefill_measurement" in checked:
             capacities = {gpu["index"]: gpu["total_mib"] * 1024**2 for gpu in observation["gpus"]}
             require(all(p["allocator_peak_bytes"] <= capacities[r["gpu_id"]] for r in checked["ranks"] for p in r["phases"]),

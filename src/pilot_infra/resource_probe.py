@@ -86,6 +86,24 @@ def probe_machine(*, accelerators_only=False):
                     "platform": "cuda",
                 }
             )
+    if cuda_inventory_complete and gpus:
+        capabilities = command(["nvidia-smi", "--query-gpu=index,uuid,compute_cap", "--format=csv,noheader,nounits"])
+        raw["cuda_capabilities"] = capabilities
+        rows = csv_rows(capabilities["stdout"]) if capabilities["exit_code"] == 0 and not capabilities["truncated"] else None
+        cards = {(gpu["index"], gpu["uuid"]): gpu for gpu in gpus}
+        observed = {}
+        for fields in rows or ():
+            if len(fields) != 3:
+                break
+            index, uid, version = (value.strip() for value in fields)
+            key = (int(index), uid) if index.isascii() and index.isdecimal() and len(index) <= 5 else None
+            if key not in cards or key in observed or not re.fullmatch(r"[1-9][0-9]?\.[0-9]", version):
+                break
+            observed[key] = [int(part) for part in version.split(".")]
+        else:
+            if len(observed) == len(gpus) == len({g["uuid"] for g in gpus}) == len({g["index"] for g in gpus}):
+                for key, capability in observed.items():
+                    cards[key]["compute_capability"] = capability
     if gpus and raw["gpu_processes"]["exit_code"] == 0 and not raw["gpu_processes"]["truncated"]:
         cuda_processes_complete = not raw["gpu_processes"]["truncated"]
         known_uuids = {gpu["uuid"] for gpu in gpus}

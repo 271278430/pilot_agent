@@ -9,11 +9,13 @@ from pilot_infra.resource_assessment import check_gpu_occupancy, gpu_occupancy_k
 from pilot_infra.resource_probe import probe_machine, probe_program
 
 
-def observe_fixture(monkeypatch, platform, processes, *, process_exit=0):
-    gpu = "0, GPU-fixture, GPU Test, 550, 80000, 70000, 0\n"
+def observe_fixture(monkeypatch, platform, processes, *, process_exit=0, capabilities=None,
+                    gpu="0, GPU-fixture, GPU Test, 550, 80000, 70000, 0\n"):
     musa = "Driver Version: 1\n0 Test GPU | 0000:00:00.0 | 0% 0MiB(80000MiB)\n"
 
     def run(args, **_kwargs):
+        if args[:2] == ["nvidia-smi", "--query-gpu=index,uuid,compute_cap"]:
+            return SimpleNamespace(returncode=0 if capabilities is not None else 1, stdout=capabilities or "", stderr="")
         if args[0] == "nvidia-smi" and args[1].startswith("--query-gpu="):
             return SimpleNamespace(returncode=0 if platform == "cuda" else 1, stdout=gpu if platform == "cuda" else "", stderr="")
         if args[0] == "nvidia-smi" and args[1].startswith("--query-compute-apps="):
@@ -25,6 +27,20 @@ def observe_fixture(monkeypatch, platform, processes, *, process_exit=0):
     monkeypatch.setattr("subprocess.run", run)
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/mthreads-gmi" if platform == "musa" and name == "mthreads-gmi" else None)
     return probe_machine()
+
+
+@pytest.mark.parametrize("capabilities,expected", [
+    ("5, GPU-b, 9.0\n2, GPU-a, 8.0\n", [[8, 0], [9, 0]]),
+    ("2, GPU-b, 9.0\n5, GPU-a, 8.0", [None, None]),
+    ("2, GPU-a, 9.0\n2, GPU-a, 9.0", [None, None]),
+    ("2, GPU-a, 9.0", [None, None]),
+    ("2, GPU-a, N/A\n5, GPU-b, 9.0", [None, None]),
+    (None, [None, None])])
+def test_cuda_capability_is_bound_to_physical_index_and_uuid(monkeypatch, capabilities, expected):
+    gpu = "2, GPU-a, CUDA device, 550, 80000, 70000, 0\n5, GPU-b, CUDA device, 550, 80000, 70000, 0"
+    observed = observe_fixture(monkeypatch, "cuda", "", capabilities=capabilities, gpu=gpu)
+    assert observed["gpu_processes_known"]
+    assert [card.get("compute_capability") for card in observed["gpus"]] == expected
 
 
 def test_node_observation_reports_actual_logical_cpu_ids_and_preserves_missing_affinity(monkeypatch):

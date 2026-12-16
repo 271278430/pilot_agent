@@ -11,6 +11,10 @@ window.__ModuleLoader__.load({
       pcp_multimodal_unsupported:'此 DeepSeek 模型的多模态输入不在已核对的 Prefill 上下文并行范围内。',
       pcp_dense_mla_dcp_unsupported:'CUDA vLLM 0.35.0 的稠密 MLA 不支持同时启用 Prefill 和 Decode 上下文并行。',
       pcp_cli_unverified:'镜像尚未核验 Prefill 上下文并行与 eager worker 的启动参数。',
+      pcp_flashmla_recipe_unverified:'在登记配方中选用 FlashMLA，并核验固定镜像的缓存与调度参数。',
+      pcp_flashmla_devices_unverified:'需要两张有算力观测的 SM9 系列 CUDA 卡，运行时还会核对 FlashMLA 内核。',
+      pcp_rank_memory_insufficient:'可申请卡的逐卡预算无法同时容纳完整权重、MLA 缓存和工作区。',
+      pcp_other_layout_unverified:'当前 FlashMLA 采集配方使用两张卡，TP1、PCP2。',
       pcp_mla_capacity_and_capture_unverified:'模型和镜像参数满足已核对的 MLA 静态条件，仍缺 MLA 缓存容量及逐 rank 切分与通信实测。',
       prefill_context_observer_unavailable:'当前没有适配此引擎的逐 rank Prefill 上下文并行采集器。'}
     const tpDiagnostics=[
@@ -1674,6 +1678,48 @@ window.__ModuleLoader__.load({
               memory.static_mib_by_rank[r.rank].toFixed(2)+' MiB'))):
           h('p',{className:'infra-meta'},T(memory==null?'此记录未保存逐卡预算。':'预算与当前卡序或分层无法核对。')))
       }
+      function hasMlaPcpBudget(plan,capacity,placement){
+        return capacity!=null||placement!=null||plan?.serving?.parallel?.prefill_context_parallel_size>1&&plan.serving.attention_backend==='flashmla'
+      }
+      function mlaPcpBudgetMatches(plan,geometry,capacity,placement,modelDigest,imageDigest){
+        const serving=plan?.serving,layout=serving?.parallel,ids=plan?.gpu_ids,devices=placement?.devices,ranks=geometry?.ranks
+        const load=plan?.workload?.concurrency
+        if(!capacity||serving?.disable_cuda_graph!==true||serving.attention_backend!=='flashmla'||!Number.isSafeInteger(serving.context_length)||
+           serving.context_length<1||layout?.tensor_parallel_size!==1||
+           layout.prefill_context_parallel_size!==2||(layout.pipeline_parallel_size??1)!==1||(layout.decode_context_parallel_size??1)!==1||
+           layout.enable_expert_parallel||geometry?.placement!=='planned'||geometry.world_size!==2||!Array.isArray(ranks)||ranks.length!==2||
+           !Array.isArray(ids)||ids.length!==2||new Set(ids).size!==2||!ids.every(n=>Number.isSafeInteger(n)&&n>=0)||
+           !evidenceSha(placement?.machine_fingerprint)||!Array.isArray(devices)||devices.length!==2||
+           !Array.isArray(load)||!load.length||!load.every(n=>Number.isSafeInteger(n)&&n>=1&&n<=16))return false
+        const physical=devices.every((card,i)=>card?.gpu_id===ids[i]&&typeof card.uuid==='string'&&/^GPU-[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(card.uuid)&&
+          Array.isArray(card.compute_capability)&&card.compute_capability.length===2&&card.compute_capability[0]===9&&
+          Number.isInteger(card.compute_capability[1])&&card.compute_capability[1]>=0&&card.compute_capability[1]<=9&&
+          ranks[i]?.rank===i&&ranks[i].prefill_context_rank===i&&ranks[i].gpu_id===ids[i]&&ranks[i].server_id===plan.machine_id)
+        const c=capacity,blocks=Math.ceil(serving.context_length/64)*Math.max(...load)+1
+        return physical&&devices[0].uuid.toLowerCase()!==devices[1].uuid.toLowerCase()&&evidenceSha(modelDigest)&&/^sha256:[a-f0-9]{64}$/.test(imageDigest)&&
+          c.model_manifest_sha256===modelDigest&&c.image_digest===imageDigest&&c.context_length===serving.context_length&&c.concurrency===Math.max(...load)&&
+          c.tensor_parallel_size===1&&c.prefill_context_parallel_size===2&&c.cache_dtype==='torch.bfloat16'&&c.cache_block_size===64&&
+          Number.isSafeInteger(c.layers)&&c.layers>=1&&c.layers<=256&&c.required_cache_blocks===blocks&&
+          c.cache_bytes_per_block_per_rank===c.layers*64*1152&&c.required_kv_bytes_per_rank===blocks*c.cache_bytes_per_block_per_rank&&
+          Number.isFinite(c.planning_static_mib_per_rank)&&c.planning_static_mib_per_rank>=c.required_kv_bytes_per_rank/1024**2&&
+          c.planning_instance_mib_per_rank===c.planning_static_mib_per_rank+2048
+      }
+      function frozenMlaPcpMatches(p){
+        const c=p.mla_pcp_capacity,placement=p.mla_pcp_placement,image=p.assets?.image
+        const fixed=image?.engine==='vllm'&&image.platform==='cuda'&&image.environment?.packages?.vllm==='0.35.0'
+        if(!hasMlaPcpBudget(p.plan,c,placement)&&!(fixed&&p.plan?.serving?.parallel?.prefill_context_parallel_size>1)&&
+           p.capacity_rule!=='vllm-035-mla-pcp-budget-v1')return true
+        return fixed&&p.capacity_rule==='vllm-035-mla-pcp-budget-v1'&&
+          mlaPcpBudgetMatches(p.plan,p.assets.parallel_layout,c,placement,p.assets.model?.manifest_digest,image.digest)
+      }
+      function mlaPcpBudgetDetails(plan,capacity,placement,valid){
+        if(!hasMlaPcpBudget(plan,capacity,placement))return null
+        return h('details',null,h('summary',null,T('MLA PCP 逐卡预算与算力')),
+          valid?placement.devices.map((card,rank)=>h('p',{key:card.uuid},'Rank '+rank+' · GPU '+card.gpu_id+' · SM '+card.compute_capability.join('.')+' · ',
+            h('code',null,card.uuid),h('br'),T('负载所需 KV')+' '+(capacity.required_kv_bytes_per_rank/1024**2).toFixed(2)+' MiB · '+
+            T('计划实例预算下限')+' '+capacity.planning_instance_mib_per_rank.toFixed(2)+' MiB')):
+          h('p',{className:'infra-meta'},T('无法核对两张卡的身份、算力或逐卡预算。')))
+      }
       function capacityTrial(row,advice,modelDigest,proposal){
         if(row.basis!=='capacity_estimate'||row.nodes.length!==1||row.nodes[0].role!=='serve'||
            !['sglang','vllm'].includes(row.engine)||!matchesProposal(proposal,row.nodes[0],'deploy_verify',modelDigest))return false
@@ -1702,6 +1748,8 @@ window.__ModuleLoader__.load({
           row.parallel_layout?.placement==='planned'&&row.parallel_layout.world_size===row.total_gpus&&Array.isArray(ranks)&&ranks.length===row.total_gpus&&
           ranks.every((r,i)=>r?.rank===i&&r.server_id===plan.machine_id&&r.gpu_id===plan.gpu_ids[i])&&
           (!layout.pipeline_layers?.length||sameFields(layout.pipeline_layers,row.parallel_layout.pipeline_layers))&&
+          (!hasMlaPcpBudget(plan,row.mla_pcp_capacity,row.mla_pcp_placement)||
+           mlaPcpBudgetMatches(plan,row.parallel_layout,row.mla_pcp_capacity,row.mla_pcp_placement,modelDigest,evidence.image_digest))&&
           (row.pipeline_memory==null||pipelineMemoryMatches(plan,row.parallel_layout,row.pipeline_memory))
       }
       function calibratedTrial(row,advice,modelDigest){
@@ -2065,7 +2113,8 @@ window.__ModuleLoader__.load({
           row.proposal_template&&row.basis!=='calibrated_trial'&&btn(T('下载资源申请草案'),()=>saveComparisonJSON(row.proposal_template,'pilot-deployment-proposal.json'),false),
           capacityTrial(row,advice,modelDigest,row.proposal_template)&&requestControl({...row.nodes[0],model_manifest_sha256:modelDigest},
             row.proposal_template,saved=>capacityTrial(row,advice,modelDigest,{plan:saved.plan,limits:saved.limits,reason:row.proposal_template.reason,recommendation_evidence:saved.recommendation_evidence})&&
-              (row.pipeline_memory==null||sameFields(row.pipeline_memory,saved.pipeline_memory)&&pipelineMemoryMatches(saved.plan,saved.assets?.parallel_layout,saved.pipeline_memory))),
+              (row.pipeline_memory==null||sameFields(row.pipeline_memory,saved.pipeline_memory)&&pipelineMemoryMatches(saved.plan,saved.assets?.parallel_layout,saved.pipeline_memory))&&
+              frozenMlaPcpMatches(saved)&&['mla_pcp_capacity','mla_pcp_placement'].every(k=>sameFields(row[k],saved[k])&&sameFields(saved[k],row[k]))),
           typeof row.source_task_id==='string'&&/^[0-9a-f]{32}$/.test(row.source_task_id)&&
             btn(T('查看方案准备状态'),()=>openDraft(row.source_task_id),false),
           observedDeployment(row),
@@ -2080,6 +2129,8 @@ window.__ModuleLoader__.load({
             ...row.nodes.map(n=>h('p',{key:n.server_id},n.server_id+' · '+T('模型资产')+' '+n.model_asset+' · '+T('镜像资产')+' '+n.image_asset,
               !Number.isFinite(row.mem_fraction_static)&&Number.isFinite(n.mem_fraction_static)&&' · '+T('静态显存比例')+' '+n.mem_fraction_static)),
             pipelineMemoryDetails(row.proposal_template?.plan,row.parallel_layout,row.pipeline_memory),
+            mlaPcpBudgetDetails(row.proposal_template?.plan,row.mla_pcp_capacity,row.mla_pcp_placement,
+              mlaPcpBudgetMatches(row.proposal_template?.plan,row.parallel_layout,row.mla_pcp_capacity,row.mla_pcp_placement,modelDigest,row.proposal_template?.recommendation_evidence?.image_digest)),
             row.parallel_layout&&h('details',null,h('summary',null,T('各 rank 的计划分组与层段')),h('pre',null,JSON.stringify(row.parallel_layout,null,2))),
             row.proposal_template&&h('details',null,h('summary',null,T('资源申请草案')),h('pre',null,JSON.stringify(row.proposal_template,null,2)))))
         return h('section',{className:'infra-advice','aria-label':T('部署建议')},h('h4',null,T('部署建议')),
@@ -3360,6 +3411,7 @@ window.__ModuleLoader__.load({
               side.quality&&' · '+T('质量检查')+' '+measurementNumber(side.quality.passed)+'/'+measurementNumber(side.quality.attempted))}),
             ...deploymentComparisonTable(report),
             ...['baseline','candidate'].map(key=>report[key].prefill_measurement&&h(PrefillMeasurement,{key,title:T(key==='baseline'?'基线':'候选'),value:report[key].prefill_measurement})),
+            ...['baseline','candidate'].map(key=>report[key].pcp_measurement&&h(PcpMeasurement,{key:'pcp-'+key,title:T(key==='baseline'?'基线':'候选'),value:report[key].pcp_measurement,budgets:report[key].rank_budgets})),
             ...['baseline','candidate'].map(key=>report[key].expert_routing&&h(ExpertRouting,{key:'ep-'+key,title:T(key==='baseline'?'基线':'候选'),rows:report[key].expert_routing})),
             report.cases.length>0&&h('p',{className:'infra-meta'},T('时延由客户端计时。GPU·秒只计正式测量批次的分配卡时。比较分位数时请同时查看成功样本数。'),
               report.rank_execution_verified===false&&' '+T('各 TP rank 的独立执行仍待核验。'))))
@@ -3372,6 +3424,21 @@ window.__ModuleLoader__.load({
           h('p',null,T('各 rank 预填充分配器峰值（字节）')+' · '+value.prefill_allocator_peak_bytes_by_rank.join(' / ')),
           h('p',null,T('各 rank 的 TP 集合操作输入（字节）')+' · '+value.prefill_tp_collective_input_bytes_by_rank.join(' / ')),
           h('p',{className:'infra-meta'},T('通信计数覆盖前向期间 TP 组完成的 all-reduce、all-gather 和 reduce-scatter。')))
+      }
+      function PcpMeasurement({value,budgets,title}){
+        useLocale()
+        if(!value)return null
+        const valid=value.input_tokens===32&&value.output_tokens===2&&value.decode_owner_rank===0&&
+          Number.isSafeInteger(value.replicated_kv_layers)&&value.replicated_kv_layers>0&&
+          Array.isArray(value.kv_replica_ranks)&&value.kv_replica_ranks.length===2&&value.kv_replica_ranks.every((r,i)=>r===i)&&
+          Array.isArray(value.cache_sha256_by_phase)&&value.cache_sha256_by_phase.length===2&&value.cache_sha256_by_phase.every(evidenceSha)&&
+          Array.isArray(budgets)&&budgets.length===2&&budgets.every((b,i)=>b?.rank===i&&Number.isSafeInteger(b.allocated_kv_bytes)&&
+            Number.isSafeInteger(b.required_kv_bytes)&&b.allocated_kv_bytes>=b.required_kv_bytes&&b.required_kv_bytes>0)
+        return h('details',null,h('summary',null,[title,T('Prefill 上下文并行实测')].filter(Boolean).join(' · ')),
+          valid?h('div',null,h('p',null,T('探针输入／输出 token')+' · 32 / 2'),
+            h('p',null,T('两卡均已核对的 KV 层数')+' · '+value.replicated_kv_layers),
+            ...budgets.map(b=>h('p',{key:b.rank},'Rank '+b.rank+' · '+T('已分配／负载所需 KV 字节')+' · '+b.allocated_kv_bytes+' / '+b.required_kv_bytes))):
+            h('p',null,T('缺测')))
       }
       const expertRoutingReasons=localizedMap({different_router_counts:'各 rank 的路由计数不一致',router_sample_coverage:'路由计数未覆盖采样输入',
         router_detail_missing:'回执缺少逐 token 的专家选择明细',router_selection_calls:'采样阶段未观测到唯一一次专家选择',
@@ -4736,6 +4803,7 @@ window.__ModuleLoader__.load({
               h(RankActivity,{ranks:last.parallel_measurement.ranks}),
               h(ExpertRouting,{rows:last.parallel_measurement.expert_routing}),
               h(PrefillMeasurement,{value:last.parallel_measurement.prefill_measurement}),
+              h(PcpMeasurement,{value:last.parallel_measurement.pcp_measurement,budgets:last.parallel_measurement.rank_budgets}),
               last.parallel_measurement.ranks?.length>0&&h('details',null,h('summary',null,T('各 rank 的测量明细')),h('pre',null,JSON.stringify(last.parallel_measurement.ranks,null,2))),
               /^[a-f0-9]{32}$/.test(last.job_id)&&btn(T('查看原始结果'),()=>evidence('jobs/'+last.job_id+'/result.json'),busy)),
             h(WorkloadEfficiency,{cases:last.cases??[]}),
@@ -4980,14 +5048,15 @@ window.__ModuleLoader__.load({
               p.recommendation_evidence?.calibration&&h('p',null,T('校准作业')+' · ',h('code',null,p.recommendation_evidence.calibration.job_id)),
               proposalScope(p.plan,p.limits,true,p.recommendation_evidence?.calibration_failure)),
             pipelineMemoryDetails(p.plan,p.assets?.parallel_layout,p.pipeline_memory),
+            mlaPcpBudgetDetails(p.plan,p.mla_pcp_capacity,p.mla_pcp_placement,frozenMlaPcpMatches(p)),
             p.limits?.cpu_ids&&h('p',null,T('固定容器 CPU 编号')+' · '+p.limits.cpu_ids.join(', ')),
             p.plan.kind!=='capacity_calibration'&&h('p',null,T('容器 PID 配额')+' · '+(p.limits?.pid_limit??T('512（默认）'))),
             p.plan.serving?.page_size===1&&h('p',null,T('SGLang KV 缓存页大小')+' · 1 token'),
             p.plan.serving?.prefill_token_budget&&h('p',null,T('vLLM 分块预填充每步 token 预算')+' · '+p.plan.serving.prefill_token_budget),
             h('details',null,h('summary',null,T('冻结方案、资产与配额')),h('pre',null,JSON.stringify({plan:p.plan,limits:p.limits,assets:p.assets,observation_id:p.observation_id,policy_revision:p.policy_revision},null,2))),
             ['pending','registering'].includes(p.status)&&h('div',{className:'infra-actions'},btn(T('批准此方案一次'),()=>act('decision',{proposal_id:p.id,expected_digest:p.digest,decision:'allowed-once'}),busy||Date.now()/1000>p.review_expires_at||
-              p.pipeline_memory!=null&&!pipelineMemoryMatches(p.plan,p.assets?.parallel_layout,p.pipeline_memory),true),btn(T('拒绝'),()=>act('decision',{proposal_id:p.id,expected_digest:p.digest,decision:'rejected'}),busy)),
-            p.status==='approved'&&btn(T('生成待启动任务'),()=>act('execute',{proposal_id:p.id,expected_digest:p.digest}),busy,true),
+              !frozenMlaPcpMatches(p)||p.pipeline_memory!=null&&!pipelineMemoryMatches(p.plan,p.assets?.parallel_layout,p.pipeline_memory),true),btn(T('拒绝'),()=>act('decision',{proposal_id:p.id,expected_digest:p.digest,decision:'rejected'}),busy)),
+            p.status==='approved'&&btn(T('生成待启动任务'),()=>act('execute',{proposal_id:p.id,expected_digest:p.digest}),busy||!frozenMlaPcpMatches(p),true),
             p.task_id&&btn(T('查看任务'),async()=>{const v=await rpc('open',{task_id:p.task_id});onTask(v.sessionId,true)},busy),p.grant_id&&btn(T('撤销执行授权'),()=>act('revoke',{grant_id:p.grant_id}),busy))):h('p',null,T('尚无资源审批方案。'))),
           h('details',{className:'infra-card'},h('summary',null,T('资源与权限审计')),...data.audit.map(a=>h('p',{key:a.seq},'#'+a.seq+' · '+a.created+' · '+a.kind+' · '+JSON.stringify(a.data)))))
       }

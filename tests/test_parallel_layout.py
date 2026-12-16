@@ -459,6 +459,47 @@ def test_long_context_planner_checks_fixed_cuda_mla_eligibility_and_omits_unmeas
     query["context_length"] = 1024
     assert "prefill_context_checks" not in domain.readiness(query, owner=True)["deployment_advice"]
 
+    from pilot_infra.fleet_worker import PCP_FLAGS, observed_layout_command, scheduler_args
+
+    query["context_length"] = 8192
+    config.update(torch_dtype="bfloat16", max_position_embeddings=32768)
+    files = [{"path": name, "bytes": size, "sha256": digest(name)} for name, size in
+             (("config.json", 500), ("tokenizer.json", 1000), ("model.safetensors", 1024**3))]
+    model["manifest"].update(files=files, bytes=sum(f["bytes"] for f in files), digest=digest(files))
+    model["manifest_digest"] = model["manifest"]["digest"]
+    assert not inspect("pcp_flashmla_recipe_unverified")["preferred"]
+    flags.extend(sorted(PCP_FLAGS.difference(flags)))
+    asset["stack_recipe"]["attention_backends"] = ["auto", "flashmla"]
+    for gpu, metric in zip(cards, ([9, 0], [8, 0]), strict=True):
+        gpu["compute_capability"] = metric
+    assert not inspect("pcp_flashmla_devices_unverified")["preferred"]
+    cards[1]["compute_capability"] = [10, 0]
+    assert not inspect("pcp_flashmla_devices_unverified")["preferred"]
+    cards[1]["compute_capability"] = [9, 0]
+    chosen = domain.readiness(query, owner=True)["deployment_advice"]["preferred"]
+    assert chosen["topology"] == "single_node_pcp" and chosen["rank_capture_available"]
+    plan = InfraPlan.model_validate(chosen["proposal_template"]["plan"]).model_dump()
+    assert plan["gpu_ids"] == [0, 1] and plan["serving"]["attention_backend"] == "flashmla"
+    assert chosen["mla_pcp_capacity"]["context_length"] == 8192
+    local = VLLMEngine.__new__(VLLMEngine)
+    local.task, local.candidate, local.model, local.image = {"plan": plan}, {"serving": plan["serving"]}, model, asset
+    command = local.command()
+    remote = node_engine_command({"recipe": asset["stack_recipe"], "candidate": local.candidate,
+                                  "gpu_ids": plan["gpu_ids"], "image": asset, "model": model}, "test", None)
+    for args in (command, remote):
+        for key, value in (("--block-size", "64"), ("--kv-cache-dtype", "auto"), ("--attention-backend", "FLASHMLA"),
+                           ("--prefill-context-parallel-size", "2"), ("--max-num-seqs", "16")):
+            assert args.count(key) == 1 and args[args.index(key) + 1] == value
+        assert "--enforce-eager" in args
+    with pytest.raises(ValueError, match="PCP"):
+        scheduler_args({**plan["serving"], "attention_backend": "auto"}, "vllm", asset)
+    candidate = {**local.candidate, "digest": digest(plan)}
+    worker = observer_source(plan["serving"])
+    for args in (command, remote):
+        assert worker in observed_layout_command(args, candidate, asset, worker)
+        with pytest.raises(ValueError, match="fixed"):
+            observed_layout_command(args, candidate, asset, observer_source())
+
 
 def explicit_trace():
     task = evidence_task("vllm_ray")

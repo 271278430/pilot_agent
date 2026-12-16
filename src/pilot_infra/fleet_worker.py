@@ -3605,6 +3605,7 @@ def archive_startup_cgroup(root, obj, receipt):
 
 LAYOUT_WORKER_SHA256 = "6b08e4645cb7a6401337a994d1f50f60a28fa05d90fa9dff3cf0b4cb1bd8101f"
 PREFILL_WORKER_SHA256 = "77b7f3ec1bf01198eae8a8cb5d006996d368f9cf7aab83c4d5115363cab07725"
+PCP_WORKER_SHA256 = "be2491817cccd7a236f5a4324df1d5fbaf863df0e3777fded57cb7d0cf3d8679"
 LAYOUT_BOOT = """import os,runpy,sys,tempfile
 from pathlib import Path
 path=Path(tempfile.mkdtemp(prefix="pilot-layout-"))
@@ -3627,9 +3628,79 @@ for p in files:
 print(json.dumps(rows,separators=(',',':')))"""
 
 
+PCP_MAX_SEQS = 16
+PCP_FLAGS = {"--attention-backend", "--kv-cache-dtype", "--block-size", "--max-num-seqs", "--enforce-eager",
+             "--worker-cls", "--tensor-parallel-size", "--prefill-context-parallel-size"}
+
+
+def pcp_cuda_device(gpu):
+    sm = gpu.get("compute_capability")
+    return (gpu.get("platform") == "cuda" and isinstance(sm, list) and len(sm) == 2
+            and all(type(v) is int for v in sm) and sm[0] == 9 and 0 <= sm[1] <= 9
+            and re.fullmatch(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", str(gpu.get("uuid"))) is not None)
+
+
+def uses_mla_pcp(image, serving):
+    return (image.get("engine") == "vllm" and image.get("platform") == "cuda"
+            and ((image.get("environment") or {}).get("packages") or {}).get("vllm") == "0.35.0"
+            and (serving.get("parallel") or {}).get("prefill_context_parallel_size", 1) > 1)
+
+
+def mla_pcp_placement(machine_fingerprint, gpu_ids, gpus):
+    selected = [gpu for gpu in gpus if gpu.get("index") in gpu_ids]
+    cards = {gpu["index"]: gpu for gpu in selected}
+    if (not re.fullmatch(r"[0-9a-f]{64}", str(machine_fingerprint)) or len(gpu_ids) != 2
+            or len(selected) != len(cards) or set(cards) != set(gpu_ids) or len(cards) != 2
+            or any(type(card["index"]) is not int or not pcp_cuda_device(card) for card in selected)):
+        raise ValueError("MLA PCP requires two observed Hopper GPU identities on the reviewed machine")
+    selected_uuids = {card["uuid"].lower() for card in selected}
+    if len(selected_uuids) != 2 or sum(str(card.get("uuid")).lower() in selected_uuids for card in gpus) != 2:
+        raise ValueError("MLA PCP physical GPU identities are ambiguous")
+    return {"machine_fingerprint": machine_fingerprint, "devices": [
+        {"gpu_id": index, "uuid": cards[index]["uuid"], "compute_capability": cards[index]["compute_capability"]} for index in gpu_ids]}
+
+
+def check_pcp_instance_budget(minimum, fraction, total, free):
+    if (not all(type(n) in (int, float) and math.isfinite(n) for n in (minimum, fraction, total, free))
+            or not 0 < fraction < 1 or not 0 < minimum <= fraction * total <= free <= total):
+        raise ValueError("MLA PCP instance memory budget is insufficient or unknown")
+
+
+def check_node_pcp_placement(request, visible_ids):
+    reviewed = request.get("reviewed_mla_pcp_placement")
+    if not isinstance(reviewed, dict) or not re.fullmatch(r"[a-f0-9]{32}", str(request.get("mla_pcp_grant_id"))):
+        raise ValueError("MLA PCP requires a reviewed physical GPU placement")
+    rows = command(["nvidia-smi", "--query-gpu=index,uuid,compute_cap,memory.total,memory.free", "--format=csv,noheader,nounits"], timeout=8).stdout.splitlines()
+    gpus = []
+    for row in rows:
+        fields = [field.strip() for field in row.split(",")]
+        if len(fields) != 5 or not re.fullmatch(r"[0-9]{1,5}", fields[0]):
+            raise ValueError("Cannot verify MLA PCP device identity")
+        sm = [int(v) for v in fields[2].split(".")] if re.fullmatch(r"[1-9][0-9]?\.[0-9]", fields[2]) else None
+        gpus.append({"index": int(fields[0]), "uuid": fields[1], "platform": "cuda", "compute_capability": sm})
+        if int(fields[0]) in request["gpu_ids"]:
+            total, free = (int(v) if re.fullmatch(r"[0-9]{1,10}", v) else None for v in fields[3:])
+            check_pcp_instance_budget(request.get("mla_pcp_min_instance_mib"), request["candidate"]["serving"]["mem_fraction_static"], total, free)
+    binding = mla_pcp_placement(identity(), request["gpu_ids"], gpus)
+    if digest(binding) != digest(reviewed) or [card["uuid"] for card in binding["devices"]] != visible_ids:
+        raise ValueError("MLA PCP device identity or compute capability differs from approval")
+
+
 def layout_observer_available(image, serving):
     environment = image.get("environment") or {}
     layout = serving.get("parallel")
+    if layout and layout.get("prefill_context_parallel_size", 1) > 1:
+        details = (environment.get("cli_diagnostics") or {}).get("vllm_server_help") or {}
+        return (image.get("platform") == "cuda" and image.get("engine") == "vllm"
+                and (environment.get("packages") or {}).get("vllm") == "0.35.0"
+                and serving.get("disable_cuda_graph") is True and serving.get("attention_backend") == "flashmla"
+                and "flashmla" in (image.get("stack_recipe") or {}).get("attention_backends", [])
+                and (layout.get("tensor_parallel_size"), layout["prefill_context_parallel_size"]) == (1, 2)
+                and layout.get("pipeline_parallel_size", 1) == layout.get("decode_context_parallel_size", 1) == 1
+                and not layout.get("enable_expert_parallel") and not layout.get("pipeline_layers")
+                and serving.get("prefill_token_budget") is None and not serving.get("speculative_algorithm")
+                and (environment.get("cli_checks") or {}).get("vllm_server_help") is True and details.get("status") == "ok"
+                and PCP_FLAGS.issubset(details.get("available_flags") or ()))
     return bool(layout and layout.get("prefill_context_parallel_size", 1) == 1
                 and serving.get("disable_cuda_graph") is True and image.get("engine") == "vllm"
                 and image.get("platform") == "cuda" and (environment.get("packages") or {}).get("vllm") == "0.10.2"
@@ -3651,6 +3722,8 @@ def observed_layout_command(command, candidate, image, source):
             raise ValueError("Layout observer differs from the image or reviewed recipe")
         return command
     expected = PREFILL_WORKER_SHA256 if candidate["serving"].get("prefill_token_budget") is not None else LAYOUT_WORKER_SHA256
+    if candidate["serving"]["parallel"].get("prefill_context_parallel_size", 1) > 1:
+        expected = PCP_WORKER_SHA256
     if (not isinstance(source, str) or hashlib.sha256(source.encode()).hexdigest() != expected
             or not re.fullmatch("[0-9a-f]{64}", str(candidate.get("digest")))
             or command[:3] != ["python3", "-m", "vllm.entrypoints.openai.api_server"]):
@@ -4007,6 +4080,12 @@ def ngram_supported(image):
 
 def scheduler_args(serving, engine, image=None):
     args = []
+    if (serving.get("parallel") or {}).get("prefill_context_parallel_size", 1) > 1 and (
+            ((image or {}).get("environment") or {}).get("packages") or {}).get("vllm") == "0.35.0":
+        if engine != "vllm" or not layout_observer_available(image, serving):
+            raise ValueError("PCP requires the reviewed two-rank FlashMLA recipe")
+        args.extend(["--block-size", "64", "--kv-cache-dtype", "auto", "--attention-backend", "FLASHMLA",
+                     "--max-num-seqs", str(PCP_MAX_SEQS)])
     budget = serving.get("prefill_token_budget")
     if budget is not None:
         layout = serving.get("parallel") or {}
@@ -4149,6 +4228,7 @@ def create_service(root, request, operation_id):
         raise ValueError("Weight loading mode differs from the reviewed task")
     if s.get("parallel") != request.get("reviewed_parallel"):
         raise ValueError("Candidate parallel layout differs from reviewed deployment")
+    mla_pcp = uses_mla_pcp({**request["image"], "engine": recipe.get("engine"), "platform": recipe.get("platform")}, s)
     if s.get("prefill_token_budget") != request.get("reviewed_prefill_token_budget"):
         raise ValueError("Prefill token budget differs from reviewed deployment")
     if calibration != (candidate.get("kind") == "capacity_calibration"):
@@ -4238,6 +4318,8 @@ def create_service(root, request, operation_id):
         args = ["--gpus", '"device=' + ",".join(devices) + '"']
         visible = "CUDA_VISIBLE_DEVICES"
         visible_ids = devices
+        if mla_pcp:
+            check_node_pcp_placement(request, visible_ids)
         if cuda_mode == "device-bind":
             mapping = {}
             for info in Path("/proc/driver/nvidia/gpus").glob("*/information"):
@@ -4496,6 +4578,10 @@ def create_service(root, request, operation_id):
         calibration_idle(record, reviewed, per_rank=True)
         if cancelled(root, operation_id, request["deadline"]):
             raise InterruptedError("Calibrated trial expired during device verification")
+    if mla_pcp:
+        check_node_pcp_placement(request, visible_ids)
+        if cancelled(root, operation_id, request["deadline"]):
+            raise InterruptedError("MLA PCP permission expired before launch")
     docker(["start", record["container_id"]])
     return wait_for_model(root, request, operation_id, record)
 

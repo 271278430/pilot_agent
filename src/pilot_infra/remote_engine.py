@@ -18,6 +18,7 @@ from .fleet_worker import (
     layout_observer_available,
     musa_allocator_profile,
     node_engine_command,
+    uses_mla_pcp,
 )
 from .resource_registry import ResourceRegistry
 from .store import digest
@@ -223,6 +224,13 @@ class RemoteEngine(SGLangEngine):
             if probe["boot_id"] != reviewed["boot_id"]:
                 raise ValueError("Calibrated trial node restarted before launch")
             request["trial_devices"] = reviewed
+        if action == "launch" and uses_mla_pcp(self.image, self.candidate.get("serving", {})):
+            reviewed = self.task.get("_mla_pcp_placement")
+            if not reviewed or reviewed["machine_fingerprint"] != self.executor["machine_identity"] or not self.task["plan"].get("authorization_id"):
+                raise ValueError("MLA PCP launch requires the reviewed GPU placement on this node")
+            request["reviewed_mla_pcp_placement"] = reviewed
+            request["mla_pcp_grant_id"] = self.task["plan"]["authorization_id"]
+            request["mla_pcp_min_instance_mib"] = self.task["_mla_pcp_min_instance_mib"]
         if action in {"launch", "calibrate"}:
             if action == "launch" and self.image.get("engine") == "vllm" and self.image.get("platform") == "cuda":
                 request["vllm_uuid_compat"] = Path(__file__).with_name("vllm_compat.py").read_text(encoding="utf-8")

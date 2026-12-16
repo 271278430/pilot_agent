@@ -15,6 +15,7 @@ from .benchmark import quality_summary
 from .engine import machine_probe
 from .fleet_worker import ADAPTER_RUNNER, validate_adapter_options
 from .process_engine import engine_for
+from .resource_service import observed_pcp_placement
 from .service import InfraService
 from .service_profile import ProfileRecoveryRequired
 from .stack_catalog import check_selected_devices
@@ -299,6 +300,11 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
             else machine_probe()
         )
         atomic_json(directory / "probe.json", probe)
+        if grant and "mla_pcp_placement" in grant:
+            if observed_pcp_placement(probe, owner["plan"]) != grant["mla_pcp_placement"]:
+                raise ValueError("MLA PCP 执行前观测的物理 GPU 或算力与审批不符")
+            engine.task["_mla_pcp_placement"] = grant["mla_pcp_placement"]
+            engine.task["_mla_pcp_min_instance_mib"] = grant["mla_pcp_min_instance_mib"]
         if driver_check:
             check_selected_devices(probe, owner["plan"]["gpu_ids"], image)
         if action == "stop":

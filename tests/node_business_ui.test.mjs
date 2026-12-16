@@ -11,7 +11,7 @@ const english=JSON.parse(readFileSync(new URL('../harness/runtime/plugins/brand/
 function fixture(handler,component,props={},language,timing={}){
  const values=[],effects=[],cleanups=[],calls=[],downloads=[],timers=new Set(),storage=new Map();let cursor=0,plugin,components,subscriptions=0,previousSubscriptions
  const React={createElement:(type,props,...children)=>({type,props:props??{},children}),useState:initial=>{const i=cursor++;if(!(i in values))values[i]=initial;return [values[i],v=>{values[i]=typeof v==='function'?v(values[i]):v}]},useRef:initial=>{const i=cursor++;return values[i]??={current:initial}},useEffect:(fn,deps)=>{const i=cursor++;if(!values[i]||deps.some((v,j)=>v!==values[i][j])){values[i]=deps;effects.push(()=>{cleanups[i]?.();cleanups[i]=fn()})}},useSyncExternalStore:(_subscribe,read)=>{subscriptions++;return read()}}
-const code=readFileSync(new URL('../harness/runtime/plugins/infra-domain/client.js',import.meta.url),'utf8').replace('function BuildWorkbench(', 'window.capture({OnlineServiceComparison,DistributedStandbyEnrollment,PairDraftAdoption,OnlineRequest,OrdinaryCandidatePicker,DistributedOnlineOperations,ServiceControlPanel,ServingObservation,ExpertRouting,RankActivity,WorkloadEfficiency,comparisonDetails,SoftwareRecipeForm,ServiceProfileEvidence,DockerControl,AssetWorkbench,NetworkWorkbench,DistributedWorkbench,DistributedPreparation,DistributedLiveProbe,PDSiteCheck,PDRecommendation,SavedLayoutDecisions,PairRetestPreview,ProfileResults,BuildWorkbench,Resources,CalibrationTask,Body});function BuildWorkbench(')
+const code=readFileSync(new URL('../harness/runtime/plugins/infra-domain/client.js',import.meta.url),'utf8').replace('function BuildWorkbench(', 'window.capture({OnlineServiceComparison,DistributedStandbyEnrollment,PairDraftAdoption,OnlineRequest,OrdinaryCandidatePicker,DistributedOnlineOperations,ServiceControlPanel,ServingObservation,ExpertRouting,PcpMeasurement,RankActivity,WorkloadEfficiency,comparisonDetails,SoftwareRecipeForm,ServiceProfileEvidence,DockerControl,AssetWorkbench,NetworkWorkbench,DistributedWorkbench,DistributedPreparation,DistributedLiveProbe,PDSiteCheck,PDRecommendation,SavedLayoutDecisions,PairRetestPreview,ProfileResults,BuildWorkbench,Resources,CalibrationTask,Body});function BuildWorkbench(')
  vm.runInNewContext(code,{window:{__pilotEnglish:english,__ModuleLoader__:{load:p=>{plugin=p}},capture:v=>{components=v}},localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},document:{addEventListener(){},removeEventListener(){},createElement:()=>({remove(){},click(){downloads.push({filename:this.download,href:this.href,blob:resolveObjectURL(this.href)})}}),head:{append(){}}},crypto:globalThis.crypto,setInterval:fn=>{timers.add(fn);return fn},clearInterval:fn=>timers.delete(fn),setTimeout:fn=>fn(),clearTimeout(){},atob:globalThis.atob,structuredClone,Uint8Array,Date,Blob,URL,...timing})
  plugin.factory(()=>React).apply({locale:language?{getSnapshot:()=>({active:language}),subscribe:()=>()=>{}}:undefined,effect:fn=>fn(),slots:{inject:(_s,fn)=>fn(),register(){}},sidebarRightTabs:{register(){}},uiConversation:{events:{register(){}}},connection:{rpc:{call:async(_p,op,payload)=>{calls.push({op,payload});return handler(op,payload)}}}})
  return {calls,downloads,tick:()=>{for(const fn of timers)fn()},render:()=>{
@@ -1137,6 +1137,21 @@ test('resource selection shows scoped PCP eligibility without creating an execut
  }
 })
 
+test('FlashMLA task and comparison evidence distinguishes the short probe from the workload cache budget',()=>{
+ for(const language of ['zh','en']){
+  const tr=x=>language==='en'?english[x]??x:x
+  const value={input_tokens:32,output_tokens:2,decode_owner_rank:0,replicated_kv_layers:3,kv_replica_ranks:[0,1],cache_sha256_by_phase:['a'.repeat(64),'b'.repeat(64)]}
+  const budgets=[0,1].map(rank=>({rank,allocated_kv_bytes:6000,required_kv_bytes:5500}))
+  const show=(v,b)=>text(fixture(()=>{},'PcpMeasurement',{value:v,budgets:b},language).render())
+  const rendered=show(value,budgets)
+  assert.ok(rendered.includes(tr('探针输入／输出 token')+' · 32 / 2')&&rendered.includes(tr('两卡均已核对的 KV 层数')+' · 3'))
+  assert.ok(rendered.includes('Rank 1')&&rendered.includes('6000 / 5500'))
+  for(const bad of [show({...value,kv_replica_ranks:[0,0]},budgets),show(value,budgets.slice(1)),show(value,[budgets[0],{...budgets[1],allocated_kv_bytes:30}])]){
+   assert.ok(bad.includes(tr('缺测'))&&!bad.includes('6000 / 5500'))
+  }
+ }
+})
+
 test('resource selection opens the matching CUDA Ray draft for review in both languages',async()=>{
  for(const language of ['en','zh']){
   const tr=key=>language==='en'?english[key]:key,id='a'.repeat(32),opened=[]
@@ -1382,6 +1397,72 @@ test('single-node capacity estimates submit the reviewed workload once and open 
   const decision=review.calls.find(c=>c.op==='resource-decision')
   assert.equal(decision.payload.proposal_id,saved.id);assert.equal(decision.payload.expected_digest,saved.digest)
   assert.ok(!review.calls.some(c=>c.op==='resource-execute'))
+ }
+})
+
+test('MLA PCP recommendation, adoption and resource review bind each physical rank and its workload budget',async()=>{
+ for(const language of ['zh','en']){
+  const tr=k=>language==='zh'?k:english[k],model='deepseek',image='cuda-vllm',root='pcp-session',gpu_ids=[4,2]
+  const evidence={model_manifest_sha256:'a'.repeat(64),image_digest:'sha256:'+'b'.repeat(64),observation_digest:'c'.repeat(64)}
+  const node={role:'serve',server_id:server.id,gpu_ids,model_asset:model,image_asset:image}
+  const layout={tensor_parallel_size:1,prefill_context_parallel_size:2}
+  const plan={kind:'deploy_verify',title:'Inference baseline',goal:'Measure quality at the selected load.',machine_id:server.id,gpu_ids,
+   model_asset:model,image_asset:image,deadline_seconds:120,serving:{context_length:8192,attention_backend:'flashmla',disable_cuda_graph:true,mem_fraction_static:0.3,parallel:layout},
+   workload:{input_lengths:[1024],max_new_tokens:48,concurrency:[2],requests_per_case:4}}
+  const proposal={plan,limits:{cpu_cores:2,memory_gib:4,disk_gib:1,duration_seconds:120},reason:'Measure a resource-matched baseline.',recommendation_evidence:evidence}
+  const geometry={placement:'planned',world_size:2,ranks:gpu_ids.map((gpu_id,rank)=>({gpu_id,rank,prefill_context_rank:rank,server_id:server.id}))}
+  const placement={machine_fingerprint:'f'.repeat(64),devices:gpu_ids.map(gpu_id=>({gpu_id,uuid:'GPU-00000000-0000-0000-0000-00000000000'+gpu_id,compute_capability:[9,0]}))}
+  const capacity={model_manifest_sha256:evidence.model_manifest_sha256,image_digest:evidence.image_digest,context_length:8192,concurrency:2,
+   ...layout,cache_dtype:'torch.bfloat16',cache_block_size:64,layers:4,required_cache_blocks:257,cache_bytes_per_block_per_rank:294912,
+   required_kv_bytes_per_rank:257*294912,planning_static_mib_per_rank:1200.5,planning_instance_mib_per_rank:3248.5}
+  const row={topology:'single_node_pcp',basis:'capacity_estimate',engine:'vllm',nodes:[node],total_gpus:2,tensor_parallel_size:1,parallel_layout:geometry,
+   mla_pcp_capacity:capacity,mla_pcp_placement:placement,mem_fraction_static:0.3,memory_parameter:'--gpu-memory-utilization',proposal_template:proposal}
+  const advice={objective:'resource_efficiency',preferred:row,alternatives:[],blocking_checks:[],context_length:8192,concurrency:2,
+   status:'baseline_available',next_experiment:'compare_goodput'}
+  const saved={...proposal,root_session:root,server_id:server.id,id:'8'.repeat(32),digest:'7'.repeat(64),capacity_rule:'vllm-035-mla-pcp-budget-v1',
+   status:'pending',review_expires_at:Date.now()/1000+120,mla_pcp_capacity:capacity,mla_pcp_placement:placement,
+   assets:{image:{engine:'vllm',platform:'cuda',environment:{packages:{vllm:'0.35.0'}},digest:evidence.image_digest},
+    model:{manifest_digest:evidence.model_manifest_sha256},parallel_layout:geometry}}
+  let receipt=saved,opened
+  const ui=fixture(op=>{
+   if(op==='distributed-readiness')return {ok:true,value:{model_asset:model,model_manifest_digest:evidence.model_manifest_sha256,deployment_advice:advice}}
+   if(op==='new-session')return {ok:true,value:{sessionId:root}}
+   assert.equal(op,'resource-propose');return {ok:true,value:receipt}
+  },'PDRecommendation',{models:[{id:model}],servers:[server],tasks:[],openProposal:r=>opened=r},language)
+  const catalog={servers:[],assets:{models:[],images:[],machines:[]},proposals:[saved],audit:[]}
+  const review=fixture(()=>({ok:true,value:catalog}),'Resources',{},language)
+  review.render();await settle()
+  const button=(view,key)=>nodes(view.render()).find(n=>n.type==='button'&&text(n)===tr(key))
+  nodes(ui.render()).find(n=>n.props.list).props.onChange({target:{value:model}})
+  const compare=()=>button(ui,'比较当前条件').props.onClick()
+  await compare()
+  const panel=view=>nodes(view.render()).find(n=>n.type==='details'&&text(n.children[0])===tr('MLA PCP 逐卡预算与算力'))
+  for(const view of [review,ui]){
+   const details=panel(view);assert.ok(details)
+   for(const [rank,card] of placement.devices.entries()){
+    const line=nodes(details).find(n=>n.type==='p'&&text(n).includes('Rank '+rank+' · GPU '+card.gpu_id+' · SM 9.0'))
+    for(const token of [card.uuid,tr('负载所需 KV')+' 72.28 MiB',tr('计划实例预算下限')+' 3248.50 MiB'])assert.ok(text(line).includes(token),token)
+   }
+  }
+  assert.equal(button(review,'批准此方案一次').props.disabled,false)
+  for(const change of [{mla_pcp_capacity:{...capacity,required_kv_bytes_per_rank:42}},{mla_pcp_placement:{...placement,devices:[...placement.devices].reverse()}},{mla_pcp_placement:null}]){
+   advice.preferred={...row,...change};catalog.proposals=[{...saved,...change}];await compare()
+   assert.equal(button(ui,'提交部署试跑申请'),undefined)
+   for(const view of [review,ui])assert.ok(text(panel(view)).includes(tr('无法核对两张卡的身份、算力或逐卡预算。')))
+   assert.equal(button(review,'批准此方案一次').props.disabled,true)
+  }
+  advice.preferred=row;await compare()
+  for(const change of [{mla_pcp_placement:{...placement,devices:[placement.devices[0],{...placement.devices[1],compute_capability:[9,1]}]}},
+   {mla_pcp_capacity:{...capacity,planning_static_mib_per_rank:1210.5,planning_instance_mib_per_rank:3258.5}},{capacity_rule:'vllm-instance-budget-v1'}]){
+   receipt={...saved,...change};await button(ui,'提交部署试跑申请').props.onClick()
+   assert.ok(text(ui.render()).includes(tr('请重新核对部署试跑申请的会话与回执。')))
+   assert.equal(button(ui,'查看这份部署试跑申请'),undefined)
+  }
+  receipt=saved;await button(ui,'提交部署试跑申请').props.onClick();button(ui,'查看这份部署试跑申请').props.onClick()
+  assert.deepEqual({...opened},{id:saved.id,root_session:root})
+  catalog.proposals=[{...saved,status:'approved',mla_pcp_capacity:null}]
+  assert.equal(button(review,'生成待启动任务').props.disabled,true)
+  catalog.proposals=[{...saved,status:'approved'}];assert.equal(button(review,'生成待启动任务').props.disabled,false)
  }
 })
 

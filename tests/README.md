@@ -102,6 +102,7 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_live_app_acceptance.py](test_live_app_acceptance.py) | 验证实时 应用 验收相关行为与边界。 |
 | [test_mcp_http.py](test_mcp_http.py) | 验证MCP HTTP相关行为与边界。 |
 | [test_mcp_official_host.py](test_mcp_official_host.py) | 验证MCP 官方 主控相关行为与边界。 |
+| [test_mla_pcp_capacity.py](test_mla_pcp_capacity.py) | 验证 FlashMLA 逐卡预算、设备算力、清单身份和部署审批。 |
 | [test_model_protocol.py](test_model_protocol.py) | 验证模型 协议相关行为与边界。 |
 | [test_multimodal_host.py](test_multimodal_host.py) | 验证多模态 主控相关行为与边界。 |
 | [test_musa_devices.py](test_musa_devices.py) | 验证MUSA 设备相关行为与边界。 |
@@ -183,6 +184,8 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_tools.py](test_tools.py) | 验证工具相关行为与边界。 |
 | [test_usage_guide.py](test_usage_guide.py) | 验证使用说明 指南相关行为与边界。 |
 | [test_vllm_image_compat.py](test_vllm_image_compat.py) | 验证vLLM 镜像 兼容性相关行为与边界。 |
+| [test_vllm_pcp_measurement.py](test_vllm_pcp_measurement.py) | 通过本机流式请求验证双卡采集、归档复算和错卡、错 token 反例。 |
+| [test_vllm_pcp_worker.py](test_vllm_pcp_worker.py) | 回放固定 vLLM 的上下文分片和缓存写入，验证请求、采样与双卡原件。 |
 | [test_wheel_abi.py](test_wheel_abi.py) | 验证wheel abi相关行为与边界。 |
 | [test_wheel_cache.py](test_wheel_cache.py) | 验证wheel cache相关行为与边界。 |
 | [test_workbench_profiling.py](test_workbench_profiling.py) | 验证工作台 profiling相关行为与边界。 |

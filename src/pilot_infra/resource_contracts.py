@@ -9,7 +9,8 @@ from .contracts import Contract, InfraPlan
 
 PidLimit = Annotated[int, Field(strict=True, ge=64, le=1024)]
 PROPOSAL_SCOPE_FIELDS = ("plan", "limits", "server_id", "server_revision", "policy_revision", "observation_id",
-                         "observation_digest", "assets", "root_session", "capacity_rule", "recommendation_evidence", "pipeline_memory")
+                         "observation_digest", "assets", "root_session", "capacity_rule", "recommendation_evidence", "pipeline_memory",
+                         "mla_pcp_capacity", "mla_pcp_placement")
 
 
 class Endpoint(Contract):

@@ -8,10 +8,12 @@ from functools import cache
 from itertools import accumulate
 from pathlib import Path
 
+from .fleet_worker import PCP_MAX_SEQS, layout_observer_available, pcp_cuda_device, uses_mla_pcp
 from .stack_catalog import supported_devices
 from .store import digest
 
 GIB = 1024**3
+VLLM_RUNTIME_HEADROOM_MIB = 2048
 
 
 def gpu_occupancy_known(observation):
@@ -163,6 +165,83 @@ def hybrid_capacity(model, context, concurrency):
         "context_length": context, "concurrency": concurrency, "unknown": ["linear_state_pool", "runtime_peak_memory"],
         "next_check": "measure_state_pool",
     }
+
+
+def mla_pcp_capacity(model, image, context, concurrency, layout, *, block_size=64, max_num_seqs=None):
+    from .parallel_layout import dense_mla_pcp_geometry
+
+    if (not isinstance(model, dict) or not isinstance(image, dict) or not isinstance(layout, dict)
+            or model.get("basis", "current") != "current" or image.get("basis", "current") != "current" or not model.get("server_id")
+            or model["server_id"] != image.get("server_id") or image.get("engine") != "vllm" or image.get("platform") != "cuda"
+            or ((image.get("environment") or {}).get("packages") or {}).get("vllm") != "0.35.0"
+            or not re.fullmatch(r"sha256:[a-f0-9]{64}", str(image.get("digest")))
+            or type(block_size) is not int or block_size != 64
+            or any(type(n) is not int or not 1 <= n < 2**31 for n in (context, concurrency))
+            or max_num_seqs is not None and (type(max_num_seqs) is not int or not concurrency <= max_num_seqs <= 65536)):
+        return None
+    tp, pcp = layout.get("tensor_parallel_size"), layout.get("prefill_context_parallel_size")
+    if (any(type(n) is not int or not 1 <= n <= 8 for n in (tp, pcp)) or pcp < 2 or tp * pcp > 8
+            or any(type(layout.get(k, 1)) is not int or layout.get(k, 1) != 1 for k in ("pipeline_parallel_size", "decode_context_parallel_size"))
+            or layout.get("enable_expert_parallel", False) is not False or layout.get("pipeline_layers")):
+        return None
+    manifest = model.get("manifest")
+    if (not isinstance(manifest, dict) or model.get("manifest_digest") != manifest.get("digest")
+            or not re.fullmatch(r"[a-f0-9]{64}", str(manifest.get("digest")))):
+        return None
+    config = manifest.get("config")
+    geometry = dense_mla_pcp_geometry(config)
+    if not geometry or geometry["layers"] > 256 or geometry["query_heads"] % tp or not (limit := model_context_limit(config)) or context > limit:
+        return None
+    weights = manifest_weight_bytes(manifest)
+    if not weights:
+        return None
+    layers = geometry["layers"]
+    token_bytes = 2 * (geometry["latent_width"] + geometry["rope_width"])
+    block_bytes = block_size * token_bytes * layers
+    blocks_per_request = (context + block_size - 1) // block_size
+    required_blocks = concurrency * blocks_per_request + 1
+    workspace_rows = None if max_num_seqs is None else min(max(8 * context, 4 * max_num_seqs * block_size), 65536)
+    workspace_bytes = None if workspace_rows is None else ((workspace_rows + block_size - 1) // block_size) * block_size * token_bytes
+    workspace_bound = 65536 * token_bytes
+    planning_static = (weights + required_blocks * block_bytes + (workspace_bytes or workspace_bound)) * 1.1 / 1024**2
+    return {"model_manifest_sha256": manifest["digest"], "image_digest": image["digest"], "tensor_parallel_size": tp,
+            "prefill_context_parallel_size": pcp, "context_length": context, "concurrency": concurrency, "cache_dtype": "torch.bfloat16",
+            **geometry, "cache_block_size": block_size, "cache_bytes_per_layer_token": token_bytes, "cache_bytes_per_block_per_rank": block_bytes,
+            "blocks_per_request": blocks_per_request, "reserved_null_blocks": 1, "required_cache_blocks": required_blocks,
+            "required_kv_bytes_per_rank": required_blocks * block_bytes, "checkpoint_bytes_per_pcp_group": weights,
+            "chunked_prefill_workspace_bytes_per_builder": workspace_bytes, "chunked_prefill_workspace_upper_bound_bytes_per_builder": workspace_bound,
+            "planning_static_mib_per_rank": planning_static, "planning_instance_mib_per_rank": planning_static + VLLM_RUNTIME_HEADROOM_MIB,
+            "missing_measurements": ["rank_weight_memory", "rank_non_kv_memory", "rank_cache_pool"]}
+
+
+def mla_pcp_rank_budgets(capacity, ranks):
+    count = capacity["tensor_parallel_size"] * capacity["prefill_context_parallel_size"]
+    if ((capacity["tensor_parallel_size"], capacity["prefill_context_parallel_size"]) != (1, 2)
+            or type(ranks) is not list or len(ranks) != count):
+        raise ValueError("MLA capacity requires every original PCP/TP rank")
+    measured = []
+    for rank, row in enumerate(ranks):
+        if (type(row) is not dict or type(row.get("rank")) is not int or row["rank"] != rank or type(row.get("pcp_rank")) is not int
+                or row["pcp_rank"] != rank or row.get("pcp_group") != list(range(count))
+                or any(type(n) is not int for n in row["pcp_group"]) or type(row.get("capacity")) is not dict):
+            raise ValueError("MLA capacity has a missing or repeated rank")
+        sample = row["capacity"]
+        fields = ("requested_memory", "model_memory_usage", "peak_activation_memory", "available_kv_cache_memory_bytes", "cache_num_blocks", "cache_block_size")
+        if (any(type(sample.get(k)) is not int or not 0 <= sample[k] < 2**63 for k in fields)
+                or sample.get("cache_dtype") != capacity["cache_dtype"] or sample["cache_block_size"] != capacity["cache_block_size"]):
+            raise ValueError("MLA rank profile or cache type differs from the reviewed layout")
+        requested, weights, peak, available, blocks = (sample[k] for k in fields[:5])
+        non_kv = requested - available
+        allocated = blocks * capacity["cache_bytes_per_block_per_rank"]
+        if (weights <= 0 or non_kv < weights + peak or blocks < capacity["required_cache_blocks"] or not 0 < allocated <= available
+                or measured and blocks != measured[0]["cache_num_blocks"]):
+            raise ValueError("MLA rank pool or profiled memory cannot cover the reviewed cache budget")
+        measured.append({"rank": rank, "tensor_rank": rank % capacity["tensor_parallel_size"],
+                         "prefill_context_rank": rank // capacity["tensor_parallel_size"], "requested_bytes": requested,
+                         "weight_bytes": weights, "peak_activation_bytes": peak, "profiled_non_kv_bytes": non_kv,
+                         "available_kv_bytes": available, "cache_num_blocks": blocks, "allocated_kv_bytes": allocated,
+                         "required_kv_bytes": capacity["required_kv_bytes_per_rank"]})
+    return measured
 
 
 def model_requirements(model, context, concurrency, *, pipeline=False):
@@ -591,7 +670,7 @@ def memory_budget_mib(engine, static, free, total):
     if engine == "sglang":
         return free, static, free - 2048
     if engine == "vllm":
-        return total, static + 2048, free
+        return total, static + VLLM_RUNTIME_HEADROOM_MIB, free
     raise ValueError("需要已核验的推理引擎以估算显存")
 
 
@@ -602,19 +681,39 @@ def suggested_fraction_bounds(engine, static, free, total):
     return (lower, upper) if lower <= upper else None
 
 
-def check_capacity(observation, plan, limits, model, root, engine=None, *, attention_tp_size=None):
+def check_capacity(observation, plan, limits, model, root, engine=None, *, attention_tp_size=None, image=None):
     layout = plan["serving"].get("parallel") or {}
     requirements = model_requirements(
         model, plan["serving"]["context_length"], max(plan["workload"]["concurrency"]), pipeline=layout.get("pipeline_parallel_size", 1) > 1
     )
     if observation.get("accelerator_platform") != "cuda":
         requirements.pop("pipeline_weights", None)
-    if not requirements["known"]:
+    capacity = None
+    gpus = {g["index"]: g for g in observation.get("gpus", [])}
+    if image and engine == "vllm" and uses_mla_pcp(image, plan["serving"]):
+        serving = plan["serving"]
+        if (observation.get("accelerator_platform") != "cuda" or image.get("server_id") != plan.get("machine_id")
+                or serving.get("attention_backend") != "flashmla" or serving.get("disable_cuda_graph") is not True
+                or serving.get("speculative_algorithm") or not layout_observer_available(image, serving)
+                or (layout.get("tensor_parallel_size"), layout.get("prefill_context_parallel_size")) != (1, 2)
+                or any(type(n) is not int or not 1 <= n <= PCP_MAX_SEQS for n in plan["workload"]["concurrency"])
+                or any(not pcp_cuda_device(gpus.get(device) or {}) for device in plan["gpu_ids"])):
+            raise ValueError("MLA PCP 需要固定的 eager FlashMLA 配方、采集器和两张已观测的 Hopper GPU")
+        capacity = mla_pcp_capacity(model, image, serving["context_length"], max(plan["workload"]["concurrency"]), layout, max_num_seqs=PCP_MAX_SEQS)
+        if capacity is None:
+            raise ValueError("MLA PCP 容量缺少同节点已核验的 BF16 模型清单、负载或原生缓存布局")
+    if not requirements["known"] and capacity is None:
         if "混合注意力" in requirements.get("reason", "") or "MLA" in requirements.get("reason", ""):
             raise ValueError(requirements["reason"])
         raise ValueError("模型KV配置缺失，不能批准容量未知的执行方案；" + requirements.get("reason", "未知"))
-    gpus = {g["index"]: g for g in observation.get("gpus", [])}
-    budgets, pipeline = layout_memory(requirements, len(plan["gpu_ids"]), layout, attention_tp_size if engine == "sglang" else None)
+    if capacity is None:
+        budgets, pipeline = layout_memory(requirements, len(plan["gpu_ids"]), layout, attention_tp_size if engine == "sglang" else None)
+    else:
+        count = capacity["tensor_parallel_size"] * capacity["prefill_context_parallel_size"]
+        if len(plan["gpu_ids"]) != count or len(set(plan["gpu_ids"])) != count:
+            raise ValueError("MLA PCP/TP 布局与授权物理设备不符")
+        budgets, pipeline = [capacity["planning_static_mib_per_rank"]] * count, None
+        requirements = {"known": True, "mla_pcp_capacity": capacity, "reason": "按角色逐卡估算，运行时权重、工作区和缓存池需由原作业复核"}
     for device, static in zip(plan["gpu_ids"], budgets, strict=True):
         gpu = gpus.get(device)
         if not gpu or gpu.get("platform") not in {"cuda", "musa"}:

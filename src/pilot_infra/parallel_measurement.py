@@ -6,20 +6,35 @@ from itertools import accumulate, pairwise
 from pathlib import Path
 
 from . import benchmark
-from .fleet_worker import layout_observer_available
+from .fleet_worker import PCP_MAX_SEQS, layout_observer_available
 from .inference_http import request
 from .inference_stream import GenerationStream
 from .parallel_layout import single_layout
+from .resource_assessment import mla_pcp_capacity
 from .store import digest
+from .vllm_pcp_measurement import pcp_probe_payload, verify_pcp_layout
 
 
 def observer_source(serving=None):
-    worker = "vllm_prefill_worker.py" if (serving or {}).get("prefill_token_budget") is not None else "vllm_layout_worker.py"
+    serving = serving or {}
+    if (serving.get("parallel") or {}).get("prefill_context_parallel_size", 1) > 1:
+        worker = "vllm_pcp_worker.py"
+    else:
+        worker = "vllm_prefill_worker.py" if serving.get("prefill_token_budget") is not None else "vllm_layout_worker.py"
     return Path(__file__).with_name(worker).read_text(encoding="utf-8")
 
 
 def layout_protocol(serving):
+    if (serving.get("parallel") or {}).get("prefill_context_parallel_size", 1) > 1:
+        return "vllm-0.35-flashmla-pcp2-prefill32-decode1-v1"
     return "vllm-v1-eager-chunked-prefill-v1" if serving.get("prefill_token_budget") is not None else "vllm-v1-eager-prefill32-decode1"
+
+
+def pcp_capacity_for_plan(plan, model, image):
+    serving = plan["serving"]
+    if (serving.get("parallel") or {}).get("prefill_context_parallel_size", 1) > 1:
+        return mla_pcp_capacity(model, image, serving["context_length"], max(plan["workload"]["concurrency"]),
+                                serving["parallel"], max_num_seqs=PCP_MAX_SEQS)
 
 
 def prefill_prompt(plan, vocabulary):
@@ -192,12 +207,14 @@ def verify_prefill(plan, geometry, candidate, sample_id, capture, prompt):
     return {"status": "captured", "ranks": ranks, "prefill_measurement": summary}
 
 
-def verify_layout(plan, geometry, candidate, sample, capture, vocabulary=None, *, archived_routing=None):
+def verify_layout(plan, geometry, candidate, sample, capture, vocabulary=None, *, archived_routing=None, capacity=None):
     settings = plan["serving"]["parallel"]
+    if settings.get("prefill_context_parallel_size", 1) > 1:
+        require(capacity is not None, "prefill_context_observer_unavailable")
+        return verify_pcp_layout(plan, geometry, candidate, sample, capture, vocabulary, capacity)
     sample_id, tokens = sample["client_request_id"], sample["input_tokens"]
     chunked = plan["serving"].get("prefill_token_budget") is not None
     expected_tokens = max(plan["workload"]["input_lengths"]) if chunked else 32
-    require(settings.get("prefill_context_parallel_size", 1) == 1, "prefill_context_observer_unavailable")
     require(sample.get("ok") is True and integer(tokens) and tokens == expected_tokens and type(sample.get("output_tokens")) is int
             and sample["output_tokens"] == 2, "probe_token_usage")
     require(re.fullmatch("pilot-" + candidate[:16] + "-[0-9a-f]{32}", sample_id), "probe_identity")
@@ -310,16 +327,19 @@ def verify_layout(plan, geometry, candidate, sample, capture, vocabulary=None, *
 def measure_layout(engine, identity, guard, vocabulary, test_plan=None):
     candidate = engine.candidate
     settings = candidate["serving"]
-    if (settings.get("parallel") or {}).get("prefill_context_parallel_size", 1) > 1:
-        return {"status": "unconfirmed", "reason": "prefill_context_observer_unavailable"}
+    pcp = (settings.get("parallel") or {}).get("prefill_context_parallel_size", 1) > 1
     if not layout_observer_available(engine.image, settings):
-        return {"status": "unconfirmed", "reason": "requires_cuda_vllm_0_10_2_eager_observer"}
+        return {"status": "unconfirmed", "reason": "prefill_context_observer_unavailable" if pcp else "requires_cuda_vllm_0_10_2_eager_observer"}
     plan = {**(test_plan or engine.task["plan"]), "serving": settings}
+    capacity = pcp_capacity_for_plan(plan, engine.model, engine.image)
+    if pcp and capacity is None:
+        return {"status": "unconfirmed", "reason": "pcp_capacity_unverified"}
     nonce = "pilot-" + candidate["digest"][:16] + "-" + uuid.uuid4().hex
     chunked = settings.get("prefill_token_budget") is not None
     prompt = prefill_prompt(plan, vocabulary) if chunked else benchmark.input_tokens(
         32, {"cache_mode": "cold", "seed": 17}, "parallel-forward", vocabulary)
-    sample = request(engine.endpoint() + "/v1/completions", probe_payload(engine.model["id"], nonce, prompt, chunked), guard=guard, client_request_id=nonce,
+    payload = pcp_probe_payload(engine.model["id"], nonce, prompt) if pcp else probe_payload(engine.model["id"], nonce, prompt, chunked)
+    sample = request(engine.endpoint() + "/v1/completions", payload, guard=guard, client_request_id=nonce,
                      **({"timeout": plan["workload"]["timeout_seconds"]} if chunked else {}))
     report = {"status": "unconfirmed", "candidate_digest": candidate["digest"], "container_id": identity["container_id"],
               "job_id": engine.task.get("_operation_id"), "protocol": layout_protocol(settings), "sample": sample}
@@ -327,7 +347,10 @@ def measure_layout(engine, identity, guard, vocabulary, test_plan=None):
         geometry = single_layout(plan, engine.model, engine.image)
         capture = engine.layout_trace(nonce, identity)
         report.update(raw=capture, raw_sha256=digest(capture))
-        report.update(verify_layout(plan, geometry, candidate["digest"], sample, capture, vocabulary))
+        if pcp:
+            field = "device_uuid_digest" if identity.get("runtime") == "docker" else "cuda_visible_devices_sha256"
+            require(identity.get(field) == digest(capture["gpu_uuids"]), "device_mismatch")
+        report.update(verify_layout(plan, geometry, candidate["digest"], sample, capture, vocabulary, capacity=capacity))
         recommendation = report.get("pipeline_recommendation")
         if recommendation and recommendation["pipeline_layers"] != geometry["pipeline_layers"]:
             new_layout = {**settings["parallel"], "pipeline_layers": recommendation["pipeline_layers"]}

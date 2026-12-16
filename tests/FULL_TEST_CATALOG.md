@@ -9,7 +9,7 @@
 下方 Python 数字是静态定义数量，参数化后的实际用例数以 pytest 结果为准。
 自动化测试中的模拟和条件跳过不等于真实模型、GPU 或远端业务验收。
 
-Python 测试脚本：148；Node 测试脚本：24；辅助脚本：11。
+Python 测试脚本：151；Node 测试脚本：24；辅助脚本：11。
 
 ## Python 功能与业务回归
 
@@ -56,7 +56,7 @@ Python 测试脚本：148；Node 测试脚本：24；辅助脚本：11。
 - [test_full_project_check.py](test_full_project_check.py)：18 个测试定义；The complete test entry discovers new scripts and detects a stale catalogue.
 - [test_git_environment.py](test_git_environment.py)：1 个测试定义；Inherited Git config must remain valid after MCP secret filtering.
 - [test_goal_applications.py](test_goal_applications.py)：8 个测试定义
-- [test_gpu_occupancy.py](test_gpu_occupancy.py)：8 个测试定义；GPU query failures never masquerade as an empty device.
+- [test_gpu_occupancy.py](test_gpu_occupancy.py)：9 个测试定义；GPU query failures never masquerade as an empty device.
 - [test_harness_host.py](test_harness_host.py)：14 个测试定义；Domain and real official Web behavior; scripted LLM is not a quality eval.
 - [test_harness_integration.py](test_harness_integration.py)：6 个测试定义
 - [test_host_settings.py](test_host_settings.py)：2 个测试定义；Actual installed Host registry, blank Sessions, CLI and cold restoration.
@@ -76,6 +76,7 @@ Python 测试脚本：148；Node 测试脚本：24；辅助脚本：11。
 - [test_live_app_acceptance.py](test_live_app_acceptance.py)：8 个测试定义
 - [test_mcp_http.py](test_mcp_http.py)：1 个测试定义；Real Streamable HTTP discovery through the same official CLI client.
 - [test_mcp_official_host.py](test_mcp_official_host.py)：1 个测试定义；Scripted model, genuine native Host/MCP/approvals; no GPU or paid model.
+- [test_mla_pcp_capacity.py](test_mla_pcp_capacity.py)：8 个测试定义
 - [test_model_protocol.py](test_model_protocol.py)：3 个测试定义；Validate actual serialized semantic requests after changing model generation.
 - [test_multimodal_host.py](test_multimodal_host.py)：1 个测试定义；Installed native Host: actual image bytes on the wire, isolation and restore.
 - [test_musa_devices.py](test_musa_devices.py)：5 个测试定义；MUSA node access must match the selected GPU and its DRM render node.
@@ -109,7 +110,7 @@ Python 测试脚本：148；Node 测试脚本：24；辅助脚本：11。
 - [test_pd_site_check.py](test_pd_site_check.py)：5 个测试定义；Owner PD site diagnostics, fixed filesystem checks, peer identity and redacted responses.
 - [test_pd_site_content.py](test_pd_site_content.py)：4 个测试定义；Exercise the request buffer hooks on distinct byte-addressable source and destination pools.
 - [test_pd_site_control.py](test_pd_site_control.py)：15 个测试定义；Durable node control, partial submissions, expiry and the real Host wire contract.
-- [test_pd_site_decode.py](test_pd_site_decode.py)：15 个测试定义；CPU coverage for the dedicated Decode capture and host process-generation binding.
+- [test_pd_site_decode.py](test_pd_site_decode.py)：16 个测试定义；CPU coverage for the dedicated Decode capture and host process-generation binding.
 - [test_pd_site_docker.py](test_pd_site_docker.py)：27 个测试定义；Exercise the PD Docker lifecycle against daemon-shaped responses without taking a GPU.
 - [test_pd_site_lane.py](test_pd_site_lane.py)：4 个测试定义；Bind the CPU echo to a reviewed task, two original carriers and both byte directions.
 - [test_pd_site_model_elf.py](test_pd_site_model_elf.py)：7 个测试定义
@@ -121,7 +122,7 @@ Python 测试脚本：148；Node 测试脚本：24；辅助脚本：11。
 - [test_pd_site_probe.py](test_pd_site_probe.py)：8 个测试定义；Run the observer probe against a real loopback HTTP server with a fixture ownership record.
 - [test_pd_site_rdma_holder.py](test_pd_site_rdma_holder.py)：15 个测试定义
 - [test_pd_site_server.py](test_pd_site_server.py)：8 个测试定义；Exercise the node daemon's authenticated single-frame protocol and socket ownership.
-- [test_pd_site_serving.py](test_pd_site_serving.py)：16 个测试定义
+- [test_pd_site_serving.py](test_pd_site_serving.py)：18 个测试定义
 - [test_pd_staging_recovery.py](test_pd_staging_recovery.py)：2 个测试定义
 - [test_pd_standby.py](test_pd_standby.py)：7 个测试定义
 - [test_pd_state_batch_material.py](test_pd_state_batch_material.py)：5 个测试定义
@@ -157,6 +158,8 @@ Python 测试脚本：148；Node 测试脚本：24；辅助脚本：11。
 - [test_tools.py](test_tools.py)：8 个测试定义
 - [test_usage_guide.py](test_usage_guide.py)：9 个测试定义；Guide availability is a read projection, not execution or a grant.
 - [test_vllm_image_compat.py](test_vllm_image_compat.py)：6 个测试定义
+- [test_vllm_pcp_measurement.py](test_vllm_pcp_measurement.py)：3 个测试定义
+- [test_vllm_pcp_worker.py](test_vllm_pcp_worker.py)：2 个测试定义
 - [test_wheel_abi.py](test_wheel_abi.py)：5 个测试定义；Static wheel requirements compared with the Owner's recorded target-image inventory.
 - [test_wheel_cache.py](test_wheel_cache.py)：8 个测试定义；Owner wheel acquisition verifies the exact release, local content and private receipt.
 - [test_workbench_profiling.py](test_workbench_profiling.py)：6 个测试定义；GPU profile admission, candidate binding and device event interpretation.

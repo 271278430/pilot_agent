@@ -525,6 +525,10 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
             if evidence and evidence["manifest"]["digest"] == model_digest:
                 matches[key] = {**evidence, "server_id": server["id"], "revision": other.get("revision")}
     models, images = service.assets.projected()
+    for model in models:
+        match = matches.get(model["id"])
+        if match and match["server_id"] == model["server_id"]:
+            match["manifest_digest"] = model.get("manifest_digest")
     pending = {a["asset_id"] for a in registered_assets if a.get("operation_id")}
     images = [i for i in images if i["id"] not in pending]
     images_by_node = {(image["server_id"], image["id"]): image for image in images}

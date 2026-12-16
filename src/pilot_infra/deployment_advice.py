@@ -5,7 +5,12 @@ import re
 
 from .contracts import Workload, target_tokens
 from .distributed_preparation import runtime_preparation
-from .fleet_worker import layout_observer_available
+from .fleet_worker import (
+    PCP_MAX_SEQS,
+    layout_observer_available,
+    mla_pcp_placement,
+    pcp_cuda_device,
+)
 from .node_authority import allowed_operations
 from .parallel_layout import (
     candidate_layouts,
@@ -18,6 +23,7 @@ from .resource_assessment import (
     check_capacity,
     hybrid_capacity,
     layout_memory,
+    mla_pcp_capacity,
     model_requirements,
     pipeline_costs,
     pipeline_partition_with_budgets,
@@ -330,6 +336,24 @@ def calibrated_trial(target, model, observation, ttft_slo_ms):
                                   "reason": "Run an independent serving trial at the calibrated placement and workload."}}, None
 
 
+def _pcp_placement(image, model, devices, context, concurrency):
+    reason = prefill_context_readiness(image, model["manifest"]["config"])
+    if reason != "pcp_mla_capacity_and_capture_unverified":
+        return None, reason
+    layout = {"tensor_parallel_size": 1, "prefill_context_parallel_size": 2}
+    serving = {"parallel": layout, "disable_cuda_graph": True, "attention_backend": "flashmla"}
+    capacity = mla_pcp_capacity(model, image, context, concurrency, layout, max_num_seqs=PCP_MAX_SEQS)
+    if capacity is None:
+        return None, reason
+    if not layout_observer_available(image, serving):
+        return None, "pcp_flashmla_recipe_unverified"
+    eligible = [gpu for gpu in devices if pcp_cuda_device(gpu)]
+    if len(eligible) < 2:
+        return None, "pcp_flashmla_devices_unverified"
+    group = _gpu_group(image, eligible, [capacity["planning_static_mib_per_rank"]] * 2)
+    return ((layout, None, group), None) if group else (None, "pcp_rank_memory_insufficient")
+
+
 def single_node_candidates(request, server, row, observation, executor, matches, images, local_root, *, prefill_context_checks=None):
     policy = server["policy"]
     gaps = set(row["next_checks"]) & {"prepare_executor", "verify_node", "refresh_observation", "no_available_devices"}
@@ -356,18 +380,25 @@ def single_node_candidates(request, server, row, observation, executor, matches,
                 and g.get("platform") == observation["accelerator_platform"]]
     verified = [(i, devices) for i in images if i["server_id"] == server["id"] and (devices := supported_devices(i, eligible))
                 and _compatible_image(i, {**observation, "gpus": devices}, config, model["manifest"]["digest"])]
-    if context >= 8192 and prefill_context_checks is not None and observation["accelerator_platform"] == "cuda":
+    pcp_options = {}
+    if context >= 8192 and observation["accelerator_platform"] == "cuda":
         for image, devices in verified:
             if image["engine"] != "vllm" or "tensor_parallel" not in image["stack_recipe"]["capabilities"]:
                 continue
             limit = min(8, len(devices))
             ranks = [n for n in range(2, limit + 1, 2) if request.single_node_gpu_count in (None, n)]
             if ranks:
-                prefill_context_checks.append({"server_id": server["id"], "model_asset": asset, "image_asset": image["id"],
-                    "engine_version": (image["environment"].get("packages") or {}).get("vllm"),
-                    "reason": prefill_context_readiness(image, config), "topologies": [
-                        "single_node_pcp", *(["single_node_mixed"] if any(n % 4 == 0 for n in ranks) else [])]})
-    if not requirements["known"] and not capacity:
+                selection, reason = _pcp_placement(image, model, devices, context, concurrency)
+                if selection and 2 in ranks:
+                    pcp_options[image["id"]] = selection
+                missing = [] if selection and 2 in ranks else ["single_node_pcp"]
+                if any(n % 4 == 0 for n in ranks):
+                    missing.append("single_node_mixed")
+                if missing and prefill_context_checks is not None:
+                    prefill_context_checks.append({"server_id": server["id"], "model_asset": asset, "image_asset": image["id"],
+                        "engine_version": (image["environment"].get("packages") or {}).get("vllm"),
+                        "reason": reason or "pcp_other_layout_unverified", "topologies": missing})
+    if not requirements["known"] and not capacity and not pcp_options:
         return [], {requirements.get("check") or ("measure_state_pool" if requirements.get("attention_geometry") else "inspect_cache_layout")}, []
     root = local_root if server["connection"]["transport"] == "local" else executor["root"]
     limits = suggested_host_limits(policy, observation.get("cpu") or {}, observation.get("memory") or {},
@@ -408,9 +439,13 @@ def single_node_candidates(request, server, row, observation, executor, matches,
         layouts = ((ranks, topology, layout) for ranks in range(1, max_ranks + 1) if request.single_node_gpu_count in (None, ranks)
                    for topology, layout in candidate_layouts(ranks, config, context, verified_pipeline=bool(requirements.get("pipeline_weights")))
                    if layout is None or (image["engine"] == "vllm" and image.get("environment", {}).get("cli_checks", {}).get("vllm_server_help") is True))
+        if not requirements["known"]:
+            selected = pcp_options.get(image["id"])
+            layouts = [(2, "single_node_pcp", selected[0])] if selected else ()
         for ranks, topology, layout in layouts:
             tensor_ranks = layout["tensor_parallel_size"] if layout else ranks
-            selection = _placement_for_layout(image, devices, requirements, ranks, layout)
+            pcp = topology == "single_node_pcp"
+            selection = pcp_options[image["id"]] if pcp else _placement_for_layout(image, devices, requirements, ranks, layout)
             if not selection:
                 continue
             layout, pipeline, group = selection
@@ -422,7 +457,8 @@ def single_node_candidates(request, server, row, observation, executor, matches,
                 "deadline_seconds": limits["duration_seconds"],
                 "serving": {"context_length": context, "mem_fraction_static": fraction,
                             **({"max_new_tokens": output_tokens} if request.output_tokens is not None else {}),
-                            "attention_backend": stack["attention_backends"][0]},
+                            **({"attention_backend": "flashmla", "disable_cuda_graph": True} if pcp else
+                               {"attention_backend": stack["attention_backends"][0]})},
                 "workload": {"concurrency": [concurrency], "input_lengths": [input_tokens],
                              "requests_per_case": max(4, concurrency), "max_new_tokens": output_tokens},
             }
@@ -443,11 +479,15 @@ def single_node_candidates(request, server, row, observation, executor, matches,
             if geometry:
                 reference = layout_reference(plan["serving"]["parallel"], geometry)
                 plan["serving"]["parallel"] = reference["parallel"]
-                reference.update(parallel_layout=geometry, rank_capture_available=observe_ranks)
+                reference.update(parallel_layout=geometry, rank_capture_available=pcp or observe_ranks)
             if pipeline:
                 reference["pipeline_memory"] = pipeline
             try:
-                check_capacity(observation, plan, limits, model, root, image["engine"])
+                checked = check_capacity(observation, plan, limits, model, root, image["engine"], image=image)
+                if pcp:
+                    reference["mla_pcp_capacity"] = checked["mla_pcp_capacity"]
+                    reference["mla_pcp_placement"] = mla_pcp_placement((observation.get("identity") or {}).get("machine_fingerprint"),
+                                                                       ids, observation["gpus"])
             except ValueError:
                 continue
             evidence = {"model_manifest_sha256": model["manifest"]["digest"], "image_digest": image["digest"],

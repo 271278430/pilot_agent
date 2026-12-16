@@ -179,6 +179,8 @@
 | [usage_guide.py](usage_guide.py) | One business guide shared by the settings page and generated Markdown. |
 | [vllm_compat.py](vllm_compat.py) | Verify CUDA device UUIDs and adapt versioned vLLM NVML lookups. |
 | [vllm_layout_worker.py](vllm_layout_worker.py) | 在固定版本的 vLLM worker 上记录前向、层、上下文及专家事件。 |
+| [vllm_pcp_measurement.py](vllm_pcp_measurement.py) | 按原请求、两张卡和冻结容量核对上下文并行探针，并返回已测范围。 |
+| [vllm_pcp_worker.py](vllm_pcp_worker.py) | 在固定 FlashMLA 前向中读取两张卡的查询位置、集合通信、缓存内容和引擎容量。 |
 | [vllm_prefill_worker.py](vllm_prefill_worker.py) | 在固定 CUDA vLLM 前向中记录实际输入分块、分配器峰值和 TP 集合操作的输入字节。 |
 | [wheel_abi.py](wheel_abi.py) | 静态读取缓存 wheel 中指定 ELF 的依赖，按目标镜像已观测到的动态库名称逐项比对。 |
 | [wheel_cache.py](wheel_cache.py) | 按明确版本、Python ABI 和平台从 PyPI 获取 wheel，核对字节数和摘要，保留来源回执。 |

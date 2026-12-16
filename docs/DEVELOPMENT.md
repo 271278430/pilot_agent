@@ -34,6 +34,8 @@ node harness/runtime/session-repair-store.mjs --apply
 
 Linux CI 会用 `tests/sandbox_mcp_fixture.py` 构建测试镜像，将完整本机镜像 ID 传给 `PILOT_TEST_MCP_IMAGE`。该用例通过原生 MCP 验证两个会话的工作区隔离、只读输入、环境变量、网络限制和取消清理。普通开发机没有配置测试镜像时，这项会标为跳过。
 
+复跑 FlashMLA 的上游算子时，将 `PILOT_TEST_VLLM_035_ROOT` 指向 vLLM 0.35.0 源码包里的 `vllm` 目录，用有 PyTorch 和 NumPy 的解释器运行 `python -m pytest --noconftest -q tests/test_vllm_pcp_worker.py`。测试逐文件核对摘要，在 CPU 的 BF16 张量上复放查询分片、集合通信和缓存写入。普通项目环境可直接运行 `tests/test_vllm_pcp_measurement.py` 验证本机 HTTP/SSE 和 Host 归档。
+
 将本轮文件暂存后，用 `python scripts/check_publication.py` 检查索引与工作区。创建提交后再运行 `python scripts/check_publication.py --history origin/main..HEAD`，同时核对本地待推送的提交、文件名和中途删除的内容。首次审计整个仓库时使用 `--history`。
 
 要以 GitHub 的隐私邮箱发布，可在本仓库配置 Git 的 `user.email`，再运行 `python scripts/check_publication.py --history origin/main..HEAD --github-noreply`。它会逐条检查待推送提交的作者与提交者，包括后来被覆盖的旧提交，输出只标明受影响的提交与字段。

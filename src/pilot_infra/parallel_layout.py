@@ -10,6 +10,8 @@ from .store import digest
 
 
 def mla_prefill_context_check(config, dcp=1):
+    if not isinstance(config, dict):
+        return "pcp_model_unverified"
     text = config.get("text_config", config)
     if not isinstance(text, dict):
         return "pcp_model_unverified"
@@ -28,6 +30,22 @@ def mla_prefill_context_check(config, dcp=1):
     if dcp > 1 and "index_topk" not in text:
         return "pcp_dense_mla_dcp_unsupported"
     return None
+
+
+def dense_mla_pcp_geometry(config):
+    if mla_prefill_context_check(config) is not None or "text_config" in config:
+        return None
+    layers, heads = config.get("num_hidden_layers"), config.get("num_attention_heads")
+    dtypes = {config[key] for key in ("dtype", "torch_dtype") if isinstance(config.get(key), str)}
+    if (any(type(n) is not int or not 1 <= n <= 65536 for n in (layers, heads))
+            or dtypes != {"bfloat16"} or any(key in config and not isinstance(config[key], str) for key in ("dtype", "torch_dtype"))
+            or "index_topk" in config or config.get("use_mla") is False or config.get("use_sliding_window") is True
+            or config.get("sliding_window") is not None or config.get("layer_types") not in (None, ["full_attention"] * layers)
+            or any(config.get(key) for key in ("quantization_config", "compression_config", "kv_cache_scheme", "kv_cache_quant_algo",
+                                              "mamba_ssm_dtype", "linear_num_key_heads", "linear_num_value_heads"))
+            or config.get("kv_cache_dtype") not in (None, "auto", "bfloat16")):
+        return None
+    return {"layers": layers, "query_heads": heads, "latent_width": config["kv_lora_rank"], "rope_width": config["qk_rope_head_dim"]}
 
 
 def prefill_context_readiness(image, config):
@@ -93,12 +111,15 @@ def compile_layout(settings, devices, model, image, *, ray=False):
         raise ValueError("模型文本配置不可用")
     tp = settings["tensor_parallel_size"]
     pcp, dcp = settings.get("prefill_context_parallel_size", 1), settings.get("decode_context_parallel_size", 1)
-    if (pcp > 1 and image.get("platform") == "cuda"
-            and ((image.get("environment") or {}).get("packages") or {}).get("vllm") == "0.35.0"):
+    pinned_mla = (pcp > 1 and image.get("platform") == "cuda"
+                  and ((image.get("environment") or {}).get("packages") or {}).get("vllm") == "0.35.0")
+    if pinned_mla:
         issue = mla_prefill_context_check(manifest_config, dcp)
         if issue in ("pcp_requires_causal_mla", "pcp_dense_mla_dcp_unsupported", "pcp_multimodal_unsupported"):
             raise ValueError(issue)
     heads, kv, layers = (config.get(name) for name in ("num_attention_heads", "num_key_value_heads", "num_hidden_layers"))
+    if pinned_mla and dense_mla_pcp_geometry(manifest_config):
+        kv = 1
     if (any(type(value) is not int or not 0 < value <= 65536 for value in (heads, kv, layers))
             or heads % kv or heads % tp or (kv % tp and tp % kv)):
         raise ValueError("模型层数或注意力头数不能支持请求的 TP 分组")

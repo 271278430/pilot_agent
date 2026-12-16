@@ -10,7 +10,16 @@ import uuid
 from repopilot.storage import now
 
 from .contracts import CreateTask, InfraPlan
-from .fleet_worker import checked_page_size, jit_compile_jobs, pid_budget, sglang_page_size
+from .fleet_worker import (
+    check_pcp_instance_budget,
+    checked_page_size,
+    jit_compile_jobs,
+    layout_observer_available,
+    mla_pcp_placement,
+    pid_budget,
+    sglang_page_size,
+    uses_mla_pcp,
+)
 from .parallel_layout import single_layout
 from .resource_assessment import (
     assess,
@@ -39,16 +48,21 @@ RESOURCE_READ = {"resource_catalog", "resource_observe", "resource_assess", "res
 RESOURCE_WRITE = {"resource_propose", "resource_request_approval", "resource_execute"}
 SGLANG_CAPACITY_RULE = "sglang-static-budget-v1"
 VLLM_CAPACITY_RULE = "vllm-instance-budget-v1"
+VLLM_MLA_PCP_CAPACITY_RULE = "vllm-035-mla-pcp-budget-v1"
 CALIBRATION_CAPACITY_RULE = "sglang-hybrid-calibration-v1"
 CALIBRATED_TRIAL_RULE = "sglang-calibrated-trial-v1"
 
 
-def capacity_rule(kind, calibration, engine):
+def capacity_rule(kind, calibration, engine, *, mla_pcp=False):
     if engine == "vllm":
-        return VLLM_CAPACITY_RULE
+        return VLLM_MLA_PCP_CAPACITY_RULE if mla_pcp else VLLM_CAPACITY_RULE
     if calibration:
         return CALIBRATED_TRIAL_RULE
     return CALIBRATION_CAPACITY_RULE if kind == "capacity_calibration" else SGLANG_CAPACITY_RULE
+
+
+def observed_pcp_placement(observation, plan):
+    return mla_pcp_placement((observation.get("identity") or {}).get("machine_fingerprint"), plan["gpu_ids"], observation["gpus"])
 
 
 class ResourceService:
@@ -502,11 +516,11 @@ class ResourceService:
             if changed:
                 raise ValueError("推荐依据已变化，请重新生成部署建议：" + "、".join(changed))
         trial = (evidence or {}).get("calibration")
-        pipeline_memory = None
+        capacity = {}
         if plan["kind"] == "capacity_calibration" or trial:
             self.calibration_review(server, plan, limits, frozen, observation, evidence, owner=owner, session_id=session_id)
         else:
-            pipeline_memory = self.check_deployment_capacity(server, observation, plan, limits, frozen)
+            capacity = self.check_deployment_capacity(server, observation, plan, limits, frozen)
         scope = {
             "plan": plan,
             "limits": limits,
@@ -520,9 +534,12 @@ class ResourceService:
         }
         if evidence:
             scope["recommendation_evidence"] = evidence
-        if pipeline_memory is not None:
-            scope["pipeline_memory"] = pipeline_memory
-        scope["capacity_rule"] = capacity_rule(plan["kind"], trial, frozen["image"].get("engine", "sglang"))
+        if "pipeline_memory" in capacity:
+            scope["pipeline_memory"] = capacity["pipeline_memory"]
+        if "mla_pcp_capacity" in capacity:
+            scope.update(mla_pcp_capacity=capacity["mla_pcp_capacity"], mla_pcp_placement=observed_pcp_placement(observation, plan))
+        scope["capacity_rule"] = capacity_rule(plan["kind"], trial, frozen["image"].get("engine", "sglang"),
+                                               mla_pcp=uses_mla_pcp(frozen["image"], plan["serving"]))
         value = {
             "id": uuid.uuid4().hex,
             **scope,
@@ -585,24 +602,29 @@ class ResourceService:
 
     def check_deployment_capacity(self, server, observation, plan, limits, assets):
         root = self.root
-        if server["connection"]["transport"] != "local":
+        pcp = uses_mla_pcp(assets["image"], plan["serving"])
+        if server["connection"]["transport"] != "local" or pcp:
             from .asset_service import AssetService
             from .fleet_transport import worker_current
 
             executor = AssetService(self.root).executor(server["id"])
             if not worker_current(executor):
                 raise ValueError("节点执行器版本需更新；先在空闲状态重新核验并准备")
+            if pcp and executor.get("machine_identity") != (observation.get("identity") or {}).get("machine_fingerprint"):
+                raise ValueError("MLA PCP 整机观测与已登记执行节点不符")
             root = executor["root"]
         check_gpu_occupancy(observation, plan["gpu_ids"], allow_shared=server["policy"].get("gpu_sharing") == "shared")
         check_selected_devices(observation, plan["gpu_ids"], assets["image"])
-        return check_capacity(observation, plan, limits, assets["model"], root, assets["image"].get("engine", "sglang")).get("pipeline_memory")
+        return check_capacity(observation, plan, limits, assets["model"], root, assets["image"].get("engine", "sglang"),
+                              image=assets["image"])
 
     def recheck(self, value):
         server = self.registry.get(value["server_id"])
         calibration = value["plan"]["kind"] == "capacity_calibration"
         trial = (value.get("recommendation_evidence") or {}).get("calibration")
-        engine = value["assets"]["image"].get("engine", "sglang")
-        if value.get("capacity_rule") != capacity_rule(value["plan"]["kind"], trial, engine):
+        image = value["assets"]["image"]
+        if value.get("capacity_rule") != capacity_rule(value["plan"]["kind"], trial, image.get("engine", "sglang"),
+                                                       mla_pcp=uses_mla_pcp(image, value["plan"]["serving"])):
             raise ValueError("容量预检规则已变化，请重新观测和制定方案")
         if digest({k: value[k] for k in PROPOSAL_SCOPE_FIELDS if k in value}) != value["digest"]:
             raise ValueError("资源方案摘要不符，请重新审阅配额")
@@ -634,9 +656,13 @@ class ResourceService:
                              if card["index"] in devices})
                 if digest({k: v for k, v in original.items() if k != "digest"}) != value["observation_digest"] or placement(original) != placement(current):
                     raise ValueError("节点或所选物理设备已变化，请重新制定资源方案")
-            pipeline_memory = self.check_deployment_capacity(server, current, value["plan"], value["limits"], value["assets"])
-            if "pipeline_memory" in value and value["pipeline_memory"] != pipeline_memory:
+            capacity = self.check_deployment_capacity(server, current, value["plan"], value["limits"], value["assets"])
+            if "pipeline_memory" in value and value["pipeline_memory"] != capacity.get("pipeline_memory"):
                 raise ValueError("流水线分段显存预算发生变化，请重新审阅方案")
+            if value["capacity_rule"] == VLLM_MLA_PCP_CAPACITY_RULE and (
+                    value.get("mla_pcp_capacity") != capacity["mla_pcp_capacity"]
+                    or value.get("mla_pcp_placement") != observed_pcp_placement(current, value["plan"])):
+                raise ValueError("MLA PCP 的物理 GPU、算力或逐卡容量已变化，请重新审阅方案")
         return server
 
     def decide(self, args, session_id="", owner=False, source="owner-web"):
@@ -716,6 +742,9 @@ class ResourceService:
                     "source_edit": value.get("capacity_rule") not in {CALIBRATION_CAPACITY_RULE, CALIBRATED_TRIAL_RULE} and server["policy"]["allow_source_edit"],
                     "revoked": False,
                 }
+                if "mla_pcp_placement" in value:
+                    grant["mla_pcp_placement"] = value["mla_pcp_placement"]
+                    grant["mla_pcp_min_instance_mib"] = value["mla_pcp_capacity"]["planning_instance_mib_per_rank"]
                 db.execute(
                     "INSERT INTO resource_grants VALUES(?,?,?,?)",
                     (grant_id, value["id"], task_id, json.dumps(grant)),
@@ -779,6 +808,9 @@ class ResourceService:
             if candidate["serving"].get("weight_load_mode") != plan["serving"].get("weight_load_mode"):
                 raise ValueError("候选权重加载方式与获批方案不符")
         if not grant_id:
+            if (plan["serving"].get("parallel") or {}).get("prefill_context_parallel_size", 1) > 1 and uses_mla_pcp(
+                    self.snapshot_assets(plan)["image"], plan["serving"]):
+                raise ValueError("MLA PCP 需要独立资源审批绑定两张物理 GPU 和算力")
             if plan["serving"].get("prefill_token_budget") is not None:
                 raise ValueError("Prefill token budget trials require an independently approved resource proposal")
             if not set(plan["gpu_ids"]).issubset(server["baseline_gpu_ids"]):
@@ -820,8 +852,24 @@ class ResourceService:
             or server["policy_revision"] != grant["policy_revision"]
         ):
             raise ValueError("服务器权限版本变化，旧任务授权已失效")
-        if digest(self.snapshot_assets(plan)) != grant["assets_digest"]:
+        assets = self.snapshot_assets(plan)
+        if digest(assets) != grant["assets_digest"]:
             raise ValueError("授权绑定的模型或引擎已变化")
+        if uses_mla_pcp(assets["image"], plan["serving"]):
+            from .deployment_comparison import approved_environment
+
+            with self.store.db() as db:
+                approved_environment(db, task["id"], plan, self.clock())
+            current = self.latest(server["id"])
+            if grant["mla_pcp_placement"] != observed_pcp_placement(current, plan):
+                raise ValueError("MLA PCP 授权与当前物理 GPU 或算力不符，请重新审阅")
+            if candidate:
+                if not layout_observer_available(assets["image"], candidate["serving"]):
+                    raise ValueError("MLA PCP 候选与获批的 eager FlashMLA 配方不符")
+                for card in current["gpus"]:
+                    if card["index"] in plan["gpu_ids"]:
+                        total = card.get("total_mib")
+                        check_pcp_instance_budget(grant["mla_pcp_min_instance_mib"], candidate["serving"]["mem_fraction_static"], total, total)
         if calibration or row[3]:
             from .asset_service import AssetService
             from .deployment_advice import calibration_binding
