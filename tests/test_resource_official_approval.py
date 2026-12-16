@@ -135,9 +135,10 @@ def test_native_approval_audit_and_task_authority(tmp_path, outcome):
                 server = resources.registry.get("a100-server")
                 ceiling = rpc(client, "resource-policy", {
                     "server_id": server["id"], "expected_revision": server["revision"],
-                    "policy": {**server["policy"], "max_pid_limit": 768},
+                    "policy": {**server["policy"], "max_pid_limit": 768, "max_deployment_memory_fraction": 0.82},
                 }, "pilot-infra-api")
                 assert ceiling["policy"]["max_pid_limit"] == 768
+                assert ceiling["policy"]["max_deployment_memory_fraction"] == 0.82
                 observation["cpu"].update(affinity_cores=4, affinity_ids=[0, 1, 32, 33])
                 resources.observe({"server_id": "a100-server"})
                 pending = proposal(resources, session_id, limits={"cpu_ids": [32, 0], "pid_limit": 768})
