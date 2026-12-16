@@ -238,10 +238,17 @@ class RemoteEngine(SGLangEngine):
                 raise ValueError("Candidate parallel layout differs from reviewed deployment")
             if layout is not None:
                 request["reviewed_parallel"] = layout
+            budget = self.candidate.get("serving", {}).get("prefill_token_budget")
+            if budget != self.task["plan"].get("serving", {}).get("prefill_token_budget"):
+                raise ValueError("Prefill token budget differs from reviewed deployment")
+            if budget is not None:
+                if type(probe.get("vllm_prefill_budget")) is not int or probe["vllm_prefill_budget"] != 1:
+                    raise ValueError("Node executor lacks the reviewed vLLM prefill budget recipe")
+                request["reviewed_prefill_token_budget"] = budget
             if layout_observer_available(self.image, self.candidate.get("serving", {})):
                 from .parallel_measurement import observer_source
 
-                request["layout_observer"] = observer_source()
+                request["layout_observer"] = observer_source(self.candidate["serving"])
             planned = self.task["plan"].get("serving", {}).get("page_size")
             size = checked_page_size(self.candidate.get("serving", {}), planned, self.image.get("engine", "sglang"))
             if size is not None:
@@ -253,9 +260,12 @@ class RemoteEngine(SGLangEngine):
         previous = self.call("lookup", {"operation_id": operation})
         if previous:
             request.update({k: previous["request"][k] for k in ("deadline", "boot_id") if k in previous["request"]})
-            if action == "calibrate" and request.get("calibration_schema") in {4, 5} and previous["request"].get("calibration_schema") == 3:
-                request["calibration_schema"] = 3
-                request.pop("allocator_profile", None)
+            if action == "calibrate":
+                original_schema = previous["request"].get("calibration_schema")
+                if (request.get("calibration_schema") in {4, 5, 6} and original_schema == 3
+                        or request.get("calibration_schema") == 6 and original_schema == 4):
+                    request["calibration_schema"] = original_schema
+                    request.pop("allocator_profile", None)
             if not same_node_request(previous, request):
                 raise ValueError("Original remote operation has different effects")
         if action == "launch":
@@ -334,7 +344,7 @@ class RemoteEngine(SGLangEngine):
         if gpu_total_mib is not None:
             versions = (self.image.get("environment") or {}).get("packages") or {}
             inspect_allocator = self.image.get("stack_recipe", {}).get("platform") == "cuda" and versions.get("sglang") == "0.5.17"
-            request.update(gpu_total_mib=gpu_total_mib, calibration_schema=4 if inspect_allocator else 3)
+            request.update(gpu_total_mib=gpu_total_mib, calibration_schema=6 if inspect_allocator else 3)
             if self.image.get("stack_recipe", {}).get("platform") == "musa" and (profile := musa_allocator_profile(versions)):
                 request.update(calibration_schema=5, allocator_profile=profile)
         return self.operation("calibrate", cancelled, request)

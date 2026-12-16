@@ -302,6 +302,44 @@ test('an optional first-content target measures each service against its own two
  }
 })
 
+test('a previous online goodput forecast uses a new batch and rejects inconsistent errors in both languages',async()=>{
+ for(const language of ['zh','en']){
+   const {pair,result}=onlineServicePair(false),tr=k=>language==='zh'?k:english[k]
+   const prior='a'.repeat(32),label='使用历史对照预测本轮达标请求率'
+   const entry={comparison_id:prior,status:'measured',single_service_id:'single-service',pd_service_id:'pd-service',
+     forecast_protocol:{single_revision:1,pd_revision:2,max_tokens:4,timeout_seconds:10,first_content_slo_ms:3}}
+   let source,damage
+   const ui=fixture((op,args)=>{
+     if(op==='serving-list')return {ok:true,value:{services:pair}}
+     if(op==='serving-compare-list')return {ok:true,value:{comparisons:[entry]}}
+     if(op==='serving-compare')source=args.forecast_from
+     const row=result(args.comparison_id,op==='serving-compare'?0:op==='serving-compare-get'?6:args.step+1,3)
+     row.workload.forecast_from=source
+     const measured=row.status==='measured'
+     row.goodput_validation={state:measured?'measured':'awaiting_holdout',sides:{}}
+     for(const side of ['single','pd']){
+       const rate=side==='single'?20:0,actual=row.summary[side].first_content_goodput?.requests_per_second
+       row.goodput_validation.sides[side]={predicted_rps:rate,...(measured?{actual_rps:actual,actual_minus_predicted_rps:actual-rate,
+         change_from_prediction_pct:rate===0?null:100*(actual-rate)/rate}:{})}
+     }
+     if(damage)row.goodput_validation.sides.single.actual_minus_predicted_rps=9000
+     return {ok:true,value:row}
+   },'OnlineServiceComparison',{},language)
+   const tree=()=>nodes(ui.render()),button=k=>tree().find(n=>n.type==='button'&&text(n)===tr(k))
+   const field=k=>tree().find(n=>n.type==='label'&&n.children[0]===tr(k))?.children[1]
+   const change=(name,value)=>field(name).props.onChange({target:{value}})
+   ui.render().props.onToggle({currentTarget:{open:true}});await settle()
+   change('普通单机服务','single-service');change('PD 服务','pd-service');change('对照输入','test')
+   change('参考输出（须完全一致）','ok');change('本次请求输出 token 上限','4')
+   assert.equal(field(label),undefined)
+   change('首段内容目标（毫秒，可留空）','3');change(label,prior)
+   await button('运行六次对照请求').props.onClick()
+   assert.equal(source,prior);assert.ok(text(ui.render()).includes(tr('实测减预测（请求/秒）')+' 5 (25.0%)'))
+   damage=true;await button('读取当前对照回执').props.onClick()
+   assert.ok(text(ui.render()).includes(tr('回执与当前操作不符')))
+ }
+})
+
 test('dedicated lifecycle cost uses the reviewed exposure and the correct timed denominator in both languages',async()=>{
  for(const language of ['zh','en']){
    const {pair,result}=onlineServicePair(false),tr=k=>language==='zh'?k:english[k]
@@ -809,6 +847,27 @@ test('unequal TP details show per-layer head ranges, eligible replicas and plann
    const reverse={...layout,connector:{status:'aligned',request_blocker:'shared_aux_slot_without_sender'}}
    const merge=fixture(()=>({ok:true,value:{task_id:id,integrity:true,mode:'sglang_pd',nodes:[],kv_shard_layout:reverse}}),'DistributedPreparation',{taskId:id},lang)
    merge.render();await settle();assert.ok(text(merge.render()).includes(label('TP4 → TP2 的两个 Prefill rank 会写同一 Decode 辅助槽。固定版本的 TCP 辅助消息缺少发送 rank，逐请求验收无法区分两端写入。请按可用资源重选等宽 TP。')))
+   const physical=[0,0,1,1,2,2,3,3],routes=physical.map((source,target)=>{
+     const head=Math.floor(target/4)
+     return {prefill_ranks:[head*2,head*2+1],decode_rank:target,head_start:head,head_end:head+1}
+   })
+   const replicated={...layout,kv_heads:2,roles:{prefill:{gpu_ids:[1,3,5,7]},decode:{gpu_ids:[0,1,2,3,4,5,6,7]}},routes,
+     connector:{...layout.connector,source_rank_by_target:physical,head_dim:16,slices:routes.flatMap(row=>row.prefill_ranks.map(src=>
+       ({prefill_rank:src,decode_rank:row.decode_rank,source_offset_elements:0,destination_offset_elements:0,elements:16})))}}
+   const show=async current=>{
+     const screen=fixture(()=>({ok:true,value:{task_id:id,integrity:true,mode:'sglang_pd',nodes:[],kv_shard_layout:current}}),'DistributedPreparation',{taskId:id},lang)
+     screen.render();await settle();return text(screen.render())
+   }
+   const mapped=await show(replicated)
+   assert.ok(mapped.includes(label('规划发送者')+' prefill 1 (GPU 3) → decode 2 (GPU 2) · '+label('持有该头的 Prefill rank')+' 0, 1'))
+   assert.ok(mapped.includes('Prefill 1 → Decode 2 ·')&&!mapped.includes('Prefill 0 → Decode 2 ·'))
+   for(const invalid of [{...replicated,connector:{...replicated.connector,source_rank_by_target:[0,0,0,1,2,2,3,3]}},
+     {...replicated,routes:routes.map((r,i)=>i===2?{...r,prefill_ranks:[1,1]}:r)},
+     {...replicated,routes:[routes[1],...routes.slice(1)]},{...replicated,kv_heads:1},
+     {...replicated,connector:{...replicated.connector,slices:replicated.connector.slices.slice(1)}}]){
+     const hidden=await show(invalid)
+     assert.ok(!hidden.includes(label('规划发送者'))&&!hidden.includes('Prefill 1 → Decode 2')&&hidden.includes(label('核验模型缓存布局')))
+   }
    const damaged=fixture(()=>({ok:true,value:{task_id:id,integrity:true,nodes:[],kv_shard_layout:{...layout,roles:{}}}}),'DistributedPreparation',{taskId:id},lang)
    damaged.render();await settle();assert.ok(text(damaged.render()).includes(label('核验模型缓存布局')))
  }
@@ -1646,6 +1705,20 @@ test('calibration tasks distinguish observations from capacity and keep recovery
   observed.rank_allocator_high_water.allocator={...musa,backend:'cuda'}
   assert.ok(!text(ui.render()).includes(tr('已分配峰值')))
   observed.rank_allocator_high_water=null
+  const accounting={source:'nvidia_smi_accounting',scope:'process_lifetime_to_checkpoint',ranks:mapping.map(({rank,gpu_id})=>({rank,gpu_id,
+   checkpoints:{loaded:{max_used_mib:3512},warmed:{max_used_mib:4612},generated:{max_used_mib:7137+rank}}}))}
+  observed.rank_driver_high_water=accounting
+  const description=tr('各检查点显示驱动从该进程启动以来在对应物理卡上记录的最大显存占用。')
+  assert.ok(text(ui.render()).includes(description)&&text(ui.render()).includes('7138 MiB'))
+  assert.ok(text(ui.render()).includes(tr('分阶段显存峰值')))
+  for(const invalid of [{scope:'whole_device'},{ranks:accounting.ranks.toReversed()},
+   {ranks:[accounting.ranks[0],{...accounting.ranks[1],checkpoints:{...accounting.ranks[1].checkpoints,generated:{max_used_mib:5}}}]}]){
+   observed.rank_driver_high_water={...accounting,...invalid}
+   assert.ok(!text(ui.render()).includes(description))
+  }
+  observed.rank_driver_high_water=null
+  outcome.missing_measurements.push('rank_driver_high_water')
+  assert.ok(text(ui.render()).includes(tr('NVIDIA 驱动记录的进程显存高水位'))&&!text(ui.render()).includes(description))
   const base=observed.phase_memory_samples.loaded
   for(const invalid of [{sampled_max_used_mib:[7300]},{sampled_max_used_mib:[-1,7300]},{sample_count:0},{max_gap_ms:4000}]){
    observed.phase_memory_samples.loaded={...base,...invalid}
@@ -3558,7 +3631,7 @@ test('formal request acceptance, per-rank transfers and node restoration remain 
    assert.ok(verdict().includes('P0 → D1 [4, 8) 128 B')&&verdict().includes(label('接收内容已匹配'))&&verdict().includes(label('仍缺逐目标辅助缓冲区写入证据')))
    run.transfer_verification.missing_evidence=['replica_content_mismatch']
    reload();ui.render();await settle()
-   assert.ok(verdict().includes(label('同一 KV 头的 Decode 副本内容或张量布局不一致'))&&verdict().includes(label('本次模型请求待验收')))
+   assert.ok(verdict().includes(label('同一 KV 头的副本内容或张量布局不一致'))&&verdict().includes(label('本次模型请求待验收')))
    edge.completed_bytes=-1
    reload();ui.render();await settle()
    assert.ok(!verdict().includes(label('已完成的切片传输')))
@@ -3585,6 +3658,23 @@ test('formal request acceptance, per-rank transfers and node restoration remain 
      run.transfer_verification.decode_head_replicas=replicas
      reload();ui.render();await settle()
      assert.ok(verdict().includes(label('逐 rank 传输待核验'))&&!verdict().includes(matched))
+   }
+   const targets=Array.from({length:8},(_,i)=>i)
+   const replicated={status:'verified',prefill_ranks:4,verified_ranks:8,prefill_head_replicas:2,decode_head_replicas:4,
+     target_layout_matched_ranks:targets,auxiliary_matched_ranks:targets,completed_slices:targets.map(id=>({...edge,prefill_rank:Math.floor(id/2),
+       decode_rank:id,head_start:Math.floor(id/4),head_end:Math.floor(id/4)+1,completed_bytes:64})).reverse()}
+   run.transfer_verification=replicated
+   reload();ui.render();await settle()
+   const copies=label('每个 KV 头的 Prefill / Decode 副本数')
+   assert.ok(verdict().includes('P1 → D2 [0, 1)')&&verdict().includes('P3 → D7 [1, 2)')&&verdict().includes(copies+' 2 / 4')&&verdict().includes(matched+' 8'))
+   for(const defect of [{prefill_head_replicas:undefined},{prefill_head_replicas:1},{prefill_head_replicas:4},{decode_head_replicas:undefined},
+     {decode_head_replicas:2},{auxiliary_matched_ranks:targets.slice(1)},{target_layout_matched_ranks:targets.toReversed()},
+     {completed_slices:replicated.completed_slices.map(e=>e.decode_rank===2?{...e,prefill_rank:0}:e)},
+     {completed_slices:replicated.completed_slices.map(e=>e.decode_rank===3?{...e,decode_rank:2}:e)},
+     {completed_slices:[...replicated.completed_slices,{...replicated.completed_slices[0],prefill_rank:2}]}]){
+     run.transfer_verification={...replicated,...defect}
+     reload();ui.render();await settle()
+     assert.ok(verdict().includes(label('本次模型请求待验收'))&&!verdict().includes(matched)&&!verdict().includes(copies))
    }
    run.request_verified=false
    run.transfer_verification={status:'verified',verified_ranks:2}

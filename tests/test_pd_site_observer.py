@@ -493,7 +493,7 @@ def test_published_files_match_docker_checks_and_only_original_names_are_reclaim
 
 
 @pytest.mark.parametrize("case", ["matched", "gap", "rid", "second_route", "missing", "foreign_sender", "wrong_review", "wrong_slice_sources",
-                                  "previous_slice", "previous_slice_substituted", "previous_slice_unreviewed",
+                                  "previous_slice", "previous_decode_replicas", "previous_slice_substituted", "previous_slice_unreviewed",
                                   "sender_vf", "vf_changed", "vf_wrong_review", "vf_without_prelaunch"])
 def test_prefill_rpc_records_actual_route_and_rank_diagnostics_without_claiming_delivery(site, prefill_frames, monkeypatch, case):
     root, http, frozen, _, http_calls = site
@@ -501,9 +501,10 @@ def test_prefill_rpc_records_actual_route_and_rank_diagnostics_without_claiming_
     scope, marker = frozen["scope"], frozen["acceptance_probe_id"]
     if case == "wrong_slice_sources":
         frozen["head_slice_sources"] = pd_site_prefill.SLICE_SOURCES
-    previous_slice = case in {"previous_slice", "previous_slice_substituted"}
+    previous_slice = case in {"previous_slice", "previous_decode_replicas", "previous_slice_substituted"}
+    original_sources = pd_site_prefill.DECODE_REPLICA_SLICE_SOURCES if case == "previous_decode_replicas" else pd_site_prefill.ALIGNED_SLICE_SOURCES
     if previous_slice:
-        frozen["head_slice_sources"] = pd_site_prefill.ALIGNED_SLICE_SOURCES
+        frozen["head_slice_sources"] = original_sources
     pins = {k: scope[k] for k in ("image_digest", "model_digest", "node_identity")}
     manifest = {**pins, "schema_version": 1, "inspection_complete": True, "ranks": [
         {"rank": i, "gpu_id": gpu, "required_types": ["mamba"]} for i, gpu in enumerate(rank_binding["gpu_ids"])]}
@@ -554,7 +555,7 @@ def test_prefill_rpc_records_actual_route_and_rank_diagnostics_without_claiming_
         if previous_slice:
             _, before = prelaunch(root, frozen, "prefill")
             with monkeypatch.context() as previous:
-                previous.setattr("pilot_infra.pd_site_observer_store.head_slice_sources", lambda _: pd_site_prefill.ALIGNED_SLICE_SOURCES)
+                previous.setattr("pilot_infra.pd_site_observer_store.head_slice_sources", lambda _: original_sources)
                 service.store.capture_baseline(scope["task_id"], scope["run_id"])
             service.close()
             service = observer(root)
@@ -568,8 +569,8 @@ def test_prefill_rpc_records_actual_route_and_rank_diagnostics_without_claiming_
                   "gpu_ids": rank_binding["gpu_ids"], "model_digest": scope["model_digest"],
                   "capture": {"route_pid": role_pid, "rank_pids": pids, "engine_uid": uid, "parallel": {"tp": 2, "dp": 1, "pp": 1},
                               "loaded_sources": pd_site_prefill.RDMA_SOURCES if with_vf else pd_site_prefill.PREFILL_CANDIDATE, "review_scope": review}}
-        if case in {"previous_slice", "previous_slice_unreviewed"}:
-            engine["capture"]["loaded_sources"] = pd_site_prefill.ALIGNED_SLICE_SOURCES
+        if case in {"previous_slice", "previous_decode_replicas", "previous_slice_unreviewed"}:
+            engine["capture"]["loaded_sources"] = original_sources
         elif case == "previous_slice_substituted":
             engine["capture"]["loaded_sources"] = pd_site_prefill.SLICE_SOURCES
         route = {**published, "watch": frozen["router_watch"], "netns": frozen["router_netns"],
@@ -633,10 +634,10 @@ def test_prefill_rpc_records_actual_route_and_rank_diagnostics_without_claiming_
         assert archived["formal_acceptance"] is False
         assert first["diagnostic"]["diagnostic_sha256"] == observation_digest(archived)
         assert first["diagnostic"]["status"] == archived["status"]
-        assert archived["producer_tail_verified"] is (case in ("matched", "rid", "second_route", "sender_vf", "vf_changed", "previous_slice"))
-        if case in ("matched", "sender_vf", "vf_changed", "previous_slice"):
+        assert archived["producer_tail_verified"] is (case in ("matched", "rid", "second_route", "sender_vf", "vf_changed", "previous_slice", "previous_decode_replicas"))
+        if case in ("matched", "sender_vf", "vf_changed", "previous_slice", "previous_decode_replicas"):
             if previous_slice:
-                assert archived["source_sha256"] == pd_site_prefill.ALIGNED_SLICE_SOURCES
+                assert archived["source_sha256"] == original_sources
             if with_vf:
                 assert first["diagnostic"].get("sender_vf") == (original_vf if case == "sender_vf" else None)
                 assert first["diagnostic"]["model_elf_sha256"] == "f" * 64

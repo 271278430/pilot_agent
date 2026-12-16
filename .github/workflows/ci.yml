@@ -22,6 +22,8 @@ jobs:
       - run: |
           python -m venv .venv
           .venv/bin/python -m pip install -r requirements.lock -e '.[dev]'
+      - name: Verify PD service restart with independent Linux accounts
+        run: sudo -n "$PWD/.venv/bin/python" -B -m pytest -q --noconftest -p no:cacheprovider tests/test_pd_site_server.py::test_site_pair_restarts_from_published_journals_and_releases_its_sockets
       - name: Build the isolated MCP test server
         run: |
           fixture="$RUNNER_TEMP/pilot-mcp-fixture"

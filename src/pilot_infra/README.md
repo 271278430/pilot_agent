@@ -123,6 +123,7 @@
 | [pd_site_registration.py](pd_site_registration.py) | 按 SSH 连接登记控制、观察服务及站点分配的 RDMA 命名空间，核对版本及在途运行后更新。 |
 | [pd_site_runtime.py](pd_site_runtime.py) | 使用 Linux 进程代次、网络命名空间和已接受的 TCP 连接核对实际容器与进程归属。 |
 | [pd_site_server.py](pd_site_server.py) | 在 Linux 上以独立账户提供控制或观察套接字，限制请求大小、时间和并发连接数。 |
+| [pd_site_services.py](pd_site_services.py) | 导出站点的 systemd 服务配置，核对目录、状态库和交接给 Owner 的双端身份。 |
 | [pd_site_serving.py](pd_site_serving.py) | 在原路由命名空间执行在线推理，按请求限制并发、访问时间和结果保留。 |
 | [pd_staging_recovery.py](pd_staging_recovery.py) | 按运行标识、文件摘要和目录身份核查容器创建前留下的暂存文件。 |
 | [pd_state_batch_material.py](pd_state_batch_material.py) | 导出批量写入程序、两份固定依赖和校验清单，供已登记的容器使用。 |
@@ -178,6 +179,7 @@
 | [usage_guide.py](usage_guide.py) | One business guide shared by the settings page and generated Markdown. |
 | [vllm_compat.py](vllm_compat.py) | Verify CUDA device UUIDs and adapt versioned vLLM NVML lookups. |
 | [vllm_layout_worker.py](vllm_layout_worker.py) | 在固定版本的 vLLM worker 上记录前向、层、上下文及专家事件。 |
+| [vllm_prefill_worker.py](vllm_prefill_worker.py) | 在固定 CUDA vLLM 前向中记录实际输入分块、分配器峰值和 TP 集合操作的输入字节。 |
 | [wheel_abi.py](wheel_abi.py) | 静态读取缓存 wheel 中指定 ELF 的依赖，按目标镜像已观测到的动态库名称逐项比对。 |
 | [wheel_cache.py](wheel_cache.py) | 按明确版本、Python ABI 和平台从 PyPI 获取 wheel，核对字节数和摘要，保留来源回执。 |
 | [worker.py](worker.py) | Bounded domain Job runner; never invokes an LLM or writes Session history. |

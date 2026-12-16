@@ -653,7 +653,24 @@ def test_scoped_layout_selection_recomputes_and_archives_two_real_job_records(tm
         share("share", "unbound-root")
     assert share("share") == share("share") == {"id": key, "session_id": session, "shared": True}
     assert share("get")["shared"] and shared_view()["source_status"] == "verified"
-    assert (shared_view()["winner"] or {}).get("gpu_ids") == winner
+    assert shared_view()["applicability"] == "placement_matches" and (shared_view()["winner"] or {}).get("gpu_ids") == winner
+    if winner and objective == "latency" and not defect:
+        for target, field, changed in ((executor["probe"], "boot_id", "new-boot"), (gpu, "uuid", "GPU-replaced"),
+                                       (env["packages"], "torch", "other-version"), (server["policy"], "approvable_gpu_ids", [0])):
+            with monkeypatch.context() as modified:
+                modified.setitem(target, field, changed)
+                past = shared_view()
+                assert past["source_status"] == "verified" and past["applicability"] == "recheck_placement" and "winner" not in past
+                assert share("get")["report"] == report
+        with monkeypatch.context() as modified:
+            modified.setattr("pilot_infra.deployment_history.DEFAULT_ADAPTER", "def temperature(): return 0.5")
+            assert shared_view()["applicability"] == "recheck_placement" and "winner" not in shared_view()
+        with monkeypatch.context() as modified:
+            modified.setitem(obs, "gpus", [*obs["gpus"], *[{**gpu, "index": i, "uuid": "GPU-" + str(i)} for i in (2, 3)]])
+            modified.setitem(server["policy"], "approvable_gpu_ids", [0, 1, 2, 3])
+            assert current()["layout_comparison"]["total_layouts"] == 3
+            assert shared_view()["applicability"] == "recheck_placement" and "winner" not in shared_view()
+        assert shared_view()["applicability"] == "placement_matches"
     assert "shared_layout_decision" not in domain.readiness(query, session_id="unrelated-root")["deployment_advice"]
     assert domain.readiness(query, session_id=session)["deployment_advice"]["layout_comparison"]["tested_layouts"] == 0
     for filters in ({"server_ids": []}, {"server_ids": [models[1]["server_id"]]}, {"model_asset": models[1]["id"]},
@@ -683,6 +700,16 @@ def test_scoped_layout_selection_recomputes_and_archives_two_real_job_records(tm
         dispatch("layout-decision-save", "", "owner", {"query": alias_query, "expected_sha256": alias_key})
         dispatch("layout-decision-share", session, "owner", {"id": alias_key})
         assert shared_view(model_asset=alias["id"])["id"] == alias_key and shared_view()["id"] == key
+        option = next(o for o in (advice["preferred"], *advice["alternatives"]) if len(o["nodes"][0]["gpu_ids"]) == 2)
+        job = record_tp_test(domain.infra, [0, 1], "same_timing", placement={"template": option["proposal_template"],
+                             "model": model, "image": image, "observation": obs, "boot_id": "same-boot"})
+        recipient = domain.store.operation(job)["task_id"]
+        domain.store.bind(recipient, recipient)
+        share("share", recipient)
+        new_view = domain.readiness(query, session_id=recipient)["deployment_advice"]
+        assert new_view["layout_comparison"]["tested_layouts"] == 1
+        assert new_view["shared_layout_decision"]["applicability"] == "newer_observation" and "winner" not in new_view["shared_layout_decision"]
+        assert shared_view()["applicability"] == "placement_matches" and share("get")["report"] == report
     artifact = "candidates/c1/adapter.py" if objective == "resource_efficiency" else "jobs/" + rec["job_id"] + "/result.json"
     path = domain.store.path(rec["task_id"], artifact)
     path.write_bytes(path.read_bytes() + b" ")

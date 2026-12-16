@@ -110,6 +110,8 @@ async def _stream(url, payload, sglang_native, timeout, guard, client_request_id
             if not sglang_native and httpx.URL(url).path.endswith("/chat/completions"):
                 body.setdefault("user", client_request_id)
                 request_proof["request_payload_sha256"] = digest(body)
+            elif not sglang_native and httpx.URL(url).path.endswith("/completions") and "cache_salt" in body:
+                request_proof["request_payload_sha256"] = digest(body)
             headers = {"X-Request-ID": client_request_id, "Accept-Encoding": "identity"}
             async with client.stream("POST", url, json=body, headers=headers) as response:
                 response.raise_for_status()

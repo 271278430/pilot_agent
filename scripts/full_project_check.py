@@ -30,11 +30,12 @@ SCENARIO_WORKFLOWS = {
         "browser_calibration_delivery": (12, 16, 17, 19, 20, 30),
         "measured_placement_archive": (1, 20, 30), "fleet_pd_adoption": (5, 17, 30),
         "pipeline_capacity_admission": (2, 17, 30), "hybrid_rank_evidence": (1, 2, 3, 6, 7),
+        "process_memory_budget": (17, 30), "chunked_prefill_budget": (7, 19, 20),
     },
     "cross_node": {
         "pd_request_restore": (5, 24), "unequal_tp_restore": (1, 5, 6), "managed_rdma_restore": (5, 6, 24),
         "pd_online_retirement": (5, 25, 26), "ray_worker_restore": (8, 24), "disconnected_recovery": (14, 24),
-        "internal_dp_request": (4,),
+        "internal_dp_request": (4,), "site_service_handoff": (5, 15, 24),
     },
     "online_optimization": {
         "tuning_canary_rollback": (19, 21, 22, 28), "ordinary_pd_rollout": (25, 26, 28),
@@ -42,6 +43,7 @@ SCENARIO_WORKFLOWS = {
         "ray_failed_admission": (8, 24, 27), "three_topology_archive": (20, 25, 29, 30),
         "retired_lifecycle_cost": (24, 29), "frozen_business_quality": (20, 21, 22),
         "dispatch_overlap_requirement": (20, 26, 29, 30), "browser_business_quality": (16, 20),
+        "prospective_online_goodput": (20, 25, 29, 30),
     },
 }
 PLAN = ROOT / "docs" / "PLAN.md"

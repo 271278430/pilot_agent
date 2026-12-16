@@ -422,12 +422,12 @@ def test_tcp_head_slice_preflight_binds_the_discovered_model_and_selected_physic
         for image in images:
             image["environment"]["cli_diagnostics"]["sglang_server_help"]["available_flags"].remove("--dtype")
     checked = service.preflight(raw)
-    assert checked["ready_for_review"] is (case in ("approved", "replicated")), checked["issues"]
-    eligible = case in ("approved", "replicated", "unapproved_device", "busy_device", "missing_flag")
+    assert checked["ready_for_review"] is (case in ("approved", "replicated", "source_replicas")), checked["issues"]
+    eligible = case in ("approved", "replicated", "source_replicas", "unapproved_device", "busy_device", "missing_flag")
     layout = checked["kv_shard_layout"]
     assert head_slice_eligible(raw, layout) is eligible
     assert not checked["ready_for_execution"]
-    if case in ("approved", "replicated"):
+    if case in ("approved", "replicated", "source_replicas"):
         assert layout["roles"] == {"prefill": {"server_id": "node-0", "gpu_ids": prefill},
                                    "decode": {"server_id": "node-1", "gpu_ids": decode}}
         commands = review_material(raw, site=True)["commands"]
@@ -438,6 +438,15 @@ def test_tcp_head_slice_preflight_binds_the_discovered_model_and_selected_physic
         wrong = copy.deepcopy(layout)
         wrong["connector"]["slices"][1]["source_offset_elements"] += 1
         assert not head_slice_eligible(raw, wrong)
+        if case == "source_replicas":
+            assert layout["connector"]["source_rank_by_target"] == [0, 0, 0, 1, 1, 1]
+            assert all(route["prefill_ranks"] == [0, 1] and (route["head_start"], route["head_end"]) == (0, 1)
+                       for route in layout["routes"])
+            wrong = copy.deepcopy(layout)
+            wrong["connector"]["source_rank_by_target"][0] = 1
+            assert not head_slice_eligible(raw, wrong)
+            del wrong["connector"]["source_rank_by_target"]
+            assert not head_slice_eligible(raw, wrong)
 
 
 @pytest.mark.parametrize("prefill,decode,heads,routes", [
@@ -976,15 +985,16 @@ def test_asset_pair_estimate_requires_matching_images_fresh_devices_and_host_res
 
 @pytest.mark.parametrize("case", [
     pytest.param("adopt", marks=pytest.mark.pilot_scenario("resource_selection", workflow="fleet_pd_adoption")),
-    "equal_fits", "decode_replicas", "unsupported_model", "--dtype", "--page-size", "rdma",
+    "equal_fits", "decode_replicas", "prefill_replicas", "unsupported_model", "--dtype", "--page-size", "rdma",
 ])
-def test_resource_derived_pd_pair_balances_one_large_and_two_small_devices(ssh_plan_catalog, case):
+def test_resource_derived_pd_pair_balances_large_and_small_devices(ssh_plan_catalog, case):
     from tests.test_deployment_advice import pair_adoption
 
     service, _, observations, models, images = ssh_plan_catalog
     architecture = "Qwen3ForSequenceClassification" if case == "unsupported_model" else "Qwen3ForCausalLM"
-    asymmetric_catalog(ssh_plan_catalog, [3], [1, 5], heads=1 if case == "decode_replicas" else 8, dtype="bfloat16",
-                       weight_bytes=14 * 1024**3, architecture=architecture)
+    prefill, decode = ([2, 3], [1, 3, 5, 7]) if case == "prefill_replicas" else ([3], [1, 5])
+    asymmetric_catalog(ssh_plan_catalog, prefill, decode, heads=1 if case in ("decode_replicas", "prefill_replicas") else 8, dtype="bfloat16",
+                       weight_bytes=14 * len(prefill) * 1024**3, architecture=architecture)
     for gpu in observations["node-1"]["gpus"]:
         gpu.update(name="small", free_mib=12288, total_mib=12288)
     if case == "equal_fits":
@@ -992,7 +1002,8 @@ def test_resource_derived_pd_pair_balances_one_large_and_two_small_devices(ssh_p
     if case in ("--dtype", "--page-size"):
         for image in images:
             image["environment"]["cli_diagnostics"]["sglang_server_help"]["available_flags"].remove(case)
-    observations["node-0"]["gpus"][0]["name"] = "large"
+    for gpu in observations["node-0"]["gpus"]:
+        gpu["name"] = "large"
     for obs in observations.values():
         obs["digest"] = digest({k: v for k, v in obs.items() if k != "digest"})
     query = {"model_asset": models[0]["id"], "context_length": 512, "concurrency": 3,
@@ -1007,9 +1018,9 @@ def test_resource_derived_pd_pair_balances_one_large_and_two_small_devices(ssh_p
         assert proposal["tensor_ranks_per_node"] == 1 and [r["gpu_ids"] for r in proposal["roles"]] == [[3], [1]]
         return
     assert proposal and proposal["basis"] == "registered_asset_estimate" and proposal["proposed_transport"] == "ssh_tcp"
-    assert proposal["tensor_ranks_by_role"] == {"prefill": 1, "decode": 2} and "tensor_ranks_per_node" not in proposal
+    assert proposal["tensor_ranks_by_role"] == {"prefill": len(prefill), "decode": len(decode)} and "tensor_ranks_per_node" not in proposal
     assert [(r["role"], r["server_id"], r["gpu_ids"]) for r in proposal["roles"]] == [
-        ("prefill", "node-0", [3]), ("decode", "node-1", [1, 5])]
+        ("prefill", "node-0", prefill), ("decode", "node-1", decode)]
     request = pair_adoption(service, **query)
     assert request["expected_digest"] == proposal["adoption_sha256"]
     peer = observations["node-1"]
@@ -1020,10 +1031,12 @@ def test_resource_derived_pd_pair_balances_one_large_and_two_small_devices(ssh_p
     peer["gpu_processes"] = []
     saved = service.adopt(request)
     assert saved["status"] == "draft" and saved["adoption"]["sha256"] == proposal["adoption_sha256"]
-    assert saved["kv_shard_layout"]["roles"] == {"prefill": {"server_id": "node-0", "gpu_ids": [3]},
-                                               "decode": {"server_id": "node-1", "gpu_ids": [1, 5]}}
-    if case == "decode_replicas":
+    assert saved["kv_shard_layout"]["roles"] == {"prefill": {"server_id": "node-0", "gpu_ids": prefill},
+                                               "decode": {"server_id": "node-1", "gpu_ids": decode}}
+    if case in ("decode_replicas", "prefill_replicas"):
         assert saved["kv_shard_layout"]["connector"]["status"] == "replicated"
+    if case == "prefill_replicas":
+        assert saved["kv_shard_layout"]["connector"]["source_rank_by_target"] == [0, 0, 1, 1]
     assert service.preflight(saved["plan"])["ready_for_review"] and service.adopt(request)["id"] == saved["id"]
     assert len(service.list()) == 1
 

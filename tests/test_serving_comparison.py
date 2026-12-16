@@ -89,7 +89,8 @@ def test_same_host_single_vs_pd_real_serving_calls_replay_and_archive(pair):
     assert all(0 < r["first_content_ms"] <= r["elapsed_ms"] for r in report["rows"])
     assert all(r["finish_reason"] == "stop" and r["prompt_tokens"] == 2 and r["completion_tokens"] == 1 for r in report["rows"])
     assert "ttft" not in json.dumps(report) and "winner" not in report and args["prompt"] not in json.dumps(report)
-    assert comp.call("compare-list", {})["comparisons"] == [{**key, "status": "measured", "single_service_id": "single", "pd_service_id": "split"}]
+    assert comp.call("compare-list", {})["comparisons"] == [{**key, "status": "measured", "single_service_id": "single", "pd_service_id": "split",
+        "forecast_protocol": {**report["workload"], "single_revision": args["single_revision"], "pd_revision": args["pd_revision"]}}]
     with pytest.raises(ValueError, match="next online"):
         host("compare-step", {**key, "step": len(report["rows"])})
     infra = comp.control.infra
@@ -729,6 +730,57 @@ def test_closed_loop_batch_replays_routing_overlap_and_wall_rates(pair, monkeypa
         db.execute("UPDATE serving_requests SET evidence=json_set(evidence,'$.host_forward_finished_ns',0) WHERE request_id=?", (report["rows"][2]["request_id"],))
     corrupt = comp.call("compare-get", key, allowed)
     assert corrupt["reason"] == "receipt_changed" and all(s["batch"] is None for s in corrupt["summary"].values())
+
+
+@pytest.mark.pilot_scenario("online_optimization", workflow="prospective_online_goodput")
+def test_prior_online_goodput_predicts_an_independent_batch_and_is_rechecked_on_archive_read(pair):
+    comp, args, gate, _, _, single, _ = pair
+    args = {**args, "first_content_slo_ms": 5000}
+    previous = args["comparison_id"]
+    repeat = {**args, "comparison_id": uuid.uuid4().hex, "forecast_from": previous}
+    allowed = comp.scope("compare", args)
+    def finish(spec):
+        result = comp.call("compare", spec, allowed)
+        while result["next_step"] is not None:
+            result = comp.call("compare-step", {"comparison_id": spec["comparison_id"], "step": result["next_step"]}, allowed)
+        return result
+    comp.call("compare", args, allowed)
+    with pytest.raises(ValueError, match="completed comparison"):
+        comp.call("compare", repeat, allowed)
+    baseline = finish(args)
+    for change in ({"prompt": "Other?"}, {"expected_output": "other"}, {"first_content_slo_ms": 3}, {"max_tokens": 8},
+                   {"timed_calls_per_service": 3}, {"timeout_seconds": 11}, {"forecast_from": repeat["comparison_id"]}):
+        with pytest.raises(ValueError, match="completed comparison"):
+            comp.call("compare", repeat | change, allowed)
+    with pytest.raises(ValueError, match="scope changed"):
+        comp.call("compare", repeat, allowed[:1])
+    prepared = comp.call("compare", repeat, allowed)
+    assert prepared["goodput_validation"]["state"] == "awaiting_holdout" and len(single) == 3
+    report = finish(repeat)
+    assert {r["request_id"] for r in baseline["rows"]}.isdisjoint(r["request_id"] for r in report["rows"])
+    assert report["goodput_validation"]["state"] == "measured" and len(single) == 6
+    for side, item in report["goodput_validation"]["sides"].items():
+        predicted = baseline["summary"][side]["first_content_goodput"]["requests_per_second"]
+        actual = report["summary"][side]["first_content_goodput"]["requests_per_second"]
+        assert item == {"predicted_rps": predicted, "actual_rps": actual, "actual_minus_predicted_rps": actual - predicted,
+                        "change_from_prediction_pct": 100 * (actual - predicted) / predicted if predicted else None}
+    key = {"comparison_id": repeat["comparison_id"]}
+    assert comp.call("compare-get", key, allowed) == report == comp.call("compare", repeat, allowed)
+    gate["prompt_tokens"] = 3
+    incomparable = finish({**repeat, "comparison_id": uuid.uuid4().hex})
+    assert incomparable["reason"] == "token_mismatch" and incomparable["goodput_validation"]["state"] == "holdout_incomparable"
+    assert all(set(row) == {"predicted_rps"} for row in incomparable["goodput_validation"]["sides"].values())
+    new = {**repeat, "comparison_id": uuid.uuid4().hex}
+    comp.call("compare", new, allowed)
+    before = len(single)
+    measured = comp.call("compare-get", key, allowed)["summary"]
+    with comp.store.db() as db:
+        db.execute("UPDATE serving_comparison_steps SET elapsed_ms=0 WHERE comparison_id=? AND step=2", (previous,))
+    reread = comp.call("compare-get", key, allowed)
+    assert reread["status"] == "measured" and reread["summary"] == measured
+    assert reread["goodput_validation"] == {"state": "source_changed", "sides": {}}
+    assert comp.call("compare-step", {"comparison_id": new["comparison_id"], "step": 0}, allowed)["reason"] == "receipt_changed"
+    assert len(single) == before
 
 
 def test_sustained_dispatch_measures_one_unbroken_interval_and_keeps_the_reviewed_budget():

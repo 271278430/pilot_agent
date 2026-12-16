@@ -24,6 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
@@ -1157,6 +1158,112 @@ def calibration_pool_receipt(samples, ranks, gpu_ids, gpu_uuids, totals):
         return markers
     except (ValueError, TypeError, KeyError):
         return None
+
+
+def calibration_accounting_mode(uuids, origin):
+    try:
+        output = command(['nvidia-smi', '--query-gpu=uuid,accounting.mode', '--format=csv,noheader'], timeout=2).stdout
+        rows = [[uid.strip(), mode.strip()] for uid, mode in csv.reader(output.splitlines()) if uid.strip() in uuids]
+        if len(rows) == len(uuids) and sorted(rows) == sorted([uid, 'Enabled'] for uid in uuids):
+            return {'elapsed_ns': time.monotonic_ns() - origin, 'devices': rows}
+    except (OSError, ValueError, csv.Error, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def calibration_accounting_sample(residency, uuids, origin, *, proc=Path('/proc')):
+    if not residency:
+        return None
+    try:
+        started = time.monotonic_ns() - origin
+        identities = {}
+        for row in residency['processes']:
+            uid = max(row['memory_mib'], key=row['memory_mib'].get)
+            before = calibration_process(proc / str(row['host_pid']))
+            if uid in identities or any(row[key] != value for key, value in before.items()):
+                return None
+            identities[uid] = before
+        if set(identities) != set(uuids):
+            return None
+        deadline = time.monotonic() + 4
+        readings = []
+        for uid in uuids:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            data = command(['nvidia-smi', '-q', '-x', '-i', uid], timeout=remaining).stdout
+            if len(data) > 8 * 1024**2:
+                return None
+            root = ET.fromstring(data)
+            devices = root.findall('gpu')
+            if root.tag != 'nvidia_smi_log' or len(devices) != 1 or devices[0].findtext('uuid') != uid:
+                return None
+            gpu = devices[0]
+            before = identities[uid]
+            pid = str(before['host_pid'])
+            accounts = [a for a in gpu.findall('accounted_processes/accounted_process_info') if a.findtext('pid') == pid]
+            if len(accounts) != 1:
+                return None
+            after = calibration_process(proc / pid)
+            readings.append({'uuid': uid, 'before': before, 'after': after, 'accounted_pid': accounts[0].findtext('pid'),
+                             'accounting_mode': gpu.findtext('accounting_mode'), 'architecture': gpu.findtext('product_architecture'),
+                             'virtualization': gpu.findtext('gpu_virtualization_mode/virtualization_mode'),
+                             'mig': gpu.findtext('mig_mode/current_mig'), 'is_running': accounts[0].findtext('is_running'),
+                             'max_memory_usage': accounts[0].findtext('max_memory_usage')})
+        return {'start_ns': started, 'end_ns': time.monotonic_ns() - origin, 'devices': readings}
+    except (ET.ParseError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        return None
+
+
+def rank_driver_high_water(raw, ranks, ids, uuids, totals, trace):
+    if raw is None:
+        return None
+    if (not trace or not totals or not ranks or ranks.get('platform') != 'cuda' or trace['source'] != 'nvidia-smi'
+            or not isinstance(raw, dict) or set(raw) != {'source', 'operation_id', 'container_id', 'before_start', 'checkpoints'}
+            or raw['source'] != 'nvidia_smi_accounting' or raw['operation_id'] != trace['operation_id'] or raw['container_id'] != trace['container_id']
+            or not calibration_rank_mapping(ranks, ids, uuids, raw['container_id'], raw['operation_id'])
+            or not isinstance(raw['checkpoints'], dict) or set(raw['checkpoints']) != set(CALIBRATION_PHASES)):
+        raise ValueError('Incomplete NVIDIA process accounting evidence')
+    baseline = raw['before_start']
+    if (not isinstance(baseline, dict) or set(baseline) != {'devices', 'elapsed_ns'} or type(baseline['elapsed_ns']) is not int
+            or not 0 <= baseline['elapsed_ns'] <= trace['windows_ns']['loaded'][0]
+            or not isinstance(baseline['devices'], list) or len(baseline['devices']) != len(uuids)
+            or any([uid, 'Enabled'] not in baseline['devices'] for uid in uuids)):
+        raise ValueError('NVIDIA accounting was not verified before the reviewed workload started')
+    by_pid = {marker['pid']: marker['rank'] for marker in ranks['markers']}
+    processes = {by_pid[row['pid']]: row for row in ranks['samples']['loaded']['processes']}
+    rows = [{'rank': rank, 'gpu_id': gpu, 'checkpoints': {}} for rank, gpu in enumerate(ids)]
+    previous = [0] * len(ids)
+    for index, phase in enumerate(CALIBRATION_PHASES):
+        checkpoint = raw['checkpoints'][phase]
+        high = trace['elapsed_ns'] if phase == 'generated' else trace['windows_ns'][CALIBRATION_PHASES[index + 1]][0]
+        if (not isinstance(checkpoint, dict) or set(checkpoint) != {'start_ns', 'end_ns', 'devices'}
+                or any(type(checkpoint[k]) is not int for k in ('start_ns', 'end_ns'))
+                or not trace['windows_ns'][phase][1] <= checkpoint['start_ns'] < checkpoint['end_ns'] <= high
+                or not isinstance(checkpoint['devices'], list) or len(checkpoint['devices']) != len(ids)):
+            raise ValueError('NVIDIA process accounting checkpoint differs from the engine phase')
+        seen = set()
+        for item in checkpoint['devices']:
+            if (not isinstance(item, dict) or set(item) != {'uuid', 'before', 'after', 'accounted_pid', 'architecture', 'accounting_mode',
+                                                            'virtualization', 'mig', 'is_running', 'max_memory_usage'}
+                    or item['uuid'] not in uuids or item['uuid'] in seen or item['accounting_mode'] != 'Enabled'
+                    or item['virtualization'] != 'None' or item['mig'] not in ('Disabled', 'N/A')
+                    or item['architecture'] not in ('Maxwell', 'Pascal', 'Volta', 'Turing', 'Ampere', 'Ada Lovelace', 'Ada', 'Hopper', 'Blackwell')
+                    or item['is_running'] not in ('1', 'Yes', 'true', 'True') or not isinstance(item['max_memory_usage'], str)):
+                raise ValueError('NVIDIA accounting does not cover the active process on the physical device')
+            uid = item['uuid']
+            seen.add(uid)
+            rank = uuids.index(uid)
+            identity = {k: processes[rank][k] for k in ('pid', 'host_pid', 'pid_ns', 'start_ticks')}
+            peak = re.fullmatch(r'([1-9][0-9]{0,9}) MiB', item['max_memory_usage'])
+            sample = ranks['samples']['loaded' if phase == 'loaded' else 'warmed']
+            resident = next(row['memory_mib'][uid] for row in sample['processes'] if row['pid'] == identity['pid'])
+            if (not peak or digest(item['before']) != digest(identity) or digest(item['after']) != digest(identity)
+                    or item['accounted_pid'] != str(identity['host_pid']) or not max(previous[rank], resident) <= int(peak[1]) <= totals[rank]):
+                raise ValueError('NVIDIA process accounting identity, residency or cumulative high-water mark differs')
+            previous[rank] = int(peak[1])
+            rows[rank]['checkpoints'][phase] = {'max_used_mib': previous[rank]}
+    return {'source': raw['source'], 'scope': 'process_lifetime_to_checkpoint', 'ranks': rows}
 
 
 def rank_allocator_high_water(raw, ranks, ids, uuids, totals, trace, allocator=None):
@@ -3479,6 +3586,7 @@ def archive_startup_cgroup(root, obj, receipt):
 
 
 LAYOUT_WORKER_SHA256 = "84d5ef704077759d0c0f4bf03a60549b4dd2c659c871a103d5c6d39a3d2d6691"
+PREFILL_WORKER_SHA256 = "77b7f3ec1bf01198eae8a8cb5d006996d368f9cf7aab83c4d5115363cab07725"
 LAYOUT_BOOT = """import os,runpy,sys,tempfile
 from pathlib import Path
 path=Path(tempfile.mkdtemp(prefix="pilot-layout-"))
@@ -3522,7 +3630,8 @@ def observed_layout_command(command, candidate, image, source):
         if source is not None:
             raise ValueError("Layout observer differs from the image or reviewed recipe")
         return command
-    if (not isinstance(source, str) or hashlib.sha256(source.encode()).hexdigest() != LAYOUT_WORKER_SHA256
+    expected = PREFILL_WORKER_SHA256 if candidate["serving"].get("prefill_token_budget") is not None else LAYOUT_WORKER_SHA256
+    if (not isinstance(source, str) or hashlib.sha256(source.encode()).hexdigest() != expected
             or not re.fullmatch("[0-9a-f]{64}", str(candidate.get("digest")))
             or command[:3] != ["python3", "-m", "vllm.entrypoints.openai.api_server"]):
         raise ValueError("Invalid fixed vLLM layout observer")
@@ -3875,6 +3984,20 @@ def ngram_supported(image):
 
 def scheduler_args(serving, engine, image=None):
     args = []
+    budget = serving.get("prefill_token_budget")
+    if budget is not None:
+        layout = serving.get("parallel") or {}
+        env = (image or {}).get("environment") or {}
+        details = (env.get("cli_diagnostics") or {}).get("vllm_server_help") or {}
+        required = {"--enable-chunked-prefill", "--max-num-batched-tokens", "--max-num-seqs"}
+        if (engine != "vllm" or type(budget) is not int or not 256 <= budget <= 16384
+                or not layout_observer_available(image or {}, serving)
+                or (env.get("cli_checks") or {}).get("vllm_server_help") is not True or details.get("status") != "ok"
+                or not required.issubset(details.get("available_flags") or [])
+                or any(layout.get(key, 1) != 1 for key in ("pipeline_parallel_size", "prefill_context_parallel_size", "decode_context_parallel_size"))
+                or layout.get("enable_expert_parallel")):
+            raise ValueError("Prefill token budget requires a verified CUDA vLLM 0.10.2 eager TP recipe")
+        args.extend(["--enable-chunked-prefill", "--max-num-batched-tokens", str(budget), "--max-num-seqs", "16"])
     loader = weight_loader_config(serving.get("weight_load_mode"), engine)
     if loader:
         args.extend(["--model-loader-extra-config", loader])
@@ -3911,7 +4034,7 @@ def node_engine_command(request, operation_id, page_size):
         if page_size is not None:
             settings["page_size"] = page_size
         args = [settings, request["workload"], operation_id]
-        if request.get("calibration_schema") == 4 and recipe["platform"] == "cuda":
+        if request.get("calibration_schema") in {4, 6} and recipe["platform"] == "cuda":
             args.append("cuda_native_allocator")
         if request.get("calibration_schema") == 5:
             profile = request.get("allocator_profile")
@@ -3993,6 +4116,8 @@ def launch(root, request, operation_id):
         raise ValueError("Weight loading mode differs from the reviewed task")
     if s.get("parallel") != request.get("reviewed_parallel"):
         raise ValueError("Candidate parallel layout differs from reviewed deployment")
+    if s.get("prefill_token_budget") != request.get("reviewed_prefill_token_budget"):
+        raise ValueError("Prefill token budget differs from reviewed deployment")
     if calibration != (candidate.get("kind") == "capacity_calibration"):
         raise ValueError("Action differs from the frozen calibration scope")
     if calibration:
@@ -4491,11 +4616,16 @@ def run_calibration(root, request, operation_id, record):
 def observe_calibration(root, request, operation_id, record, samples, memory):
     container = record["container_id"]
     gpu_ids, workload = record["gpu_ids"], request["workload"]
+    accounting = (request.get("calibration_schema"), record["platform"]) == (6, "cuda")
+    before_start = calibration_accounting_mode(request['gpu_uuids'], memory.origin) if accounting else None
+    if accounting and cancelled(root, operation_id, request['deadline']):
+        raise InterruptedError('Calibration cancelled before start')
     docker(["start", container])
     phases = []
     rank_samples = {}
     pool_samples = {}
-    allocator = (request.get("calibration_schema"), record["platform"]) in {(4, "cuda"), (5, "musa")}
+    allocator = accounting or (request.get("calibration_schema"), record["platform"]) in {(4, "cuda"), (5, "musa")}
+    accounting_samples = {}
     allocator_samples, generated_residency = {}, None
     request_deadline = None
     next_cgroup_sample = 0
@@ -4536,6 +4666,8 @@ def observe_calibration(root, request, operation_id, record, samples, memory):
                     pool_samples[phase] = calibration_pool_sample(residency, operation_id)
                 else:
                     generated_residency = residency
+                if before_start:
+                    accounting_samples[phase] = calibration_accounting_sample(residency, request['gpu_uuids'], memory.origin)
                 if allocator:
                     observed = calibration_memfd_sample(residency, "pilot-allocator-" + operation_id + "-" + phase)
                     if residency and not observed and not cancelled(root, operation_id, request["deadline"]):
@@ -4578,6 +4710,14 @@ def observe_calibration(root, request, operation_id, record, samples, memory):
         except (ValueError, TypeError, KeyError):
             raw = None
         allocator_evidence["allocator_evidence"] = raw
+    if accounting:
+        raw = {'source': 'nvidia_smi_accounting', 'container_id': container, 'operation_id': operation_id, 'before_start': before_start,
+               'checkpoints': accounting_samples}
+        try:
+            rank_driver_high_water(raw, ranks, gpu_ids, request['gpu_uuids'], request['gpu_total_mib'], trace)
+        except (ValueError, KeyError, TypeError):
+            raw = None
+        allocator_evidence['accounting_evidence'] = raw
     return {"passed": True, "cleanup_confirmed": True, "capacity_verified": False,
             "node_operation_id": operation_id, "node_request_sha256": digest(request),
             "task_id": request["task_id"], "candidate_digest": record["candidate_digest"],
@@ -5050,6 +5190,7 @@ def dispatch(root, action, request):
             "local_asset_reuse": 1,
             "fixed_runtime_packages": 1,
             "sglang_scheduler": 1,
+            "vllm_prefill_budget": 1,
             "sglang_ngram": 1,
             "sglang_sequential_weight_load": 1,
             "sglang_service_profile": 1,

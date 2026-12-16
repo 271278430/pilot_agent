@@ -255,7 +255,7 @@ def calibrated_trial(target, model, observation, ttft_slo_ms):
     if (not pools or [row["gpu_id"] for row in pools] != ids or not capacity
             or any(row["slots"] < target["concurrency"] or row["layers"] != capacity["linear_attention_layers"] for row in pools)):
         return None, "verify_rank_state_pool"
-    if set(source["missing_measurements"]) - {"phase_memory_peaks", "rank_allocator_high_water"} or not readings.get("phase_memory_samples"):
+    if set(source["missing_measurements"]) - {"phase_memory_peaks", "rank_allocator_high_water", "rank_driver_high_water"} or not readings.get("phase_memory_samples"):
         return None, "verify_phase_samples"
     template = target["proposal_template"]
     plan = template["plan"]
@@ -263,6 +263,8 @@ def calibrated_trial(target, model, observation, ttft_slo_ms):
     known_static = calibration_static_mib(model, capacity, len(ids))
     free = readings["device_free_mib"]
     windows = readings["phase_memory_samples"]
+    allocator = readings.get("rank_allocator_high_water")
+    accounting = readings.get("rank_driver_high_water")
     devices = {g["index"]: g for g in observation["gpus"]}
     floors = []
     for i, device in enumerate(ids):
@@ -271,6 +273,10 @@ def calibrated_trial(target, model, observation, ttft_slo_ms):
         observed_free = min(min(free[phase][i], gpu["total_mib"] - row["sampled_max_used_mib"][i])
                             for phase, row in windows.items())
         growth = max(0, gpu["total_mib"] - observed_free - occupied)
+        if allocator:
+            growth = max(growth, max(row["reserved_peak_bytes"] for row in allocator["ranks"][i]["checkpoints"].values()) / 1024**2)
+        if accounting:
+            growth = max(growth, accounting["ranks"][i]["checkpoints"]["generated"]["max_used_mib"])
         limit = math.ceil(max((known_static + pools[i]["storage_bytes"] / 1024**2) / fraction,
                               2048 / (1 - fraction), growth + 2048))
         if observed_free < 2048 or gpu["free_mib"] < limit:

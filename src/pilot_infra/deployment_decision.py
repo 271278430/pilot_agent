@@ -5,13 +5,17 @@ from itertools import combinations
 
 from repopilot.storage import now
 
+from .contracts import InfraPlan, ServingConfig
 from .deployment_comparison import (
     layout_difference,
     load_run,
+    physical_devices,
     placement_difference,
     read_result,
+    runtime_conditions,
     sha,
 )
+from .fleet_worker import cuda_driver_binding
 from .store import digest
 
 LAYOUT_FIELDS = ("topology", "parallel", "layout_sha256", "rank_evidence_sha256")
@@ -134,7 +138,7 @@ def attach_layout_comparison(advice, runs, *, server_ids=()):
     report["evidence_sha256"] = digest(report)
 
 
-def sources_verified(service, db, report):
+def sources_verified(service, db, report, *, runs=None):
     try:
         site_runs = []
         if report.get("single_node_gpu_count") is not None:
@@ -171,6 +175,8 @@ def sources_verified(service, db, report):
                 if not job or json.loads(job["data"])["result"]["evidence_sha256"] != source["evidence_sha256"]:
                     return False
                 read_result(service.store, source["task_id"], job, 2 << 20)
+            if runs is not None:
+                runs[result["job_id"]] = run
         if any(placement_difference(a, b) for a, b in combinations(site_runs, 2)):
             return False
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError):
@@ -188,7 +194,50 @@ def read_decision(db, key):
     return {"id": key, "created": row["created"], "report": {**report, "evidence_sha256": key}}
 
 
-def shared_decision(service, session, request, manifest, server_ids):
+def placement_key(node, layout):
+    return node["server_id"], tuple(node["gpu_ids"]), node["model_asset"], node["image_asset"], layout
+
+
+def current_placement(row, run, options, images, observations, executors):
+    from .deployment_history import default_adapter_digest
+
+    server, cards = row["server_id"], row["gpu_ids"]
+    try:
+        proposal = options[placement_key(row, row.get("layout_sha256"))]["proposal_template"]
+        plan = InfraPlan.model_validate(proposal["plan"]).model_dump()
+        limits = proposal["limits"]
+        conditions, devices = run[:2]
+        serving, workload, slo, performance, quota, cpus, pids = conditions["settings"][:7]
+        observation, executor = observations[server], executors[server]
+        image = images[server, row["image_asset"]]
+        cuda = executor.get("cuda_runtime") or {}
+        binding = cuda_driver_binding(cuda.get("mode", "nvidia"), cuda.get("driver_mounts", [])) if image["platform"] == "cuda" else None
+        return (plan["serving"] == ServingConfig.model_validate(serving).model_dump() and plan["workload"] == workload
+                and (plan["ttft_slo_ms"], plan["performance_required"]) == (slo, performance)
+                and conditions["settings"][7:] == (default_adapter_digest(), digest({}))
+                and {k: limits[k] for k in quota} == quota and (limits.get("cpu_ids"), limits.get("pid_limit")) == (cpus, pids)
+                and conditions["node"] == (server, observation["identity"]["machine_fingerprint"], executor["probe"]["boot_id"])
+                and executor["machine_identity"] == conditions["node"][1]
+                and physical_devices(observation, cards) == (devices, conditions["gpu_type"])
+                and conditions["runtime"] == (runtime_conditions(image), binding)
+                and conditions["assets"][1:] == (image["digest"], image["environment"].get("runtime_packages_sha256")))
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def newer_observation(db, results, options):
+    for row in results:
+        option = options[placement_key(row, row.get("layout_sha256"))]
+        current = (option.get("observed_baseline") or {}).get("job_id")
+        if current and current != row["job_id"] and db.execute(
+                "SELECT 1 FROM operations n JOIN operations o ON o.id=? WHERE n.id=? AND n.rowid>o.rowid",
+                (row["job_id"], current)).fetchone():
+            return True
+    return False
+
+
+def shared_decision(service, session, request, manifest, advice, images, observations, executors):
+    server_ids = list(observations)
     with service.store.db() as db:
         db.execute("BEGIN")
         row = db.execute("""
@@ -225,10 +274,19 @@ def shared_decision(service, session, request, manifest, server_ids):
                  "tested_layouts": report["tested_layouts"], "basis": "owner_shared_archive"}
         if report.get("comparison_scope") in {"across_servers", "within_server"}:
             value.update(comparison_scope=report["comparison_scope"], timing_scope=report["timing_scope"], cost_scope=report["cost_scope"])
-        if not sources_verified(service, db, report):
+        runs = {}
+        if not sources_verified(service, db, report, runs=runs):
             return {**value, "source_status": "changed_or_missing"}
+        options = {placement_key(o["nodes"][0], o.get("layout_sha256")): o
+                   for o in (advice["preferred"], *advice["alternatives"]) if o and o.get("proposal_template") and len(o["nodes"]) == 1}
+        latest = advice.get("layout_comparison") or {}
+        if latest.get("status") == "not_comparable" or latest.get("total_layouts") != report["total_layouts"] or not all(
+                current_placement(r, runs[r["job_id"]], options, images, observations, executors) for r in report["results"]):
+            return {**value, "source_status": "verified", "applicability": "recheck_placement"}
+        if newer_observation(db, report["results"], options):
+            return {**value, "source_status": "verified", "applicability": "newer_observation"}
         winner = report["winner"]
-        return {**value, "source_status": "verified", "reason": report["reason"],
+        return {**value, "source_status": "verified", "applicability": "placement_matches", "reason": report["reason"],
                 "winner": {k: winner[k] for k in ("server_id", "gpu_ids", "job_id", "value", "attempted", "successful", *LAYOUT_FIELDS)
                            if k in winner} if winner else None}
 

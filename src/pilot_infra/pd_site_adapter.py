@@ -112,13 +112,19 @@ def head_slice_scope(layout):
 
 
 def archived_head_slice_sources(layout, sources):
-    from .pd_site_prefill import ALIGNED_SLICE_SOURCES, TP2_TP4_SLICE_SOURCES
+    from .pd_site_prefill import (
+        ALIGNED_SLICE_SOURCES,
+        DECODE_REPLICA_SLICE_SOURCES,
+        TP2_TP4_SLICE_SOURCES,
+    )
 
     current = head_slice_scope(layout)["head_slice_sources"]
     if sources == current:
         return True
     roles = layout["roles"]
     widths = len(roles["prefill"]["gpu_ids"]), len(roles["decode"]["gpu_ids"])
+    if sources == {**current, "prefill": DECODE_REPLICA_SLICE_SOURCES}:
+        return layout["kv_heads"] >= widths[0]
     return (layout["kv_heads"] >= widths[1] and
             (sources == {**current, "prefill": ALIGNED_SLICE_SOURCES}
              or widths == (2, 4) and sources == {**current, "prefill": TP2_TP4_SLICE_SOURCES}))

@@ -58,10 +58,10 @@ def head_slice_fanout(plan):
 def head_slice_geometry(heads, prefill, decode):
     if (any(type(n) is not int for n in (heads, prefill, decode)) or not 1 <= heads <= 65536
             or not 1 <= prefill <= 8 or not 1 <= decode <= 8 or prefill == decode
-            or max(prefill, decode) % min(prefill, decode) or heads % prefill
+            or max(prefill, decode) % min(prefill, decode) or heads % prefill and (prefill > decode or prefill % heads)
             or heads % decode and decode % heads):
         return ()
-    return heads // prefill, max(1, heads // decode), max(1, decode // heads)
+    return max(1, heads // prefill), max(1, heads // decode), max(1, decode // heads)
 
 
 def head_slice_sources(role):
@@ -90,7 +90,8 @@ def checked_socket_directory(role, uid):
     import stat
 
     directory = os.path.dirname(site_socket_path(role))
-    for name in ("/run", "/run/pilot-pd", directory):
+    parent = os.path.dirname(directory)
+    for name in (os.path.dirname(parent), parent, directory):
         entry = os.lstat(name)
         if not stat.S_ISDIR(entry.st_mode) or entry.st_mode & 0o022:
             raise ValueError("Untrusted site directory")

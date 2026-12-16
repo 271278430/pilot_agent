@@ -688,6 +688,11 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
 
     attach_observations(service, advice, matches, images_by_node, observations, executors, registered,
                         owner=owner, session_id=session_id)
+    if session_id and not owner and registered:
+        from .deployment_decision import shared_decision
+
+        if shared := shared_decision(service, session_id, request, model_digest, advice, images_by_node, observations, executors):
+            advice["shared_layout_decision"] = shared
     advice["knowledge"] = _deployment_knowledge(service, advice, registered, model_digest, images, observations, targets if baselines else ())
     result["deployment_advice"] = advice
     if request.single_node_gpu_count:

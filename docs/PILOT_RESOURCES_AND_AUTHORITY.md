@@ -93,6 +93,29 @@ python3 -I "$SITE_RUNTIME" --role observer --state-dir "$OBSERVER_STATE" --clien
 
 两个服务只监听各自目录下的 `agent.sock`，双向核验内核报告的对端 UID。节点控制器在调用 Docker 前保存启动意图，同一轮启动回执丢失后按原运行编号隔离并核查。租约到期时，运行中的控制服务会主动回收，再次启动后继续检查未结算记录。容器内的租约监督进程另行约束存活时间。[协议与套接字](../src/pilot_infra/pd_site_protocol.py) · [节点控制日志](../src/pilot_infra/pd_site_control.py)
 
+### systemd 站点安装
+
+在每台节点分别使用该站点分配的三个数字 UID。控制与观察服务使用不同的非 root 账户。管理员先用 Host 导出的 SHA-256 核验运行包，再生成供本站审阅的安装文件。输出 ZIP 包含该版本的运行包、校验文件和 systemd 单元。
+
+```sh
+python3 -I -S -B "$SITE_RUNTIME" service-config --control-uid "$CONTROL_UID" --observer-uid "$OBSERVER_UID" --relay-uid "$RELAY_UID" --sha256 "$SITE_SHA256" --output "$NEW_ZIP"
+```
+
+管理员核对 ZIP 的内容和摘要，将其中的文件按归档路径安装到 `/usr/local/lib/pilot-pd` 和 `/etc/systemd/system`，由 root 所有。首次安装执行以下步骤。
+
+```sh
+systemctl daemon-reload
+systemctl start pilot-pd-control-initialize.service pilot-pd-observer-initialize.service
+systemctl enable --now pilot-pd-control.service pilot-pd-observer.service
+```
+
+常规启动沿用 `/var/lib/pilot-pd/control/state` 和 `/var/lib/pilot-pd/observer/state` 中的原记录。用以下两条命令分别核查目录和实时身份。第二条由登记的 SSH 中继账户执行，两端均通过后把返回的 `control_uid` 和 `observer_uid` 交给 Owner，在资源页保存并重新预检草稿。站点服务可跨多个任务复用，单个实验结束时按原任务归还其容器和租约。
+
+```sh
+python3 -I -S -B "$SITE_RUNTIME" service-layout --check --control-uid "$CONTROL_UID" --observer-uid "$OBSERVER_UID" --relay-uid "$RELAY_UID"
+python3 -I -S -B "$SITE_RUNTIME" service-handoff --control-uid "$CONTROL_UID" --observer-uid "$OBSERVER_UID" --relay-uid "$RELAY_UID"
+```
+
 ### 登记现场配方
 
 若控制账户读不到 DMI 硬件 UUID，请让节点管理员在当前开机周期从已核对的运行包导出物理节点证明。以 root 执行第一条命令，将输出通过本站配置管理工具原子安装到 `$CONTROL_STATE/node-attestation.json`，所有者为 root，所属组为控制账户的专用组，权限为 `0440`。重启节点后重新采集。控制账户会核对当前 machine-id 摘要、内核 boot ID 和原执行器登记的完整物理节点摘要。能够直接读取有效硬件 UUID 的控制账户会现场计算完整身份。

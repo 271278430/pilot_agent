@@ -1426,6 +1426,25 @@ async function mountNewEditor(assets,language='zh',initial) {
   return {editor,field,change,saved,submit}
 }
 
+test('the reviewed vLLM TP layout exposes its prefill budget and clears it when changing engines',async()=>{
+  const image={id:'vllm',engine:'vllm',platform:'cuda',environment:{packages:{vllm:'0.10.2'},cli_checks:{vllm_server_help:true},
+    cli_diagnostics:{vllm_server_help:{status:'ok',available_flags:['--enable-chunked-prefill','--max-num-batched-tokens','--max-num-seqs','--worker-cls']}}}}
+  const assets={machines:[{id:'host',transport:'local',allowed_gpu_ids:[0,1]}],models:[{id:'model'}],images:[image,{id:'sglang',engine:'sglang'}]}
+  const {editor,field,change,saved,submit}=await mountNewEditor(assets)
+  const parallel=()=>nodes(editor.tree()).find(n=>n.type?.name==='ParallelFields')
+  const label='vLLM 分块预填充每步 token 预算'
+  assert.ok(!field(label,'input'))
+  parallel().props.change({tensor_parallel_size:2});editor.render()
+  field(label,'input').props.onChange({target:{value:'512'}});editor.render();submit()
+  assert.equal(saved.at(-1).serving.prefill_token_budget,512)
+  parallel().props.change({tensor_parallel_size:2,decode_context_parallel_size:2});editor.render();submit()
+  assert.ok(!field(label,'input')&&!('prefill_token_budget' in saved.at(-1).serving))
+  parallel().props.change({tensor_parallel_size:2});editor.render()
+  field(label,'input').props.onChange({target:{value:'2048'}});editor.render()
+  change('Docker引擎镜像','sglang');submit()
+  assert.ok(!field(label,'input')&&!('prefill_token_budget' in saved.at(-1).serving))
+})
+
 test('quality cases survive editing, preserve exact Unicode answers and require a complete input pair',async()=>{
   const assets={machines:[{id:'fixture',transport:'local',allowed_gpu_ids:[0]}],models:[{id:'model'}],images:[{id:'engine',engine:'sglang'}]}
   for(const language of ['zh','en']){

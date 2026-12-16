@@ -110,11 +110,11 @@ def measured_calibration_node(monkeypatch):
     return install_calibration_node(monkeypatch, measured_traces)
 
 
-def allocator_checkpoints(req, result, tmp_path):
+def allocator_checkpoints(req, result, tmp_path, reserve_peaks=None):
     from pilot_infra import fleet_worker
 
     profile = req.get("allocator_profile")
-    assert req["calibration_schema"] == (5 if profile else 4)
+    assert req["calibration_schema"] == (5 if profile else 6)
     assert json.loads(fleet_worker.node_engine_command({**req, "action": "calibrate"}, result["node_operation_id"], None)[-1])[-1] == (profile or "cuda_native_allocator")
     traces = eligible_calibration_traces(req, result)
     ranks, trace = traces["rank_evidence"], traces["memory_trace"]
@@ -130,7 +130,7 @@ def allocator_checkpoints(req, result, tmp_path):
         def snapshot(device):
             assert device == marker["local_gpu"]
             return {"allocated_bytes.all.current": 90, "allocated_bytes.all.peak": 100,
-                    "reserved_bytes.all.current": 180, "reserved_bytes.all.peak": 400 + device}
+                    "reserved_bytes.all.current": 180, "reserved_bytes.all.peak": reserve_peaks[device] if reserve_peaks else 400 + device}
         def capture(name, reading):
             phase = reading["phase"]
             assert name == "pilot-allocator-" + result["node_operation_id"] + "-" + phase
@@ -149,7 +149,7 @@ def allocator_checkpoints(req, result, tmp_path):
     for marker in reversed(ranks["markers"]):
         capture_rank(marker)
     return {**traces, "allocator_evidence": {"clock_origin_ns": origin, "generated_residency": ranks["samples"]["warmed"],
-                                              "checkpoints": checkpoints}}
+                                              "checkpoints": checkpoints}, **({} if profile else {"accounting_evidence": None})}
 
 @pytest.mark.parametrize("defect", [None, "cuda_alias", "tensor_device", "torch_version", "backend", "source", "uninitialized"])
 def test_musa_allocator_requires_the_pinned_native_module_and_a_local_model_parameter(tmp_path, monkeypatch, defect):
@@ -218,7 +218,7 @@ def test_allocator_readings_from_scoped_scheduler_reach_host_and_history(tmp_pat
     def verify(material):
         return trace_observations(material, result, raw["memory_trace"]["gpu_uuids"], platform, [32768, 32768], profile)
     assert verify({**raw, "allocator_evidence": None})["rank_allocator_high_water"] is None
-    assert "rank_allocator_high_water" not in verify({k: v for k, v in raw.items() if k != "allocator_evidence"})
+    assert "rank_allocator_high_water" not in verify({k: v for k, v in raw.items() if k not in {"allocator_evidence", "accounting_evidence"}})
     for defect in ("wrong_pid", "missing_rank", "wrong_host_pid", "clock", "modified_stats", "seals", "duplicate_inode", "out_of_memory"):
         material = deepcopy(raw)
         source = material["allocator_evidence"]
@@ -251,6 +251,97 @@ def test_allocator_readings_from_scoped_scheduler_reach_host_and_history(tmp_pat
         db.execute("UPDATE operations SET data=json_set(data,'$.result.evidence_sha256',?) WHERE id=?",
                    (hashlib.sha256(path.read_bytes()).hexdigest(), job))
     assert "calibration_observation" not in domain.readiness(query, owner=True)["deployment_advice"]["calibration"]["targets"][0]
+
+
+@pytest.mark.parametrize('sensor', ['driver', 'allocator'])
+@pytest.mark.pilot_scenario("resource_selection", workflow="process_memory_budget")
+def test_calibrated_trial_budgets_the_verified_process_peak_on_each_physical_card(tmp_path, monkeypatch, sensor):
+    from copy import deepcopy
+
+    from pilot_infra.calibration_evidence import trace_observations
+    from tests.test_remote_fleet_lifecycle import accounting_checkpoint
+
+    domain, _, observation, _, _, resources = test_deployment_advice.calibration_fleet(tmp_path, monkeypatch, [1, 3], platform='cuda')
+    query = {'model_asset': 'model-0', 'server_ids': ['node-0'], 'context_length': 512, 'concurrency': 1}
+    template = test_deployment_advice.calibration_template(domain, **query)
+    task = test_deployment_advice.activate_review_template(domain, 'calibration-owner', template)
+    peaks = [5800, 6123]
+    def capture(request, result):
+        reserve_peaks = [mib * 2**20 - 1 for mib in peaks] if sensor == 'allocator' else None
+        traces = allocator_checkpoints(request, result, tmp_path, reserve_peaks)
+        if sensor == 'driver':
+            ranks, windows = traces['rank_evidence'], traces['memory_trace']['windows_ns']
+            windows['loaded'][0] = 100
+            traces['accounting_evidence'] = {'source': 'nvidia_smi_accounting', 'container_id': result['container_id'],
+                'before_start': {'elapsed_ns': 50, 'devices': [[uid, 'Enabled'] for uid in request['gpu_uuids']]},
+                'operation_id': result['node_operation_id'], 'checkpoints': {
+                    phase: accounting_checkpoint(monkeypatch, ranks['samples']['warmed' if phase == 'generated' else phase], request['gpu_uuids'],
+                                                 6_000_000_000, window[1], [value + index - 2 for value in peaks])
+                    for index, (phase, window) in enumerate(windows.items())}}
+        return traces
+    calls = install_calibration_node(monkeypatch, capture)
+    job = start(domain.infra, task)['task']['state']['active_job']
+    settled = worker.run(domain.root, job)
+    assert settled['passed'] and settled['cleanup_confirmed'] and not settled['capacity_verified'], settled
+    assert 'phase_memory_peaks' in settled['missing_measurements']
+    assert ('rank_driver_high_water' in settled['missing_measurements']) == (sensor == 'allocator')
+    advice = domain.readiness(query, owner=True)['deployment_advice']
+    target = advice['calibration']['targets'][0]
+    result = target['calibration_observation']
+    floors = [value + 2048 for value in peaks]
+    assert result['observations']['rank_driver_high_water'] == settled['observations']['rank_driver_high_water']
+    assert advice['preferred']['required_free_mib'] == floors
+    trial = test_deployment_advice.activate_review_template(domain, 'trial-owner', advice['preferred']['proposal_template'])
+    trial = start(domain.infra, trial)['task']
+    grant = resources.check_task(trial, 'launch', None)
+    executor = domain.assets.executor('node-0')
+    assert resources.trial_launch_devices(trial, grant, observation, executor)['min_free_mib'] == floors
+    live = deepcopy(observation)
+    next(gpu for gpu in live['gpus'] if gpu['index'] == 3)['free_mib'] = floors[1] - 1
+    with pytest.raises(ValueError):
+        resources.trial_launch_devices(trial, grant, live, executor)
+    assert calls.count('submit') == 1
+    if sensor != 'driver':
+        return
+    observed = result['observations']['rank_driver_high_water']
+    assert [r['gpu_id'] for r in observed['ranks']] == [1, 3]
+    assert [r['checkpoints']['generated']['max_used_mib'] for r in observed['ranks']] == peaks
+    assert 'host_pid' not in json.dumps(result)
+    path = domain.store.path(task['id'], f'jobs/{job}/result.json')
+    archive = json.loads(path.read_bytes())
+    raw = archive['measurement_evidence']
+    assert '9999' not in json.dumps(raw['accounting_evidence'])
+    for defect in ('schema', 'late_baseline', 'incomplete_baseline', 'window', 'pid', 'generation', 'disabled', 'partition', 'virtual', 'architecture', 'exited', 'duplicate', 'reset', 'capacity', 'unit'):
+        changed = deepcopy(raw)
+        evidence = changed['accounting_evidence']
+        checkpoint = evidence['checkpoints']['generated']
+        row = checkpoint['devices'][0]
+        if defect == 'schema':
+            evidence['container_id'] = 'd' * 64
+        elif defect == 'late_baseline':
+            evidence['before_start']['elapsed_ns'] = 101
+        elif defect == 'incomplete_baseline':
+            evidence['before_start']['devices'].pop()
+        elif defect == 'window':
+            checkpoint['start_ns'] = 0
+        elif defect == 'generation':
+            row['after']['start_ticks'] += 1
+        elif defect == 'duplicate':
+            checkpoint['devices'][1] = row
+        else:
+            key, value = {'pid': ('accounted_pid', '9999'), 'disabled': ('accounting_mode', 'Disabled'), 'partition': ('mig', 'Enabled'),
+                          'virtual': ('virtualization', 'VGPU'), 'architecture': ('architecture', 'Kepler'), 'exited': ('is_running', '0'),
+                          'reset': ('max_memory_usage', '4096 MiB'), 'capacity': ('max_memory_usage', '65536 MiB'), 'unit': ('max_memory_usage', 'NaN')}[defect]
+            row[key] = value
+        with pytest.raises(ValueError):
+            trace_observations(changed, archive, raw['memory_trace']['gpu_uuids'], 'cuda', [32768, 32768])
+    archive['measurement_evidence'].pop('accounting_evidence')
+    archive['observations'].pop('rank_driver_high_water')
+    path.write_text(json.dumps(archive), encoding='utf-8')
+    with domain.store.db() as db:
+        db.execute("UPDATE operations SET data=json_set(data,'$.result.evidence_sha256',?) WHERE id=?", (hashlib.sha256(path.read_bytes()).hexdigest(), job))
+    with pytest.raises(ValueError, match='校准'):
+        resources.trial_launch_devices(trial, grant, observation, executor)
 
 
 def start(service, task):

@@ -125,13 +125,24 @@ def head_slice_eligible(plan, layout):
         if not fanout or not geometry or type(dim) is not int or not 1 <= dim <= 65536:
             return False
         source_heads, target_heads, replicas = geometry
+        source_replicas = max(1, len(p) // heads)
         routes, slices = [], []
         for target in range(len(d)):
             source = target // fanout
             start = target // replicas * target_heads
-            routes.append({"head_start": start, "head_end": start + target_heads, "prefill_ranks": [source], "decode_rank": target})
-            slices.append({"prefill_rank": source, "decode_rank": target, "source_offset_elements": (start - source * source_heads) * dim,
-                           "destination_offset_elements": 0, "elements": target_heads * dim})
+            first = source // source_replicas * source_replicas
+            owners = list(range(first, first + source_replicas))
+            routes.append({"head_start": start, "head_end": start + target_heads, "prefill_ranks": owners, "decode_rank": target})
+            for owner in owners:
+                slices.append({"prefill_rank": owner, "decode_rank": target,
+                               "source_offset_elements": (start - owner // source_replicas * source_heads) * dim,
+                               "destination_offset_elements": 0, "elements": target_heads * dim})
+        physical = layout["connector"].get("source_rank_by_target")
+        if source_replicas > 1:
+            if physical != [target // fanout for target in range(len(d))] or any(type(n) is not int for n in physical):
+                return False
+        elif physical is not None:
+            return False
         return (p == sorted(set(p)) and d == sorted(set(d))
                 and layout["status"] == "planned" and roles == layout["roles"] and layout["layer_start"] == 0
                 and type(layout["layer_end"]) is int and 1 <= layout["layer_end"] <= 2048
@@ -247,6 +258,9 @@ def asset_kv_shard_layout(context_length, transport, roles, assets):
                                "prefill_ranks": ranks, "decode_rank": target})
     image_digest, environment_digest = image_pins.pop()
     connector = connector_head_slices(heads, roles, routes, config)
+    p, d = (len(roles[role]["gpu_ids"]) for role in ("prefill", "decode"))
+    if transport == "ssh_tcp" and heads < p < d and head_slice_geometry(heads, p, d) and connector["status"] == "replicated":
+        connector["source_rank_by_target"] = [target // (d // p) for target in range(d)]
     if (transport == "ssh_tcp" and connector["status"] == "aligned"
             and (len(roles["prefill"]["gpu_ids"]), len(roles["decode"]["gpu_ids"])) == (4, 2)):
         connector["request_blocker"] = "shared_aux_slot_without_sender"

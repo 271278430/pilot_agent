@@ -10,11 +10,11 @@ from . import benchmark
 from .asset_service import validated_runtime_fingerprint
 from .container_runtime import runtime_digest
 from .engine import QUALITY, VLLMEngine
-from .fleet_worker import layout_observer_available, pid_limit_matches
+from .fleet_worker import layout_observer_available, pid_limit_matches, scheduler_args
 from .inference_http import GenerationStream, cached_input_tokens
 from .metrics import allocated_gpu_count, gpu_seconds_per_success, summarize
 from .parallel_layout import layout_reference, single_layout
-from .parallel_measurement import verify_layout
+from .parallel_measurement import layout_protocol, verify_layout
 from .resource_contracts import PROPOSAL_SCOPE_FIELDS, check_cpu_affinity
 from .store import digest
 
@@ -353,7 +353,7 @@ def load_run(service, db, summary, *, max_bytes=None, optimization=None, operato
     if layout:
         capture = result.get("parallel_measurement") or {}
         require(result["gates"].get("parallel_layout") is True and capture.get("status") == "captured"
-                and capture.get("protocol") == "vllm-v1-eager-prefill32-decode1" and capture.get("job_id") == job_id
+                and capture.get("protocol") == layout_protocol(plan["serving"]) and capture.get("job_id") == job_id
                 and capture.get("candidate_digest") == candidate["digest"] and capture.get("container_id") == identity["container_id"]
                 and capture["raw_sha256"] == digest(capture["raw"]) and capture["raw"]["gpu_uuids"] == [devices[i] for i in plan["gpu_ids"]]
                 and data["started_epoch"] <= capture["sample"]["started_at"] <= capture["sample"]["finished_at"] <= result["observed_at"],
@@ -361,12 +361,20 @@ def load_run(service, db, summary, *, max_bytes=None, optimization=None, operato
         geometry = single_layout(plan, assets["model"], assets["image"])
         require(assets.get("parallel_layout", geometry) == geometry, "configuration_mismatch")
         try:
-            checked = verify_layout(plan, geometry, candidate["digest"], capture["sample"], capture["raw"])
+            if plan["serving"].get("prefill_token_budget") is not None:
+                scheduler_args(plan["serving"], assets["image"]["engine"], assets["image"])
+            checked = verify_layout(plan, geometry, candidate["digest"], capture["sample"], capture["raw"], benchmark.model_vocabulary(assets["model"]))
         except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
             raise Incomparable("parallel_execution_unverified") from exc
         require(all(capture.get(k) == v for k, v in checked.items()), "parallel_execution_unverified")
         summary.update(layout_reference(layout, geometry), rank_evidence_sha256=capture["raw_sha256"])
         conditions["layout_sha256"] = summary["layout_sha256"]
+        if "prefill_measurement" in checked:
+            capacities = {gpu["index"]: gpu["total_mib"] * 1024**2 for gpu in observation["gpus"]}
+            require(all(p["allocator_peak_bytes"] <= capacities[r["gpu_id"]] for r in checked["ranks"] for p in r["phases"]),
+                    "parallel_execution_unverified")
+            summary["prefill_measurement"] = checked["prefill_measurement"]
+            conditions["prefill_input"] = checked["prefill_measurement"]["input_sha256"]
     cases, requests = measured_cases(result, plan, assets["model"], len(devices), data["started_epoch"])
     if layout:
         require(capture["sample"]["client_request_id"] not in requests, "reused_evidence")
@@ -390,6 +398,14 @@ def layout_difference(first_run, second_run, *, compare_recipes=False):
         if a[key] != b[key]:
             return reason
     a_settings, b_settings = a["settings"], b["settings"]
+    budget_a, budget_b = (s[0].get("prefill_token_budget") for s in (a_settings, b_settings))
+    budget_changed = budget_a != budget_b
+    if budget_changed:
+        if (budget_a is None or budget_b is None or left != right or a.get("layout_sha256") != b.get("layout_sha256")
+                or not a.get("prefill_input") or a["prefill_input"] != b.get("prefill_input")):
+            return "configuration_mismatch"
+        a_settings = ({k: v for k, v in a_settings[0].items() if k != "prefill_token_budget"}, *a_settings[1:])
+        b_settings = ({k: v for k, v in b_settings[0].items() if k != "prefill_token_budget"}, *b_settings[1:])
     a_layout, b_layout = a_settings[0].get("parallel"), b_settings[0].get("parallel")
     if a_layout and b_layout:
         a_settings = ({k: v for k, v in a_settings[0].items() if k != "parallel"}, *a_settings[1:])
@@ -399,7 +415,7 @@ def layout_difference(first_run, second_run, *, compare_recipes=False):
         b_settings = ({**b_settings[0], "mem_fraction_static": None}, *b_settings[1:])
     if a_settings != b_settings:
         return "configuration_mismatch"
-    if len(left) == len(right) and a.get("layout_sha256") == b.get("layout_sha256"):
+    if not budget_changed and len(left) == len(right) and a.get("layout_sha256") == b.get("layout_sha256"):
         return "same_layout"
     smaller, larger = sorted((left, right), key=len)
     if not smaller.items() <= larger.items():

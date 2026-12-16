@@ -230,7 +230,7 @@ class SGLangEngine:
         if layout_observer_available(self.image, self.candidate["serving"]):
             from .parallel_measurement import observer_source
 
-            command = observed_layout_command(command, self.candidate, self.image, observer_source())
+            command = observed_layout_command(command, self.candidate, self.image, observer_source(self.candidate["serving"]))
         if self.image.get("engine") == "vllm":
             from .fleet_worker import vllm_uuid_command
 
@@ -753,7 +753,7 @@ class SGLangEngine:
         if self.candidate["serving"].get("parallel"):
             from .parallel_measurement import measure_layout
 
-            parallel = measure_layout(self, before, guard, vocabulary)
+            parallel = measure_layout(self, before, guard, vocabulary, plan)
         after = self.verify_identity()
         identity = before["passed"] and after["passed"] and before == after
         count = allocated_gpu_count(after, (self.task.get("plan") or {}).get("gpu_ids")) if identity else None
@@ -834,7 +834,9 @@ class VLLMEngine(SGLangEngine):
         ]
         if s["disable_cuda_graph"]:
             args.append("--enforce-eager")
-        return args + scheduler_args(s, "vllm")
+        if s.get("prefill_token_budget") != self.task["plan"].get("serving", {}).get("prefill_token_budget"):
+            raise ValueError("Prefill token budget differs from reviewed deployment")
+        return args + scheduler_args(s, "vllm", getattr(self, "image", None))
 
     def performance_payload(self, length, workload):
         return {

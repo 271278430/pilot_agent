@@ -23,6 +23,10 @@ from .store import digest
 MAX_ARTIFACT_BYTES = 2 * 1024 * 1024
 
 
+def default_adapter_digest():
+    return hashlib.sha256(DEFAULT_ADAPTER.encode()).hexdigest()
+
+
 def _quota(limits):
     return (limits["cpu_cores"], limits["memory_gib"], limits["disk_gib"],
             limits.get("cpu_ids"), limits.get("pid_limit"))
@@ -73,7 +77,7 @@ def _observation(service, db, option, model, image, observation, executor, owner
     current_devices = physical_devices(observation, gpu_ids)
     runtime = runtime_conditions(image)
     fields = ("serving", "workload", "performance_required", "ttft_slo_ms")
-    default_source = hashlib.sha256(DEFAULT_ADAPTER.encode()).hexdigest()
+    default_source = default_adapter_digest()
     for job in _recent(db, plan, owner, session_id):
         historical, data = json.loads(job["plan"]), json.loads(job["data"])
         source = (template.get("recommendation_evidence") or {}).get("calibration")
@@ -313,12 +317,17 @@ def _calibration_result(service, db, target, observation, executor, owner, sessi
                 or not candidate["image_digest"] == expected["image_digest"] == assets["image"]["digest"]):
             return
         observations = result["observations"]
+        saved_observations = data["result"].get("observations")
+        if ((saved_observations is not None or "rank_driver_high_water" in observations)
+                and digest(observations) != digest(saved_observations)):
+            return
         totals = [d[-1] for d in devices]
         verified = trace_observations(result.get("measurement_evidence", {}), result, [d[1] for d in devices],
                                       assets["image"]["stack_recipe"]["platform"], totals,
                                       musa_allocator_profile((assets["image"].get("environment") or {}).get("packages"))
                                       if assets["image"]["stack_recipe"]["platform"] == "musa" else None)
-        recorded = {k: observations[k] for k in ("rank_device_mapping", "phase_memory_samples", "rank_state_pool", "rank_allocator_high_water") if k in observations}
+        recorded = {k: observations[k] for k in ("rank_device_mapping", "phase_memory_samples", "rank_state_pool", "rank_allocator_high_water", "rank_driver_high_water")
+                    if k in observations}
         if digest(verified) != digest(recorded):
             return
         missing = calibration_measurements(observations, ids, workload, totals)

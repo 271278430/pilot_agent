@@ -37,9 +37,11 @@ TP2_TP4_SLICE_SOURCES = {**PREFILL_CANDIDATE, CONNECTOR: "f6d365b4cbc6129e896711
                  SCHEDULER: "b436a533fa3041fa854ad7ede1bdf3bd352bb7b35bc027f35d79a7460d77f7a6"}
 ALIGNED_SLICE_SOURCES = {**PREFILL_CANDIDATE, CONNECTOR: "195871fa9630f4d4101f7289e3b977ac9f4ab517a68c7e8255336591576f55c4",
                  SCHEDULER: "3c16307ec25b45c75531929caad2cc26dbab5821796912b397c118b55719af0f"}
-SLICE_SOURCES = {**PREFILL_CANDIDATE, CONNECTOR: "ea989f5558423c101bc493b8c95e79d4bb4e3a35212ce8e1d648ef3509d412d5",
+DECODE_REPLICA_SLICE_SOURCES = {**PREFILL_CANDIDATE, CONNECTOR: "ea989f5558423c101bc493b8c95e79d4bb4e3a35212ce8e1d648ef3509d412d5",
                  SCHEDULER: "8c6c3836257c5513a4def1ebf9e86228fd5f2387f2351871909bd63071c7752b"}
-SLICE_VERSIONS = (SLICE_SOURCES, ALIGNED_SLICE_SOURCES, TP2_TP4_SLICE_SOURCES)
+SLICE_SOURCES = {**PREFILL_CANDIDATE, CONNECTOR: "769cdbaa4ce45aa15ec01d308f6d9801641bb44a5ec052dfd3cf02f2535ed17d",
+                 SCHEDULER: "241cd3d75308d5afa0623059fd2b3427a7ccb5806fba68d9452b1f485b29fb05"}
+SLICE_VERSIONS = (SLICE_SOURCES, DECODE_REPLICA_SLICE_SOURCES, ALIGNED_SLICE_SOURCES, TP2_TP4_SLICE_SOURCES)
 SLICE_CONNECTORS = tuple(pins[CONNECTOR] for pins in SLICE_VERSIONS)
 FULL_TRANSFER_SOURCES = {**PREFILL_CANDIDATE, SCHEDULER: "ec34c27fadc546a4efe5c09f4122537be00bb05386f8ef134d31e28d1c7364f1"}
 SINGLE_CHUNK_SOURCES = {**PREFILL_CANDIDATE, SCHEDULER: "23039da8c386fa56b56b41ea4804de8320c4494eff53a07a179a98813a2e5b37",
@@ -609,7 +611,10 @@ def _pilot_slice_trace(manager, chunk, peer, session, src_pages, dst_pages, ptrs
             return
         a, b, replicas = head_slice_geometry(heads, p, d)
         target_start = dst_rank // replicas * b
-        start, end = max(rank * a, target_start), min((rank + 1) * a, target_start + b)
+        source_start = rank // max(1, p // heads) * a
+        if p < d and (dst_rank // (d // p) != rank or heads < p and args.kv_head_num != a):
+            return
+        start, end = max(source_start, target_start), min(source_start + a, target_start + b)
         size, rem = divmod(sizes[0], page * a)
         if end <= start or rem or size <= 0 or dst_size != page * b * size:
             return
@@ -620,7 +625,7 @@ def _pilot_slice_trace(manager, chunk, peer, session, src_pages, dst_pages, ptrs
                 "pages": len(first), "page_size": page, "buffers": n, "head_bytes": size,
                 "source_location_sha256": location(first, source, sizes),
                 "destination_location_sha256": location(target, dest, [dst_size] * n)}
-        return (info, dict(zip(source, dest, strict=True)), first, target, a, b, rank, registered, {}, Lock())
+        return (info, dict(zip(source, dest, strict=True)), first, target, a, b, source_start, registered, {}, Lock())
     except Exception:
         return
 
@@ -628,11 +633,11 @@ def _pilot_slice_trace(manager, chunk, peer, session, src_pages, dst_pages, ptrs
 def _pilot_slice_layer(trace, sp, dp, sources, targets, lengths, status):
     if trace is None:
         return
-    info, pairs, first, target, a, b, rank, _, seen, lock = trace
+    info, pairs, first, target, a, b, source_start, _, seen, lock = trace
     try:
         unit, page = info["head_bytes"], info["page_size"]
         begin, end = info["head_start"], info["head_end"]
-        src_offset = (begin - a * rank) * unit
+        src_offset = (begin - source_start) * unit
         target_head = info["target"] // max(1, info["target_tp"] // info["heads"]) * b
         dst_offset = (begin - target_head) * unit
         length = (end - begin) * unit
@@ -690,10 +695,12 @@ def _pilot_slice_payloads(manager, pool, req, args, pages, layers):
             return {}
         rank, p, heads = manager.attn_tp_rank, manager.attn_tp_size, args.total_kv_head_num
         buffers = [*pool.k_buffer, *pool.v_buffer]
-        if (not 1 <= p < 8 or not 0 <= rank < p or not 1 <= heads <= 65536 or heads % p
+        if (not 1 <= p < 8 or not 0 <= rank < p or not 1 <= heads <= 65536 or heads % p and p % heads
                 or len(buffers) != 2 * layers or len(buffers) * len(pages) > 4096):
             return {}
-        local = heads // p
+        local = max(1, heads // p)
+        if heads < p and args.kv_head_num != local:
+            return {}
         registrations = {}
         sizes = set()
         active = manager.transfer_infos[req.bootstrap_room]
@@ -717,7 +724,7 @@ def _pilot_slice_payloads(manager, pool, req, args, pages, layers):
         peers = range(rank * (d // p), (rank + 1) * (d // p))
         if set(registrations) != set(peers):
             return {}
-        offsets = {dst: dst // replicas * target_heads - rank * local for dst in peers}
+        offsets = {dst: dst // replicas * target_heads - rank // max(1, p // heads) * local for dst in peers}
         digests = {offset: hashlib.sha256() for offset in set(offsets.values())}
         layout = []
         item = args.kv_item_lens[0]
@@ -1034,7 +1041,10 @@ def valid_head_transfer(item, rank, p):
         return False
     source_heads, target_heads, replicas = geometry
     target_start = target // replicas * target_heads
-    start, end = max(rank * source_heads, target_start), min((rank + 1) * source_heads, target_start + target_heads)
+    source_start = rank // max(1, p // heads) * source_heads
+    if p < d and target // (d // p) != rank:
+        return False
+    start, end = max(source_start, target_start), min(source_start + source_heads, target_start + target_heads)
     pages, page, buffers, unit = (item[k] for k in ("pages", "page_size", "buffers", "head_bytes"))
     return (end > start and (item["head_start"], item["head_end"]) == (start, end) and 1 <= pages <= 2048
             and 1 <= page <= 65536 // pages and 2 <= buffers <= 4096 // pages and buffers % 2 == 0
@@ -1070,7 +1080,7 @@ def _completed_slices(events, room, rank, p, required):
                 or any(event[k] != schedule[k] for k in ("final", "start", "stop", "step"))
                 or event["seq"] <= schedule["seq"] or sample["location_sha256"] != edge["source_location_sha256"]
                 or edge["buffers"] != summary["kv_buffers"] or edge["pages"] != summary["pages"]
-                or edge["pages"] * edge["buffers"] * edge["page_size"] * edge["head_bytes"] * (edge["heads"] // p) != summary["kv_bytes"]):
+                or edge["pages"] * edge["buffers"] * edge["page_size"] * edge["head_bytes"] * max(1, edge["heads"] // p) != summary["kv_bytes"]):
             return []
         payloads = sample.get("head_slices", {})
         if payloads.get("target_tp") == edge["target_tp"] and str(edge["target"]) in payloads.get("payloads", {}):
@@ -1182,7 +1192,8 @@ def inspect_site_prefill(frozen, room, read_window):
         if pins in SLICE_VERSIONS and frozen["loaded_connector_sha256"] == pins[CONNECTOR]:
             if slices := _completed_slices(events, room, rank, len(gpus), required.get(rank)):
                 for edge in slices:
-                    if (pins != SLICE_SOURCES and edge["heads"] < edge["target_tp"]
+                    if (pins != SLICE_SOURCES and edge["heads"] < len(gpus)
+                            or pins not in (SLICE_SOURCES, DECODE_REPLICA_SLICE_SOURCES) and edge["heads"] < edge["target_tp"]
                             or pins == TP2_TP4_SLICE_SOURCES and (len(gpus), edge["target_tp"]) != (2, 4)):
                         edge.pop("target_layout_sha256", None)
                 result[-1]["completed_slices"] = slices

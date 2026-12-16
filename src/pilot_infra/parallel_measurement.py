@@ -8,12 +8,29 @@ from pathlib import Path
 from . import benchmark
 from .fleet_worker import layout_observer_available
 from .inference_http import request
+from .inference_stream import GenerationStream
 from .parallel_layout import single_layout
 from .store import digest
 
 
-def observer_source():
-    return Path(__file__).with_name("vllm_layout_worker.py").read_text(encoding="utf-8")
+def observer_source(serving=None):
+    worker = "vllm_prefill_worker.py" if (serving or {}).get("prefill_token_budget") is not None else "vllm_layout_worker.py"
+    return Path(__file__).with_name(worker).read_text(encoding="utf-8")
+
+
+def layout_protocol(serving):
+    return "vllm-v1-eager-chunked-prefill-v1" if serving.get("prefill_token_budget") is not None else "vllm-v1-eager-prefill32-decode1"
+
+
+def prefill_prompt(plan, vocabulary):
+    workload = plan["workload"]
+    return benchmark.input_tokens(max(workload["input_lengths"]), {"cache_mode": "cold", "seed": workload["seed"]},
+                                  "parallel-chunked-prefill", vocabulary)
+
+
+def probe_payload(model, nonce, prompt, chunked):
+    return {"model": model, "request_id": nonce, "prompt": prompt, "temperature": 0, "max_tokens": 2, "ignore_eos": True,
+            "stream_options": {"include_usage": True}, **({"cache_salt": nonce} if chunked else {})}
 
 
 def balanced_layers(profiles, budgets):
@@ -71,16 +88,86 @@ def verified_cuda_activity(raw, gpu_uuid, outer_window_ns):
             "gap_ns": gap, "gap_fraction": gap / span, "event_count": len(intervals)}
 
 
-def verify_layout(plan, geometry, candidate, sample, capture):
+def verify_prefill(plan, geometry, candidate, sample_id, capture, prompt):
+    budget = plan["serving"]["prefill_token_budget"]
+    uuids, workers, expected = capture["gpu_uuids"], capture["workers"], geometry["ranks"]
+    members = [r["rank"] for r in expected]
+    width = len(members)
+    require(type(budget) is int and 256 <= budget <= 16384 and 1 <= width <= 8 and members == list(range(width))
+            and all(r["tensor_rank"] == r["rank"] for r in expected), "prefill_layout_mismatch")
+    require(isinstance(uuids, list) and len(uuids) == width and len(set(uuids)) == width
+            and all(re.fullmatch(r"GPU-[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", v) for v in uuids)
+            and isinstance(workers, list) and len(workers) == width, "rank_inventory")
+    reference, ranks = None, []
+    for rank, worker in zip(expected, sorted(workers, key=lambda row: row["rank"]), strict=True):
+        slot = rank["rank"]
+        require(integer(worker["rank"]) and worker["rank"] == slot and worker["gpu_uuid"] == uuids[slot]
+                and worker["request_id"] == sample_id and worker["engine_request_id"] == "cmpl-" + sample_id + "-0"
+                and worker["candidate_digest"] == candidate and integer(worker["tp_rank"]) and worker["tp_rank"] == slot
+                and worker["tp_group"] == members and all(integer(n) for n in worker["tp_group"]), "rank_or_request_mismatch")
+        require("error" not in worker, "prefill_worker_capture_failed")
+        require(type(worker["max_num_batched_tokens"]) is int and worker["max_num_batched_tokens"] == budget
+                and type(worker["max_num_seqs"]) is int and worker["max_num_seqs"] == 16
+                and worker["chunked_prefill_enabled"] is True, "prefill_scheduler_mismatch")
+        stages = worker["stages"]
+        require(isinstance(stages, list) and 2 <= len(stages) <= 65, "prefill_capture_limit")
+        cursor, signature, phases = 0, [], []
+        for index, stage in enumerate(stages):
+            start, end = stage["start"], stage["end"]
+            decode = index == len(stages) - 1
+            require(integer(start) and start == cursor and integer(end, start + 1) and end - start <= budget
+                    and (start == len(prompt) and end == start + 1 if decode else end <= len(prompt)),
+                    "prefill_model_positions_unverified")
+            token_hash = stage["token_sha256"]
+            require(isinstance(token_hash, str) and re.fullmatch("[a-f0-9]{64}", token_hash)
+                    and (decode or token_hash == digest(prompt[start:end])), "prefill_model_inputs_unverified")
+            calls = stage["tp_collectives"]
+            require(isinstance(calls, dict) and set(calls).issubset(("all_reduce", "all_gather", "reduce_scatter"))
+                    and bool(calls) == (width > 1), "prefill_tp_payload_unverified")
+            for kind, row in calls.items():
+                require(isinstance(row, list) and len(row) == 3 and all(integer(n, 1) and n < 2**53 for n in row)
+                        and row[0] <= 65536 and row[1] * (width if kind == "all_gather" else 1)
+                        == row[2] * (width if kind == "reduce_scatter" else 1), "prefill_tp_payload_unverified")
+            peak = stage["allocator_peak_bytes"]
+            require(integer(peak, 1) and peak < 2**53, "device_timing_or_memory")
+            phases.append({"phase": "decode" if decode else "prefill", "start": start, "end": end,
+                           "allocator_peak_bytes": peak, "tp_collective_input_bytes": sum(v[1] for v in calls.values())})
+            cursor = end
+            signature.append((start, end, token_hash, calls))
+        require(reference is None or signature == reference, "prefill_rank_step_mismatch")
+        reference = signature
+        ranks.append({"rank": slot, "gpu_id": rank["gpu_id"], "phases": phases})
+    summary = {"input_tokens": len(prompt), "input_sha256": digest(prompt), "prefill_token_budget": budget,
+               "prefill_chunk_lengths": [end - start for start, end, *_ in reference[:-1]],
+               "prefill_allocator_peak_bytes_by_rank": [max(p["allocator_peak_bytes"] for p in r["phases"][:-1]) for r in ranks],
+               "prefill_tp_collective_input_bytes_by_rank": [sum(p["tp_collective_input_bytes"] for p in r["phases"][:-1]) for r in ranks],
+               "collective_scope": "completed_tp_group_all_reduce_all_gather_reduce_scatter_inputs"}
+    return {"status": "captured", "ranks": ranks, "prefill_measurement": summary}
+
+
+def verify_layout(plan, geometry, candidate, sample, capture, vocabulary=None):
     settings = plan["serving"]["parallel"]
     sample_id, tokens = sample["client_request_id"], sample["input_tokens"]
+    chunked = plan["serving"].get("prefill_token_budget") is not None
+    expected_tokens = max(plan["workload"]["input_lengths"]) if chunked else 32
     require(settings.get("prefill_context_parallel_size", 1) == 1, "prefill_context_observer_unavailable")
-    require(sample.get("ok") is True and integer(tokens) and tokens == 32 and type(sample.get("output_tokens")) is int
+    require(sample.get("ok") is True and integer(tokens) and tokens == expected_tokens and type(sample.get("output_tokens")) is int
             and sample["output_tokens"] == 2, "probe_token_usage")
     require(re.fullmatch("pilot-" + candidate[:16] + "-[0-9a-f]{32}", sample_id), "probe_identity")
     require(sample.get("events") and all(e.get("id") == "cmpl-" + sample_id and e.get("model") == plan["model_asset"]
             for e in sample["events"]) and any((e.get("usage") or {}).get("prompt_tokens") == tokens and
             (e.get("usage") or {}).get("completion_tokens") == 2 for e in sample["events"]), "response_identity")
+    if chunked:
+        prompt = prefill_prompt(plan, vocabulary)
+        payload = probe_payload(plan["model_asset"], sample_id, prompt, True)
+        require(sample.get("request_payload_sha256") == digest({**payload, "stream": True}) and sample.get("sse_done") is True,
+                "prefill_request_unverified")
+        stream = GenerationStream(model=plan["model_asset"])
+        for event in sample["events"]:
+            stream.accept(event)
+        require(stream.output and stream.output == sample.get("output") and stream.usage.get("prompt_tokens") == tokens
+                and stream.usage.get("completion_tokens") == 2, "response_identity")
+        return verify_prefill(plan, geometry, candidate, sample_id, capture, prompt)
     rows, uuids, expected = capture["workers"], capture["gpu_uuids"], geometry["ranks"]
     require(isinstance(rows, list) and isinstance(uuids, list) and len(rows) == len(expected) == len(uuids)
             and len(set(uuids)) == len(uuids) and all(re.fullmatch(r"GPU-[a-fA-F0-9-]{36}", value) for value in uuids),
@@ -160,24 +247,26 @@ def verify_layout(plan, geometry, candidate, sample, capture):
     return {"status": "captured", "ranks": observed, "pipeline_recommendation": recommendation}
 
 
-def measure_layout(engine, identity, guard, vocabulary):
+def measure_layout(engine, identity, guard, vocabulary, test_plan=None):
     candidate = engine.candidate
     settings = candidate["serving"]
     if not layout_observer_available(engine.image, settings):
         return {"status": "unconfirmed", "reason": "requires_cuda_vllm_0_10_2_eager_observer"}
-    plan = {**engine.task["plan"], "serving": settings}
+    plan = {**(test_plan or engine.task["plan"]), "serving": settings}
     nonce = "pilot-" + candidate["digest"][:16] + "-" + uuid.uuid4().hex
-    prompt = benchmark.input_tokens(32, {"cache_mode": "cold", "seed": 17}, "parallel-forward", vocabulary)
-    sample = request(engine.endpoint() + "/v1/completions", {"model": engine.model["id"], "request_id": nonce, "prompt": prompt, "temperature": 0,
-                     "max_tokens": 2, "ignore_eos": True, "stream_options": {"include_usage": True}}, guard=guard, client_request_id=nonce)
+    chunked = settings.get("prefill_token_budget") is not None
+    prompt = prefill_prompt(plan, vocabulary) if chunked else benchmark.input_tokens(
+        32, {"cache_mode": "cold", "seed": 17}, "parallel-forward", vocabulary)
+    sample = request(engine.endpoint() + "/v1/completions", probe_payload(engine.model["id"], nonce, prompt, chunked), guard=guard, client_request_id=nonce,
+                     **({"timeout": plan["workload"]["timeout_seconds"]} if chunked else {}))
     report = {"status": "unconfirmed", "candidate_digest": candidate["digest"], "container_id": identity["container_id"],
-              "job_id": engine.task.get("_operation_id"), "protocol": "vllm-v1-eager-prefill32-decode1", "sample": sample}
+              "job_id": engine.task.get("_operation_id"), "protocol": layout_protocol(settings), "sample": sample}
     try:
         geometry = single_layout(plan, engine.model, engine.image)
         capture = engine.layout_trace(nonce, identity)
         report.update(raw=capture, raw_sha256=digest(capture))
-        report.update(verify_layout(plan, geometry, candidate["digest"], sample, capture))
-        recommendation = report["pipeline_recommendation"]
+        report.update(verify_layout(plan, geometry, candidate["digest"], sample, capture, vocabulary))
+        recommendation = report.get("pipeline_recommendation")
         if recommendation and recommendation["pipeline_layers"] != geometry["pipeline_layers"]:
             new_layout = {**settings["parallel"], "pipeline_layers": recommendation["pipeline_layers"]}
             report["proposal_template"] = {"plan": {**plan, "authorization_id": None,

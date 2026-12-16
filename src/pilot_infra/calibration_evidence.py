@@ -12,6 +12,7 @@ from .fleet_worker import (
     calibration_workload,
     musa_allocator_profile,
     rank_allocator_high_water,
+    rank_driver_high_water,
     rank_state_pool,
 )
 from .pd_container import checked_state_pool_log, parse_state_pool_log
@@ -260,7 +261,9 @@ def trace_observations(raw, receipt, gpu_uuids, platform, total_mib, allocator=N
     if raw == {}:
         return {}
     core = {"rank_evidence", "memory_trace"}
-    if not isinstance(raw, dict) or set(raw) not in (core, core | {"pool_evidence"}, core | {"pool_evidence", "allocator_evidence"}):
+    pool = core | {"pool_evidence"}
+    allocator_fields = pool | {"allocator_evidence"}
+    if not isinstance(raw, dict) or set(raw) not in (core, pool, allocator_fields, allocator_fields | {"accounting_evidence"}):
         raise ValueError("Incomplete calibration trace envelope")
     ids = receipt["gpu_ids"]
     binding = {"container_id": receipt["container_id"], "operation_id": receipt["node_operation_id"]}
@@ -288,6 +291,10 @@ def trace_observations(raw, receipt, gpu_uuids, platform, total_mib, allocator=N
             raise ValueError("Allocator collection requires the matching calibration platform and library")
         observations["rank_allocator_high_water"] = rank_allocator_high_water(raw["allocator_evidence"], rank_evidence,
                                                                              ids, gpu_uuids, total_mib, trace, allocator)
+    if "accounting_evidence" in raw:
+        if platform != "cuda":
+            raise ValueError("NVIDIA process accounting requires a CUDA calibration")
+        observations["rank_driver_high_water"] = rank_driver_high_water(raw["accounting_evidence"], rank_evidence, ids, gpu_uuids, total_mib, trace)
     return observations
 
 
@@ -321,14 +328,15 @@ def checked_calibration(row, binding):
     readings = value.get("observations")
     if not isinstance(readings, dict) or set(readings) != {"device_free_mib", "output_token_sha256"}:
         raise ValueError("Invalid fixed-load observations")
-    raw = {key: value[key] for key in ("rank_evidence", "memory_trace", "pool_evidence", "allocator_evidence") if key in value}
+    raw = {key: value[key] for key in ("rank_evidence", "memory_trace", "pool_evidence", "allocator_evidence", "accounting_evidence") if key in value}
     totals = request.get("gpu_total_mib")
     if ("gpu_total_mib" in request and (not raw or totals is None)
-            or ("allocator_evidence" in raw) != (request.get("calibration_schema") in {4, 5})
+            or ("allocator_evidence" in raw) != (request.get("calibration_schema") in {4, 5, 6})
+            or ("accounting_evidence" in raw) != (request.get("calibration_schema") == 6)
             or ("allocator_profile" in request) != (request.get("calibration_schema") == 5)
             or request.get("calibration_schema") == 5 and request.get("recipe", {}).get("platform") != "musa"
             or "calibration_schema" in request and
-            (type(request["calibration_schema"]) is not int or request["calibration_schema"] not in {3, 4, 5} or "pool_evidence" not in raw or totals is None)):
+            (type(request["calibration_schema"]) is not int or request["calibration_schema"] not in {3, 4, 5, 6} or "pool_evidence" not in raw or totals is None)):
         raise ValueError("Incomplete calibration trace envelope or reviewed device memory totals")
     traces = trace_observations(raw, value, request.get("gpu_uuids"), request.get("recipe", {}).get("platform"), totals, request.get("allocator_profile"))
     observations = {**readings, "state_pool_log": allocation, **traces}
@@ -343,8 +351,9 @@ def checked_calibration(row, binding):
 def calibration_measurements(observations, gpu_ids, workload, total_mib=None):
     base = {"state_pool_log", "device_free_mib", "output_token_sha256"}
     measured = base | {"rank_device_mapping", "phase_memory_samples"}
-    if not isinstance(observations, dict) or set(observations) not in (base, measured, measured | {"rank_state_pool"},
-                                                                       measured | {"rank_state_pool", "rank_allocator_high_water"}):
+    pool = measured | {"rank_state_pool"}
+    allocator = pool | {"rank_allocator_high_water"}
+    if not isinstance(observations, dict) or set(observations) not in (base, measured, pool, allocator, allocator | {"rank_driver_high_water"}):
         raise ValueError("Invalid calibration observations")
     rows = observations["output_token_sha256"]
     if (not isinstance(rows, list) or len(rows) != workload["concurrency"]
@@ -362,6 +371,8 @@ def calibration_measurements(observations, gpu_ids, workload, total_mib=None):
     missing.append("phase_memory_peaks")
     if "rank_allocator_high_water" in observations and observations["rank_allocator_high_water"] is None:
         missing.append("rank_allocator_high_water")
+    if "rank_driver_high_water" in observations and observations["rank_driver_high_water"] is None:
+        missing.append("rank_driver_high_water")
     windows = observations.get("phase_memory_samples")
     if "phase_memory_samples" in observations and (windows is None or any(
             phase["sample_count"] == 0 or phase["failed_samples"] > 0 for phase in windows.values())):

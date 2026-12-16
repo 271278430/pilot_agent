@@ -293,7 +293,7 @@ def _unequal_result(prefill, decode, layout=None):
             if matched and edge.get("target_layout_sha256") == content["layout_sha256"]:
                 projected.add(edge["target"])
                 if edge["heads"] < d:
-                    key = row["rank"], edge["head_start"], edge["head_end"]
+                    key = edge["head_start"], edge["head_end"]
                     replica_payloads.setdefault(key, set()).add((content["payload_sha256"], content["layout_sha256"]))
             auxiliary = edge.get("aux_sends")
             if auxiliary and auxiliary == [s for s in writes if s["rank"] == edge["target"]]:
@@ -324,14 +324,22 @@ def _unequal_result(prefill, decode, layout=None):
                 gaps.append("reviewed_head_layout")
             else:
                 heads, _, page, buffers, size = next(iter(geometry))
+                physical = layout["connector"].get("source_rank_by_target")
+                replicas = max(1, p // heads)
+                expected_sources = [target // (d // p) for target in range(d)] if heads < p < d else None
                 required = [(r["prefill_ranks"], r["decode_rank"], r["head_start"], r["head_end"]) for r in layout["routes"]]
-                actual = [([e["prefill_rank"]], e["decode_rank"], e["head_start"], e["head_end"]) for e in observed]
+                actual = []
+                for edge in observed:
+                    first = edge["prefill_rank"] // replicas * replicas
+                    actual.append((list(range(first, first + replicas)), edge["decode_rank"], edge["head_start"], edge["head_end"]))
                 if ((heads, page, buffers, size) != (layout["kv_heads"], 1, 2 * layout["layer_end"], 2 * layout["connector"]["head_dim"])
+                        or physical != expected_sources or physical is not None and any(type(rank) is not int for rank in physical)
                         or sorted(required) != sorted(actual)):
                     gaps.append("reviewed_head_layout")
                 else:
                     result.pop("reason")
                     return {**result, "status": "verified", "prefill_ranks": p, "verified_ranks": d,
+                            **({"prefill_head_replicas": p // heads} if p > heads else {}),
                             **({"decode_head_replicas": d // heads} if d > heads else {}),
                             "target_layout_matched_ranks": sorted(projected)}
     return {**result, "missing_evidence": gaps}

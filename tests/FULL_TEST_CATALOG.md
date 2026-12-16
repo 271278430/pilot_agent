@@ -23,7 +23,7 @@ Python 测试脚本：148；Node 测试脚本：24；辅助脚本：11。
 - [test_build_validation.py](test_build_validation.py)：9 个测试定义；False success, candidate changes and cleanup have separate outcome semantics.
 - [test_build_workbench.py](test_build_workbench.py)：29 个测试定义；Safety and recovery behavior; real S5000 builds have separate evidence.
 - [test_business_intent.py](test_business_intent.py)：1 个测试定义；Read-only capability hints shared with the semantic route; no secret paths.
-- [test_capacity_calibration.py](test_capacity_calibration.py)：20 个测试定义；Exercise approved fixed calibration Jobs from planning through cleanup and scoped reuse.
+- [test_capacity_calibration.py](test_capacity_calibration.py)：21 个测试定义；Exercise approved fixed calibration Jobs from planning through cleanup and scoped reuse.
 - [test_cli.py](test_cli.py)：2 个测试定义
 - [test_compaction_policy.py](test_compaction_policy.py)：1 个测试定义；Small models retain headroom; long-history summaries cannot use a fixed 1K cap.
 - [test_composition_settings_scope.py](test_composition_settings_scope.py)：2 个测试定义；Native scripted fixtures must not consume the user's live model catalogue.
@@ -84,7 +84,7 @@ Python 测试脚本：148；Node 测试脚本：24；辅助脚本：11。
 - [test_node_business_management.py](test_node_business_management.py)：13 个测试定义；Permission, frozen checks and recovery failures cannot become business success.
 - [test_node_registration.py](test_node_registration.py)：15 个测试定义；Node storage and remote adapter boundaries, without GPU or real Docker.
 - [test_operator_experiment.py](test_operator_experiment.py)：10 个测试定义
-- [test_parallel_layout.py](test_parallel_layout.py)：16 个测试定义
+- [test_parallel_layout.py](test_parallel_layout.py)：18 个测试定义
 - [test_pd_baseline_report.py](test_pd_baseline_report.py)：11 个测试定义；Authenticated single-node A/B reports, draft ownership, launch timing and weight continuity.
 - [test_pd_batch_comparison.py](test_pd_batch_comparison.py)：6 个测试定义
 - [test_pd_container.py](test_pd_container.py)：22 个测试定义；Exercise the real subprocess and HTTP boundary using CPU fixture packages in place of SGLang.
@@ -120,7 +120,7 @@ Python 测试脚本：148；Node 测试脚本：24；辅助脚本：11。
 - [test_pd_site_prefill.py](test_pd_site_prefill.py)：25 个测试定义；KV connector diagnostics, loss handling and offline replay of the pinned Prefill source.
 - [test_pd_site_probe.py](test_pd_site_probe.py)：8 个测试定义；Run the observer probe against a real loopback HTTP server with a fixture ownership record.
 - [test_pd_site_rdma_holder.py](test_pd_site_rdma_holder.py)：15 个测试定义
-- [test_pd_site_server.py](test_pd_site_server.py)：2 个测试定义；Exercise the node daemon's authenticated single-frame protocol and socket ownership.
+- [test_pd_site_server.py](test_pd_site_server.py)：8 个测试定义；Exercise the node daemon's authenticated single-frame protocol and socket ownership.
 - [test_pd_site_serving.py](test_pd_site_serving.py)：15 个测试定义
 - [test_pd_staging_recovery.py](test_pd_staging_recovery.py)：2 个测试定义
 - [test_pd_standby.py](test_pd_standby.py)：7 个测试定义
@@ -150,7 +150,7 @@ Python 测试脚本：148；Node 测试脚本：24；辅助脚本：11。
 - [test_resource_probe_stream.py](test_resource_probe_stream.py)：1 个测试定义；A remote exit status is not a promise that stdout has reached EOF.
 - [test_retrieval.py](test_retrieval.py)：4 个测试定义
 - [test_runtime_python.py](test_runtime_python.py)：2 个测试定义
-- [test_serving_comparison.py](test_serving_comparison.py)：21 个测试定义
+- [test_serving_comparison.py](test_serving_comparison.py)：22 个测试定义
 - [test_serving_control.py](test_serving_control.py)：19 个测试定义
 - [test_ssh_setup_recovery.py](test_ssh_setup_recovery.py)：9 个测试定义；Retry only a transient failure before yielding the registered SSH connection.
 - [test_storage.py](test_storage.py)：5 个测试定义

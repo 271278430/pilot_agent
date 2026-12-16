@@ -281,7 +281,7 @@ class ResourceService:
         )
         if not model or not image:
             raise ValueError("执行方案必须选择已登记模型和引擎")
-        if plan["serving"].get("speculative_algorithm"):
+        if plan["serving"].get("speculative_algorithm") or plan["serving"].get("prefill_token_budget") is not None:
             from .fleet_worker import scheduler_args
 
             scheduler_args(plan["serving"], image.get("engine"), image)
@@ -289,6 +289,13 @@ class ResourceService:
             raise ValueError("串行权重加载仅支持 SGLang")
         sglang_page_size(plan["serving"].get("page_size"), image.get("engine", "sglang"))
         value = {"model": model, "image": image, "adapter_image": assets.get("adapter_image")}
+        if plan["serving"].get("prefill_token_budget") is not None and image.get("server_id"):
+            from .asset_service import AssetService
+
+            probe = AssetService(self.root).executor(plan["machine_id"])["probe"]
+            if type(probe.get("vllm_prefill_budget")) is not int or probe["vllm_prefill_budget"] != 1:
+                raise ValueError("Node executor lacks the reviewed vLLM prefill budget recipe")
+            value["prefill_executor"] = {key: probe[key] for key in ("executor_epoch", "worker_sha256")}
         if (plan.get("workload") or {}).get("operator_profile") and image.get("server_id"):
             from .asset_service import AssetService
             from .fleet_transport import worker_current
@@ -765,11 +772,15 @@ class ResourceService:
         grant_id = plan.get("authorization_id")
         if candidate:
             checked_page_size(candidate["serving"], plan["serving"].get("page_size"), "sglang")
+            if candidate["serving"].get("prefill_token_budget") != plan["serving"].get("prefill_token_budget"):
+                raise ValueError("Prefill token budget differs from reviewed deployment")
             if candidate["serving"].get("parallel") != plan["serving"].get("parallel"):
                 raise ValueError("候选并行布局与原任务不符，请审阅新的部署方案")
             if candidate["serving"].get("weight_load_mode") != plan["serving"].get("weight_load_mode"):
                 raise ValueError("候选权重加载方式与获批方案不符")
         if not grant_id:
+            if plan["serving"].get("prefill_token_budget") is not None:
+                raise ValueError("Prefill token budget trials require an independently approved resource proposal")
             if not set(plan["gpu_ids"]).issubset(server["baseline_gpu_ids"]):
                 raise ValueError("此任务需要绑定资源审批，不能扩大原执行配额")
             if pid_budget(None) > pid_budget(server["policy"].get("max_pid_limit")):

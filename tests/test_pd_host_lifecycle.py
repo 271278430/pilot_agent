@@ -352,12 +352,22 @@ def test_unequal_tp_archive_replays_request_binding_and_commits_without_inventin
     *(pytest.param(2, 4, 2, defect, rank, id=f"decode-replicas-{defect}-{rank}")
       for defect in ("missing_content", "missing_aux", "missing_commit") for rank in range(4)),
     *((2, 4, 2, defect, 3) for defect in ("replica_payload", "replica_layout", "destination", "missing_edge")),
+    (2, 4, 2, "previous_sources", None),
+    *(pytest.param(p, d, h, None, None, id=f"prefill-replicas-{p}-{d}-{h}",
+                   marks=pytest.mark.pilot_scenario("cross_node", workflow="unequal_tp_restore")) for p, d, h in ((2, 4, 1), (4, 8, 2))),
+    *((4, 8, 2, defect, 1) for defect in ("source_replica_payload", "source_replica_layout", "equivalent_sender")),
 ])
 def test_head_slices_use_the_owner_review_original_request_and_two_node_restoration(
     host_site, monkeypatch, prefill_width, decode_width, kv_heads, defect, affected_rank,
 ):
+    from pilot_infra import pd_site_prefill
     from pilot_infra.pd_site_adapter import archived_head_slice_sources, head_slice_scope
-    from pilot_infra.pd_site_prefill import ALIGNED_SLICE_SOURCES, TP2_TP4_SLICE_SOURCES
+    from pilot_infra.pd_site_prefill import (
+        ALIGNED_SLICE_SOURCES,
+        DECODE_REPLICA_SLICE_SOURCES,
+        SLICE_SOURCES,
+        TP2_TP4_SLICE_SOURCES,
+    )
     from pilot_infra.store import digest
     from tests.test_pd_runtime_recipe import asymmetric_catalog
 
@@ -367,7 +377,11 @@ def test_head_slices_use_the_owner_review_original_request_and_two_node_restorat
     servers = {m["server_id"]: domain.registry.get(m["server_id"]) for m in models}
     observations = {s: domain.infra.resources.latest(s) for s in servers}
     catalog = (domain, servers, observations, models, images)
-    decode_devices = [1, 3, 5, 7] if kv_heads < decode_width else list(range(decode_width))
+    decode_devices = [1, 3, 5, 7] if kv_heads < decode_width == 4 else list(range(decode_width))
+    previous = defect == "previous_sources"
+    if previous:
+        monkeypatch.setattr(pd_site_prefill, "SLICE_SOURCES", DECODE_REPLICA_SLICE_SOURCES)
+        defect = None
     raw = plan(asymmetric_catalog(catalog, list(range(prefill_width)), decode_devices, heads=kv_heads, dtype="bfloat16"))
     fanout = decode_width // prefill_width
     heads_per_target = max(1, kv_heads // decode_width)
@@ -384,12 +398,14 @@ def test_head_slices_use_the_owner_review_original_request_and_two_node_restorat
     runtime.content = False
 
     def payload_hash(target):
-        if target == affected_rank and defect == "replica_payload":
+        if target == affected_rank and defect == "replica_payload" or target // fanout == affected_rank and defect == "source_replica_payload":
             return digest("different replica payload at both ends")
         return digest(["payload", first_heads[target]])
 
     def layout_hash(target):
-        return digest("different replica layout at both ends" if target == affected_rank and defect == "replica_layout" else "bf16-layout")
+        if target == affected_rank and defect == "replica_layout" or target // fanout == affected_rank and defect == "source_replica_layout":
+            return digest("different replica layout at both ends")
+        return digest("bf16-layout")
 
     def observe(action, reply):
         if action != "collect":
@@ -429,6 +445,8 @@ def test_head_slices_use_the_owner_review_original_request_and_two_node_restorat
                     continue
                 if defect == "wrong_target" and target in (0, fanout):
                     target = fanout - target
+                if defect == "equivalent_sender" and row["rank"] < 2:
+                    target = (target + fanout) % (2 * fanout)
                 row["completed_slices"].append({"target":target, "target_tp":decode_width, "heads":heads, "head_start":first_heads[target],
                     "head_end":first_heads[target]+heads_per_target, "pages":1, "page_size":1, "buffers":buffers,
                     "head_bytes":unit, "completed_bytes":size, "source_location_sha256":digest(["source",row["rank"]]),
@@ -440,6 +458,9 @@ def test_head_slices_use_the_owner_review_original_request_and_two_node_restorat
                 row["completed_slices"][-1]["source_location_sha256"] = digest("different pages")
     runtime.mutate = observe
     result = call("start", task_id=tid, expected_digest=reviewed["review_digest"])
+    if previous:
+        monkeypatch.setattr(pd_site_prefill, "SLICE_SOURCES", SLICE_SOURCES)
+        assert result["review"]["scope"]["head_slice_sources"]["prefill"] == DECODE_REPLICA_SLICE_SOURCES
     summary = call("inspect", task_id=tid, run_id=result["run_id"])["formal_run"]
     assert summary["request_verified"] is (defect is None), summary
     if not defect:
@@ -449,11 +470,18 @@ def test_head_slices_use_the_owner_review_original_request_and_two_node_restorat
                 for r in verification["completed_slices"]] == expected_routes
         assert verification["target_layout_matched_ranks"] == verification["auxiliary_matched_ranks"] == list(range(decode_width))
         assert verification["decode_committed_ranks"] == list(range(decode_width))
+        if kv_heads < prefill_width:
+            assert verification["prefill_head_replicas"] == prefill_width // kv_heads
+            assert scope["kv_shard_layout"]["connector"]["source_rank_by_target"] == [target // fanout for target in range(decode_width)]
+        if kv_heads < decode_width:
+            assert verification["decode_head_replicas"] == decode_width // kv_heads
         ranks = result["site_collection"]["decode"]["receipt"]["ranks"]
         assert [(r["rank"], r["gpu_id"], r["request_id"]) for r in ranks] == [
             (i, device, result["acceptance_probe_id"]) for i, device in enumerate(decode_devices)]
         aligned = {**scope["head_slice_sources"], "prefill": ALIGNED_SLICE_SOURCES}
         assert archived_head_slice_sources(scope["kv_shard_layout"], aligned) is (kv_heads >= decode_width)
+        decode_pins = {**scope["head_slice_sources"], "prefill": DECODE_REPLICA_SLICE_SOURCES}
+        assert archived_head_slice_sources(scope["kv_shard_layout"], decode_pins) is (kv_heads >= prefill_width)
         legacy = {**scope["head_slice_sources"], "prefill": TP2_TP4_SLICE_SOURCES}
         assert archived_head_slice_sources(scope["kv_shard_layout"], legacy) is ((prefill_width, decode_width) == (2, 4) and kv_heads >= decode_width)
         assert not archived_head_slice_sources(scope["kv_shard_layout"], {**legacy, "decode": {}})
@@ -468,10 +496,22 @@ def test_head_slices_use_the_owner_review_original_request_and_two_node_restorat
             assert failure["reason"] == "rank_mismatch" and failure["role"] == "decode"
         expected_gap = {"missing_content": "received_slice_content", "destination": "received_slice_content",
                         "missing_aux": "auxiliary_target_writes", "replica_payload": "replica_content_mismatch",
-                        "replica_layout": "replica_content_mismatch", "missing_edge": "source_target_head_ranges"}.get(defect)
+                        "replica_layout": "replica_content_mismatch", "source_replica_payload": "replica_content_mismatch",
+                        "source_replica_layout": "replica_content_mismatch", "missing_edge": "source_target_head_ranges"}.get(defect)
         if expected_gap:
             assert expected_gap in failure["missing_evidence"]
-    closed = call("stop", task_id=tid)
+    if previous or kv_heads < prefill_width and not defect:
+        runtime.fail = "restoration"
+        stranded = call("stop", task_id=tid)
+        assert stranded["status"] == "unknown" and not stranded["restored"] and lock_count(domain) > 0
+        first = len(runtime.calls)
+        runtime.fail = None
+        closed = call("recover", task_id=tid)
+        assert all(action in {"fence", "settle", "close_observation", "restoration"} and request["scope"]["run_id"] == result["run_id"]
+                   for _, action, request in runtime.calls[first:])
+        assert call("recover", task_id=tid) == closed
+    else:
+        closed = call("stop", task_id=tid)
     reopened = call("inspect", task_id=tid, run_id=result["run_id"])["formal_run"]
     assert reopened["request_verified"] is (defect is None) and reopened["restored_roles"] == {"prefill":True,"decode":True}
     assert closed["restored"] and lock_count(domain) == 0

@@ -203,6 +203,10 @@ def serve(role, client_uid, handler, stopped):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] in (["service-config"], ["service-layout"], ["init-service-store"], ["service-handoff"]):
+        from .pd_site_services import main as services_main
+
+        return services_main(argv)
     if argv[:1] == ["install-candidates"]:
         from .pd_site_bundle import main as install_main
 
@@ -232,7 +236,8 @@ def main(argv=None):
 
         return qualify_main(argv[1:], recover=argv[0] == "restore-rdma-runtime")
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
-        "Site administration commands: attest-node, fingerprint-model, install-candidates, check-candidates, "
+        "Site administration commands: service-config, service-layout, init-service-store, service-handoff, "
+        "attest-node, fingerprint-model, install-candidates, check-candidates, "
         "prepare-packages, prepare-relay, retire-relay, check-rdma-holder, check-rdma-model, qualify-rdma-runtime, restore-rdma-runtime, observer-store. "
         "Use COMMAND --help for the required local inputs."
     ))
@@ -240,9 +245,12 @@ def main(argv=None):
     parser.add_argument("--state-dir", required=True, type=Path)
     parser.add_argument("--client-uid", required=True, type=int, help="Local UID of the registered SSH relay")
     parser.add_argument("--initialize", action="store_true", help="Initialize a new private state store")
+    parser.add_argument("--check-published-store", action="store_true", help="Require the journal identity from systemd site initialization")
     parser.add_argument("--await-baseline", action="store_true",
                         help="Let a local independent sampler pick up each new Host baseline request")
     args = parser.parse_args(argv)
+    if args.check_published_store and args.initialize:
+        parser.error("Initialize the systemd site journals separately before enabling services")
     if args.await_baseline and args.role != "observer":
         parser.error("--await-baseline applies to the observer")
     if not hasattr(os, "getresuid") or not hasattr(socket, "SO_PEERCRED"):
@@ -273,6 +281,10 @@ def main(argv=None):
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, lambda *_: done.set())
     try:
+        if args.check_published_store:
+            from .pd_site_services import verify_publication
+
+            verify_publication(root, handler.store_id if args.role == "control" else handler.store.store_id)
         serve(args.role, args.client_uid, handler, done)
     finally:
         if args.role == "observer":

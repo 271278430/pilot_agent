@@ -46,6 +46,7 @@ class ServingConfig(Contract):
     jit_compile_jobs: int | None = Field(default=None, strict=True, ge=1, le=4)
     max_running_requests: int | None = Field(default=None, strict=True, ge=1, le=256)
     chunked_prefill_size: int | None = Field(default=None, strict=True, ge=16, le=16384)
+    prefill_token_budget: int | None = Field(default=None, strict=True, ge=256, le=16384)
     disable_radix_cache: bool | None = Field(default=None, strict=True)
     speculative_algorithm: Literal["NGRAM"] | None = None
     weight_load_mode: Literal["sequential"] | None = None
@@ -56,7 +57,7 @@ class ServingConfig(Contract):
     def serialize(self, handler):
         fields = handler(self)
         for key in ("max_running_requests", "chunked_prefill_size", "disable_radix_cache", "jit_compile_jobs",
-                    "page_size", "parallel", "weight_load_mode", "speculative_algorithm"):
+                    "page_size", "parallel", "weight_load_mode", "speculative_algorithm", "prefill_token_budget"):
             if fields.get(key) is None:
                 fields.pop(key, None)
         return fields

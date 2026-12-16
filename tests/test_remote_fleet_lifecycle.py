@@ -628,6 +628,29 @@ def calibration_rank_evidence(gpu_ids, gpu_uuids, container_id, operation_id):
             "markers": markers, "samples": {phase: json.loads(json.dumps(sample)) for phase in ("loaded", "warmed")}}
 
 
+def accounting_checkpoint(monkeypatch, residency, uuids, origin, phase_end, peaks, *, denied=False, capture=worker.calibration_accounting_sample):
+    processes = {next(iter(p['memory_mib'])): p for p in residency['processes']}
+    devices = {}
+    for uid, peak in zip(uuids, peaks, strict=True):
+        pid = processes[uid]['host_pid']
+        devices[uid] = f'''<gpu><uuid>{uid}</uuid><product_architecture>Ampere</product_architecture><accounting_mode>Enabled</accounting_mode>
+          <gpu_virtualization_mode><virtualization_mode>None</virtualization_mode></gpu_virtualization_mode><mig_mode><current_mig>Disabled</current_mig></mig_mode>
+          <accounted_processes><accounted_process_info><pid>9999</pid><is_running>0</is_running><max_memory_usage>32768 MiB</max_memory_usage></accounted_process_info>
+          <accounted_process_info><pid>{pid}</pid><is_running>1</is_running><max_memory_usage>{peak} MiB</max_memory_usage></accounted_process_info></accounted_processes></gpu>'''
+    def query(argv, *, timeout):
+        assert argv[:-1] == ['nvidia-smi', '-q', '-x', '-i'] and 0 < timeout <= 4
+        if denied:
+            raise PermissionError('accounting query denied')
+        return SimpleNamespace(stdout='<nvidia_smi_log>' + devices[argv[-1]] + '</nvidia_smi_log>')
+    identities = {p['host_pid']: {k: p[k] for k in ('pid', 'host_pid', 'start_ticks', 'pid_ns')} for p in processes.values()}
+    times = iter([origin + phase_end + 10, origin + phase_end + 20])
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, 'command', query)
+        patch.setattr(worker, 'calibration_process', lambda path: identities[int(path.name)])
+        patch.setattr(worker.time, 'monotonic_ns', lambda: next(times))
+        return capture(residency, uuids, origin)
+
+
 def calibration_pool_evidence(ranks):
     def tensor(marker, width, dtype, storage):
         device = [ranks["platform"], marker["local_gpu"]]
@@ -1028,7 +1051,7 @@ def test_calibration_program_checks_exact_token_batch_and_shuts_down(monkeypatch
     assert closed == [True]
 
 
-@pytest.mark.parametrize("mode", ["success", "ranked", "allocator", "allocator_missing", "musa_allocator", "musa_source_changed",
+@pytest.mark.parametrize("mode", ["success", "ranked", "allocator", "allocator_missing", "musa_allocator", "musa_source_changed", "accounting", "accounting_disabled", "accounting_denied",
                                   "port", "volume", "compressed_log", "expired", "replacement", "cancel_during_sample", "timed_out"])
 def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp_path, monkeypatch, mode):
     task, obj, record, _ = contract(tmp_path, monkeypatch)
@@ -1040,10 +1063,11 @@ def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp
            "deadline": time.time() + 60, "workload": shape, "gpu_ids": record["gpu_ids"], "gpu_uuids": ["GPU-7"], "min_free_mib": 4096,
            "boot_id": "boot", "machine_identity": "machine", "recipe": {"platform": "cuda"}, "gpu_total_mib": [20000], "calibration_schema": 3}
     musa = mode in {"musa_allocator", "musa_source_changed"}
-    collect_allocator = musa or mode in {"allocator", "allocator_missing"}
+    accounting = mode in {"accounting", "accounting_disabled", "accounting_denied"}
+    collect_allocator = accounting or musa or mode in {"allocator", "allocator_missing"}
     ranked = collect_allocator or mode == "ranked"
     if collect_allocator:
-        req["calibration_schema"] = 4
+        req["calibration_schema"] = 6 if accounting else 4
     if musa:
         req.update(calibration_schema=5, gpu_uuids=["musa-06:00.0"], recipe={"platform":"musa"},
                    allocator_profile=worker.musa_allocator_profile({"sglang":"0.5.17", "torch":"2.13.0", "torch_musa":"2.13.0.post1"}))
@@ -1129,6 +1153,25 @@ def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp
                                     "size": len(content), "sha256": hashlib.sha256(content).hexdigest()})}
         monkeypatch.setattr(worker.CalibrationMemorySampler, "trace", trace_window)
         monkeypatch.setattr(worker, "calibration_memfd_sample", read_allocator)
+        if accounting:
+            read_mode = worker.calibration_accounting_mode
+            def mode_before_start(uuids, clock_origin):
+                def query(argv, *, timeout):
+                    assert argv == ['nvidia-smi', '--query-gpu=uuid,accounting.mode', '--format=csv,noheader'] and timeout == 2
+                    state = 'Disabled' if mode == 'accounting_disabled' else 'Enabled'
+                    return SimpleNamespace(stdout=f'GPU-7, {state}\nGPU-other, Disabled')
+                with monkeypatch.context() as patch:
+                    patch.setattr(worker, 'command', query)
+                    patch.setattr(worker.time, 'monotonic_ns', lambda: clock_origin + 1)
+                    return read_mode(uuids, clock_origin)
+            def capture(residency, uuids, clock_origin):
+                assert mode != 'accounting_disabled'
+                phase = sampled[-1]
+                return accounting_checkpoint(monkeypatch, residency, uuids, clock_origin, trace['windows_ns'][phase][1], [4800 + len(phases)],
+                                             denied=mode == 'accounting_denied' and phase == 'generated')
+            monkeypatch.setattr(worker, 'calibration_accounting_sample', capture)
+            monkeypatch.setattr(worker, 'calibration_accounting_mode', mode_before_start)
+            monkeypatch.setattr(worker.CalibrationMemorySampler, '__enter__', lambda sampler: sampler)
     monkeypatch.setattr(worker, "cancelled", lambda *args: mode == "expired" or mode == "cancel_during_sample" and len(sampled) == 2)
     monkeypatch.setattr(worker.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(worker, "calibration_memory", lambda *_, **kwargs: ([1234], [18766]) if len(phases) == 0 else None)
@@ -1153,11 +1196,18 @@ def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp
         summary = verified["observations"]["rank_allocator_high_water"]
         assert ("rank_allocator_high_water" in verified["missing_measurements"]) == (mode in {"allocator_missing", "musa_source_changed"})
         assert "phase_memory_peaks" in verified["missing_measurements"]
-        if mode in {"allocator", "musa_allocator"}:
+        if mode in {"allocator", "musa_allocator"} or accounting:
             assert summary["ranks"][0]["checkpoints"]["warmed"]["reserved_peak_bytes"] == 24
             assert summary["source"] == f'torch_{record["platform"]}_native_allocator'
         else:
             assert summary is None
+        if accounting:
+            reading = verified['observations']['rank_driver_high_water']
+            assert ('rank_driver_high_water' in verified['missing_measurements']) == (mode != 'accounting')
+            if mode == 'accounting':
+                assert reading['ranks'][0]['checkpoints']['generated']['max_used_mib'] == 4802
+            else:
+                assert reading is None
         return
     assert verified["observations"]["state_pool_log"]["rows"][0]["slots"] == 127
     gaps = {"phase_memory_peaks", "phase_memory_samples", "device_memory_samples"}

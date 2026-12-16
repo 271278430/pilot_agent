@@ -29,6 +29,7 @@ SAMPLE_FIELDS = {"status": str, "attempt_id": str, "prompt_tokens": int, "comple
                  "finish_reason": str, "quality_passed": bool}
 WORKLOAD_FIELDS = ("prompt_sha256", "expected_sha256", "max_tokens", "timeout_seconds")
 COMPARISON_OPTIONS = ("first_content_slo_ms", "timed_calls_per_service", "concurrency", "lifecycle_skew_seconds", "min_sustained_dispatch_ms")
+FORECAST_SOURCE = "Select a completed comparison with the same services, workload and first-content target"
 RANK_FIELDS = ("server_id", "rank", "gpu_id", "bundle_index")
 COMPARISON_REASONS = {"batch_stopped", "concurrent_traffic", "dispatch_unknown", "finish_mismatch", "protocol_mismatch",
                       "quality_mismatch", "receipt_changed", "request_incomplete", "service_changed", "timing_unavailable", "token_mismatch"}
@@ -54,6 +55,7 @@ class Prepare(Selection):
     first_content_slo_ms: int | None = Field(default=None, ge=1, le=20000)
     lifecycle_skew_seconds: int | None = Field(default=None, ge=0, le=14400)
     min_sustained_dispatch_ms: int | None = Field(default=None, ge=1, le=200000)
+    forecast_from: Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")] | None = None
 
     @model_validator(mode="after")
     def selected_services(self):
@@ -66,6 +68,8 @@ class Prepare(Selection):
             raise ValueError("Select distinct services for each topology")
         if self.first_content_slo_ms is not None and self.first_content_slo_ms > self.timeout_seconds * 1000:
             raise ValueError("The first-content target exceeds the request timeout")
+        if self.forecast_from is not None and (self.forecast_from == self.comparison_id or self.first_content_slo_ms is None):
+            raise ValueError(FORECAST_SOURCE)
         if (self.concurrency or 1) > (self.timed_calls_per_service or 2):
             raise ValueError("Comparison concurrency exceeds the number of timed calls per service")
         if self.min_sustained_dispatch_ms is not None and ((self.concurrency or 1) < 2 or
@@ -224,6 +228,7 @@ def step_order(pins, workload):
 def definition_sha(key, fingerprint, pins, workload):
     fields = {k: workload[k] for k in (*WORKLOAD_FIELDS, "client_sha256")}
     fields.update({k: workload[k] for k in ("first_content_scope", *COMPARISON_OPTIONS) if k in workload})
+    fields.update({k: workload[k] for k in ("forecast_from", "forecast_evidence_sha256") if k in workload})
     return digest([key, fingerprint, pins, fields, step_order(pins, workload)])
 
 
@@ -233,6 +238,9 @@ def read_definition(saved):
         if (type(pins) is dict and len(pins) >= 2 and pins.keys() <= BACKENDS.keys() and type(workload) is dict
                 and workload.get("first_content_scope", FIRST_CONTENT_SCOPE) == FIRST_CONTENT_SCOPE
                 and ("ray" not in pins or "first_content_scope" in workload)
+                and (("forecast_from" not in workload and "forecast_evidence_sha256" not in workload)
+                     or re.fullmatch("[a-f0-9]{32}", str(workload.get("forecast_from"))) and workload["forecast_from"] != saved["id"]
+                     and "first_content_slo_ms" in workload and re.fullmatch("[a-f0-9]{64}", str(workload.get("forecast_evidence_sha256"))))
                 and type(workload.get("timed_calls_per_service", 2)) is int and 2 <= workload.get("timed_calls_per_service", 2) <= MAX_TIMED_CALLS
                 and type(workload.get("concurrency", 1)) is int and 1 <= workload.get("concurrency", 1) <= min(4, workload.get("timed_calls_per_service", 2))
                 and ("min_sustained_dispatch_ms" not in workload or type(workload["min_sustained_dispatch_ms"]) is int
@@ -261,7 +269,7 @@ def inputs_match(saved, pins, workload):
         selection = {s + "_" + k: p[k] for s, p in pins.items() for k in ("service_id", "revision")}
         spec = Prepare(comparison_id=saved["id"], **selection, prompt=prompt, expected_output=expected,
                        max_tokens=workload["max_tokens"], timeout_seconds=workload["timeout_seconds"],
-                       **{k: workload[k] for k in COMPARISON_OPTIONS if k in workload})
+                       **{k: workload[k] for k in (*COMPARISON_OPTIONS, "forecast_from") if k in workload})
         return (digest(spec.model_dump(exclude_none=True)) == saved["fingerprint"] and sha(prompt) == workload["prompt_sha256"]
                 and sha(expected) == workload["expected_sha256"])
     except (KeyError, TypeError, ValueError):
@@ -402,6 +410,46 @@ class ServingComparison:
         except (ValueError, OSError, TypeError, KeyError, AttributeError, IndexError, RecursionError, OverflowError):
             return False
 
+    def forecast_source(self, db, pins, workload, checked):
+        source = db.execute("SELECT * FROM serving_comparisons WHERE id=?", (workload["forecast_from"],)).fetchone()
+        if not source or source["outcome"] is None:
+            return None
+        definition = read_definition(source)
+        if not definition or definition[0] != pins:
+            return None
+        previous = definition[1]
+        if (any(previous.get(k) != workload.get(k) for k in (*WORKLOAD_FIELDS, "client_sha256", "first_content_scope", "first_content_slo_ms", "min_sustained_dispatch_ms"))
+                or any(previous.get(k, default) != workload.get(k, default) for k, default in (("timed_calls_per_service", 2), ("concurrency", 1)))):
+            return None
+        report = self.report(db, source, checked, include_allocation=False, include_forecast=False)
+        if report["status"] != "measured" or report.get("load_comparable") is False:
+            return None
+        rates = {side: item["first_content_goodput"]["requests_per_second"] for side, item in report["summary"].items()}
+        evidence = digest([previous["definition_sha256"], report["rows"], rates])
+        return evidence, rates, self.output_shape(report["rows"])
+
+    @staticmethod
+    def output_shape(rows):
+        return {(r["prompt_tokens"], r["completion_tokens"], r["finish_reason"]) for r in rows if r["phase"] == "measured"}
+
+    def validate_forecast(self, db, pins, workload, checked, rows, status, load_comparable, summary):
+        original = self.forecast_source(db, pins, workload, checked)
+        if not original or original[0] != workload["forecast_evidence_sha256"]:
+            return {"state": "source_changed", "sides": {}}
+        _, predicted, tokens = original
+        state = "awaiting_holdout"
+        if status == "incomplete" or load_comparable is False or status == "measured" and self.output_shape(rows) != tokens:
+            state = "holdout_incomparable"
+        elif status == "measured":
+            state = "measured"
+        sides = {side: {"predicted_rps": rate} for side, rate in predicted.items()}
+        if state == "measured":
+            for side, rate in predicted.items():
+                actual = summary[side]["first_content_goodput"]["requests_per_second"]
+                delta = actual - rate
+                sides[side].update(actual_rps=actual, actual_minus_predicted_rps=delta, change_from_prediction_pct=100 * delta / rate if rate else None)
+        return {"state": state, "sides": sides}
+
     def prepare(self, spec, allowed):
         key, fingerprint = spec.comparison_id, digest(spec.model_dump(exclude_none=True))
         services = spec.services()
@@ -460,12 +508,18 @@ class ServingComparison:
         if not origin:
             raise ValueError("The comparison timing host could not be verified")
         workload["client_sha256"] = origin["client_sha256"]
-        workload["definition_sha256"] = definition_sha(key, fingerprint, pins, workload)
         with self.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
             self.authorize(db, pins, allowed)
             if any(not matches_route(self.control, db, self.control.group(db, p["service_id"]), p) for p in pins.values()):
                 raise ValueError("The selected online service changed")
+            if spec.forecast_from:
+                workload["forecast_from"] = spec.forecast_from
+                original = self.forecast_source(db, pins, workload, {})
+                if not original:
+                    raise ValueError(FORECAST_SOURCE)
+                workload["forecast_evidence_sha256"] = original[0]
+            workload["definition_sha256"] = definition_sha(key, fingerprint, pins, workload)
             db.execute("INSERT OR IGNORE INTO serving_comparisons(id,fingerprint,pins,workload,inputs) VALUES(?,?,?,?,?)", (key, fingerprint, json.dumps(pins),
                        json.dumps(workload), json.dumps([spec.prompt, spec.expected_output], ensure_ascii=False)))
             saved = self.find(db, key)
@@ -501,7 +555,9 @@ class ServingComparison:
             batch = workload.get("concurrency", 1) > 1 and row["phase"] == "measured"
             group = report["rows"][number:number + (workload.get("timed_calls_per_service", 2) if batch else 1)]
             reason = None
-            if (timing_origin(self.store.root, "local") or {}).get("client_sha256") != workload["client_sha256"]:
+            if (report.get("goodput_validation") or {}).get("state") == "source_changed":
+                reason = "receipt_changed"
+            elif (timing_origin(self.store.root, "local") or {}).get("client_sha256") != workload["client_sha256"]:
                 reason = "timing_unavailable"
             elif any(not matches_route(self.control, db, self.control.group(db, p["service_id"]), p) for p in pins.values()):
                 reason = "service_changed"
@@ -624,7 +680,7 @@ class ServingComparison:
         if any(type(receipt.get(k)) is not int or receipt[k] <= 0 for k in ("prompt_tokens", "completion_tokens")):
             return "token_mismatch"
 
-    def report(self, db, saved, checked=None, *, include_allocation=True):
+    def report(self, db, saved, checked=None, *, include_allocation=True, include_forecast=True):
         key = saved["id"]
         definition = read_definition(saved)
         if not definition:
@@ -636,7 +692,8 @@ class ServingComparison:
         concurrency = workload.get("concurrency", 1)
         steps = {r["step"]: r for r in db.execute("SELECT * FROM serving_comparison_steps WHERE comparison_id=?", (key,))}
         intact = inputs_match(saved, pins, workload)
-        verified = intact and self.original_acceptances(db, pins, {} if checked is None else checked)
+        checked = {} if checked is None else checked
+        verified = intact and self.original_acceptances(db, pins, checked)
         rows, reason = [], None if verified else "receipt_changed"
         for n, side in enumerate(order):
             sid, rid = pins[side]["service_id"], "cmp-" + key + "-" + str(n)
@@ -789,6 +846,8 @@ class ServingComparison:
                 evidence = summary[side]["timed_evidence"]
                 evidence[f"delta_vs_{baseline_side}_ms"] = evidence["host_e2e_p95_ms"] - baseline
         return {"comparison_id": key, "status": status, "reason": reason, "next_step": len(steps) if status == "ready" else None,
+                **({"goodput_validation": self.validate_forecast(db, pins, workload, checked, rows, status, load_comparable, summary)}
+                   if include_forecast and "forecast_from" in workload else {}),
                 **({"lifecycle_allocation": lifecycle_allocation(db, pins, steps, rows, summary, allocations, status, load_comparable, workload["lifecycle_skew_seconds"])}
                    if include_allocation and "lifecycle_skew_seconds" in workload else {}),
                 "timing_scope": "host_serving_call_e2e", "traffic_scope": "pilot_managed_services_during_calls",
@@ -796,7 +855,7 @@ class ServingComparison:
                 **({"first_content_scope": FIRST_CONTENT_SCOPE} if has_first else {}),
                 "model_manifest_sha256": pins[baseline_side]["model"], "services": {s: {k: pins[s][k] for k in (
                     "service_id", "revision", "task_id", "launch_id", "test_id", "acceptance_sha256", "routing_limit") if k in pins[s]} for s in pins},
-                "workload": {k: workload[k] for k in (*WORKLOAD_FIELDS, *COMPARISON_OPTIONS) if k in workload},
+                "workload": {k: workload[k] for k in (*WORKLOAD_FIELDS, *COMPARISON_OPTIONS, "forecast_from") if k in workload},
                 "rows": rows, "summary": summary, "other_requests": others}
 
     def task_reservations(self, db, pin):
@@ -829,7 +888,10 @@ class ServingComparison:
             comparisons = []
             checked = {}
             for saved in db.execute("SELECT * FROM serving_comparisons ORDER BY rowid DESC LIMIT 20"):
-                report = self.report(db, saved, checked, include_allocation=False)
-                comparisons.append({"comparison_id": saved["id"], "status": report["status"],
-                                    **{s + "_service_id": p["service_id"] for s, p in report["services"].items()}})
+                report = self.report(db, saved, checked, include_allocation=False, include_forecast=False)
+                entry = {"comparison_id": saved["id"], "status": report["status"],
+                         **{s + "_service_id": p["service_id"] for s, p in report["services"].items()}}
+                if report["status"] == "measured" and report.get("load_comparable") is not False and "first_content_slo_ms" in report["workload"]:
+                    entry["forecast_protocol"] = {**report["workload"], **{s + "_revision": p["revision"] for s, p in report["services"].items()}}
+                comparisons.append(entry)
             return {"comparisons": comparisons}
