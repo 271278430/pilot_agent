@@ -9,7 +9,7 @@
 下方 Python 数字是静态定义数量，参数化后的实际用例数以 pytest 结果为准。
 自动化测试中的模拟和条件跳过不等于真实模型、GPU 或远端业务验收。
 
-Python 测试脚本：151；Node 测试脚本：24；辅助脚本：11。
+Python 测试脚本：152；Node 测试脚本：24；辅助脚本：11。
 
 ## Python 功能与业务回归
 
@@ -123,6 +123,7 @@ Python 测试脚本：151；Node 测试脚本：24；辅助脚本：11。
 - [test_pd_site_rdma_holder.py](test_pd_site_rdma_holder.py)：15 个测试定义
 - [test_pd_site_server.py](test_pd_site_server.py)：8 个测试定义；Exercise the node daemon's authenticated single-frame protocol and socket ownership.
 - [test_pd_site_serving.py](test_pd_site_serving.py)：18 个测试定义
+- [test_pd_slice_segments.py](test_pd_slice_segments.py)：5 个测试定义
 - [test_pd_staging_recovery.py](test_pd_staging_recovery.py)：2 个测试定义
 - [test_pd_standby.py](test_pd_standby.py)：7 个测试定义
 - [test_pd_state_batch_material.py](test_pd_state_batch_material.py)：5 个测试定义

@@ -125,6 +125,7 @@
 | [pd_site_server.py](pd_site_server.py) | 在 Linux 上以独立账户提供控制或观察套接字，限制请求大小、时间和并发连接数。 |
 | [pd_site_services.py](pd_site_services.py) | 导出站点的 systemd 服务配置，核对目录、状态库和交接给 Owner 的双端身份。 |
 | [pd_site_serving.py](pd_site_serving.py) | 在原路由命名空间执行在线推理，按请求限制并发、访问时间和结果保留。 |
+| [pd_slice_segments.py](pd_slice_segments.py) | 核对异宽 Prefill 发送段与同一传输会话的源页、目标位置和实际完成字节。 |
 | [pd_staging_recovery.py](pd_staging_recovery.py) | 按运行标识、文件摘要和目录身份核查容器创建前留下的暂存文件。 |
 | [pd_state_batch_material.py](pd_state_batch_material.py) | 导出批量写入程序、两份固定依赖和校验清单，供已登记的容器使用。 |
 | [pd_state_batch_worker.py](pd_state_batch_worker.py) | 在单个获准的 MUSA rank 上执行十二块定长缓冲的传输并生成回执。 |

@@ -165,6 +165,8 @@ FILES = {
     "pd_site_runtime.py": "使用 Linux 进程代次、网络命名空间和已接受的 TCP 连接核对实际容器与进程归属。",
     "pd_site_observer_store.py": "分别保存两端启动前基线、原路由登记、一次性 HTTP 探针及退役记录。",
     "pd_site_observer.py": "读取独立采集的节点材料，核验就绪进程、一次性短答、Decode 捕获和恢复记录。",
+    "pd_slice_segments.py": "核对异宽 Prefill 发送段与同一传输会话的源页、目标位置和实际完成字节。",
+    "test_pd_slice_segments.py": "复放冻结连接器的多段写入，核对两端读回、错段拒绝和旧审批的兼容性。",
     "pd_site_decode.py": "生成固定 SGLang 的 Decode 观察候选，核对请求目标写入、实际提交与进程身份。",
     "pd_site_content.py": "按请求核对直接 KV 和 Mamba 张量的登记布局、字节范围与内容摘要。",
     "pd_site_capture.py": "在独立 Linux 观察进程中限定 Decode 采集窗口，按进程序号、发送计数与代次封存结果。",

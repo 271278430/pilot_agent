@@ -149,6 +149,7 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_pd_site_rdma_holder.py](test_pd_site_rdma_holder.py) | 从导出的运行包检查管理员登记的 RDMA 容器，覆盖设备错配、并用、实例替换和缺项。 |
 | [test_pd_site_server.py](test_pd_site_server.py) | 验证站点连接的 UID、帧与期限，覆盖重连、占用和套接字被替换。 |
 | [test_pd_site_serving.py](test_pd_site_serving.py) | 用实际环回 HTTP 流与双端站点状态核对在线生成、取消、丢失回执与重复派发保护。 |
+| [test_pd_slice_segments.py](test_pd_slice_segments.py) | 复放冻结连接器的多段写入，核对两端读回、错段拒绝和旧审批的兼容性。 |
 | [test_pd_staging_recovery.py](test_pd_staging_recovery.py) | 验证pd staging 恢复相关行为与边界。 |
 | [test_pd_standby.py](test_pd_standby.py) | 核对 PD 冷备用的服务准入、一次启动、验收接流、撤回及失败恢复。 |
 | [test_pd_state_batch_material.py](test_pd_state_batch_material.py) | 验证批量写入程序的导出内容、依赖摘要和运行回执。 |
