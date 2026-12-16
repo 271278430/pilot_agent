@@ -89,7 +89,7 @@ DESCRIPTIONS = {
         "in the distributed workspace, enter the site interfaces and ports there, then review the saved draft. "
         "Omit model_asset for inventory."
     ),
-    "distributed_inspect": "Read a saved cross-node draft or its run_id. Online PD acceptance requires the same real request's Prefill, KV receive and Decode evidence. Report missing receipts, workload counts, timing and cleanup. For measured single-node comparisons pass comparison with candidate run_id, baseline_run_id and optional objective.",
+    "distributed_inspect": "Read a saved cross-node draft or its run_id. For a blocked PD draft, report each node's issue from last_site_review with its check time and ask the Owner to review again after fixing it. Online PD acceptance requires the same real request's Prefill, KV receive and Decode evidence. Report missing receipts, workload counts, timing and cleanup. For measured single-node comparisons pass comparison with candidate run_id, baseline_run_id and optional objective.",
     "distributed_probe": "Check a saved SGLang PD plan on its registered nodes. Use resources for GPUs, ports and topology, site_services for control and observer socket identities, rdma_site for the registered isolated network namespace and VF devices, or rdma_record to recheck the saved RDMA observations offline. These checks do not authorize deployment or prove request-level RDMA transfer.",
     "distributed_plan": "For an explicit request, copy a specified Owner-saved cross-node draft to this Session without exposing node addresses. Does not authorize, launch, or validate a service.",
     "engine_source_status": "Task-bound registered engine source, bounded candidate artifact/build/review status. Build is not inference acceptance.",

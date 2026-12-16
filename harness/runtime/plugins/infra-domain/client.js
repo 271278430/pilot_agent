@@ -1266,7 +1266,11 @@ window.__ModuleLoader__.load({
           let active=true
           rpc('distributed-inspect',{task_id:taskId}).then(value=>{
             if(!active)return
-            if(value?.task_id!==taskId)throw new Error('返回的准备状态与当前方案不一致。请重新读取。')
+            const last=value?.last_site_review
+            if(value?.task_id!==taskId||last!==undefined&&(!last||value.mode!=='sglang_pd'||value.status!=='draft'||
+              !Number.isSafeInteger(last.review_revision)||last.review_revision<1||!Number.isFinite(last.checked_at)||
+              last.checked_at<=0||last.checked_at>8.64e12||
+              !validSiteRows(last.site_checks,value.nodes)))throw new Error('返回的准备状态与当前方案不一致。请重新读取。')
             setInspection({taskId,revision,data:value})
           }).catch(e=>{if(active)setInspection({taskId,revision,error:e.message})})
           return ()=>{active=false}
@@ -1276,6 +1280,7 @@ window.__ModuleLoader__.load({
           !current?h('p',{role:'status'},T('正在读取方案…')):!data?h('p',{role:'alert'},domainDiagnostic(error||'请求失败')):
           data.integrity!==true?h('p',{role:'alert'},T('方案内容与保存的摘要不一致')):h('div',null,
             h('strong',null,data.title),
+            data.last_site_review&&siteReviewDetails(data.last_site_review.site_checks,data.last_site_review.checked_at),
             rayCapacity(data.mode,data.ray_capacity),
             shardDetails(data.kv_shard_layout),
             !rayRun&&(data.formal_execution_blocker||!data.formal_run)&&h('p',{className:'infra-meta'},T(data.formal_execution_blocker??'正式跨机推理待验收')),
@@ -2324,6 +2329,33 @@ window.__ModuleLoader__.load({
             ...(result.nodes??[]).map(n=>h('p',{key:n.server_id,className:'infra-meta'},n.server_id+' · '+(n.model_assets??[]).map(a=>a.id).join(', ')+(n.next_checks?.length?' · '+n.next_checks.map(label).join(' / '):''))))),
           h(SavedLayoutDecisions,{openTask,updated:savedDecision,conversation}))
       }
+      const siteReviewStates=localizedMap({verified:'已确认',unconfirmed:'未确认',unchecked:'尚未检查'})
+      function validSiteRows(rows,nodes) {
+        return Array.isArray(rows)&&rows.length===2&&Array.isArray(nodes)&&nodes.length===2&&
+          ['prefill','decode'].every(role=>{
+            const row=rows.find(item=>item?.role===role),node=nodes.find(item=>item?.role===role)
+            return row&&node&&row.server_id===node.server_id&&Object.hasOwn(siteReviewStates,row.inventory)&&
+              Object.hasOwn(siteReviewStates,row.admission)&&(row.issue===undefined||typeof row.issue==='string')
+          })&&(rows.every(row=>row.inventory==='verified')||rows.every(row=>row.admission==='unchecked'))
+      }
+      function checkedSiteRows(value,draft) {
+        const rows=value.preflight?.site_checks
+        if(rows===undefined)return null
+        if(draft.plan?.mode!=='sglang_pd'||!sameFields(draft.plan,value.task.plan)||!validSiteRows(rows,draft.plan.nodes)||
+          value.preflight.ready_for_execution===true&&rows.some(row=>row.admission!=='verified'))
+          throw new Error(T('返回的准备状态与当前方案不一致。请重新读取。'))
+        return rows
+      }
+      function siteReviewDetails(rows,checkedAt) {
+        if(!rows)return null
+        const checks=h('dl',{className:'infra-readiness'},...rows.map(row=>h('div',{key:row.role},
+            h('dt',null,(row.role==='prefill'?'Prefill':'Decode')+' · '+row.server_id),
+            h('dd',null,T('独立观察清单')+' · '+siteReviewStates[row.inventory]),
+            h('dd',null,T('控制端准入')+' · '+siteReviewStates[row.admission]),
+            row.issue&&h('dd',null,T(row.issue)))))
+        if(checkedAt!==undefined)return h('details',null,h('summary',null,T('上次双机站点审阅'),' · ',acceptanceTime(checkedAt)),checks)
+        return h('section',{className:'infra-evidence'},h('h4',null,T('双机站点审阅')),checks)
+      }
       function reviewSiteEnrollment(value) {
         const enrollment=value.site_enrollment
         if(enrollment===undefined)return null
@@ -2396,15 +2428,20 @@ window.__ModuleLoader__.load({
       function verifiedTransfer(value,transport){
         if(value?.status!=='verified')return false
         if(transport!=='rdma'&&value.transport!=='rdma'){
-          if(value.prefill_ranks===undefined&&value.completed_slices===undefined)return true
+          if(value.prefill_ranks===undefined&&value.completed_slices===undefined)return value.decode_head_replicas===undefined
           const edges=value.completed_slices
           const sources=value.prefill_ranks,targets=value.verified_ranks
           if(!Number.isInteger(sources)||!Number.isInteger(targets)||sources<1||sources>=targets||targets>8||
             targets%sources!==0||!Array.isArray(edges)||edges.length!==targets)return false
           const width=edges.find(e=>e?.decode_rank===0)?.head_end,bytes=edges[0]?.completed_bytes
-          return Number.isInteger(width)&&width>0&&targets*width<=65536&&Number.isSafeInteger(bytes)&&bytes>0&&bytes<=64*1024**2&&
-            Array.from({length:targets},(_,id)=>id).every(id=>edges.some(e=>e?.decode_rank===id&&e.prefill_rank===Math.floor(id/(targets/sources))&&e.head_start===id*width&&
-              e.head_end===(id+1)*width&&e.completed_bytes===bytes&&e.content_matched===true&&e.destination_matched===true))&&
+          const replicas=value.decode_head_replicas===undefined?1:value.decode_head_replicas
+          if(!Number.isInteger(replicas)||replicas<1||targets%(sources*replicas)!==0||replicas>1&&width!==1)return false
+          return Number.isInteger(width)&&width>0&&targets/replicas*width<=65536&&Number.isSafeInteger(bytes)&&bytes>0&&bytes<=64*1024**2&&
+            Array.from({length:targets},(_,id)=>id).every(id=>{
+              const first=Math.floor(id/replicas)*width
+              return edges.some(e=>e?.decode_rank===id&&e.prefill_rank===Math.floor(id/(targets/sources))&&e.head_start===first&&
+                e.head_end===first+width&&e.completed_bytes===bytes&&e.content_matched===true&&e.destination_matched===true)
+            })&&
             [value.target_layout_matched_ranks,value.auxiliary_matched_ranks].every(ids=>Array.isArray(ids)&&ids.length===targets&&ids.every((n,i)=>n===i))
         }
         const ranks=value.verified_ranks
@@ -2471,6 +2508,7 @@ window.__ModuleLoader__.load({
           reason&&slices&&Array.isArray(value.missing_evidence)&&value.missing_evidence.includes('auxiliary_target_writes')&&' · '+T('仍缺逐目标辅助缓冲区写入证据'),
           reason&&slices&&Array.isArray(value.missing_evidence)&&value.missing_evidence.includes('target_tensor_layout')&&' · '+T('仍需核对各目标张量的布局和类型'),
           reason&&slices&&Array.isArray(value.missing_evidence)&&value.missing_evidence.includes('source_location_mismatch')&&' · '+T('同一 Prefill rank 的切片使用了不同的源页'),
+          reason&&slices&&Array.isArray(value.missing_evidence)&&value.missing_evidence.includes('replica_content_mismatch')&&' · '+T('同一 KV 头的 Decode 副本内容或张量布局不一致'),
           Number.isSafeInteger(value?.rank)&&value.rank>=0&&' · Rank '+value.rank,
           (verified||value?.status==='unconfirmed')&&Number.isSafeInteger(value?.verified_ranks)&&value.verified_ranks>=0&&' · '+T('已核验的 rank 数')+' '+value.verified_ranks,
           verified&&Array.isArray(value.chunks_per_rank)&&' · '+T('各 rank 传输段数')+' '+value.chunks_per_rank.join(' / '),
@@ -2649,11 +2687,14 @@ window.__ModuleLoader__.load({
                   (!evidenceSha(draft.plan_digest)||!sameFields(draft.plan,value.task.plan)||
                     value.task.review&&value.task.review.scope?.plan_digest!==value.task.plan_digest))
                 throw new Error(T('返回的准备状态与当前方案不一致。请重新读取。'))
-              const enrollment=reviewSiteEnrollment(value)
+              const siteChecks=checkedSiteRows(value,draft),enrollment=reviewSiteEnrollment(value)
+              if(enrollment&&siteChecks&&(siteChecks.some(row=>row.inventory!=='verified')||
+                enrollment.unconfirmed_server_id&&!siteChecks.some(row=>row.server_id===enrollment.unconfirmed_server_id&&row.admission==='unconfirmed')))
+                throw new Error(T('返回的节点登记配方与本次草稿不一致。请重新审阅。'))
               const canStart=value.task.status==='draft'&&value.preflight?.ready_for_execution===true&&
                 value.preflight.ready_for_review===true&&typeof value.review_digest==='string'&&
                 /^[0-9a-f]{64}$/.test(value.review_digest)&&value.task.review?.digest===value.review_digest
-              setResult({...value.preflight,plan:value.task.plan,enrollment,reviewedTask:canStart?value.task:null,
+              setResult({...value.preflight,plan:value.task.plan,siteChecks,enrollment,reviewedTask:canStart?value.task:null,
                 approval:canStart?{taskId:args.task_id,digest:value.review_digest,scope:value.task.review.scope}:null})
             }else if(action==='create')await refresh()
           }catch(e){if(action!=='review'||selection===inspectionRevision.current)setError(e.message)}
@@ -2716,10 +2757,11 @@ window.__ModuleLoader__.load({
           result&&h('section',null,h('h3',null,result.ready_for_review?T('静态条件已满足'):T('静态条件待处理')),h('p',null,T('方案：')+(result.plan?.title??'')),...(result.issues??[]).map((x,i)=>h('p',{key:i},domainDiagnostic(x))),...(result.execution_blockers??[]).map((x,i)=>h('p',{key:'block-'+i,className:'infra-meta'},T('执行待完成：')+T(x))),...(result.limitations??[]).map((x,i)=>h('p',{key:'limit-'+i,className:'infra-meta'},T(x))),
             !result.approval&&rayCapacity(result.plan?.mode,result.nodes?.find(n=>n.capacity_inputs)?.capacity_inputs),
             shardDetails(result.kv_shard_layout),
+            siteReviewDetails(result.siteChecks),
             !result.approval&&result.plan?.pd_decode_radix_cache===true&&h('p',null,T('本方案启用 Decode 设备前缀缓存')),
             !result.approval&&onlineRunScope(result.plan),
             result.enrollment&&h('section',{className:'infra-evidence'},h('h4',null,T(result.enrollment.purpose==='rdma_model_deployment'?'受管 RDMA 模型的节点登记配方':result.enrollment.purpose?'RDMA 资格实验配方':'待登记的站点配方')),
-              result.enrollment.unconfirmed_server_id&&h('p',null,T('首个未确认节点')+' · '+result.enrollment.unconfirmed_server_id),
+              !result.siteChecks&&result.enrollment.unconfirmed_server_id&&h('p',null,T('首个未确认节点')+' · '+result.enrollment.unconfirmed_server_id),
               h('p',null,T(result.enrollment.purpose==='rdma_model_deployment'?'请两端管理员分别审批配方中的 VF、模型镜像和传输库，登记完成后重新审阅启动。':result.enrollment.purpose?'该配方仅用于 RDMA 资格容器。站点管理员须另行批准所列 VF、镜像和库，完成后核对容器回收。':'将各自的配方交给对应节点的管理员，补齐现场字段后重新审阅。')),
               h('code',null,'SHA256 '+result.enrollment.review_digest),
               ...result.enrollment.nodes.map(profile=>btn(T('下载节点登记配方')+' · '+profile.role+' · '+profile.server_id,

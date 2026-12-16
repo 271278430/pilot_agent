@@ -397,7 +397,7 @@ def test_shared_auxiliary_slots_block_reverse_execution_and_reselect_available_e
 
 
 @pytest.mark.parametrize("case", ["approved", "unapproved_device", "busy_device", "missing_flag", "unordered",
-                                  "reverse", "crossing", "replicated", "float16", "unknown_dtype"])
+                                  "reverse", "crossing", "replicated", "source_replicas", "float16", "unknown_dtype"])
 def test_tcp_head_slice_preflight_binds_the_discovered_model_and_selected_physical_devices(ssh_plan_catalog, case):
     from pilot_infra.pd_capacity import head_slice_eligible
     from tests.test_distributed_planning import tcp_plan
@@ -411,7 +411,8 @@ def test_tcp_head_slice_preflight_binds_the_discovered_model_and_selected_physic
     elif case == "unordered":
         decode = [1, 0, 3, 4, 6, 7]
     dtype = {"float16": "float16", "unknown_dtype": None}.get(case, "bfloat16")
-    topology = asymmetric_catalog(ssh_plan_catalog, prefill, decode, heads=2 if case == "replicated" else 24, dtype=dtype)
+    heads = {"replicated": 2, "source_replicas": 1}.get(case, 24)
+    topology = asymmetric_catalog(ssh_plan_catalog, prefill, decode, heads=heads, dtype=dtype)
     raw = DistributedPlan.model_validate(tcp_plan(topology)).model_dump()
     if case == "unapproved_device":
         servers["node-1"]["policy"]["approvable_gpu_ids"] = decode[:-1]
@@ -421,12 +422,12 @@ def test_tcp_head_slice_preflight_binds_the_discovered_model_and_selected_physic
         for image in images:
             image["environment"]["cli_diagnostics"]["sglang_server_help"]["available_flags"].remove("--dtype")
     checked = service.preflight(raw)
-    assert checked["ready_for_review"] is (case == "approved"), checked["issues"]
-    eligible = case in ("approved", "unapproved_device", "busy_device", "missing_flag")
+    assert checked["ready_for_review"] is (case in ("approved", "replicated")), checked["issues"]
+    eligible = case in ("approved", "replicated", "unapproved_device", "busy_device", "missing_flag")
     layout = checked["kv_shard_layout"]
     assert head_slice_eligible(raw, layout) is eligible
     assert not checked["ready_for_execution"]
-    if case == "approved":
+    if case in ("approved", "replicated"):
         assert layout["roles"] == {"prefill": {"server_id": "node-0", "gpu_ids": prefill},
                                    "decode": {"server_id": "node-1", "gpu_ids": decode}}
         commands = review_material(raw, site=True)["commands"]
@@ -434,6 +435,9 @@ def test_tcp_head_slice_preflight_binds_the_discovered_model_and_selected_physic
             assert [flag(commands[role], name) for name in ("--tp-size", "--page-size", "--dtype")] == [
                 str(len(devices)), "1", "bfloat16"]
         assert "--page-size" not in commands["router"] and "--dtype" not in commands["router"]
+        wrong = copy.deepcopy(layout)
+        wrong["connector"]["slices"][1]["source_offset_elements"] += 1
+        assert not head_slice_eligible(raw, wrong)
 
 
 @pytest.mark.parametrize("prefill,decode,heads,routes", [
@@ -972,14 +976,15 @@ def test_asset_pair_estimate_requires_matching_images_fresh_devices_and_host_res
 
 @pytest.mark.parametrize("case", [
     pytest.param("adopt", marks=pytest.mark.pilot_scenario("resource_selection", workflow="fleet_pd_adoption")),
-    "equal_fits", "unsupported_model", "--dtype", "--page-size", "rdma",
+    "equal_fits", "decode_replicas", "unsupported_model", "--dtype", "--page-size", "rdma",
 ])
 def test_resource_derived_pd_pair_balances_one_large_and_two_small_devices(ssh_plan_catalog, case):
     from tests.test_deployment_advice import pair_adoption
 
     service, _, observations, models, images = ssh_plan_catalog
     architecture = "Qwen3ForSequenceClassification" if case == "unsupported_model" else "Qwen3ForCausalLM"
-    asymmetric_catalog(ssh_plan_catalog, [3], [1, 5], dtype="bfloat16", weight_bytes=14 * 1024**3, architecture=architecture)
+    asymmetric_catalog(ssh_plan_catalog, [3], [1, 5], heads=1 if case == "decode_replicas" else 8, dtype="bfloat16",
+                       weight_bytes=14 * 1024**3, architecture=architecture)
     for gpu in observations["node-1"]["gpus"]:
         gpu.update(name="small", free_mib=12288, total_mib=12288)
     if case == "equal_fits":
@@ -1017,6 +1022,8 @@ def test_resource_derived_pd_pair_balances_one_large_and_two_small_devices(ssh_p
     assert saved["status"] == "draft" and saved["adoption"]["sha256"] == proposal["adoption_sha256"]
     assert saved["kv_shard_layout"]["roles"] == {"prefill": {"server_id": "node-0", "gpu_ids": [3]},
                                                "decode": {"server_id": "node-1", "gpu_ids": [1, 5]}}
+    if case == "decode_replicas":
+        assert saved["kv_shard_layout"]["connector"]["status"] == "replicated"
     assert service.preflight(saved["plan"])["ready_for_review"] and service.adopt(request)["id"] == saved["id"]
     assert len(service.list()) == 1
 

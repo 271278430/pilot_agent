@@ -84,6 +84,8 @@ def test_owner_reviews_both_nodes_and_reopens_the_original_run(host_site):
     assert not runtime.calls
     reviewed = call("review", task_id=task_id)
     assert reviewed["preflight"]["ready_for_execution"] and not reviewed["preflight"]["execution_blockers"]
+    assert [(row["role"], row["inventory"], row["admission"]) for row in reviewed["preflight"]["site_checks"]] == [
+        ("prefill", "verified", "verified"), ("decode", "verified", "verified")]
     assert reviewed["task"]["review"]["scope"]["auxiliary_transport"] == "tcp"
     assert all("pd_site_binding" in row for row in reviewed["task"]["review"]["scope"]["nodes"])
     assert [action for _, action, _ in runtime.calls] == ["inventory", "inventory", "admit", "admit"]
@@ -93,6 +95,7 @@ def test_owner_reviews_both_nodes_and_reopens_the_original_run(host_site):
     assert running["evidence"]["http"]["request_id"] == running["acceptance_probe_id"]
     assert all(components["engine"]["state"] == "ready" for components in running["site_readiness"].values())
     assert set(running["site_baselines"]) == {"node-0", "node-1"}
+    assert "last_site_review" not in running and "last_site_review" not in call("inspect", task_id=task_id)
     actions = [action for _, action, _ in runtime.calls]
     assert actions.index("launch") > max(index for index, action in enumerate(actions) if action == "baseline")
     assert lock_count(data) == 6
@@ -110,6 +113,7 @@ def test_owner_reviews_both_nodes_and_reopens_the_original_run(host_site):
     assert set(stopped["cleanup_receipts"]) == set(running["site_baselines"])
     assert all(receipt["restored"] for receipt in stopped["cleanup_receipts"].values())
     summary = call("inspect", task_id=task_id, run_id=running["run_id"])["formal_run"]
+    assert "last_site_review" not in call("inspect", task_id=task_id, run_id=running["run_id"])
     assert summary["request_verified"] and summary["prefill_ranks"] == summary["decode_ranks"] == 1
     assert summary["transfer_verification"] == {"status": "verified", "verified_ranks": 1}
     assert all(summary["restored_roles"].values())
@@ -338,16 +342,22 @@ def test_unequal_tp_archive_replays_request_binding_and_commits_without_inventin
     assert read() == {"status": "unconfirmed", "reason": "observation_missing"}
 
 
-@pytest.mark.parametrize("prefill_width,decode_width,defect", [
-    *(pytest.param(p, d, None, marks=pytest.mark.pilot_scenario("cross_node", workflow="unequal_tp_restore"))
+@pytest.mark.parametrize("prefill_width,decode_width,kv_heads,defect,affected_rank", [
+    *(pytest.param(p, d, 24, None, None, marks=pytest.mark.pilot_scenario("cross_node", workflow="unequal_tp_restore"))
       for p, d in ((1, 2), (1, 4), (1, 8), (2, 4), (2, 6), (3, 6), (4, 8))),
-    pytest.param(2, 4, "layout", marks=pytest.mark.pilot_scenario("cross_node")),
-    (2, 4, "width"), (2, 4, "aux"), (2, 4, "content"), (2, 4, "missing_edge"), (2, 4, "wrong_source"),
-    (2, 6, "missing_edge"), (4, 8, "wrong_target"),
+    pytest.param(2, 4, 24, "layout", 0, marks=pytest.mark.pilot_scenario("cross_node")),
+    *((2, 4, 24, defect, 0) for defect in ("width", "aux", "content", "missing_edge", "wrong_source")),
+    (2, 6, 24, "missing_edge", 0), (4, 8, 24, "wrong_target", 0),
+    pytest.param(2, 4, 2, None, None, id="decode-replicas", marks=pytest.mark.pilot_scenario("cross_node", workflow="unequal_tp_restore")),
+    *(pytest.param(2, 4, 2, defect, rank, id=f"decode-replicas-{defect}-{rank}")
+      for defect in ("missing_content", "missing_aux", "missing_commit") for rank in range(4)),
+    *((2, 4, 2, defect, 3) for defect in ("replica_payload", "replica_layout", "destination", "missing_edge")),
 ])
-def test_head_slices_use_the_owner_review_original_request_and_two_node_restoration(host_site, monkeypatch, prefill_width, decode_width, defect):
+def test_head_slices_use_the_owner_review_original_request_and_two_node_restoration(
+    host_site, monkeypatch, prefill_width, decode_width, kv_heads, defect, affected_rank,
+):
     from pilot_infra.pd_site_adapter import archived_head_slice_sources, head_slice_scope
-    from pilot_infra.pd_site_prefill import TP2_TP4_SLICE_SOURCES
+    from pilot_infra.pd_site_prefill import ALIGNED_SLICE_SOURCES, TP2_TP4_SLICE_SOURCES
     from pilot_infra.store import digest
     from tests.test_pd_runtime_recipe import asymmetric_catalog
 
@@ -357,11 +367,12 @@ def test_head_slices_use_the_owner_review_original_request_and_two_node_restorat
     servers = {m["server_id"]: domain.registry.get(m["server_id"]) for m in models}
     observations = {s: domain.infra.resources.latest(s) for s in servers}
     catalog = (domain, servers, observations, models, images)
-    raw = plan(asymmetric_catalog(catalog, list(range(prefill_width)), list(range(decode_width)), heads=24, dtype="bfloat16"))
+    decode_devices = [1, 3, 5, 7] if kv_heads < decode_width else list(range(decode_width))
+    raw = plan(asymmetric_catalog(catalog, list(range(prefill_width)), decode_devices, heads=kv_heads, dtype="bfloat16"))
     fanout = decode_width // prefill_width
-    heads_per_target = 24 // decode_width
-    expected_routes = [(target // fanout, target, target * heads_per_target, (target + 1) * heads_per_target)
-                       for target in range(decode_width)]
+    heads_per_target = max(1, kv_heads // decode_width)
+    first_heads = [target * kv_heads // decode_width for target in range(decode_width)]
+    expected_routes = [(target // fanout, target, start, start + heads_per_target) for target, start in enumerate(first_heads)]
     monkeypatch.setattr(AssetService, "projected", lambda self: (models, images))
     checked = call("preflight", **raw)
     assert checked["ready_for_review"], checked["issues"]
@@ -371,6 +382,15 @@ def test_head_slices_use_the_owner_review_original_request_and_two_node_restorat
     scope = reviewed["task"]["review"]["scope"]
     assert scope["head_slice_sources"] == head_slice_scope(checked["kv_shard_layout"])["head_slice_sources"]
     runtime.content = False
+
+    def payload_hash(target):
+        if target == affected_rank and defect == "replica_payload":
+            return digest("different replica payload at both ends")
+        return digest(["payload", first_heads[target]])
+
+    def layout_hash(target):
+        return digest("different replica layout at both ends" if target == affected_rank and defect == "replica_layout" else "bf16-layout")
+
     def observe(action, reply):
         if action != "collect":
             return
@@ -384,24 +404,36 @@ def test_head_slices_use_the_owner_review_original_request_and_two_node_restorat
                 index = rank["rank"]
                 rank.update(received_location_sha256=digest(["destination",index]), received_content={
                     "pages":1, "kv_buffers":buffers, "segments":buffers, "state_buffers":0, "state_bytes":0,
-                    "kv_bytes":size, "layout_sha256":digest("other" if index == 0 and defect == "layout" else "bf16-layout"),
-                    "payload_sha256":digest(["payload", index+int(index==0 and defect=="content")])})
+                    "kv_bytes":size, "layout_sha256":layout_hash(index), "payload_sha256":payload_hash(index)})
+                if index == affected_rank:
+                    if defect == "layout":
+                        rank["received_content"]["layout_sha256"] = digest("different received layout")
+                    elif defect == "content":
+                        rank["received_content"]["payload_sha256"] = digest("different received content")
+                    elif defect == "destination":
+                        rank["received_location_sha256"] = digest(["destination", index - 1])
+                    elif defect == "missing_content":
+                        del rank["received_location_sha256"], rank["received_content"]
             if defect == "aux":
                 result["aux_tcp_writes"][0]["payload_sha256"] = "0"*64
+            elif defect == "missing_aux":
+                result["aux_tcp_writes"] = [write for write in result["aux_tcp_writes"] if write["rank"] != affected_rank]
+            elif defect == "missing_commit":
+                result["ranks"] = [rank for rank in result["ranks"] if rank["rank"] != affected_rank]
             return
         for row in result["diagnostic"]["ranks"]:
             sends = row.pop("aux_tcp_sends")
             row.update(aux_tcp_sends=[], complete_direct_kv=False, head_slice_calls=fanout, completed_slices=[])
             for target in range(row["rank"] * fanout, (row["rank"] + 1) * fanout):
-                if defect == "missing_edge" and target == 0:
+                if defect == "missing_edge" and target == affected_rank:
                     continue
                 if defect == "wrong_target" and target in (0, fanout):
                     target = fanout - target
-                row["completed_slices"].append({"target":target, "target_tp":decode_width, "heads":heads, "head_start":target*heads_per_target,
-                    "head_end":(target+1)*heads_per_target, "pages":1, "page_size":1, "buffers":buffers,
+                row["completed_slices"].append({"target":target, "target_tp":decode_width, "heads":heads, "head_start":first_heads[target],
+                    "head_end":first_heads[target]+heads_per_target, "pages":1, "page_size":1, "buffers":buffers,
                     "head_bytes":unit, "completed_bytes":size, "source_location_sha256":digest(["source",row["rank"]]),
-                    "destination_location_sha256":digest(["destination",target]), "payload_sha256":digest(["payload",target]),
-                    "target_layout_sha256":digest("bf16-layout"), "aux_sends":[{**s,"rank":target} for s in sends]})
+                    "destination_location_sha256":digest(["destination",target]), "payload_sha256":payload_hash(target),
+                    "target_layout_sha256":layout_hash(target), "aux_sends":[{**s,"rank":target} for s in sends]})
             if defect == "width":
                 row["completed_slices"][-1]["head_end"] += 1
             if defect == "wrong_source":
@@ -416,8 +448,14 @@ def test_head_slices_use_the_owner_review_original_request_and_two_node_restorat
         assert [(r["prefill_rank"], r["decode_rank"], r["head_start"], r["head_end"])
                 for r in verification["completed_slices"]] == expected_routes
         assert verification["target_layout_matched_ranks"] == verification["auxiliary_matched_ranks"] == list(range(decode_width))
+        assert verification["decode_committed_ranks"] == list(range(decode_width))
+        ranks = result["site_collection"]["decode"]["receipt"]["ranks"]
+        assert [(r["rank"], r["gpu_id"], r["request_id"]) for r in ranks] == [
+            (i, device, result["acceptance_probe_id"]) for i, device in enumerate(decode_devices)]
+        aligned = {**scope["head_slice_sources"], "prefill": ALIGNED_SLICE_SOURCES}
+        assert archived_head_slice_sources(scope["kv_shard_layout"], aligned) is (kv_heads >= decode_width)
         legacy = {**scope["head_slice_sources"], "prefill": TP2_TP4_SLICE_SOURCES}
-        assert archived_head_slice_sources(scope["kv_shard_layout"], legacy) is ((prefill_width, decode_width) == (2, 4))
+        assert archived_head_slice_sources(scope["kv_shard_layout"], legacy) is ((prefill_width, decode_width) == (2, 4) and kv_heads >= decode_width)
         assert not archived_head_slice_sources(scope["kv_shard_layout"], {**legacy, "decode": {}})
         assert summary["auxiliary_tcp"]["status"] == "matched"
         changed = copy.deepcopy(result)
@@ -425,6 +463,14 @@ def test_head_slices_use_the_owner_review_original_request_and_two_node_restorat
         assert not DistributedService.verified_evidence(changed, result["evidence"])
     else:
         assert result["status"] == "failed" and result["restored"] and lock_count(domain) == 0
+        failure = summary["transfer_verification"]
+        if defect == "missing_commit":
+            assert failure["reason"] == "rank_mismatch" and failure["role"] == "decode"
+        expected_gap = {"missing_content": "received_slice_content", "destination": "received_slice_content",
+                        "missing_aux": "auxiliary_target_writes", "replica_payload": "replica_content_mismatch",
+                        "replica_layout": "replica_content_mismatch", "missing_edge": "source_target_head_ranges"}.get(defect)
+        if expected_gap:
+            assert expected_gap in failure["missing_evidence"]
     closed = call("stop", task_id=tid)
     reopened = call("inspect", task_id=tid, run_id=result["run_id"])["formal_run"]
     assert reopened["request_verified"] is (defect is None) and reopened["restored_roles"] == {"prefill":True,"decode":True}
@@ -607,8 +653,10 @@ def test_owner_exports_both_rdma_qualification_profiles_without_a_deployment_gra
         if action == "inventory" and reply["scope"]["role"] == "decode":
             reply["result"]["unknown"] = True
     runtime.mutate = missing
-    with pytest.raises(ValueError):
-        call("review", task_id=tid)
+    incomplete = call("review", task_id=tid)
+    assert not incomplete["review_digest"] and "site_enrollment" not in incomplete
+    assert [r["inventory"] for r in incomplete["preflight"]["site_checks"]] == ["verified", "unconfirmed"]
+    assert incomplete["preflight"]["site_checks"][1]["issue_code"] == "inventory_unconfirmed"
     assert "review" not in call("view", task_id=tid) and lock_count(data) == 0
 
 
@@ -722,6 +770,8 @@ def test_owner_can_enroll_exact_profiles_before_admission_and_ready_reviews_expi
         return call("review", task_id=task_id)
     first = review()
     assert not first["preflight"]["ready_for_execution"] and first["review_digest"] is None
+    assert [(r["server_id"], r["issue_code"]) for r in first["preflight"]["site_checks"]] == [
+        ("node-0", "admission_unconfirmed"), ("node-1", "admission_unconfirmed")]
     assert not call("view", task_id=task_id).get("review") and lock_count(data) == 0
     enrollment = first["site_enrollment"]
     assert enrollment["unconfirmed_server_id"] == "node-0"
@@ -736,6 +786,7 @@ def test_owner_can_enroll_exact_profiles_before_admission_and_ready_reviews_expi
     installed["node-0"] = profiles["node-0"]
     second = review()
     assert second["site_enrollment"]["unconfirmed_server_id"] == "node-1" and second["review_digest"] is None
+    assert [r["admission"] for r in second["preflight"]["site_checks"]] == ["verified", "unconfirmed"]
     installed["node-1"] = profiles["node-1"]
     with pytest.raises(ValueError, match="审阅"):
         call("start", task_id=task_id, expected_digest=expected)
@@ -788,19 +839,23 @@ def test_failed_or_interrupted_owner_review_revokes_the_old_scope(host_site, mon
         assert call("review", task_id=task_id)["review_digest"] is None
     elif failure == "inventory":
         runtime.fail = "inventory"
-        with pytest.raises(TimeoutError, match="inventory"):
-            call("review", task_id=task_id)
+        blocked = call("review", task_id=task_id)
+        assert blocked["review_digest"] is None and "site_enrollment" not in blocked
+        assert [row["issue_code"] for row in blocked["preflight"]["site_checks"]] == ["inventory_unconfirmed"] * 2
     else:
         def newer_review(action, reply):
             if action == "admit":
                 runtime.mutate = lambda *_: None
                 assert data.get(task_id).get("review") is None
+                assert "last_site_review" not in call("inspect", task_id=task_id)
                 with monkeypatch.context() as newer:
                     newer.setattr(DistributedService, "preflight", blocked)
                     assert call("review", task_id=task_id)["review_digest"] is None
         runtime.mutate = newer_review
         with pytest.raises(ValueError, match="状态已变化"):
             call("review", task_id=task_id)
+        last = call("inspect", task_id=task_id)["last_site_review"]
+        assert last["review_revision"] == 3 and all(r["admission"] == "unchecked" for r in last["site_checks"])
 
     assert data.get(task_id).get("review") is None
     calls = len(runtime.calls)
@@ -809,6 +864,150 @@ def test_failed_or_interrupted_owner_review_revokes_the_old_scope(host_site, mon
     with pytest.raises(ValueError, match="审阅"):
         call("start", task_id=task_id, expected_digest=previous["review_digest"])
     assert len(runtime.calls) == calls and lock_count(data) == 0
+
+
+@pytest.mark.parametrize("missing", [("node-0",), ("node-1",), ("node-0", "node-1"), "invalid"])
+def test_formal_site_review_reports_both_roles_before_admitting_either(host_site, missing):
+    call, data, runtime, path = host_site
+    task_id = call("create", **plan())["id"]
+    previous = call("review", task_id=task_id)["review_digest"]
+    original = path.read_bytes()
+    config = json.loads(original)
+    runtime.calls.clear()
+    invalid = missing == "invalid"
+    if invalid:
+        path.write_bytes(b"{private-site-data")
+    else:
+        for server_id in missing:
+            del config["nodes"][server_id]
+        if config["nodes"]:
+            path.write_text(json.dumps(config), encoding="utf-8")
+        else:
+            path.unlink()
+    result = call("review", task_id=task_id)
+    checks = result["preflight"]["site_checks"]
+    assert not result["review_digest"] and not result["preflight"]["ready_for_execution"] and "site_enrollment" not in result
+    assert [r["role"] for r in checks] == ["prefill", "decode"]
+    for row in checks:
+        assert row["admission"] == "unchecked"
+        if invalid or row["server_id"] in missing:
+            assert row["issue_code"] == ("registration_invalid" if invalid else "registration_missing")
+            assert row["issue"] and row["inventory"] == "unchecked"
+        else:
+            assert "issue" not in row and row["inventory"] == "verified"
+    assert "private-site-data" not in json.dumps(result)
+    assert not data.get(task_id).get("review") and not lock_count(data)
+    assert [(server_id, action) for server_id, action, _ in runtime.calls] == [
+        (r["server_id"], "inventory") for r in checks if r["inventory"] == "verified"]
+    with pytest.raises(ValueError):
+        call("start", task_id=task_id, expected_digest=previous)
+    assert not data.get(task_id).get("run_id") and not lock_count(data)
+    path.write_bytes(original)
+    assert call("review", task_id=task_id)["review_digest"] == previous
+
+
+def test_pair_reports_different_admission_issues_and_rechecks_after_correction(host_site):
+    call, data, runtime, _ = host_site
+    task_id = call("create", **plan())["id"]
+    reasons = {"prefill": "model_changed", "decode": "gpu_unavailable"}
+    def enrollment(action, reply):
+        if action == "admit" and (reason := reasons.get(reply["scope"]["role"])):
+            del reply["result"]
+            reply["error"] = {"code": "admission_pending", "reason": reason}
+    runtime.mutate = enrollment
+    for missing in (2, 1, 0):
+        result = call("review", task_id=task_id)
+        checks = result["preflight"]["site_checks"]
+        assert len(checks) == 2 and all(r["inventory"] == "verified" for r in checks)
+        assert {r["role"]: r["issue_code"] for r in checks if "issue_code" in r} == reasons
+        assert {r["issue"] for r in checks if "issue" in r} == set(result["preflight"]["execution_blockers"])
+        assert sum(r["admission"] == "unconfirmed" for r in checks) == missing
+        if missing:
+            assert len(result["site_enrollment"]["nodes"]) == 2 and result["review_digest"] is None
+            with pytest.raises(ValueError, match="审阅"):
+                call("start", task_id=task_id, expected_digest=result["site_enrollment"]["review_digest"])
+            assert not data.get(task_id).get("run_id") and not lock_count(data)
+            del reasons[next(iter(reasons))]
+        else:
+            assert result["review_digest"] and result["preflight"]["ready_for_execution"]
+    assert {action for _, action, _ in runtime.calls} == {"inventory", "admit"}
+
+
+def test_local_resource_block_still_reports_missing_site_registration(host_site, monkeypatch):
+    call, data, runtime, path = host_site
+    task_id = call("create", **plan())["id"]
+    config = json.loads(path.read_bytes())
+    del config["nodes"]["node-1"]
+    path.write_text(json.dumps(config), encoding="utf-8")
+    original = DistributedService.preflight
+    def denied(service, query):
+        checked = original(service, query)
+        return {**checked, "ready_for_review": False, "issues": ["GPU policy"]}
+    monkeypatch.setattr(DistributedService, "preflight", denied)
+    blocked = call("review", task_id=task_id)
+    assert blocked["preflight"]["issues"] == ["GPU policy"]
+    assert [(r["inventory"], r.get("issue_code")) for r in blocked["preflight"]["site_checks"]] == [
+        ("unchecked", None), ("unchecked", "registration_missing")]
+    assert not runtime.calls and not blocked["review_digest"] and not lock_count(data)
+
+
+def test_missing_online_protocol_checks_both_sites_before_any_control_admission(host_site):
+    call, data, runtime, _ = host_site
+    task_id = call("create", **{**plan(), "pd_online_serving": True})["id"]
+    def outdated(action, reply):
+        if action == "serving_capability" and reply["scope"]["role"] == "prefill":
+            reply["result"] = {"online_protocol": "unknown"}
+    runtime.mutate = outdated
+    blocked = call("review", task_id=task_id)
+    assert [r.get("issue_code") for r in blocked["preflight"]["site_checks"]] == ["online_protocol", None]
+    assert [r["admission"] for r in blocked["preflight"]["site_checks"]] == ["unconfirmed", "unchecked"]
+    assert not blocked["review_digest"] and "site_enrollment" not in blocked and not lock_count(data)
+    assert [action for _, action, _ in runtime.calls] == ["inventory", "inventory", "serving_capability", "serving_capability"]
+    runtime.mutate = lambda *_: None
+    assert call("review", task_id=task_id)["review_digest"]
+
+
+def test_registration_change_during_pair_review_never_grants_old_pins(host_site):
+    call, data, runtime, _ = host_site
+    task_id = call("create", **plan())["id"]
+    def rotate(action, reply):
+        if action == "admit" and reply["scope"]["role"] == "decode":
+            current = call("site-registration", server_id="node-0")
+            call("site-save", server_id="node-0", server_revision=current["server_revision"], expected_version=current["version"],
+                 control_uid=301, observer_uid=302)
+    runtime.mutate = rotate
+    with pytest.raises(ValueError, match="站点登记已变化"):
+        call("review", task_id=task_id)
+    assert not call("view", task_id=task_id).get("review") and not lock_count(data)
+
+
+def test_last_pair_review_is_bound_to_the_draft_and_readable_without_contacting_sites(host_site):
+    call, data, runtime, _ = host_site
+    task_id = data.create(plan(), session_id="pair-session")["id"]
+    def inspect(session="pair-session"):
+        return data.infra.call_tool("distributed_inspect", session, "infra-lead", {"task_id": task_id})
+    assert "last_site_review" not in inspect()
+    for revision, failure in enumerate((None, "inventory", None), start=1):
+        runtime.fail = failure
+        reviewed = call("review", task_id=task_id)
+        before = len(runtime.calls)
+        read = inspect()
+        summary = read["last_site_review"]
+        assert set(summary) == {"site_checks", "checked_at", "review_revision"} and summary["review_revision"] == revision
+        assert summary["checked_at"] > 0 and summary["site_checks"] == reviewed["preflight"]["site_checks"]
+        assert read["ready_for_execution"] is False and bool(reviewed["review_digest"]) == (failure is None)
+        assert call("inspect", task_id=task_id)["last_site_review"] == summary
+        with pytest.raises(ValueError, match="another session"):
+            inspect("unrelated-session")
+        assert len(runtime.calls) == before and not lock_count(data)
+    task = data.get(task_id)
+    for changed in ({"review_revision": 1}, {"task_id": "0" * 32}, {"plan_digest": "a" * 64},
+                    {"site_checks": [task["last_site_review"]["site_checks"][1]] * 2}):
+        wrong = {**task, "last_site_review": {**task["last_site_review"], **changed}}
+        with data.store.db() as db:
+            db.execute("UPDATE pd_tasks SET data=? WHERE id=?", (json.dumps(wrong), task_id))
+        assert "last_site_review" not in inspect()
+    assert len(runtime.calls) == before
 
 
 def test_cli_formal_start_uses_same_owner_host_and_exact_review(tmp_path, monkeypatch, capsys):

@@ -55,6 +55,15 @@ def head_slice_fanout(plan):
     return decode // prefill if 1 <= prefill < decode <= 8 and decode % prefill == 0 else 0
 
 
+def head_slice_geometry(heads, prefill, decode):
+    if (any(type(n) is not int for n in (heads, prefill, decode)) or not 1 <= heads <= 65536
+            or not 1 <= prefill <= 8 or not 1 <= decode <= 8 or prefill == decode
+            or max(prefill, decode) % min(prefill, decode) or heads % prefill
+            or heads % decode and decode % heads):
+        return ()
+    return heads // prefill, max(1, heads // decode), max(1, decode // heads)
+
+
 def head_slice_sources(role):
     from .pd_site_decode import AUX_SOURCES
     from .pd_site_prefill import SLICE_SOURCES

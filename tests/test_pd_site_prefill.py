@@ -679,6 +679,8 @@ def test_original_tcp_auxiliary_writes_from_two_prefill_ranks_have_no_receiver_v
 
 
 @pytest.mark.parametrize("p,d,heads", [(p, d, 2*d) for d in range(2, 9) for p in range(1, d) if d % p == 0]
+                         + [(p, d, h) for d in range(2, 9) for h in range(1, d) if d % h == 0
+                            for p in range(1, h + 1) if h % p == 0]
                          + [(4, 2, 8), (2, 3, 12), (3, 2, 12)])
 @pytest.mark.parametrize("observed", [False, True], ids=["original", "site-candidate"])
 def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_neighbor_slots(archived_prefill_sources, p, d, heads, observed, monkeypatch):
@@ -728,7 +730,8 @@ def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_ne
     exec("from __future__ import annotations\n" + "\n".join(ast.unparse(n) for n in nodes), namespace)
     send = namespace["send_kvcache_slice"]
     roles = {key: {"gpu_ids": list(range(n))} for key, n in (("prefill", p), ("decode", d))}
-    src_heads, dst_heads, head_bytes = heads // p, heads // d, 4
+    src_heads, dst_heads, head_bytes = heads // p, max(1, heads // d), 4
+    target_first = [rank * heads // d if heads >= d else rank // (d // heads) for rank in range(d)]
     src_width, dst_width = src_heads * head_bytes, dst_heads * head_bytes
     memory = bytearray([255]) * 200000
     expected = bytearray(memory)
@@ -745,7 +748,7 @@ def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_ne
     for dst in range(d):
         for i, ptr in enumerate(pointers(dst, 100000)):
             for token, page in enumerate(dst_pages):
-                expected[ptr + page*dst_width:ptr + (page+1)*dst_width] = content(i, dst*dst_heads, dst_heads, token)
+                expected[ptr + page*dst_width:ptr + (page+1)*dst_width] = content(i, target_first[dst], dst_heads, token)
     calls, routes = [], []
     selected = [[] for _ in range(p)]
     windows = [[] for _ in range(p)]
@@ -774,7 +777,8 @@ def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_ne
     registrations, pending = [{} for _ in range(p)], [{} for _ in range(p)]
     for dst in range(d):
         _, args = request_pool(dst, False)
-        targets = [rank for rank in range(p) if max(rank*src_heads,dst*dst_heads) < min((rank+1)*src_heads,(dst+1)*dst_heads)]
+        targets = ([dst // (d // p)] if p < d and d % p == 0 else
+                   [rank for rank in range(p) if max(rank*src_heads,target_first[dst]) < min((rank+1)*src_heads,target_first[dst]+dst_heads)])
         session = f"decode-{dst}"
         def connect(info):
             def push(fields):
@@ -829,7 +833,7 @@ def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_ne
             target_pool, target_args = request_pool(dst, False)
             before, before_location, before_leaves = _pilot_pd_content(target_pool, target_args, list(dst_pages), None, 2)
             for src in range(p):
-                start, end = max(src*src_heads, dst*dst_heads), min((src+1)*src_heads, (dst+1)*dst_heads)
+                start, end = max(src*src_heads, target_first[dst]), min((src+1)*src_heads, target_first[dst]+dst_heads)
                 if start >= end:
                     continue
                 routes.append({"prefill_ranks": [src], "decode_rank": dst, "head_start": start, "head_end": end})
@@ -895,8 +899,9 @@ def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_ne
                            "changed_segments":sum(a != b for a,b in zip(before_leaves, after_leaves, strict=True))})]
             receivers[dst] = {"rank":dst, **pd_site_decode._received_content(frames, 6, common, [(4, common)])}
     report = connector_head_slices(heads, roles, routes, {"head_dim": 2, "hidden_size": 48, "num_attention_heads": 24, "dtype": "bfloat16"})
-    assert (memory == expected) == (report["status"] == "aligned") == (max(p,d) % min(p,d) == 0)
-    if report["status"] == "aligned":
+    assert (memory == expected) == (report["status"] in ("aligned", "replicated")) == (max(p,d) % min(p,d) == 0)
+    if report["status"] in ("aligned", "replicated"):
+        assert (report["status"] == "replicated") == (heads < d)
         wanted = {(s["prefill_rank"], s["decode_rank"]): s for s in report["slices"]}
         for pair, a, b, size in calls:
             row = wanted[pair]
@@ -921,6 +926,12 @@ def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_ne
                 layout = {"kv_heads":heads, "layer_end":2, "connector":{"head_dim":head_bytes//2}, "routes":routes}
                 result = _unequal_result(source, {"ranks":list(receivers.values()), "aux_tcp_writes":writes}, layout)
                 assert result["status"] == "verified" and result["target_layout_matched_ranks"] == list(range(d))
+                if heads < d:
+                    assert result["decode_head_replicas"] == d // heads
+                    assert receivers[0]["received_content"] == receivers[1]["received_content"]
+                    assert receivers[0]["received_location_sha256"] != receivers[1]["received_location_sha256"]
+                    if heads > 1:
+                        assert receivers[0]["received_content"]["payload_sha256"] != receivers[d//heads]["received_content"]["payload_sha256"]
                 changed_pool, changed_args = request_pool(0, False)
                 for tensor in [*changed_pool.k_buffer, *changed_pool.v_buffer]:
                     tensor.dtype = "torch.float16"

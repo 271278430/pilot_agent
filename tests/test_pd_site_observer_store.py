@@ -339,9 +339,13 @@ def test_managed_model_baseline_matches_original_grant_and_live_vf(site, defect)
         store.baseline(request)
 
 
-@pytest.mark.parametrize("role", ["prefill", "decode"])
-def test_sampler_discovers_live_run_and_original_rpc_waits_for_independent_bytes(site, role):
+@pytest.mark.parametrize("role,upgraded", [("prefill", False), ("decode", False), ("prefill", True)])
+def test_sampler_discovers_live_run_and_original_rpc_waits_for_independent_bytes(site, role, upgraded, monkeypatch):
+    from pilot_infra.pd_site_prefill import ALIGNED_SLICE_SOURCES
+
     root, _, frozen, _, calls = site
+    if upgraded:
+        frozen["head_slice_sources"] = ALIGNED_SLICE_SOURCES
     before, request = prelaunch(root, frozen, role)
     scope = request["scope"]
     # Exercise opening an existing observer store from before the sampler mailbox existed.
@@ -349,10 +353,17 @@ def test_sampler_discovers_live_run_and_original_rpc_waits_for_independent_bytes
         db.execute("DROP TABLE baseline_requests")
     reader, sampler = open_store(root), open_store(root)
     with ThreadPoolExecutor(2) as pool:
-        result = pool.submit(reader.baseline, request, await_sample=True)
-        end = time.monotonic() + 3
-        while not (pending := sampler.pending_baselines()) and time.monotonic() < end:
-            time.sleep(0.01)
+        with monkeypatch.context() as previous:
+            if upgraded:
+                with pytest.raises(ValueError, match="role sources"):
+                    reader.baseline(request, await_sample=True)
+                with pytest.raises(ValueError, match="original sampling request"):
+                    sampler.capture_baseline(scope["task_id"], scope["run_id"])
+                previous.setattr("pilot_infra.pd_site_observer_store.head_slice_sources", lambda _: ALIGNED_SLICE_SOURCES)
+            result = pool.submit(reader.baseline, request, await_sample=True)
+            end = time.monotonic() + 3
+            while not (pending := sampler.pending_baselines()) and time.monotonic() < end:
+                time.sleep(0.01)
         assert len(pending) == 1 and not result.done()
         projected = {k: v for k, v in before.items() if k not in {"boot_id", "baseline_sha256", "site_netns"}}
         assert pending == [projected]
@@ -364,6 +375,9 @@ def test_sampler_discovers_live_run_and_original_rpc_waits_for_independent_bytes
         capture = sampler.capture_baseline(scope["task_id"], scope["run_id"])
         assert result.result(timeout=3) == duplicate.result(timeout=3) == capture
     assert not open_store(root).pending_baselines() and not calls
+    if upgraded:
+        assert open_store(root).capture_baseline(scope["task_id"], scope["run_id"]) == capture
+        assert open_store(root).baseline(request, await_sample=True) == capture
 
 
 def test_sampling_timeout_or_wrong_measurement_cannot_create_a_receipt(site, monkeypatch):
@@ -507,9 +521,13 @@ def test_prelaunch_prefill_upgrades_without_reopening_original_raw_file(site):
         store.baseline(baseline_rpc)
 
 
-@pytest.mark.parametrize("field", ["scope", "acceptance_probe_id", "served_model_name", "router_port", "lease_deadline", "baseline_sha256"])
+@pytest.mark.parametrize("field", ["scope", "acceptance_probe_id", "served_model_name", "router_port", "lease_deadline", "baseline_sha256", "head_slice_sources"])
 def test_post_start_router_cannot_replace_prelaunch_binding(site, field):
+    from pilot_infra.pd_site_prefill import ALIGNED_SLICE_SOURCES, SLICE_SOURCES
+
     root, _, frozen, _, _ = site
+    if field == "head_slice_sources":
+        frozen["head_slice_sources"] = SLICE_SOURCES
     before, baseline_rpc = prelaunch(root, frozen, "prefill")
     scope = before["scope"]
     store = open_store(root)
@@ -521,6 +539,8 @@ def test_post_start_router_cannot_replace_prelaunch_binding(site, field):
         changed[field] = 12586 if frozen[field] != 12586 else 12587
     elif field == "lease_deadline":
         changed[field] += 60
+    elif field == "head_slice_sources":
+        changed[field] = ALIGNED_SLICE_SOURCES
     else:
         changed[field] = {"acceptance_probe_id": "1" * 32, "served_model_name": "other", "baseline_sha256": "1" * 64}[field]
     install(root, changed)

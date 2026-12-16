@@ -290,7 +290,9 @@ def test_owner_adopts_the_current_pair_through_cli_then_agent_copies_only_a_save
     assert "pd_online_serving" not in task["plan"]
     assert service.adopt(request)["id"] == task["id"] and len(service.list()) == 1
     reviewed = HostDomain(tmp_path).call("infra-distributed-review", role="owner", arguments={"task_id": task["id"]})
-    assert reviewed["task"]["review"]["scope"]["plan_digest"] == task["plan_digest"] and reviewed["task"]["status"] == "draft"
+    assert reviewed["task"]["last_site_review"]["plan_digest"] == task["plan_digest"] and reviewed["task"]["status"] == "draft"
+    assert not reviewed["review_digest"] and "review" not in reviewed["task"]
+    assert [n["issue_code"] for n in reviewed["preflight"]["site_checks"]] == ["registration_missing"] * 2
     assert reviewed["preflight"]["ready_for_execution"] is False
     copy_args = {"request_id": "agent-copy-adopt", "source_task_id": task["id"]}
     copy_result = infra.call_tool("distributed_plan", "conversation", "infra-lead", copy_args)

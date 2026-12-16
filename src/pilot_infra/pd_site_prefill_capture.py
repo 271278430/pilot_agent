@@ -14,7 +14,7 @@ from .pd_site_prefill import (
     RDMA_SOURCES,
     SINGLE_CHUNK_SOURCES,
     SLICE_SOURCES,
-    TP2_TP4_SLICE_SOURCES,
+    SLICE_VERSIONS,
     _sequence_contiguous,
     inspect_site_prefill,
 )
@@ -64,6 +64,12 @@ def _observed_request(frozen, packets):
     return room, bindings[0], rank_packets
 
 
+def prefill_capture_sources(reviewed):
+    if reviewed is not None:
+        return (reviewed,) if reviewed in SLICE_VERSIONS else ()
+    return PREFILL_CANDIDATE, SLICE_SOURCES, RDMA_SOURCES
+
+
 class SitePrefillCapture(_SiteCapture):
     role = "prefill"
     sources = PREFILL_CANDIDATE
@@ -71,7 +77,7 @@ class SitePrefillCapture(_SiteCapture):
 
     def arm(self, frozen):
         with self.lock:
-            if self.frozen is not None or frozen.get("loaded_sources") not in (PREFILL_CANDIDATE, SLICE_SOURCES, RDMA_SOURCES):
+            if self.frozen is not None or frozen.get("loaded_sources") not in prefill_capture_sources(frozen.get("head_slice_sources")):
                 raise ValueError("Original Prefill source generation is unavailable")
             self.sources = dict(frozen["loaded_sources"])
             super().arm(frozen)
@@ -137,7 +143,7 @@ def diagnostic_receipt(record):
     fields = ("rank", "gpu_id", "complete_direct_kv", "reviewed_state_slots_covered", "observed_sync_aux", "aux_tcp_sends")
     rows = [{k: row[k] for k in fields} for row in diagnostic.get("rank_diagnostics", [])]
     pins = record.get("source_sha256")
-    sliced = pins in (SLICE_SOURCES, TP2_TP4_SLICE_SOURCES)
+    sliced = pins in SLICE_VERSIONS
     if (sliced or pins in (PREFILL_CANDIDATE, RDMA_SOURCES, FULL_TRANSFER_SOURCES, SINGLE_CHUNK_SOURCES)) and record.get("producer_tail_verified") is True:
         for item, row in zip(rows, diagnostic.get("rank_diagnostics", []), strict=True):
             if (pins == SINGLE_CHUNK_SOURCES and ("chunk_count" in row or len(row.get("chunks", [])) > 1)

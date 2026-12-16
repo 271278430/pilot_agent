@@ -35,10 +35,13 @@ from .pd_site_prefill import (
     PREFILL_CANDIDATE,
     RDMA_SOURCES,
     SINGLE_CHUNK_SOURCES,
-    SLICE_SOURCES,
-    TP2_TP4_SLICE_SOURCES,
+    SLICE_VERSIONS,
 )
-from .pd_site_prefill_capture import SitePrefillCapture, diagnostic_receipt
+from .pd_site_prefill_capture import (
+    SitePrefillCapture,
+    diagnostic_receipt,
+    prefill_capture_sources,
+)
 from .pd_site_probe import ONLINE_PROTOCOL, _reject_number, _unique
 from .pd_site_protocol import rdma_model_material
 from .pd_site_runtime import observe_runtime
@@ -254,7 +257,7 @@ class PDSiteObserver:
         fields = {"route_pid", "rank_pids", "engine_uid", "parallel", "loaded_sources"}
         prefill = scope["role"] == "prefill"
         allowed = (fields, fields | {"review_scope"}) if prefill or "rdma_receiver_vf" in frozen else (fields,)
-        pins = (PREFILL_CANDIDATE, SLICE_SOURCES, RDMA_SOURCES) if prefill else DECODE_PINS
+        pins = prefill_capture_sources(frozen.get("head_slice_sources")) if prefill else DECODE_PINS
         if type(source) is not dict or set(source) not in allowed or source["loaded_sources"] not in pins:
             raise ValueError("Missing observed engine processes and loaded source identities")
         if "head_slice_sources" in frozen and source["loaded_sources"] != frozen["head_slice_sources"]:
@@ -264,6 +267,8 @@ class PDSiteObserver:
                    "engine_watch": info["watch"], "engine_netns": info["netns"], "engine_identity": info["identity"]}
         if prefill:
             binding["loaded_connector_sha256"] = source["loaded_sources"][CONNECTOR]
+            if "head_slice_sources" in frozen:
+                binding["head_slice_sources"] = frozen["head_slice_sources"]
         reviewed_namespace = None
         if "review_scope" in source:
             review = source["review_scope"]
@@ -418,7 +423,7 @@ class PDSiteObserver:
                     or not _sha(record["model_elf_sha256"]) or record["model_elf_sha256"] != frozen.get("native_elf_sha256"))
                 or "sender_vf" in record and ("rdma_sender_vf" not in frozen or "model_elf_sha256" not in record
                     or record["sender_vf"] != sender_vf_profile(frozen["rdma_sender_vf"]))
-                or record.get("source_sha256") not in (PREFILL_CANDIDATE, SLICE_SOURCES, TP2_TP4_SLICE_SOURCES, RDMA_SOURCES, FULL_TRANSFER_SOURCES, SINGLE_CHUNK_SOURCES, PRE_CONTENT_SOURCES)
+                or record.get("source_sha256") not in (PREFILL_CANDIDATE, *SLICE_VERSIONS, RDMA_SOURCES, FULL_TRANSFER_SOURCES, SINGLE_CHUNK_SOURCES, PRE_CONTENT_SOURCES)
                 or "head_slice_sources" in frozen and record.get("source_sha256") != frozen["head_slice_sources"]
                 or type(seal) is not dict or not _gpu_ids(seal.get("gpu_ids")) or seal["gpu_ids"] != gpus
                 or seal.get("diagnostic_sha256") != observation_digest(record)):

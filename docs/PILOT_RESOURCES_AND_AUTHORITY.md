@@ -28,7 +28,7 @@ if ($review.site_enrollment) {
 
 正式启动经过运行中的本机 Host。连接中断后用 `view` 查原任务，`starting`、`stopping` 或 `unknown` 用 `recover --task-id` 核对和回收，`running` 用 `stop --task-id` 结束。核查任务中的 `evidence`、`site_baselines` 和 `cleanup_receipts`。资源锁在两端均确认恢复后释放。
 
-首次登记时，在草稿点「重新预检」。如果页面出现「待登记的站点配方」，可分别下载 Prefill 和 Decode 两份 JSON。页面显示首个未确认节点和本轮摘要。管理员按下方步骤完成本站登记后，在原草稿再次点击「重新预检」核对可批准的启动范围。
+在草稿点「重新预检」，分别查看 Prefill 和 Decode 的观察清单、控制端准入及待处理原因。如果页面出现「待登记的站点配方」，下载按节点区分的两份 JSON。管理员核对本轮摘要并补齐本站登记后，再次审阅。原草稿的「方案准备状态」保留上次检查的时间和两端结果。
 
 ### 站点对接
 
@@ -102,7 +102,7 @@ python3 -I -S -B "$SITE_RUNTIME" attest-node
 ```
 
 1. 确认本站执行器、镜像和 SSH/TCP 数据通道的管理账户。每个任务需要独享的网络命名空间。Pilot 可使用下方命令创建和回收承载该空间的 CPU 容器；若站点已为本任务专门预置符合协议的中继容器，管理员可登记其冻结身份。
-2. 观察端先发布当前模型、镜像和实际设备的清单。两端观察成功后，Owner 执行 `distributed review`。如有控制端尚未确认准入，结果中的 `site_enrollment.unconfirmed_server_id` 标出首个未确认节点，`site_enrollment.nodes` 提供两端待登记对象。每个对象带有角色、任务、执行器代次、审阅摘要、完整计划、实际命令和模型路径。此时任务保持草稿。
+2. 观察端先发布当前模型、镜像和实际设备的清单。Owner 执行 `distributed review`，在 `preflight.site_checks` 逐端核对观察清单和准入结果。有配方待安装时，`site_enrollment.nodes` 提供两端待登记对象。每个对象带有角色、任务、执行器代次、审阅摘要、完整计划、实际命令和模型路径。原会话也可用 `distributed_inspect` 读回最近一次草稿审阅。
 3. 管理员取与本站匹配的对象，核对并补齐下表的现场字段，以 UTF-8 JSON 保存到控制账户私有的 `docker-approved/TASK_ID.json`。同名登记变更时原子替换文件，沿用审批时核定的计划。Owner 再次执行原任务的 `review`，两端都确认后才能按本次返回的 `review_digest` 提交 `start`。
 
 | 现场字段 | 从哪里取得 |

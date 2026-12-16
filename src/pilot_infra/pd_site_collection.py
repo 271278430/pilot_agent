@@ -274,6 +274,7 @@ def _unequal_result(prefill, decode, layout=None):
               "decode_committed_ranks": sorted(receivers)}
     observed, covered, aux_targets, projected = [], set(), set(), set()
     geometry = set()
+    replica_payloads = {}
     writes = decode.get("aux_tcp_writes", [])
     if any(len({e["source_location_sha256"] for e in row.get("completed_slices", [])}) > 1 for row in prefill["ranks"]):
         gaps.append("source_location_mismatch")
@@ -287,10 +288,13 @@ def _unequal_result(prefill, decode, layout=None):
             located = (isinstance(content, dict) and not content["state_buffers"] and not dst.get("reused_prefix")
                        and edge["destination_location_sha256"] == dst["received_location_sha256"]
                        and (content["pages"], content["kv_buffers"], content["kv_bytes"]) ==
-                       (edge["pages"], edge["buffers"], edge["pages"] * edge["page_size"] * edge["buffers"] * edge["head_bytes"] * (edge["heads"] // d)))
+                       (edge["pages"], edge["buffers"], edge["pages"] * edge["page_size"] * edge["buffers"] * edge["head_bytes"] * max(1, edge["heads"] // d)))
             matched = located and edge.get("payload_sha256") == content["payload_sha256"]
             if matched and edge.get("target_layout_sha256") == content["layout_sha256"]:
                 projected.add(edge["target"])
+                if edge["heads"] < d:
+                    key = row["rank"], edge["head_start"], edge["head_end"]
+                    replica_payloads.setdefault(key, set()).add((content["payload_sha256"], content["layout_sha256"]))
             auxiliary = edge.get("aux_sends")
             if auxiliary and auxiliary == [s for s in writes if s["rank"] == edge["target"]]:
                 aux_targets.add(edge["target"])
@@ -307,6 +311,8 @@ def _unequal_result(prefill, decode, layout=None):
         gaps.extend(["source_target_head_ranges", "completed_slice_bytes"])
     if not observed or covered != required or len(geometry) != 1 or not all(edge["content_matched"] for edge in observed):
         gaps.append("received_slice_content")
+    elif any(len(values) > 1 for values in replica_payloads.values()):
+        gaps.append("replica_content_mismatch")
     elif not gaps:
         if aux_targets != set(receivers) or any(w["rank"] not in receivers for w in writes):
             gaps.append("auxiliary_target_writes")
@@ -326,6 +332,7 @@ def _unequal_result(prefill, decode, layout=None):
                 else:
                     result.pop("reason")
                     return {**result, "status": "verified", "prefill_ranks": p, "verified_ranks": d,
+                            **({"decode_head_replicas": d // heads} if d > heads else {}),
                             "target_layout_matched_ranks": sorted(projected)}
     return {**result, "missing_evidence": gaps}
 

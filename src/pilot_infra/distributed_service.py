@@ -747,6 +747,8 @@ class DistributedService:
 
     def inspect_for_agent(self, args, *, session_id=None):
         """Give the agent a bounded summary without node addresses or paths."""
+        from .pd_site_adapter import last_site_review
+
         request = DistributedInspection.model_validate(args)
         task = self.get(request.task_id)
         if session_id is not None and task.get("session_id") not in (None, session_id):
@@ -846,6 +848,7 @@ class DistributedService:
         with self.store.db() as db:
             baselines = matching_baselines(db, baseline_targets)
         archived = self._archived_observations(request, task, plan)
+        site_review = last_site_review(task)
         ray_result = {}
         if plan.ray_site and self.verified_evidence(task, task.get("evidence")):
             records = task["evidence"]["ray"]["workers"]
@@ -865,6 +868,7 @@ class DistributedService:
             "served_model_name": plan.served_model_name,
             "pd_transport": plan.pd_transport if plan.mode == "sglang_pd" else None,
             "nodes": nodes,
+            **({"last_site_review": site_review} if site_review is not None else {}),
             **({"kv_shard_layout": shards} if shards else {}),
             **ray_result,
             **archived,
@@ -1011,8 +1015,10 @@ class DistributedService:
                 **(head_slice_scope(checked["kv_shard_layout"]) if site and all(n.get("pd_site_binding") for n in checked["nodes"])
                    and head_slice_eligible(task["plan"], checked.get("kv_shard_layout")) else {})}
 
-    def _inspect_site(self, task, checked):
+    def _inspect_site(self, task, checked, *, report_checks=False):
         """Add independent observations only after local preflight, outside the DB transaction."""
+        from .pd_site_adapter import SiteRegistrationMissing, site_check_row
+
         if task["plan"].get("ray_site") and checked["ready_for_review"]:
             observer = getattr(self.adapter, "observe_binding", None)
             if not callable(observer):
@@ -1025,6 +1031,7 @@ class DistributedService:
             return checked
         reports = {row["server_id"]: row for row in checked["nodes"]}
         observed = {}
+        checks = []
         for node in task["plan"]["nodes"]:
             row = reports[node["server_id"]]
             fields = {"pd_site_binding"}
@@ -1032,17 +1039,35 @@ class DistributedService:
                 fields.add("pd_state_manifest")
             if task["plan"].get("pd_parallel") is not None:
                 fields.add("pd_device_partition")
-            facts = inspect(task["plan"], node, row)
-            if isinstance(facts, dict) and "rdma_model" in facts and task["plan"].get("pd_transport") == "rdma":
-                fields.add("rdma_model")
-            if (not isinstance(facts, dict) or set(facts) != fields
-                    or not isinstance(facts["pd_site_binding"], dict) or not facts["pd_site_binding"]):
-                raise ValueError("站点独立观测缺少审阅所需的身份或清单")
+            try:
+                facts = inspect(task["plan"], node, row)
+                if isinstance(facts, dict) and "rdma_model" in facts and task["plan"].get("pd_transport") == "rdma":
+                    fields.add("rdma_model")
+                if (not isinstance(facts, dict) or set(facts) != fields
+                        or not isinstance(facts["pd_site_binding"], dict) or not facts["pd_site_binding"]):
+                    raise ValueError("站点独立观测缺少审阅所需的身份或清单")
+            except (KeyError, OSError, ValueError) as error:
+                if not report_checks:
+                    raise
+                if isinstance(error, SiteRegistrationMissing):
+                    checks.append(site_check_row(node, "unchecked", issue_code="registration_missing"))
+                else:
+                    checks.append(site_check_row(node, "unconfirmed", issue_code="inventory_unconfirmed"))
+                continue
             observed[node["server_id"]] = facts
-        return {**checked, "nodes": [{**row, **observed[row["server_id"]]} for row in checked["nodes"]]}
+            checks.append(site_check_row(node, "verified"))
+        if len(observed) != len(reports):
+            return {**checked, "site_checks": checks, "ready_for_execution": False,
+                    "execution_blockers": list(dict.fromkeys(r["issue"] for r in checks if "issue" in r))}
+        return {**checked, **({"site_checks": checks} if report_checks else {}),
+                "nodes": [{**row, **observed[row["server_id"]]} for row in checked["nodes"]]}
 
     def review(self, task_id):
-        from .pd_site_adapter import SiteAdmissionPending, UnsupportedSiteObservation
+        from .pd_site_adapter import (
+            SiteAdmissionPending,
+            UnsupportedSiteObservation,
+            site_check_row,
+        )
 
         if service := self.ray_service(self.get(task_id)):
             return service.review(task_id)
@@ -1057,17 +1082,35 @@ class DistributedService:
             # Invalidate the old grant before contacting a site. A failed or
             # interrupted refresh must not leave it available to another caller.
             task.pop("review", None)
+            task.pop("last_site_review", None)
             task["review_revision"] = task.get("review_revision", 0) + 1
             db.execute("UPDATE pd_tasks SET data=? WHERE id=?", (json.dumps(task), task_id))
         if task.get("plan_digest") != digest(task["plan"]):
             raise ValueError("任务拓扑与摘要不一致，不能审阅")
         checked = self.preflight(task["plan"])
-        if not checked["ready_for_review"]:
-            return {"task": task, "preflight": checked, "review_digest": None}
-        checked = self._inspect_site(task, checked)
+        configured_pd = self.select_site_adapter and task["plan"]["mode"] == "sglang_pd"
+        if not checked["ready_for_review"] or configured_pd and self.adapter is None:
+            if configured_pd:
+                from .pd_site_registration import checked_nodes
+
+                try:
+                    pins = checked_nodes(self.root)
+                    missing = "registration_missing"
+                except (OSError, ValueError):
+                    pins = {}
+                    missing = "registration_invalid"
+                checks = [site_check_row(n, "unchecked", issue_code=None if n["server_id"] in pins else missing)
+                          for n in task["plan"]["nodes"]]
+                checked = {**checked, "site_checks": checks, "ready_for_execution": False,
+                           "execution_blockers": list(dict.fromkeys([*(r["issue"] for r in checks if "issue" in r),
+                                                                      *checked.get("execution_blockers", [])]))}
+            return self._finish_review(task, checked)
+        checked = self._inspect_site(task, checked, report_checks=True)
+        if any(row["inventory"] != "verified" for row in checked.get("site_checks", [])):
+            return self._finish_review(task, checked)
         scope = self._scope(task, checked)
         if checked.get("kv_shard_layout") and "kv_shard_layout" not in scope:
-            return {"task": task, "preflight": {**checked, "ready_for_execution": False, "execution_blockers": [UNEQUAL_TP_BLOCKER]}, "review_digest": None}
+            return self._finish_review(task, {**checked, "ready_for_execution": False, "execution_blockers": [UNEQUAL_TP_BLOCKER]})
         review_digest = digest(scope)
         review = {"digest": review_digest, "scope": scope, "created_at": self.clock()}
         enrollment = None
@@ -1083,7 +1126,7 @@ class DistributedService:
             if self.execution_blocker:
                 raise ValueError(self.execution_blocker)
             try:
-                self.adapter.preflight(candidate, checked)
+                site_checks = self.adapter.preflight(candidate, checked)
             except UnsupportedSiteObservation as error:
                 supported = False
                 checked = {**checked, "ready_for_execution": False, "execution_blockers": [str(error)]}
@@ -1105,25 +1148,43 @@ class DistributedService:
             except SiteAdmissionPending as pending:
                 # The control profile pins this very digest. Let the Owner take the
                 # material to each site without installing a startable review.
-                enrollment = {**self.adapter.site_enrollment(candidate), "unconfirmed_server_id": pending.server_id}
-                if pending.reason:
-                    enrollment["issue_code"] = pending.reason
-                checked = {**checked, "ready_for_execution": False, "execution_blockers": [str(pending)]}
+                if any(row.get("issue_code") == "online_protocol" for row in pending.checks):
+                    supported = False
+                else:
+                    enrollment = {**self.adapter.site_enrollment(candidate), "unconfirmed_server_id": pending.server_id}
+                    if pending.reason:
+                        enrollment["issue_code"] = pending.reason
+                checked = {**checked, "site_checks": pending.checks, "ready_for_execution": False,
+                           "execution_blockers": list(dict.fromkeys(r["issue"] for r in pending.checks if "issue" in r))}
             else:
-                checked = {**checked, "ready_for_execution": True, "execution_blockers": []}
+                checked = {**checked, **({"site_checks": site_checks} if site_checks is not None else {}),
+                           "ready_for_execution": True, "execution_blockers": []}
+        return self._finish_review(task, checked, review=review if supported and enrollment is None else None, enrollment=enrollment)
+
+    def _finish_review(self, task, checked, *, review=None, enrollment=None):
+        from .pd_site_adapter import last_site_review
+
         with self.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            current = json.loads(db.execute("SELECT data FROM pd_tasks WHERE id=?", (task_id,)).fetchone()[0])
+            current = json.loads(db.execute("SELECT data FROM pd_tasks WHERE id=?", (task["id"],)).fetchone()[0])
             if (current["status"] != "draft" or current.get("review_revision") != task["review_revision"]
                     or current["plan_digest"] != task["plan_digest"]
                     or digest(current["plan"]) != current["plan_digest"]):
                 raise ValueError("任务状态已变化，请重新审阅")
-            if enrollment is None and supported:
+            if "site_checks" in checked:
+                current["last_site_review"] = {"task_id": current["id"], "plan_digest": current["plan_digest"],
+                    "review_revision": current["review_revision"], "checked_at": self.clock(), "site_checks": checked["site_checks"]}
+                if last_site_review(current) is None:
+                    raise ValueError("站点独立观测缺少审阅所需的身份或清单")
+            if review is not None:
+                rows = review["scope"]["nodes"]
+                if checked.get("ready_for_execution") and any("pd_site_binding" in row for row in rows):
+                    if confirm_pins := getattr(self.adapter, "confirm_pins", None):
+                        confirm_pins(rows)
                 current["review"] = review
-            db.execute("UPDATE pd_tasks SET data=? WHERE id=?", (json.dumps(current), task_id))
-        if enrollment is not None:
-            return {"task": current, "preflight": checked, "review_digest": None, "site_enrollment": enrollment}
-        return {"task": current, "preflight": checked, "review_digest": review_digest if supported else None}
+            db.execute("UPDATE pd_tasks SET data=? WHERE id=?", (json.dumps(current), current["id"]))
+        return {"task": current, "preflight": checked, "review_digest": review["digest"] if review else None,
+                **({"site_enrollment": enrollment} if enrollment is not None else {})}
 
     @staticmethod
     def resources(task):
@@ -1511,6 +1572,7 @@ class DistributedService:
                 if holder:
                     raise ValueError("设备或端口已由其他Pilot任务预留")
                 db.execute("INSERT INTO locks VALUES(?,?)", (key, task_id))
+            current.pop("last_site_review", None)
             current.update(status="starting", restored=False, started_nodes=[], run_id=uuid.uuid4().hex,
                            acceptance_probe_id=uuid.uuid4().hex,
                            deadline=cold["deadline"] if cold else self.clock() + current["plan"]["duration_seconds"])

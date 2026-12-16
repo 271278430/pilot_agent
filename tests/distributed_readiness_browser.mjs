@@ -292,10 +292,21 @@ try{
  const draft=page.getByText(input.inspection.title+' · Awaiting review',{exact:true})
  await draft.locator('..').getByRole('button',{name:await label('重新预检')}).click()
  await page.getByRole('heading',{name:await label('静态条件待处理')}).waitFor()
+ const siteReview=page.getByRole('heading',{name:await label('双机站点审阅')}).locator('..')
+ for(const node of input.inspection.nodes){
+  const role=node.role==='prefill'?'Prefill':'Decode'
+  const row=siteReview.getByText(role+' · '+node.server_id,{exact:true}).locator('..')
+  await row.getByText(await label('请登记该节点的 PD 控制与独立观察服务身份。'),{exact:true}).waitFor()
+  await row.getByText(await label('控制端准入')+' · '+await label('尚未检查'),{exact:true}).waitFor()
+ }
  assert.equal(await page.getByRole('button',{name:await label('批准并启动此方案')}).count(),0)
  await draft.locator('..').getByRole('button',{name:'Inspect plan readiness'}).click()
  const panel=page.getByRole('region',{name:'Plan readiness'})
  await panel.getByText(input.inspection.title,{exact:true}).waitFor()
+ const savedReview=panel.locator('details').filter({has:page.locator('summary').filter({hasText:await label('上次双机站点审阅')})})
+ await savedReview.locator('summary').click()
+ assert.equal(await savedReview.getByText(await label('请登记该节点的 PD 控制与独立观察服务身份。'),{exact:true}).count(),2)
+ assert.ok(await savedReview.locator('time').getAttribute('datetime'))
  const executorBlocker=input.inspection.formal_execution_blocker
  assert.equal(typeof executorBlocker,'string')
  await panel.getByText(await label(executorBlocker),{exact:true}).waitFor()

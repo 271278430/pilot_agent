@@ -39,14 +39,58 @@ from .pd_site_registration import checked_nodes as _site_nodes
 from .resource_registry import ResourceRegistry
 from .store import digest
 
+SITE_REVIEW_ISSUES = {
+    **ADMISSION_ISSUES,
+    "registration_missing": "请登记该节点的 PD 控制与独立观察服务身份。",
+    "registration_invalid": "本站 PD 执行器配置无效，请核对本机站点登记。",
+    "inventory_unconfirmed": "请检查该节点的独立观察服务和当前草稿的模型、设备清单。",
+    "online_protocol": "节点观察服务尚未确认支持受租约约束的在线 PD 请求，请更新站点组件后重新审阅。",
+    "admission_unconfirmed": "请核对该节点的控制服务、任务配方、设备与租约后重新审阅。",
+}
+
+
+def site_check_row(node, inventory, admission="unchecked", issue_code=None):
+    return {"server_id": node["server_id"], "role": node["role"], "inventory": inventory, "admission": admission,
+            **({"issue_code": issue_code, "issue": SITE_REVIEW_ISSUES[issue_code]} if issue_code else {})}
+
+
+def last_site_review(task):
+    record = task.get("last_site_review")
+    if (task.get("status") != "draft" or task["plan"].get("mode") != "sglang_pd" or type(record) is not dict
+            or record.get("task_id") != task["id"] or record.get("plan_digest") != task["plan_digest"]
+            or type(record.get("review_revision")) is not int or record["review_revision"] != task.get("review_revision")
+            or record["review_revision"] < 1 or type(record.get("checked_at")) not in (int, float)
+            or not math.isfinite(record["checked_at"]) or type(record.get("site_checks")) is not list
+            or len(record["site_checks"]) != len(task["plan"]["nodes"]) or len(record["site_checks"]) != 2):
+        return None
+    states = ("verified", "unconfirmed", "unchecked")
+    checks = []
+    for node, row in zip(task["plan"]["nodes"], record["site_checks"], strict=True):
+        if (type(row) is not dict or row.get("inventory") not in states or row.get("admission") not in states
+                or "issue_code" in row and (type(row["issue_code"]) is not str or row["issue_code"] not in SITE_REVIEW_ISSUES)):
+            return None
+        public = site_check_row(node, row["inventory"], row["admission"], row.get("issue_code"))
+        if public != row:
+            return None
+        checks.append(public)
+    if any(r["inventory"] != "verified" for r in checks) and any(r["admission"] != "unchecked" for r in checks):
+        return None
+    return {"review_revision": record["review_revision"], "checked_at": record["checked_at"], "site_checks": checks}
+
+
+class SiteRegistrationMissing(ValueError):
+    pass
+
 
 class SiteAdmissionPending(ValueError):
-    """At least one control service has not confirmed the reviewed local enrollment."""
+    """One or more sites have not confirmed this exact recipe."""
 
-    def __init__(self, server_id, reason=None):
-        self.server_id = server_id
-        self.reason = reason
-        super().__init__(ADMISSION_ISSUES[reason] if reason else "两端控制服务尚未全部确认准入。请核对站点登记、资产、设备与租约后重新审阅。")
+    def __init__(self, checks):
+        self.checks = checks
+        first = next(row for row in checks if "issue_code" in row)
+        self.server_id = first["server_id"]
+        self.reason = first["issue_code"] if first["issue_code"] in ADMISSION_ISSUES else None
+        super().__init__(first["issue"])
 
 
 class SiteReceiptUnavailable(ValueError):
@@ -68,14 +112,16 @@ def head_slice_scope(layout):
 
 
 def archived_head_slice_sources(layout, sources):
-    from .pd_site_prefill import TP2_TP4_SLICE_SOURCES
+    from .pd_site_prefill import ALIGNED_SLICE_SOURCES, TP2_TP4_SLICE_SOURCES
 
     current = head_slice_scope(layout)["head_slice_sources"]
     if sources == current:
         return True
     roles = layout["roles"]
-    return ((len(roles["prefill"]["gpu_ids"]), len(roles["decode"]["gpu_ids"])) == (2, 4)
-            and sources == {**current, "prefill": TP2_TP4_SLICE_SOURCES})
+    widths = len(roles["prefill"]["gpu_ids"]), len(roles["decode"]["gpu_ids"])
+    return (layout["kv_heads"] >= widths[1] and
+            (sources == {**current, "prefill": ALIGNED_SLICE_SOURCES}
+             or widths == (2, 4) and sources == {**current, "prefill": TP2_TP4_SLICE_SOURCES}))
 
 
 def reviewed_rdma_models(plan, rows):
@@ -206,7 +252,7 @@ class PDSiteAdapter(PDOnlineClient):
         server_id = node["server_id"]
         pins = _site_nodes(self.root).get(server_id)
         if not pins:
-            raise ValueError("该节点尚未配置正式 PD 站点服务")
+            raise SiteRegistrationMissing("该节点尚未配置正式 PD 站点服务")
         server = self.registry.get(server_id)
         executor = self.assets.executor(server_id, cleanup=True) if cleanup else self.assets.executor(server_id)
         require_shared_backend(executor)
@@ -295,19 +341,14 @@ class PDSiteAdapter(PDOnlineClient):
                 "pd_parallel": plan.get("pd_parallel"), "pd_runtime": plan.get("pd_runtime")}
 
     def inspect_node(self, plan, node, report):
+        from .pd_site_observer import _check_inventory
+
         if plan["mode"] != "sglang_pd" or node not in plan["nodes"]:
             raise ValueError("站点协议只支持已审阅的 SGLang PD 节点")
         server, binding = self._binding(node, report, rdma=plan.get("pd_transport", "rdma") == "rdma")
-        result = self._exchange(server, binding, "inventory", self._scope(digest(plan), node, report),
-                                self._inputs(plan, node, report))
-        expected = {"pd_state_manifest"} if node["role"] == "prefill" else set()
-        if plan.get("pd_transport") == "rdma" and "rdma_model" in result:
-            rdma_model_material(result["rdma_model"])
-            expected.add("rdma_model")
-        if plan.get("pd_parallel") is not None:
-            expected.add("pd_device_partition")
-        if set(result) != expected or any(type(value) is not dict for value in result.values()):
-            raise ValueError("独立观察端缺少本次节点所需的状态或设备清单")
+        scope, body = self._scope(digest(plan), node, report), self._inputs(plan, node, report)
+        result = self._exchange(server, binding, "inventory", scope, body)
+        _check_inventory(result, scope, body)
         return {"pd_site_binding": binding, **result}
 
     def _node_recipe(self, task, node, row):
@@ -429,22 +470,35 @@ class PDSiteAdapter(PDOnlineClient):
             raise UnsupportedSiteObservation("Decode 设备前缀缓存需要逐卡核验为纯 K/V 的模型")
         if any(types - {"mamba"} for types in requirements.values()):
             raise UnsupportedSiteObservation("当前 PD 逐请求采集器支持直接 K/V 和 Mamba。此模型还需要额外状态采集适配。")
-        for node in task["plan"]["nodes"]:
-            if task["plan"].get("pd_online_serving"):
+        planned_nodes = task["plan"]["nodes"]
+        if task["plan"].get("pd_online_serving"):
+            checks = []
+            for node in planned_nodes:
                 try:
                     capability = self._call(task, node, "serving_capability")
                 except (ValueError, TimeoutError):
                     capability = None
-                if capability != {"online_protocol": ONLINE_PROTOCOL}:
-                    raise UnsupportedSiteObservation("节点观察服务尚未确认支持受租约约束的在线 PD 请求，请更新站点组件后重新审阅。")
+                checks.append(site_check_row(node, "verified") if capability == {"online_protocol": ONLINE_PROTOCOL}
+                              else site_check_row(node, "verified", "unconfirmed", "online_protocol"))
+            if any("issue_code" in row for row in checks):
+                raise SiteAdmissionPending(checks)
+        checks = []
+        for node in planned_nodes:
+            reason = None
             try:
                 result = self._call(task, node, "admit", with_recipe=True)
+                if set(result) != ADMISSION or any(value is not True for value in result.values()):
+                    reason = "admission_unconfirmed"
             except AdmissionIssue as error:
-                raise SiteAdmissionPending(node["server_id"], error.code) from error
-            except (ValueError, TimeoutError) as error:
-                raise SiteAdmissionPending(node["server_id"]) from error
-            if set(result) != ADMISSION or any(value is not True for value in result.values()):
-                raise SiteAdmissionPending(node["server_id"])
+                reason = error.code
+            except (ValueError, TimeoutError):
+                reason = "admission_unconfirmed"
+            checks.append(site_check_row(node, "verified", "unconfirmed" if reason else "verified", reason))
+            if reason and "site_checks" not in checked:
+                raise SiteAdmissionPending(checks)
+        if any("issue_code" in row for row in checks):
+            raise SiteAdmissionPending(checks)
+        return checks
 
     def capture_baselines(self, task):
         snapshots = {}

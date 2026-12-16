@@ -1330,6 +1330,7 @@ def test_preflight_memory_fraction_matches_recipe_and_old_review_goes_stale(tmp_
     from pilot_infra.distributed_recipes import render_environment
 
     service, servers, _, _, images = preflight_fixture(tmp_path, monkeypatch)
+    adapter = service.adapter = Adapter()
     raw = plan(mode)
     for node, image in zip(raw["nodes"], images, strict=True):
         servers[node["server_id"]]["policy"]["network_ports"] = list(node["ports"].values())
@@ -1355,7 +1356,6 @@ def test_preflight_memory_fraction_matches_recipe_and_old_review_goes_stale(tmp_
     changed["review"]["digest"] = digest(scope)
     with service.store.db() as db:
         db.execute("UPDATE pd_tasks SET data=? WHERE id=?", (json.dumps(changed), task["id"]))
-    adapter = service.adapter = Adapter()
     with pytest.raises(ValueError, match="请重新审阅"):
         service.start(task["id"], changed["review"]["digest"])
     assert adapter.launched == [] and lock_count(service) == 0

@@ -2961,6 +2961,64 @@ test('site enrollment downloads each reviewed node in the selected language and 
  }
 })
 
+test('PD review shows the inventory and admission result on each node before offering a launch',async()=>{
+ const id='a'.repeat(32),digest='b'.repeat(64)
+ const plan={title:'PD',mode:'sglang_pd',nodes:[
+   {role:'prefill',server_id:'left',ports:{api:31001},gpu_ids:[0]},
+   {role:'decode',server_id:'right',ports:{api:31002},gpu_ids:[1]}]}
+ const task={id,status:'draft',plan,plan_digest:'c'.repeat(64)}
+ const missing='请登记该节点的 PD 控制与独立观察服务身份。',busy='本站获准的 GPU 当前被占用、已预留或缺少可用显存。'
+ const rows=(inventory,admission)=>plan.nodes.map(({role,server_id})=>({role,server_id,inventory,admission}))
+ for(const language of ['en','zh']){
+   let checks,granted
+   const label=s=>language==='en'?english[s]:s
+   const ui=fixture(op=>{
+     if(op==='resource-catalog')return {ok:true,value:{servers:[],assets:{models:[],images:[]}}}
+     if(op==='distributed-catalog')return {ok:true,value:[task]}
+     assert.equal(op,'distributed-review')
+     return {ok:true,value:{task:granted?{...task,review:{digest}}:task,review_digest:granted?digest:null,
+       preflight:{ready_for_review:true,ready_for_execution:granted,site_checks:checks}}}
+   },'DistributedWorkbench',{},language)
+   const button=s=>nodes(ui.render()).find(n=>n.type==='button'&&text(n)===label(s))
+   const review=async (result,ready=false)=>{checks=result;granted=ready;await button('重新预检').props.onClick()}
+   const rowFor=role=>nodes(ui.render()).find(n=>n.type==='div'&&n.children?.some(child=>child?.type==='dt'&&text(child).startsWith(role+' · ')))
+   ui.render();await settle()
+   const noInventory=rows('verified','unchecked')
+   Object.assign(noInventory[1],{inventory:'unconfirmed',issue_code:'registration_missing',issue:missing})
+   await review(noInventory)
+   assert.ok(text(rowFor('Prefill')).includes(label('控制端准入')+' · '+label('尚未检查')))
+   assert.ok(text(rowFor('Decode')).includes(label(missing)))
+   assert.equal(button('批准并启动此方案'),undefined)
+   const pending=rows('verified','verified')
+   Object.assign(pending[0],{admission:'unconfirmed',issue_code:'gpu_unavailable',issue:busy})
+   await review(pending)
+   assert.ok(text(rowFor('Prefill')).includes(label(busy)))
+   assert.ok(text(rowFor('Decode')).includes(label('控制端准入')+' · '+label('已确认')))
+   for(const malformed of [[pending[0],pending[0]],pending.slice(1),[{...pending[0],server_id:'other'},pending[1]],pending]){
+     await review(malformed,true)
+     assert.ok(nodes(ui.render()).some(n=>n.props.role==='alert'))
+     assert.equal(button('批准并启动此方案'),undefined)
+   }
+   await review(rows('verified','verified'),true)
+   assert.ok(button('批准并启动此方案'))
+   assert.ok(!ui.calls.some(call=>call.op==='distributed-start'))
+   let saved={review_revision:2,checked_at:1760000000,site_checks:pending}
+   const detail=fixture(op=>{
+     assert.equal(op,'distributed-inspect')
+     return {ok:true,value:{task_id:id,integrity:true,status:'draft',mode:plan.mode,nodes:plan.nodes,last_site_review:saved}}
+   },'DistributedPreparation',{taskId:id},language)
+   detail.render();await settle()
+   const history=nodes(detail.render()).find(n=>n.type==='details'&&text(n).includes(label('上次双机站点审阅')))
+   assert.ok(text(history).includes(label(busy)))
+   assert.equal(nodes(history).find(n=>n.type==='time').props.dateTime,new Date(saved.checked_at*1000).toISOString())
+   assert.equal(nodes(history).filter(n=>n.type==='button').length,0)
+   saved={...saved,site_checks:[pending[0],pending[0]]}
+   nodes(detail.render()).find(n=>n.type==='button'&&text(n)===label('重新读取')).props.onClick()
+   detail.render();await settle()
+   assert.ok(nodes(detail.render()).some(n=>n.props.role==='alert'))
+ }
+})
+
 test('a reviewed distributed launch shows its actual scope and reconciles a lost reply without a replay',async()=>{
  const taskId='a'.repeat(32),digest='c'.repeat(64),probeId='d'.repeat(32)
  const plan={title:'Reviewed service',served_model_name:'example',duration_seconds:900,nodes:[
@@ -3498,6 +3556,9 @@ test('formal request acceptance, per-rank transfers and node restoration remain 
    Object.assign(run.transfer_verification,{completed_slices:[edge],missing_evidence:['auxiliary_target_writes']})
    reload();ui.render();await settle()
    assert.ok(verdict().includes('P0 → D1 [4, 8) 128 B')&&verdict().includes(label('接收内容已匹配'))&&verdict().includes(label('仍缺逐目标辅助缓冲区写入证据')))
+   run.transfer_verification.missing_evidence=['replica_content_mismatch']
+   reload();ui.render();await settle()
+   assert.ok(verdict().includes(label('同一 KV 头的 Decode 副本内容或张量布局不一致'))&&verdict().includes(label('本次模型请求待验收')))
    edge.completed_bytes=-1
    reload();ui.render();await settle()
    assert.ok(!verdict().includes(label('已完成的切片传输')))
@@ -3509,6 +3570,19 @@ test('formal request acceptance, per-rank transfers and node restoration remain 
      reload();ui.render();await settle()
      assert.ok(verdict().includes('P'+(p-1)+' → D'+(d-1))&&verdict().includes(matched+' '+d))
      run.transfer_verification.completed_slices[1].head_end+=2
+     reload();ui.render();await settle()
+     assert.ok(verdict().includes(label('逐 rank 传输待核验'))&&!verdict().includes(matched))
+   }
+   const ranks=[0,1,2,3]
+   run.transfer_verification={status:'verified',prefill_ranks:2,verified_ranks:4,decode_head_replicas:2,
+     target_layout_matched_ranks:ranks,auxiliary_matched_ranks:ranks,completed_slices:ranks.map(id=>{
+       const head=Math.floor(id/2)
+       return {...edge,prefill_rank:head,decode_rank:id,head_start:head,head_end:head+1,completed_bytes:64}
+     })}
+   reload();ui.render();await settle()
+   assert.ok(verdict().includes('P0 → D1 [0, 1)')&&verdict().includes('P1 → D3 [1, 2)')&&verdict().includes(matched+' 4'))
+   for(const replicas of [undefined,0,3,4]){
+     run.transfer_verification.decode_head_replicas=replicas
      reload();ui.render();await settle()
      assert.ok(verdict().includes(label('逐 rank 传输待核验'))&&!verdict().includes(matched))
    }

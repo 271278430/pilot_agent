@@ -4,7 +4,7 @@ import math
 import re
 
 from .distributed_preparation import runtime_preparation
-from .pd_site_protocol import head_slice_fanout
+from .pd_site_protocol import head_slice_fanout, head_slice_geometry
 from .resource_assessment import gpu_occupancy_known, manifest_weight_bytes, model_requirements
 from .store import digest
 
@@ -121,11 +121,17 @@ def head_slice_eligible(plan, layout):
         p, d = (roles[r]["gpu_ids"] for r in ("prefill", "decode"))
         heads, dim = layout["kv_heads"], layout["connector"]["head_dim"]
         fanout = head_slice_fanout(plan)
-        if not fanout or type(heads) is not int or not len(d) <= heads <= 65536 or heads % len(d):
+        geometry = head_slice_geometry(heads, len(p), len(d))
+        if not fanout or not geometry or type(dim) is not int or not 1 <= dim <= 65536:
             return False
-        width = heads // len(d)
-        routes = [{"head_start": j * width, "head_end": (j + 1) * width, "prefill_ranks": [j // fanout], "decode_rank": j}
-                  for j in range(len(d))]
+        source_heads, target_heads, replicas = geometry
+        routes, slices = [], []
+        for target in range(len(d)):
+            source = target // fanout
+            start = target // replicas * target_heads
+            routes.append({"head_start": start, "head_end": start + target_heads, "prefill_ranks": [source], "decode_rank": target})
+            slices.append({"prefill_rank": source, "decode_rank": target, "source_offset_elements": (start - source * source_heads) * dim,
+                           "destination_offset_elements": 0, "elements": target_heads * dim})
         return (p == sorted(set(p)) and d == sorted(set(d))
                 and layout["status"] == "planned" and roles == layout["roles"] and layout["layer_start"] == 0
                 and type(layout["layer_end"]) is int and 1 <= layout["layer_end"] <= 2048
@@ -134,7 +140,7 @@ def head_slice_eligible(plan, layout):
                 and layout["connector"]["method"] == "send_kvcache_slice" and layout["routes"] == routes
                 and all(re.fullmatch("[a-f0-9]{64}", str(layout[k])) for k in ("model_manifest_sha256", "environment_sha256"))
                 and re.fullmatch("sha256:[a-f0-9]{64}", str(layout["image_digest"])) is not None
-                and type(dim) is int and 1 <= dim <= 65536 and layout["connector"]["status"] == "aligned"
+                and layout["connector"]["slices"] == slices and layout["connector"]["status"] == ("replicated" if replicas > 1 else "aligned")
                 and layout["connector"].get("declared_dtype") == "bfloat16" and layout["connector"]["declared_element_bytes"] == 2)
     except (AttributeError, KeyError, TypeError, ValueError):
         return False
