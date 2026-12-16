@@ -41,7 +41,7 @@ class Indices(list):
 
 @pytest.fixture(scope="module")
 def pinned_classes():
-    configured = os.environ.get("PILOT_TEST_SGLANG_SOURCE_ROOT")
+    configured = os.environ.get("PILOT_TEST_SGLANG_HICACHE_ROOT") or os.environ.get("PILOT_TEST_SGLANG_SOURCE_ROOT")
     root = _local_path(configured or Path(__file__).resolve().parents[1] / ".local/sglang-package")
     if not configured and any(not (root / path).is_file() for path in SOURCES):
         pytest.skip("Set PILOT_TEST_SGLANG_SOURCE_ROOT to replay the archived HiCache modules")

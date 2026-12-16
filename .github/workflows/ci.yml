@@ -24,6 +24,18 @@ jobs:
           .venv/bin/python -m pip install -r requirements.lock -e '.[dev]'
       - name: Verify PD service restart with independent Linux accounts
         run: sudo -n "$PWD/.venv/bin/python" -B -m pytest -q --noconftest -p no:cacheprovider tests/test_pd_site_server.py::test_site_pair_restarts_from_published_journals_and_releases_its_sockets
+      - name: Prepare pinned SGLang sources for routing and cache replays
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --silent --show-error --location --retry 3 -o dp.whl https://files.pythonhosted.org/packages/72/89/d57c253ba8c1a4ce3f87206c674264a250f540c2acbb8f1a1fba7600b49c/sglang-0.5.17-cp310-cp310-manylinux_2_34_x86_64.whl
+          curl --fail --silent --show-error --location --retry 3 -o hicache.whl https://files.pythonhosted.org/packages/1f/dd/49339ffac2a729df1daf9ab9799293b91087032282099e8e57f89bd40964/sglang-0.5.16-cp310-cp310-manylinux_2_34_x86_64.whl
+          sha256sum --check <<'PINS'
+          14f5aed92a0243e0bf5b1e0cc2617295bc21f56687feb2c01a7a8eb768160340  dp.whl
+          9bebe898e9bf356f50aae147f1b2c26759b853cdf2d9622aba8c9cfac05f068c  hicache.whl
+          PINS
+          unzip -q hicache.whl sglang/srt/disaggregation/decode_hicache_mixin.py sglang/srt/managers/cache_controller.py sglang/srt/mem_cache/hiradix_cache.py sglang/srt/mem_cache/pool_host/mha.py -d hicache
+          echo "PILOT_TEST_SGLANG_0517_WHEEL=$PWD/dp.whl" >> "$GITHUB_ENV"
+          echo "PILOT_TEST_SGLANG_HICACHE_ROOT=$PWD/hicache/sglang" >> "$GITHUB_ENV"
       - name: Build the isolated MCP test server
         run: |
           fixture="$RUNNER_TEMP/pilot-mcp-fixture"
