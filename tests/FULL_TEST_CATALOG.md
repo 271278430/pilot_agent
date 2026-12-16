@@ -34,7 +34,7 @@ Python 测试脚本：156；Node 测试脚本：24；辅助脚本：11。
 - [test_delivery_analysis.py](test_delivery_analysis.py)：2 个测试定义；Ensure the evidence report cannot hide failures or overstate certainty.
 - [test_delivery_engine_assets.py](test_delivery_engine_assets.py)：2 个测试定义；Model version evidence covers the tokenizer assets actually used by inference.
 - [test_delivery_terminal.py](test_delivery_terminal.py)：2 个测试定义
-- [test_deployment_advice.py](test_deployment_advice.py)：44 个测试定义；Exercise the normal fleet selection entry point and its hand-off to resource review.
+- [test_deployment_advice.py](test_deployment_advice.py)：45 个测试定义；Exercise the normal fleet selection entry point and its hand-off to resource review.
 - [test_deployment_knowledge.py](test_deployment_knowledge.py)：17 个测试定义
 - [test_deployment_scope.py](test_deployment_scope.py)：10 个测试定义；Release manifests must reject user/model/private paths before SSH access.
 - [test_directory_readmes.py](test_directory_readmes.py)：4 个测试定义；Directory inventories and Git exclusions must follow the published tree.
@@ -85,7 +85,7 @@ Python 测试脚本：156；Node 测试脚本：24；辅助脚本：11。
 - [test_node_business_management.py](test_node_business_management.py)：13 个测试定义；Permission, frozen checks and recovery failures cannot become business success.
 - [test_node_registration.py](test_node_registration.py)：15 个测试定义；Node storage and remote adapter boundaries, without GPU or real Docker.
 - [test_operator_experiment.py](test_operator_experiment.py)：10 个测试定义
-- [test_parallel_layout.py](test_parallel_layout.py)：31 个测试定义
+- [test_parallel_layout.py](test_parallel_layout.py)：32 个测试定义
 - [test_pd_baseline_report.py](test_pd_baseline_report.py)：11 个测试定义；Authenticated single-node A/B reports, draft ownership, launch timing and weight continuity.
 - [test_pd_batch_comparison.py](test_pd_batch_comparison.py)：6 个测试定义
 - [test_pd_container.py](test_pd_container.py)：22 个测试定义；Exercise the real subprocess and HTTP boundary using CPU fixture packages in place of SGLang.
