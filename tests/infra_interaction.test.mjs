@@ -960,13 +960,13 @@ test('an unconfirmed manual save keeps the draft and retries the same request',a
 test('deployment operations load on demand, retry the original experiment and use the selected baseline',async()=>{
   for(const language of ['zh','en']){
     const session='ops-root',job='e'.repeat(32),tid='f'.repeat(32)
-    const view={task:{...task,id:tid,plan:{...task.plan,kind:'deploy_verify',gpu_ids:[1],serving:{context_length:512},
+    const view={task:{...task,id:tid,plan:{...task.plan,kind:'deploy_verify',machine_id:'memory-node',gpu_ids:[1],serving:{context_length:512,mem_fraction_static:.37},
       workload:{input_lengths:[16],concurrency:[1]}},state:{status:'running',session_id:session,experiments:[
         {candidate_id:'c1',job_id:job,passed:true,identity:{runtime:'remote-docker'},runtime_settings:{mem_fraction_static:0.2,speculative_algorithm:'disabled'},cases:[]}],hypotheses:[],strategy:{mode:'single'},strategy_history:[]}},
       service_candidate:'c1',actions:[],candidates:[],events:[],budget:{used_tokens:0,requests:0}}
     const attempts=[]
     const ui=receiptFixture({selected:session,locale:{getSnapshot:()=>({active:language})},handler:async(method,payload)=>{
-      if(method==='catalog')return {assets:{ready:true},tasks:[view]}
+      if(method==='catalog')return {assets:{ready:true,machines:[{id:'memory-node',max_deployment_memory_fraction:.84}]},tasks:[view]}
       if(method==='view')return view
       assert.equal(payload.session_id,session)
       assert.equal(payload.task_id,tid)
@@ -998,8 +998,15 @@ test('deployment operations load on demand, retry the original experiment and us
     assert.ok(text(ops.render()).includes(translation('结果待核对')+' 1'))
     assert.ok(!text(ops.render()).includes(translation('每个成功在线请求分摊的任务 GPU·秒')))
     const input=nodes(ops.render()).find(el=>el.type==='label'&&el.children[0]===translation('候选值')).children[1]
-    input.props.onChange({target:{value:'0.33'}})
     const freeze=()=>nodes(ops.render()).find(n=>n.type==='button'&&text(n)===translation('冻结实验方案'))
+    assert.equal(input.props.max,.6)
+    input.props.onChange({target:{value:'0.7'}})
+    assert.ok(freeze().props.disabled&&text(ops.render()).includes(translation('提高单机部署显存比例需要独立资源审批')))
+    await freeze().props.onClick();assert.equal(attempts.length,0)
+    view.task.plan.authorization_id='reviewed'
+    assert.ok(freeze().props.disabled&&text(ops.render()).includes(translation('候选显存比例超过获批方案')))
+    await freeze().props.onClick();assert.equal(attempts.length,0)
+    input.props.onChange({target:{value:'0.33'}})
     assert.equal(freeze().props.disabled,false)
     await freeze().props.onClick()
     assert.match(text(ops.render()),/response lost/)
@@ -1430,19 +1437,40 @@ test('matrix fields accept Chinese commas and submit current values without rely
   assert.equal(field().props.value,'128,')
 })
 
-async function mountNewEditor(assets,language='zh',initial) {
+async function mountNewEditor(assets,language='zh',initial,resourceReview=false) {
   const ui=receiptFixture({locale:{getSnapshot:()=>({active:language})},handler:async()=>({assets:{...assets,ready:true},tasks:[]})})
   const body=ui.mount(ui.main())
   await settleUi()
   nodes(body.render()).find(n=>n.type==='button'&&text(n)===(language==='zh'?'手动填写方案':'Manually fill in the plan')).props.onClick()
   const element=nodes(body.render()).find(n=>n.type?.name==='Editor')
   const saved=[]
-  const editor=ui.mount({...element,props:{...element.props,initial,onSave:plan=>saved.push(plan)}})
+  const editor=ui.mount({...element,props:{...element.props,initial,resourceReview,onSave:plan=>saved.push(plan)}})
   const field=(label,type='select')=>nodes(nodes(editor.tree()).find(n=>n.type==='label'&&n.children[0]===label)).find(n=>n.type===type)
   const change=(label,value)=>{field(label).props.onChange({target:{value}});editor.render()}
   const submit=()=>editor.tree().props.onSubmit({preventDefault(){}})
   return {editor,field,change,saved,submit}
 }
+
+test('deployment editor enforces the selected machine limit and reserves higher fractions for resource proposals',async()=>{
+  const assets={machines:[{id:'host',transport:'local',allowed_gpu_ids:[0],max_deployment_memory_fraction:.85},
+    {id:'limited',transport:'local',allowed_gpu_ids:[1],max_deployment_memory_fraction:.12}],
+    models:[{id:'m'}],images:[{id:'image',engine:'sglang'}]}
+  for(const resourceReview of [false,true]){
+    const {editor,field,change,saved,submit}=await mountNewEditor(assets,'zh',undefined,resourceReview)
+    const memory=()=>field('静态显存比例','input')
+    assert.equal(memory().props.max,resourceReview?.85:.6)
+    memory().props.onChange({target:{value:'.8'}});editor.render();submit()
+    assert.equal(saved.length,Number(resourceReview))
+    if(!resourceReview)assert.ok(text(editor.tree()).includes('提高单机部署显存比例需要独立资源审批'))
+    change('目标机器','limited')
+    assert.equal(memory().props.max,.12);assert.equal(memory().props.value,.12)
+    memory().props.onChange({target:{value:'.13'}});editor.render();submit()
+    assert.ok(text(editor.tree()).includes('单机部署显存比例超过节点所有者上限'))
+    assert.equal(saved.length,Number(resourceReview))
+    memory().props.onChange({target:{value:'.12'}});editor.render();submit()
+    assert.equal(saved.at(-1).machine_id,'limited');assert.equal(saved.at(-1).serving.mem_fraction_static,.12)
+  }
+})
 
 test('the reviewed vLLM TP layout exposes its prefill budget and clears it when changing engines',async()=>{
   const image={id:'vllm',engine:'vllm',platform:'cuda',environment:{packages:{vllm:'0.10.2'},cli_checks:{vllm_server_help:true},

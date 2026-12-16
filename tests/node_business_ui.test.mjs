@@ -1282,7 +1282,8 @@ test('deployment advice uses the selected nodes and returns a reviewable baselin
 test('single-node capacity estimates submit the reviewed workload once and open its own resource approval',async()=>{
  for(const [language,engine,custom] of [['en','vllm',true],['zh','sglang',true],['en','vllm',false],['zh','sglang',false],['zh','vllm',false]]){
   const tr=k=>language==='zh'?k:english[k],root='ordinary-trial',node={server_id:server.id,role:'serve',gpu_ids:[2,4],model_asset:'weights',image_asset:engine}
-  const memory=0.24,context=custom?4354:512,concurrency=2,slo=125
+  const memory=custom?0.74:0.24,context=custom?4354:512,concurrency=2,slo=125
+  const recommendedServer={...server,policy:custom?{max_deployment_memory_fraction:.74}:{}}
   const serving={context_length:context,mem_fraction_static:memory,attention_backend:engine==='sglang'?'triton':'auto'}
   const evidence={model_manifest_sha256:'a'.repeat(64),image_digest:'sha256:'+'b'.repeat(64),observation_digest:'c'.repeat(64),
    ...(custom?{input_tokens:4096,output_tokens:256}:{})}
@@ -1304,7 +1305,7 @@ test('single-node capacity estimates submit the reviewed workload once and open 
    assert.equal(op,'resource-propose')
    if(loseResponse){loseResponse=false;throw new Error('Lost response')}
    return {ok:true,value:receipt}
-  },'PDRecommendation',{tasks:[],servers:[server],models:[{id:'weights'}],openProposal:r=>opened=r},language)
+  },'PDRecommendation',{tasks:[],servers:[recommendedServer],models:[{id:'weights'}],openProposal:r=>opened=r},language)
   const tree=()=>nodes(ui.render()),button=key=>tree().find(n=>n.type==='button'&&text(n)===tr(key))
   const set=(control,value)=>control.props.onChange({target:{value}}),compare=()=>button('比较当前条件').props.onClick()
   set(tree().find(n=>n.props.list),'weights');set(tree().find(n=>n.props['aria-label']===tr('部署目标')),'throughput')
@@ -1314,6 +1315,14 @@ test('single-node capacity estimates submit the reviewed workload once and open 
   }
   set(tree().find(n=>n.props.max===600000),String(slo));await compare()
   const stale=button('提交部署试跑申请').props.onClick
+  if(custom){
+   recommendedServer.policy.max_deployment_memory_fraction=.73
+   assert.equal(button('提交部署试跑申请'),undefined)
+   assert.ok(text(ui.render()).includes(tr('单机部署显存比例超过节点所有者上限')))
+   await stale()
+   assert.deepEqual(ui.calls.map(c=>c.op),['distributed-readiness'])
+   recommendedServer.policy.max_deployment_memory_fraction=.74
+  }
   set(tree().find(n=>n.props.list),'unrelated');await stale()
   assert.deepEqual(ui.calls.map(c=>c.op),['distributed-readiness'])
   if(custom)assert.deepEqual([ui.calls[0].payload.input_tokens,ui.calls[0].payload.output_tokens],[4096,256])
@@ -2808,6 +2817,38 @@ async function resourceReviewForm(language) {
   for(let i=0;i<3;i++){ui.render();await settle()}
   return {ui,servers,catalog,label,button,input,editor,change,plan,proposals}
 }
+test('each node stores its optional deployment memory limit and submits higher fractions for resource approval',async()=>{
+ for(const language of ['zh','en']){
+  const {ui,servers,label,button,input,editor,change,plan,proposals}=await resourceReviewForm(language)
+  const field='单机部署显存比例上限（可留空）',save=()=>button('保存权限上限')
+  const submit=fraction=>{const {initial,onSave}=editor().props;return onSave({...initial,serving:{...initial.serving,mem_fraction_static:fraction}})}
+  assert.equal(input(field).props.value,'')
+  for(const value of ['0.049','1','1.2','-0.2','nan','0x1','1e-']){
+   change(field,value)
+   assert.ok(input(field).props['aria-invalid']&&save().props.disabled)
+   assert.ok(text(ui.render()).includes(label('单机部署显存比例须大于等于 0.05 且小于 1。')))
+   await save().props.onClick()
+  }
+  assert.equal(ui.calls.filter(c=>c.op==='resource-policy').length,0)
+  change(field,'.725');await plan();await submit(.725)
+  assert.equal(proposals().length,0)
+  await save().props.onClick();ui.render();await plan()
+  assert.equal(servers[0].policy.max_deployment_memory_fraction,.725)
+  assert.equal(editor().props.assets.machines[0].max_deployment_memory_fraction,.725)
+  await submit(.726);assert.equal(proposals().length,0)
+  await submit(.725);assert.equal(proposals().length,1)
+  assert.equal(proposals()[0].payload.plan.serving.mem_fraction_static,.725)
+  nodes(ui.render()).find(n=>n.type==='button'&&text(n)==='Node b').props.onClick();ui.render();ui.render()
+  assert.equal(input(field).props.value,'')
+  change(field,'.05');await save().props.onClick();ui.render();await plan()
+  assert.equal(editor().props.initial.serving.mem_fraction_static,.05)
+  await submit(.06);assert.equal(proposals().length,1)
+  change(field,'');await save().props.onClick();ui.render();await plan()
+  assert.ok(!Object.hasOwn(servers[1].policy,'max_deployment_memory_fraction'))
+  assert.equal(editor().props.assets.machines[0].max_deployment_memory_fraction,.6)
+  assert.ok(ui.calls.every(c=>!['resource-approve','resource-execute','create','start'].includes(c.op)))
+ }
+})
 test('resource review freezes only explicit supported CPU IDs and clears the editor on a node change',async()=>{
  for(const language of ['zh','en']){
   const {ui,servers,label,button,input,editor,change,plan,proposals}=await resourceReviewForm(language)

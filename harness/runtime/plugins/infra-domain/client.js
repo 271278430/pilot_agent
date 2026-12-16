@@ -149,6 +149,13 @@ window.__ModuleLoader__.load({
     const labels = localizedMap({ start: '开始任务', resume: '继续任务', pause: '暂停', cancel: '取消任务', stop_service: '停止自有服务', recover: '核对并停止未知操作' })
     const onMachine=(asset,machine)=>!!machine&&(asset.server_id?asset.server_id===machine.id:(machine.transport??machine.connection?.transport??'local')==='local')
     const numberList=value=>value.split(/[,，]/).map(v=>v.trim()).filter(Boolean).map(Number)
+    const deploymentMemoryLimit=(node,resourceReview=true)=>Math.min(node?.max_deployment_memory_fraction??node?.policy?.max_deployment_memory_fraction??.6,resourceReview?1:.6)
+    const validMemoryFraction=value=>Number.isFinite(value)&&value>=.05&&value<1
+    const memoryFractionIssue=(value,node,resourceReview)=>{
+      if(!validMemoryFraction(value))return T('单机部署显存比例须大于等于 0.05 且小于 1。')
+      if(!resourceReview&&value>.6)return T('提高单机部署显存比例需要独立资源审批')
+      return value>deploymentMemoryLimit(node)?T('单机部署显存比例超过节点所有者上限'):''
+    }
     const deploymentAssets=(assets,machine)=>({
       models:assets.models.filter(model=>onMachine(model,machine)),
       images:assets.images.filter(image=>onMachine(image,machine)&&(image.backend??'docker')==='docker'&&['sglang','vllm'].includes(image.engine??'sglang')),
@@ -173,8 +180,8 @@ window.__ModuleLoader__.load({
     })
     const workloadForTarget=(plan,machine,image,kind)=>supportsServiceProfile(machine,image)&&kind==='deploy_verify'
       ?plan.workload:{...plan.workload,operator_profile:false}
-    const servingForImage=(image,serving={})=>{
-      const next={...serving,mem_fraction_static:image?.serving_defaults?.mem_fraction_static??.18,attention_backend:backends(image)[0]?.[0]??''}
+    const servingForImage=(image,serving,limit)=>{
+      const next={...serving,mem_fraction_static:Math.min(image?.serving_defaults?.mem_fraction_static??.18,limit),attention_backend:backends(image)[0]?.[0]??''}
       if(!image||(image.engine??'sglang')!=='sglang'){
         for(const field of ['page_size','max_running_requests','chunked_prefill_size','disable_radix_cache','weight_load_mode','speculative_algorithm'])delete next[field]
       }
@@ -182,7 +189,7 @@ window.__ModuleLoader__.load({
       if(!supportsPrefillBudget(image))delete next.prefill_token_budget
       return next
     }
-    const fresh = (assets,preferredImage) => {
+    const fresh = (assets,preferredImage,resourceReview=false) => {
       const choices=assets.machines.map(machine=>({machine,...deploymentAssets(assets,machine)}))
       const withAssets=choices.filter(choice=>choice.models.length&&choice.images.length)
       const choice=withAssets.find(({machine})=>machine.allowed_gpu_ids?.length&&machine.enabled!==false&&machine.executor_available!==false)
@@ -191,7 +198,7 @@ window.__ModuleLoader__.load({
       const image=images.find(entry=>entry.id===preferredImage)??images[0]
       return ({ title: '', goal: '', kind: 'deploy_verify', machine_id: machine?.id ?? '',
       gpu_ids: machine?.allowed_gpu_ids ?? [], model_asset: model?.id ?? '', image_asset:image?.id??'', strategy: 'auto',
-      serving: { context_length: 4096, ...servingForImage(image), disable_cuda_graph: true, max_new_tokens: 96, stop: [] },
+      serving: { context_length: 4096, ...servingForImage(image,{},deploymentMemoryLimit(machine,resourceReview)), disable_cuda_graph: true, max_new_tokens: 96, stop: [] },
       workload: { cache_mode:'cold',seed:17,input_lengths: [128,1024], concurrency: [1,2], requests_per_case: 4, max_new_tokens: 48, timeout_seconds: 90 },
       target_task_id: null, engine_source_profile:null, candidate_ids: [], performance_required: true, ttft_slo_ms: null, deadline_seconds: 2400, max_tokens: 300000 })}
     function apply(ctx) {locale = ctx.locale;
@@ -1730,8 +1737,8 @@ window.__ModuleLoader__.load({
            proposal.reason.length<5||proposal.reason.length>1600||plan.target_task_id||plan.engine_source_profile||plan.candidate_ids?.length||
            ![undefined,'single','auto'].includes(plan.strategy)||(plan.performance_required??true)!==true||
            evidence.calibration||evidence.calibration_failure||evidence.executor_binding_sha256||!reviewLimits(plan,limits)||
-           serving?.context_length!==advice.context_length||!Number.isFinite(row.mem_fraction_static)||
-           row.mem_fraction_static<0.05||row.mem_fraction_static>0.6||serving.mem_fraction_static!==row.mem_fraction_static||
+           serving?.context_length!==advice.context_length||
+           !validMemoryFraction(row.mem_fraction_static)||serving.mem_fraction_static!==row.mem_fraction_static||
            !/^[a-z0-9_]{1,40}$/.test(serving.attention_backend??'')||
            row.memory_parameter!==(row.engine==='vllm'?'--gpu-memory-utilization':'--mem-fraction-static')||
            !sameFields([advice.concurrency],workload?.concurrency)||workload.input_lengths?.length!==1||
@@ -1758,6 +1765,7 @@ window.__ModuleLoader__.load({
         if(!calibrationSource(source)||row.engine!=='sglang'||row.nodes.length!==1||row.tensor_parallel_size!==row.total_gpus||
            !matchesProposal(proposal,row.nodes[0],'deploy_verify',modelDigest)||!evidenceSha(proposal.recommendation_evidence.executor_binding_sha256)||
            plan.strategy!=='single'||plan.performance_required!==true||plan.serving?.context_length!==advice.context_length||
+           row.mem_fraction_static!=null&&(!validMemoryFraction(row.mem_fraction_static)||row.mem_fraction_static!==(plan.serving.mem_fraction_static??.18))||
            !calibrationGpuReadings(row.required_free_mib,row.nodes[0].gpu_ids)||!row.required_free_mib.every(n=>n>0)||
            !reviewLimits(plan,proposal.limits)||plan.workload?.concurrency?.length!==1||
            plan.workload.concurrency[0]!==advice.concurrency||plan.workload.input_lengths?.length!==1||
@@ -2252,7 +2260,8 @@ window.__ModuleLoader__.load({
         const [objective,setObjective]=useState('resource_efficiency'),[selected,setSelected]=useState([])
         const [comparisonEngine,setComparisonEngine]=useState('')
         const [gpuCount,setGpuCount]=useState('')
-        const ticket=useRef(0),pending=useRef(false),requests=useRef(new Map())
+        const ticket=useRef(0),pending=useRef(false),requests=useRef(new Map()),currentServers=useRef(servers)
+        currentServers.current=servers
         const [,refreshRequests]=useState(0)
         const [savedDecision,setSavedDecision]=useState(''),[saving,setSaving]=useState(false),savingRef=useRef(false)
         useEffect(()=>()=>{ticket.current++;requests.current.clear()},[])
@@ -2350,16 +2359,19 @@ window.__ModuleLoader__.load({
           if(verifyFrozen&&(!openProposal||result?.model_asset!==model))return null
           const key=JSON.stringify(proposal),version=ticket.current,previous=requests.current.get(key)
           const calibration=proposal.plan.kind==='capacity_calibration'
+          const memoryIssue=()=>memoryFractionIssue(proposal.plan.serving?.mem_fraction_static??.18,
+            currentServers.current.find(server=>server.id===target.server_id),true)
+          if(!previous?.saved&&memoryIssue())return h('p',{role:'alert'},memoryIssue())
           const mismatch=T(calibration?'请重新核对校准申请的会话与回执。':'请重新核对部署试跑申请的会话与回执。')
           async function submit(){
-            if(version!==ticket.current)return
+            if(version!==ticket.current||memoryIssue())return
             const request=requests.current.get(key)??{id:crypto.randomUUID()}
             if(request.busy||request.saved)return
             requests.current.set(key,request)
             request.busy=true;request.error='';refreshRequests(n=>n+1)
             try{
               if(!request.root)request.root=(await rpc('new-session',{}))?.sessionId
-              if(version!==ticket.current)return
+              if(version!==ticket.current||memoryIssue())return
               if(typeof request.root!=='string'||!/^[a-zA-Z0-9_-]{1,120}$/.test(request.root))throw new Error(mismatch)
               const saved=await rpc('resource-propose',{...proposal,session_id:request.root,request_id:request.id})
               if(saved?.root_session!==request.root||!/^[a-f0-9]{32}$/.test(saved.id)||!/^[a-f0-9]{64}$/.test(saved.digest)||
@@ -3156,7 +3168,7 @@ window.__ModuleLoader__.load({
             btn(T('下载任务证据'),()=>{const blob=new Blob([JSON.stringify(task,null,2)],{type:'application/json'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='pilot-workbench-'+task.id+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)},busy)))
       }
       function Editor({ assets, tasks, initial, onSave, onCancel, busy, resourceReview=false, saveBlocked=false }) {useLocale();
-        const [plan, setPlan] = useState(initial ?? fresh(assets))
+        const [plan, setPlan] = useState(initial ?? fresh(assets,undefined,resourceReview))
         const [matrixText,setMatrixText]=useState({input_lengths:plan.workload.input_lengths.join(','),concurrency:plan.workload.concurrency.join(',')})
         const [qualityPrompt,setQualityPrompt]=useState(''),[reference,setReference]=useState('')
         const [hashing,setHashing]=useState(false),[qualityError,setQualityError]=useState(''),hashInFlight=useRef(false)
@@ -3195,8 +3207,11 @@ window.__ModuleLoader__.load({
         })
         const text = (title, key, multiline = false) => h('label', null, title, h(multiline ? 'textarea' : 'input', { value: plan[key], required: true, minLength:multiline?5:2,maxLength:multiline?2400:80,onChange: e => set(key, e.target.value), rows: multiline ? 3 : undefined }))
         const number = (title, key, group, min, max) => h('label', null, title, h('input', { type: 'number', min, max, step: key === 'mem_fraction_static' ? 'any' : 1,
-          value: group ? plan[group][key] : plan[key], onChange: e => group ? section(group, key, Number(e.target.value)) : set(key, Number(e.target.value)) }))
+          ...(key==='mem_fraction_static'?{'aria-invalid':!!memoryIssue}:{}),value: group ? plan[group][key] : plan[key],
+          onChange: e => group ? section(group, key, Number(e.target.value)) : set(key, Number(e.target.value)) }))
         const machine=assets.machines.find(m=>m.id===plan.machine_id)
+        const memoryLimit=deploymentMemoryLimit(machine,resourceReview)
+        const memoryIssue=memoryFractionIssue(plan.serving.mem_fraction_static??.18,machine,resourceReview)
         const {models,images}=deploymentAssets(assets,machine)
         const image=images.find(entry=>entry.id===plan.image_asset)
         const profiles=sourceProfiles(assets,machine,image)
@@ -3210,6 +3225,7 @@ window.__ModuleLoader__.load({
           :!models.some(model=>model.id===plan.model_asset)?T('请选择当前节点已核验的模型资产。')
           :!images.length?T('此节点尚无可选的推理镜像，请在“模型与镜像”中准备 SGLang 或 vLLM Docker 镜像。')
           :!image?T('请选择当前节点的 SGLang 或 vLLM Docker 镜像。')
+          :memoryIssue?memoryIssue
           :plan.kind==='deploy_verify'&&plan.engine_source_profile&&!source?T('请重新选择当前节点与镜像支持的源码配方。')
           :plan.kind==='deploy_verify'&&moduleProfile&&!plan.workload.operator_profile?T('节点算子替换需要独立采样服务算子热点。')
           :!supportedAttention?T('请选择当前镜像支持的注意力后端。')
@@ -3221,12 +3237,12 @@ window.__ModuleLoader__.load({
             const nextMachine=assets.machines.find(m=>m.id===value)
             const {models:[model],images:[nextImage]}=deploymentAssets(assets,nextMachine)
             setPlan(p=>({...p,machine_id:nextMachine?.id??'',model_asset:model?.id??'',image_asset:nextImage?.id??'',gpu_ids:nextMachine?.allowed_gpu_ids??[],engine_source_profile:null,
-              workload:workloadForTarget(p,nextMachine,nextImage,p.kind),serving:servingForImage(nextImage,p.serving)}));return
+              workload:workloadForTarget(p,nextMachine,nextImage,p.kind),serving:servingForImage(nextImage,p.serving,deploymentMemoryLimit(nextMachine,resourceReview))}));return
           }
           if(key==='image_asset'){
             const nextImage=images.find(entry=>entry.id===value)
             setPlan(p=>({...p,image_asset:nextImage?.id??'',engine_source_profile:sourceProfiles(assets,machine,nextImage).some(r=>r.id===p.engine_source_profile)?p.engine_source_profile:null,
-              workload:workloadForTarget(p,machine,nextImage,p.kind),serving:servingForImage(nextImage,p.serving)}));return
+              workload:workloadForTarget(p,machine,nextImage,p.kind),serving:servingForImage(nextImage,p.serving,memoryLimit)}));return
           }
           set(key,value)
         }
@@ -3285,7 +3301,7 @@ window.__ModuleLoader__.load({
               h('label',null,T('vLLM 分块预填充每步 token 预算'),h('input',{type:'number',min:256,max:16384,step:1,
                 value:plan.serving.prefill_token_budget??'',placeholder:T('沿用镜像默认值'),onChange:e=>setOptionalNumber('prefill_token_budget',e.target.value)}),
                 h('small',null,T('适用于 CUDA vLLM 0.10.2 eager。填写后固定最多 16 条在途序列，并用负载中最长的输入核对实际分块。'))),
-            h('div', { className: 'infra-form-grid' }, editableServing && number(T('上下文长度'),'context_length','serving',512,32768), editableServing && number(image?.engine==='vllm'?T('GPU显存利用率'):T('静态显存比例'),'mem_fraction_static','serving',.05,.6),
+            h('div', { className: 'infra-form-grid' }, editableServing && number(T('上下文长度'),'context_length','serving',512,32768), editableServing && number(image?.engine==='vllm'?T('GPU显存利用率'):T('静态显存比例'),'mem_fraction_static','serving',.05,memoryLimit),
               editableServing && number(T('质量探针最大输出'),'max_new_tokens','serving',8,1024), number(T('每组请求数'),'requests_per_case','workload',2,32),
               number(T('性能输出长度'),'max_new_tokens','workload',8,512), number(T('请求超时（秒）'),'timeout_seconds','workload',5,300),
               h('label',null,T('请求波次间隔（毫秒，可留空）'),h('input',{type:'number',min:10,max:2000,value:plan.workload.burst_interval_ms??'',
@@ -4595,7 +4611,7 @@ window.__ModuleLoader__.load({
             receipt.suggested_operator_recipes?.filter(p=>['rmsnorm_bf16_cuda','swiglu_bf16_cuda'].includes(p?.template)&&Array.isArray(p.benchmark_shape)).map(p=>h('p',{key:p.template+String(p.benchmark_shape)},(p.template==='swiglu_bf16_cuda'?T('建议在软件工作区登记 CUDA BF16 SwiGLU 配方'):T('建议在软件工作区登记 CUDA BF16 RMSNorm 配方'))+' · '+p.benchmark_shape.join(' × '))),
             h('details',null,h('summary',null,T('实验与作业证据')),h('pre',null,JSON.stringify(receipt,null,2)))))
       }
-      function DeploymentOperations({view,sessionId,tasks,baseline,disabled,run}){
+      function DeploymentOperations({view,sessionId,tasks,baseline,disabled,run,machine}){
         const taskId=view.task.id,scope={task_id:taskId,session_id:sessionId}
         const state=view.task.state
         const [opened,setOpened]=useState(false),[data,setData]=useState(null),[error,setError]=useState(''),[busy,setBusy]=useState(false)
@@ -4661,6 +4677,10 @@ window.__ModuleLoader__.load({
         const bool=['disable_radix_cache','disable_cuda_graph'].includes(factor)
         const stringFactor=['operator_build','attention_backend','speculative_algorithm'].includes(factor)
         const parsed=bool?value==='true':stringFactor?value.trim():Number(value)
+        const approved=Boolean(view.task.plan.authorization_id)
+        const candidateMemoryLimit=Math.min(deploymentMemoryLimit(machine),approved?(view.task.plan.serving?.mem_fraction_static??.18):.6)
+        const candidateMemoryIssue=factor==='mem_fraction_static'&&value.trim()&&(
+          memoryFractionIssue(parsed,machine,approved)||(parsed>candidateMemoryLimit?T('候选显存比例超过获批方案'): ''))
         function draftCounts(row){
           const counts=row.assessment?.speculative_decoding
           if(row.factor!=='speculative_algorithm'||!counts)return null
@@ -4725,7 +4745,8 @@ window.__ModuleLoader__.load({
               h('label',null,T('待验证因素'),h('select',{value:factor,onChange:e=>{setFactor(e.target.value);setValue('')}},...available.map(k=>h('option',{key:k,value:k},factors[k])))),
               h('label',null,T('候选值'),factor==='speculative_algorithm'?h('select',{value,onChange:e=>setValue(e.target.value)},h('option',{value:''},T('请选择')),h('option',{value:'NGRAM'},'NGRAM')):
                 bool?h('select',{value,onChange:e=>setValue(e.target.value)},...['','true','false'].map(k=>h('option',{key:k,value:k},k||T('请选择')))):
-                h('input',{value,type:stringFactor?'text':'number',step:'any',onChange:e=>setValue(e.target.value)})),
+                h('input',{value,type:stringFactor?'text':'number',step:'any',...(factor==='mem_fraction_static'?{min:.05,max:candidateMemoryLimit}:{}),onChange:e=>setValue(e.target.value)})),
+              candidateMemoryIssue&&h('p',{role:'alert'},candidateMemoryIssue),
               h('label',null,T('比较指标'),h('select',{value:objective,onChange:e=>setObjective(e.target.value)},...Object.entries({
                 ttft_p95_ms:'TTFT P95',latency_p95_ms:'E2E P95',output_tokens_per_second:'Output token/s',gpu_seconds_per_success:T('每个成功请求的 GPU·秒')
               }).map(([k,v])=>h('option',{key:k,value:k},v)))),
@@ -4733,10 +4754,10 @@ window.__ModuleLoader__.load({
               h('label',null,T('回滚允许的指标退化（%，默认 0）'),h('input',{type:'number',min:0,max:100,step:'any',placeholder:'0',
                 value:rollbackTolerance,onChange:e=>setRollbackTolerance(e.target.value)})),
               h('label',null,T('每 GPU·小时单价（可留空）'),h('input',{type:'number',min:0,max:1000000,step:'any',value:price,onChange:e=>setPrice(e.target.value)})),
-              btn(T('冻结实验方案'),()=>act('optimization-prepare',{task_id:taskId,baseline_job_id:baseline.job_id,factor,value:parsed,objective,
+              btn(T('冻结实验方案'),()=>!candidateMemoryIssue&&act('optimization-prepare',{task_id:taskId,baseline_job_id:baseline.job_id,factor,value:parsed,objective,
                 minimum_gain_pct:Number(gain),...(rollbackTolerance!==''?{maximum_rollback_regression_pct:Number(rollbackTolerance)}:{}),
                 ...(price!==''?{gpu_hour_price:Number(price)}:{})}),
-                busy||disabled||!value.trim()||!(Number(gain)>0&&Number(gain)<=100)||!(+rollbackTolerance>=0&&+rollbackTolerance<100)||price!==''&&!(+price>=0&&+price<=1e6)||
+                busy||disabled||!!candidateMemoryIssue||!value.trim()||!(Number(gain)>0&&Number(gain)<=100)||!(+rollbackTolerance>=0&&+rollbackTolerance<100)||price!==''&&!(+price>=0&&+price<=1e6)||
                 factor==='operator_build'&&!/^[a-f0-9]{32}$/.test(value.trim())||factor==='speculative_algorithm'&&value!=='NGRAM')),
             h('details',null,h('summary',null,T('诊断与占卡时间')),
               allocation?.status==='open'&&h('p',null,T('设备仍在预留，归还后结算占卡时间。')),
@@ -4843,7 +4864,7 @@ window.__ModuleLoader__.load({
             h(WorkloadEfficiency,{cases:last.cases??[]}),
             h('p',{className:'infra-meta'},T('延迟为客户端流式观测；TPOT按内容块时间估算，无法替代逐token ITL。缺失指标显示—；P95/P99需结合实际样本数，短样本不证明稳定性。未设性能目标时不宣称达标。'))),
           deploymentJob&&h(DeploymentComparison,{key:t.id+'/'+deploymentJob.job_id,task:t,candidate:deploymentJob,tasks}),
-          p.kind==='deploy_verify'&&hasExecution&&h(DeploymentOperations,{key:t.id+'/'+sessionId,view,sessionId,tasks,run,
+          p.kind==='deploy_verify'&&hasExecution&&h(DeploymentOperations,{key:t.id+'/'+sessionId,view,sessionId,tasks,run,machine:assets.machines?.find(m=>m.id===p.machine_id),
             baseline:last?.passed&&last.candidate_id===view.service_candidate&&/^[a-f0-9]{32}$/.test(last.job_id)?last:null,
             disabled:busy||view.session_permission==='observe'||view.authority?.valid===false||!!s.active_job}),
           p.kind==='compare'&&s.experiments.length>0&&h('section',{className:'infra-card'},h('h3',null,T('候选顺序比较')),...p.candidate_ids.map(id=>{const result=s.experiments.filter(r=>r.candidate_id===id).at(-1);return h('div',{key:id},h('strong',null,id),result?h('pre',null,JSON.stringify({gates:result.gates,cases:result.cases},null,2)):h('p',null,T('此候选尚未测试。')))})),
@@ -4987,23 +5008,31 @@ window.__ModuleLoader__.load({
         }
         if(!data)return pollError||error?h('section',{className:'infra-card'},h('p',{className:'infra-error',role:'alert'},T('资源读取失败：')+(error||pollError)),btn(T('重试读取资源'),refresh,busy)):h('p',null,T('正在读取服务器与权限…'))
         const reviewAssets=planning&&server&&analysis?.server_id===chosen?{
-          ...data.assets,machines:data.assets.machines.filter(m=>m.id===chosen).map(m=>({...m,allowed_gpu_ids:server.policy.approvable_gpu_ids})),
+          ...data.assets,machines:data.assets.machines.filter(m=>m.id===chosen).map(m=>({...m,allowed_gpu_ids:server.policy.approvable_gpu_ids,
+            max_deployment_memory_fraction:m.max_deployment_memory_fraction??deploymentMemoryLimit(server)})),
           images:data.assets.images.filter(image=>analysis.engines.some(e=>e.compatible&&e.id===image.id)),
         }:null
-        const reviewPlan=reviewAssets&&fresh(reviewAssets,analysis.suggested_image_asset??analysis.engines.find(e=>e.compatible)?.id)
+        const reviewPlan=reviewAssets&&fresh(reviewAssets,analysis.suggested_image_asset??analysis.engines.find(e=>e.compatible)?.id,true)
         const cpuSelection=reviewCpuSet(cpuText,limits.cpu_cores,server?.observation?.cpu)
         const savedPidCeiling=server?.policy.max_pid_limit??512
         const policyPid=reviewPidLimit(policy?.max_pid_limit)
         const taskPid=reviewPidLimit(pidText,savedPidCeiling)
+        const fractionText=String(policy?.max_deployment_memory_fraction??'').trim()
+        const policyFraction=fractionText===''?undefined:Number(fractionText)
+        const fractionError=policyFraction!==undefined&&(!/^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(fractionText)||!validMemoryFraction(policyFraction))
         function savePolicy(){
-          if(busy||policyPid.error)return
+          if(busy||policyPid.error||fractionError)return
           const next={...policy,approvable_gpu_ids:numberList(gpuText),network_ports:numberList(portText),distributed_networks:networkText.split(/[,，]/).map(s=>s.trim()).filter(Boolean)}
           if(policyPid.value===undefined)delete next.max_pid_limit
           else next.max_pid_limit=policyPid.value
+          if(policyFraction===undefined)delete next.max_deployment_memory_fraction
+          else next.max_deployment_memory_fraction=policyFraction
           return act('policy',{server_id:chosen,expected_revision:server.revision,policy:next})
         }
         function submitPlan(plan){
           if(busy||cpuSelection.error||taskPid.error)return
+          const selected=reviewAssets?.machines.find(m=>m.id===plan.machine_id)
+          if(!selected||memoryFractionIssue(plan.serving?.mem_fraction_static??.18,selected,true))return
           const reviewed={...limits}
           if(cpuSelection.ids)reviewed.cpu_ids=cpuSelection.ids
           if(taskPid.value===undefined)delete reviewed.pid_limit
@@ -5051,7 +5080,11 @@ window.__ModuleLoader__.load({
             input(T('普通部署 PID 配额上限（可留空）'),policy.max_pid_limit??'',v=>setPolicy(s=>({...s,max_pid_limit:v})),{inputMode:'numeric',placeholder:'512','aria-invalid':!!policyPid.error}),
             h('p',{className:'infra-meta'},T('已登记的节点 PID 上限')+' · '+savedPidCeiling+' · '+T('留空使用默认值 512。PID 配额计入容器内的进程和线程。')),
             policyPid.error&&h('p',{className:'infra-error',role:'alert'},policyPid.error),
-            h('label',{className:'infra-check'},h('input',{type:'checkbox',checked:policy.allow_source_edit,disabled:busy,onChange:e=>setPolicy(s=>({...s,allow_source_edit:e.target.checked}))}),T('允许任务内请求适配及登记引擎源码修改')),btn(T('保存权限上限'),savePolicy,busy||!!policyPid.error)),
+            input(T('单机部署显存比例上限（可留空）'),policy.max_deployment_memory_fraction??'',v=>setPolicy(s=>({...s,max_deployment_memory_fraction:v})),
+              {inputMode:'decimal',placeholder:'0.6','aria-invalid':fractionError}),
+            h('p',{className:'infra-meta'},T('留空使用 0.6。超过 0.6 的部署须单独申请资源审批。')),
+            fractionError&&h('p',{className:'infra-error',role:'alert'},T('单机部署显存比例须大于等于 0.05 且小于 1。')),
+            h('label',{className:'infra-check'},h('input',{type:'checkbox',checked:policy.allow_source_edit,disabled:busy,onChange:e=>setPolicy(s=>({...s,allow_source_edit:e.target.checked}))}),T('允许任务内请求适配及登记引擎源码修改')),btn(T('保存权限上限'),savePolicy,busy||!!policyPid.error||fractionError)),
           server&&h('section',{className:'infra-card'},h('h3',null,T('模型容量与引擎选择')),h('div',{className:'infra-form-grid'},h('label',null,T('模型'),h('select',{value:model,disabled:busy,onChange:e=>{setModel(e.target.value);setAnalysis(null);setPlanning(false)}},...data.assets.models.filter(m=>onMachine(m,server)).map(m=>h('option',{key:m.id,value:m.id},m.label??m.id)))),input(T('上下文长度'),context,v=>{setContext(Number(v));setAnalysis(null);setPlanning(false)},{type:'number',min:512,max:32768}),input(T('并发'),concurrency,v=>{setConcurrency(Number(v));setAnalysis(null);setPlanning(false)},{type:'number',min:1,max:32})),
             btn(T('分析整机与适配方案'),()=>act('assess',{server_id:chosen,model_asset:model,context_length:context,concurrency}),busy||!server.observation||!model),
             analysis&&h('section',null,h('p',null,domainDiagnostic(analysis.requirements.reason)),h('p',null,T('规划最小显存：')+(analysis.requirements.minimum_gpu_gib?.toFixed(2)??T('未知'))+T(' GiB · 建议可审批设备：')+(analysis.suggested_gpu_ids.join(',')||T('尚无满足条件的设备'))),
