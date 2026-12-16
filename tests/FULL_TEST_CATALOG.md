@@ -135,7 +135,7 @@ Python 测试脚本：156；Node 测试脚本：24；辅助脚本：11。
 - [test_pd_transport_benchmark.py](test_pd_transport_benchmark.py)：4 个测试定义；Receipt contracts for 12 native 512-KiB writes per rank, using deterministic local buffers.
 - [test_pd_workload.py](test_pd_workload.py)：12 个测试定义
 - [test_pd_workspace.py](test_pd_workspace.py)：7 个测试定义；Owner audit of run-scoped container tmpfs and shared staging, including failure recovery.
-- [test_pilot_infra.py](test_pilot_infra.py)：41 个测试定义；Business behavior fixtures; these are not actual SGLang/GPU evaluations.
+- [test_pilot_infra.py](test_pilot_infra.py)：42 个测试定义；Business behavior fixtures; these are not actual SGLang/GPU evaluations.
 - [test_plan_result_ui.py](test_plan_result_ui.py)：1 个测试定义；Run the thin UI plugin's history and delivery-action lifecycle checks.
 - [test_plan_revision.py](test_plan_revision.py)：9 个测试定义；Plan changes use the same domain operation from chat and Web, with no execution.
 - [test_preview_controls.py](test_preview_controls.py)：2 个测试定义
