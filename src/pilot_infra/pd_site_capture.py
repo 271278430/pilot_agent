@@ -227,6 +227,11 @@ class _SiteCapture:
                         or event["room"] <= 0 or event.get("marker") == self.marker):
                     raise ValueError("PD capture could not isolate its pre-probe interval")
                 self.earlier_rooms.add(event["room"])
+                if self.concurrent_limit:
+                    self.previous_rooms.add(event["room"])
+                    if len(self.previous_rooms) > 8192:
+                        self.close()
+                        raise ValueError("Online capture exceeded its room history limit")
             else:
                 self.packets.append(packet)
 

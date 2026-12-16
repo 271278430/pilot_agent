@@ -437,7 +437,8 @@ def test_capture_thread_seals_only_the_original_window(tmp_path, capture, captur
         reserve()
 
 
-@pytest.mark.parametrize("case", ["complete", "cancel", "shared_room", "predates", "lost", "missing_tail", "expired", "quota"])
+@pytest.mark.parametrize("case", ["complete", "cancel", "shared_room", "predates", "before_acceptance", "between_periods",
+                                  "lost", "missing_tail", "expired", "quota"])
 def test_concurrent_capture_preserves_original_sequences_and_own_seals(tmp_path, capture, capture_transport, monkeypatch, case):
     from pilot_infra.pd_site_observer import PDSiteObserver
 
@@ -451,6 +452,13 @@ def test_concurrent_capture_preserves_original_sequences_and_own_seals(tmp_path,
     with capture_transport.SiteDecodeCapture(tmp_path, frozen["scope"], frozen["acceptance_probe_id"], frozen["lease_deadline"]) as recorder:
         recorder.concurrent_limit = 2
         recorder.keep_channel = True
+        def publish_old_room():
+            packet = original["packets"][0]
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+                sender.sendto(json.dumps({**packet, "event": {**packet["event"], "room": 14, "marker": None}}).encode(),
+                              recorder.receiver.getsockname())
+        if case == "before_acceptance":
+            publish_old_room()
         recorder.arm(frozen)
         deadline = frozen["lease_deadline"] - 1
         def emit(index, key, room):
@@ -475,6 +483,10 @@ def test_concurrent_capture_preserves_original_sequences_and_own_seals(tmp_path,
             emit(index, (None, None, "deployment", frozen["acceptance_probe_id"]), 12)
         recorder.collect(request)
         emitted.clear()
+        if case == "between_periods":
+            publish_old_room()
+            with pytest.raises(ValueError, match="did not end cleanly"):
+                recorder.arm_attempt((key_a[0], "service", "unused", "3" * 32), deadline)
         recorder.arm_attempt(key_a, deadline)
         recorder.arm_attempt(key_a, deadline)
         emit(0, key_a, high_room)
