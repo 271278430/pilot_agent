@@ -294,12 +294,17 @@ def test_registered_sglang_profile_rechecks_approval_launch_and_private_chunks(t
     import base64
     import gzip
 
+    from pilot_infra.engine_source import artifact_path
     from tests.test_deployment_advice import (
         activate_review_template,
         calibration_fleet,
         run_calibrated_trial_fixture,
     )
 
+    sample_path = tmp_path / "runs/pilot-infra" / ("a" * 32) / "candidates/c1/container-state" / ("profile-" + "b" * 32) / "rank-00.json.gz"
+    if len(str(sample_path)) <= 260:
+        tmp_path = tmp_path / ("p" * (261 - len(str(sample_path))))
+        tmp_path.mkdir()
     domain, _, _, _, _, resources = calibration_fleet(tmp_path, monkeypatch, [0], free_mib=29500)
     with domain.registry.db() as db:
         asset = json.loads(db.execute("SELECT data FROM fleet_assets WHERE id='model-0'").fetchone()[0])
@@ -342,7 +347,7 @@ def test_registered_sglang_profile_rechecks_approval_launch_and_private_chunks(t
     assert report["service_gain"] == "requires_paired_inference_runs" and "/internal" not in json.dumps(report)
     with pytest.raises(ValueError, match="remote_operator_artifact_unavailable"):
         domain.infra.dispatch("optimization-inspect", "", "owner", {**inspection, "operator_build_task_id": "c" * 32})
-    base = domain.store.path(task["id"], f"candidates/{report['candidate_id']}")
+    base = artifact_path(domain.store.path(task["id"], f"candidates/{report['candidate_id']}"))
     receipt = base / ("profile-" + job + ".json")
     original = receipt.read_bytes()
     value = json.loads(original)
@@ -351,7 +356,9 @@ def test_registered_sglang_profile_rechecks_approval_launch_and_private_chunks(t
     with pytest.raises(ValueError, match="profile_cleanup_unverified"):
         inspect()
     receipt.write_bytes(original)
-    (base / "container-state" / ("profile-" + job) / "rank-00.json.gz").write_bytes(contents + b"x")
+    archived = base / "container-state" / ("profile-" + job) / "rank-00.json.gz"
+    assert len(str(archived)) > 260 and archived.read_bytes() == contents
+    archived.write_bytes(contents + b"x")
     with pytest.raises(ValueError):
         inspect()
 

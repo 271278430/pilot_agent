@@ -16,6 +16,7 @@ import httpx
 from repopilot.storage import atomic_json
 
 from . import benchmark
+from .engine_source import artifact_path
 from .inference_http import GenerationStream
 from .operator_trace import MAX_TRACE_BYTES, observed_operator_shapes, summarize_document
 from .software_templates import (
@@ -124,6 +125,7 @@ def trace_contents(path, module_paths=(), *, remote=False, primary_inputs=False)
 
 
 def collect_traces(directory, module_paths=(), *, remote=False, primary_inputs=False):
+    directory = artifact_path(directory)
     if directory.is_symlink() or not directory.is_dir():
         raise ValueError("Profile directory changed")
     files = []
@@ -260,9 +262,9 @@ def profile_service(engine, identity, guard, workload, vocabulary):
         raise ValueError("Only a managed SGLang container can collect this service trace")
     base, state, _ = engine.paths()
     name = "profile-" + job
-    directory = state / name
+    directory = artifact_path(state / name)
     directory.mkdir(mode=0o700)
-    receipt = base / (name + ".json")
+    receipt = artifact_path(base / (name + ".json"))
     descriptor = {"job_id": job, "task_id": engine.task["id"], "candidate_id": engine.candidate["id"],
                   "candidate_digest": engine.candidate["digest"], "container_id": identity["container_id"],
                   "started_at": identity["started_at"], "directory": name}
@@ -379,7 +381,7 @@ def review_profile(infra, db, task, job, build_id):
             and identity.get("engine") == "sglang" and identity.get("passed") is True and raw["gates"].get("identity") is True
             and profile["sample"].get("ok") is True and profile["directory"] == "profile-" + job, "profile_binding_mismatch")
     receipt = infra.store.path(tid, f"candidates/{candidate['id']}/profile-{job}.json")
-    stopped = json.loads(read_artifact(receipt, 16384))
+    stopped = json.loads(read_artifact(artifact_path(receipt), 16384))
     binding = ("job_id", "task_id", "candidate_id", "candidate_digest", "container_id", "started_at", "directory")
     expected = {**{k: profile[k] for k in binding}, "status": "stopped"}
     remote = identity["runtime"] == "remote-docker"
