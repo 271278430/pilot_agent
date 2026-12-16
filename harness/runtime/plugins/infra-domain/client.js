@@ -4654,6 +4654,20 @@ window.__ModuleLoader__.load({
             batch.requests>0&&batch.verify_steps>0&&batch.proposed_drafts>0&&batch.accepted_drafts>=0&&batch.accepted_drafts<=batch.proposed_drafts&&
             h('p',null,T('计时请求接受的草稿 token')+' · '+batch.accepted_drafts+' / '+batch.proposed_drafts+' · '+T('请求数')+' '+batch.requests))
         }
+        function cacheReplay(row){
+          if(row.factor!=='disable_radix_cache'||!row.jobs?.confirm||row.assessment?.job_id!==row.jobs.confirm||
+            row.initial_assessment?.job_id!==row.jobs.test)return null
+          const groups=(row.assessment?.cases??[]).flatMap(group=>{
+            const first=row.initial_assessment?.cases?.find(test=>test.input_length===group.input_length&&test.concurrency===group.concurrency)
+            const counts=[group.baseline_cached_input_tokens,first?.candidate_cached_input_tokens,group.candidate_cached_input_tokens]
+            if(!counts.every(batch=>['warmup','measured'].every(phase=>Array.isArray(batch?.[phase])&&batch[phase].length&&
+              batch[phase].every(n=>Number.isSafeInteger(n)&&n>=0&&n<=group.input_length))))return []
+            return h('div',{key:group.input_length+'-'+group.concurrency},h('p',null,T('每请求输入 token')+' '+group.input_length+' · '+T('并发')+' '+group.concurrency),
+              ...[T('基线'),T('候选首次测量'),T('候选复测')].map((label,i)=>h('p',{key:label},label+' · '+T('预热请求')+' ['+counts[i].warmup.join(', ')+'] · '+
+                T('计时请求')+' ['+counts[i].measured.join(', ')+']')))
+          })
+          return groups.length?h('details',null,h('summary',null,T('每个请求命中的输入 token 数')),...groups):null
+        }
         return h('details',{className:'infra-card',onToggle:e=>{if(e.currentTarget.open&&!opened){setOpened(true);act()}}},
           h('summary',null,T('在线服务与优化实验')),
           opened&&btn(T('刷新状态'),()=>act(),busy),error&&h('p',{role:'alert'},domainDiagnostic(error)),
@@ -4672,11 +4686,13 @@ window.__ModuleLoader__.load({
               const delivered=Boolean(finalJob)&&baseline?.job_id===finalJob&&view.current_acceptance?.job_id===finalJob&&view.current_acceptance?.passed===true
               return h('section',{key:row.experiment_id},h('h4',null,(factors[row.factor]??row.factor)+' · '+String(row.value)),
               h('p',null,T('实验状态')+' · '+operationState(row.status)),
+              [row.reason,row.rollback_reason].includes('holdout_cache_conditions_changed')&&h('p',null,T('两次候选测量的逐请求缓存命中数不同')),
               row.restoration?.configuration_verified&&h('p',null,T('原配置已核验')+' · '+
                 (row.restoration.objective_recovered?T('目标指标已恢复'):T('回滚后的目标指标超出容差'))+' · '+
                 T('回滚容差')+' '+row.restoration.maximum_rollback_regression_pct+'%',
                 row.reason==='rollback_ttft_slo_unmet'&&' · '+operationState(row.reason)),
               draftCounts(row),
+              cacheReplay(row),
               h('details',null,h('summary',null,T('实验与作业证据')),h('pre',null,JSON.stringify(row,null,2))),
               ['prepared','test_required','confirm_required','rollback_required','rollback_test_required'].includes(row.status)&&
                 btn(T('推进原实验'),()=>act('optimization-advance',{task_id:taskId,experiment_id:row.experiment_id}),busy||disabled||view.owner_optimization_ready===false||

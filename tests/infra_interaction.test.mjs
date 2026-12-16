@@ -971,7 +971,11 @@ test('deployment operations load on demand, retry the original experiment and us
       assert.equal(payload.session_id,session)
       assert.equal(payload.task_id,tid)
       if(method==='optimization-inspect')return {task_id:tid,experiments:[{experiment_id:'prior',factor:'max_running_requests',value:4,
-        status:'restoration_failed',restoration:{configuration_verified:true,objective_recovered:false,maximum_rollback_regression_pct:2}}],
+        status:'restoration_failed',restoration:{configuration_verified:true,objective_recovered:false,maximum_rollback_regression_pct:2}},
+        {experiment_id:'cache',factor:'disable_radix_cache',value:false,jobs:{test:'first',confirm:'confirm'},status:'rollback_required',
+          reason:'holdout_cache_conditions_changed',initial_assessment:{job_id:'first',cases:[{input_length:32,concurrency:1,
+            candidate_cached_input_tokens:{warmup:[0,8],measured:[4,12]}}]},assessment:{job_id:'confirm',cases:[{input_length:32,concurrency:1,
+            baseline_cached_input_tokens:{warmup:[0,0],measured:[0,0]},candidate_cached_input_tokens:{warmup:[0,8],measured:[12,4]}}]}}],
         allocation:{status:'settled',gpu_seconds:245,online_requests:{assigned:4,succeeded:2,unresolved:1,quality_checked:2,quality_passed:1,
           gpu_seconds_per_success:null}},diagnostics:[]}
       if(method==='serving-view')return {services:[]}
@@ -987,6 +991,9 @@ test('deployment operations load on demand, retry the original experiment and us
     ops.tree().props.onToggle({currentTarget:{open:true}});await settleUi()
     const translation=key=>language==='zh'?key:english[key]
     assert.ok(text(ops.render()).includes(translation('任务累计占卡（GPU·秒）')+' · 245'))
+    assert.ok(text(ops.render()).includes(translation('两次候选测量的逐请求缓存命中数不同')))
+    assert.ok(text(ops.render()).includes(translation('每个请求命中的输入 token 数')))
+    assert.ok(text(ops.render()).includes(translation('候选复测')+' · '+translation('预热请求')+' [0, 8] · '+translation('计时请求')+' [12, 4]'))
     assert.ok(text(ops.render()).includes(translation('在线生成成功 / 已分配请求')+' · 2 / 4'))
     assert.ok(text(ops.render()).includes(translation('结果待核对')+' 1'))
     assert.ok(!text(ops.render()).includes(translation('每个成功在线请求分摊的任务 GPU·秒')))

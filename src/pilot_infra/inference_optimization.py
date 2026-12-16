@@ -175,6 +175,8 @@ def compare_experiment(first, second, config, *, restoring=False):
         gain = (current - previous) / previous * (100 if objective == "output_tokens_per_second" else -100)
         values.append({"input_length": key[0], "concurrency": key[1], "baseline": previous, "candidate": current,
                        "gain_pct": gain, "attempted": b["attempted"], "successful": b["successful"]})
+        if factor == "disable_radix_cache":
+            values[-1].update(baseline_cached_input_tokens=a["cached_input_tokens"], candidate_cached_input_tokens=b["cached_input_tokens"])
     target = measured["ttft_target_met"]
     tolerance = config.get("maximum_rollback_regression_pct", 0)
     required_gain = -tolerance if restoring else config["minimum_gain_pct"]
@@ -185,7 +187,7 @@ def compare_experiment(first, second, config, *, restoring=False):
             **({"configuration_verified": True, "objective_recovered": objective_met, "maximum_rollback_regression_pct": tolerance} if restoring else {}),
             **({"operator_execution": measured["profile"]["operator"]} if factor == "operator_build" and not restoring else {}),
             **({"speculative_decoding": measured["speculative_decoding"]} if factor == "speculative_algorithm" and not restoring else {}),
-            "baseline_sha256": summary["evidence_sha256"], "candidate_sha256": measured["evidence_sha256"],
+            "job_id": measured["job_id"], "baseline_sha256": summary["evidence_sha256"], "candidate_sha256": measured["evidence_sha256"],
             **quality_scope(before["settings"][1]), "timing_scope": "client_stream",
             "statistical_significance_established": False}
 
@@ -197,6 +199,7 @@ def validate_capacity(first, holdout):
     estimates = []
     for key, batch in a[2].items():
         observed = b[2][key]
+        require(batch["cached_input_tokens"] == observed["cached_input_tokens"], "holdout_cache_conditions_changed")
         def rate(case):
             goodput = case.get("ttft_goodput")
             return goodput["requests_per_second"] if goodput else case["successful"] / case["elapsed_seconds"]

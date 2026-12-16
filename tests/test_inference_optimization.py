@@ -28,9 +28,11 @@ def test_agent_tool_schemas_expose_only_session_scoped_optimization_operations()
     assert "operator_build" in OptimizationPrepare.model_json_schema()["properties"]["factor"]["enum"]
 
 
-def prepare_lab(root, monkeypatch, placement=None, *, ttft_slo_ms=100):
+def prepare_lab(root, monkeypatch, placement=None, *, ttft_slo_ms=100, cache_disabled=None):
     service = InfraService(root, spawn_jobs=False)
     settings = {"disable_cuda_graph": True, "max_running_requests": 8}
+    if cache_disabled is not None:
+        settings["disable_radix_cache"] = cache_disabled
     if placement:
         settings["speculative_algorithm"] = "disabled"
         settings["ngram_runtime"] = {"page_size": 1, "disable_overlap_schedule": False}
@@ -50,7 +52,7 @@ def prepare_lab(root, monkeypatch, placement=None, *, ttft_slo_ms=100):
     return service, req
 
 
-def settle(service, report, stage, *, ttft=30, defect=None):
+def settle(service, report, stage, *, ttft=30, defect=None, cached_tokens=None):
     store = service.store
     tid, job = report["task_id"], report["jobs"][stage]
     baseline = store.path(tid, "jobs/" + report["baseline_job_id"])
@@ -70,11 +72,19 @@ def settle(service, report, stage, *, ttft=30, defect=None):
                "runtime_settings": {"disable_cuda_graph": True, "max_running_requests": 8 if stage == "rollback_test" else 4}}
         if defect == "default":
             raw["runtime_settings"]["max_running_requests"] = 8
+        if report["factor"] == "disable_radix_cache":
+            raw["runtime_settings"] = original["runtime_settings"].copy()
+            if stage != "rollback_test":
+                raw["runtime_settings"]["disable_radix_cache"] = report["value"]
         for case in raw["cases"]:
             if defect == "slower_batch":
                 case["elapsed_seconds"] *= 1.25
             for row in [*case["warmup"], *case["rows"]]:
                 row["ttft_ms"] = ttft
+            if cached_tokens is not None:
+                for group, counts in zip(("warmup", "rows"), cached_tokens, strict=True):
+                    for row, count in zip(case[group], counts, strict=True):
+                        row["cached_input_tokens"] = row["events"][-1]["meta_info"]["cached_tokens"] = count
         for row in [*raw["quality"], *(r for case in raw["cases"] for r in [*case["warmup"], *case["rows"]])]:
             row["started_at"] += offset
             row["finished_at"] += offset
@@ -167,6 +177,44 @@ def test_optimization_deploy_retest_and_restore(tmp_path, monkeypatch, outcome):
     result.write_bytes(result.read_bytes() + b" ")
     assert advance()["status"] == "review_required"
     assert domain.dispatch("inspect", {"task_id": args["task_id"]}, owner=True)["experiments"][0]["reason"] == "evidence_changed"
+
+
+@pytest.mark.parametrize("warmup,measured,matched", [
+    ([0, 8], [4, 12], True),
+    ([0, 8], [12, 4], False),
+    ([8, 0], [4, 12], False),
+    ([0, 8], [0, 0], False),
+])
+def test_prefix_cache_optimization_rechecks_holdout_before_delivery(tmp_path, monkeypatch, warmup, measured, matched):
+    service, args = prepare_lab(tmp_path, monkeypatch, cache_disabled=True)
+    domain = OptimizationService(service)
+    report = domain.dispatch("prepare", {**args, "factor": "disable_radix_cache", "value": False}, owner=True)
+    ref = {"experiment_id": report["experiment_id"], "task_id": args["task_id"]}
+    for stage, counts in (("launch", None), ("test", ([0, 8], [4, 12])), ("confirm", (warmup, measured))):
+        report = domain.dispatch("advance", ref, owner=True)
+        assert report["status"] == stage + "_pending"
+        settle(service, report, stage, cached_tokens=counts)
+    report = domain.dispatch("inspect", ref, owner=True)
+    assert report["status"] == ("accepted" if matched else "rollback_required")
+    assert report["assessment"]["cases"][0]["candidate_cached_input_tokens"] == {"warmup": warmup, "measured": measured}
+    assert report["initial_assessment"]["cases"][0]["candidate_cached_input_tokens"] == {"warmup": [0, 8], "measured": [4, 12]}
+    assert report["assessment"]["cases"][0]["baseline_cached_input_tokens"] == {"warmup": [0, 0], "measured": [0, 0]}
+    job = report["jobs"]["confirm"]
+    assert (report["initial_assessment"]["job_id"], report["assessment"]["job_id"]) == (report["jobs"]["test"], job)
+    raw = json.loads(service.store.path(args["task_id"], "jobs/" + job + "/result.json").read_bytes())
+    current = delivery_evidence(service, args["task_id"], job, raw)
+    if matched:
+        assert report["capacity_validation"]["holdout_job_id"] == service.verified_acceptance(current)[2]["job_id"] == job
+        return
+    assert report["reason"] == "holdout_cache_conditions_changed" and "capacity_validation" not in report
+    with pytest.raises(ValueError, match="holdout_cache_conditions_changed"):
+        service.verified_acceptance(current)
+    for stage in ("rollback", "rollback_test"):
+        report = domain.dispatch("advance", ref, owner=True)
+        assert report["status"] == stage + "_pending"
+        settle(service, report, stage, ttft=50)
+    restored = domain.dispatch("inspect", ref, owner=True)
+    assert restored["status"] == "restored" and restored["rollback_reason"] == "holdout_cache_conditions_changed"
 
 
 @pytest.mark.parametrize("tolerance,slo,ttft,expected,reason", [
