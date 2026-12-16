@@ -119,7 +119,7 @@ def check_prefill_diagnostic(task, node, value):
             or type(value["ranks"]) is not list or len(value["ranks"]) != len(node["gpu_ids"])):
         raise ValueError("Prefill 诊断缺少本次请求的已封存观察")
     ranked = task["plan"].get("pd_aux_protocol") == "source_rank_v1"
-    from .pd_site_prefill import SEGMENT_SOURCES, SLICE_SOURCES
+    from .pd_site_prefill import supports_segment_receipt
 
     pins = (task["review"]["scope"].get("head_slice_sources") or {}).get("prefill")
     flags = {"complete_direct_kv", "reviewed_state_slots_covered", "observed_sync_aux"}
@@ -130,8 +130,7 @@ def check_prefill_diagnostic(task, node, value):
                 or "completed_slices" in row and (type(row.get("head_slice_calls")) is not int or type(row["completed_slices"]) is not list
                     or not 1 <= len(row["completed_slices"]) <= min(8, row["head_slice_calls"])
                     or any(not valid_head_transfer(edge, i, len(value["ranks"]), ranked=ranked) for edge in row["completed_slices"])
-                    or any("segments" in edge and (pins not in SEGMENT_SOURCES or edge["page_size"] != 1 and pins != SLICE_SOURCES)
-                           for edge in row["completed_slices"])
+                    or any(not supports_segment_receipt(pins, edge) for edge in row["completed_slices"])
                     or any("aux_sends" in edge and not _valid_samples(edge["aux_sends"], edge["target"], route["bootstrap_room"], source_rank=i if ranked else None)
                            for edge in row["completed_slices"])
                     or len({edge["target"] for edge in row["completed_slices"]}) != len(row["completed_slices"]))

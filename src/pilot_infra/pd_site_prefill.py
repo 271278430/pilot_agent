@@ -45,11 +45,12 @@ TOKEN_SLICE_SOURCES = {**PREFILL_CANDIDATE, CONNECTOR: "769cdbaa4ce45aa15ec01d30
 PAGED_SLICE_SOURCES = {**TOKEN_SLICE_SOURCES, SCHEDULER: "7c63ab7ad9e34ce1067d71d0f51f440acdfe61e0bf78fe42a744339f39a272b3"}
 TOKEN_SEGMENT_SOURCES = {**PAGED_SLICE_SOURCES, CONNECTOR: "3bc5011b08fafa0efe3433a3dab48989f4aecef5aa4f14577827cdc0b9282596",
                  SCHEDULER: "81c21e79a21d2450bd030d4cac1a440abf61df699463b6eb30aa23c5fcc6f025"}
-SLICE_SOURCES = {**TOKEN_SEGMENT_SOURCES, CONNECTOR: "b31e58f171a3ac9243bf05037b86c0f08ef1c91c1dbe05b8952fa3e822e1b72b",
+ALIGNED_SEGMENT_SOURCES = {**TOKEN_SEGMENT_SOURCES, CONNECTOR: "b31e58f171a3ac9243bf05037b86c0f08ef1c91c1dbe05b8952fa3e822e1b72b",
                  SCHEDULER: "55a22c8d192876d8a20616fd72c2a3aa1d3cbd38fe00f5cf2040af85cceb945d"}
+SLICE_SOURCES = {**ALIGNED_SEGMENT_SOURCES, CONNECTOR: "02c53063497270a166d7f161c1090bc071f6847f2a27688983390fb1bb1f157b"}
 RANKED_SLICE_SOURCES = {**PAGED_SLICE_SOURCES, CONNECTOR: "62b1e77e8e5884fd1e71a7144fe35e93326bb95794e67d7999b88a23f54c556e",
                         SCHEDULER: "7247decfac599ea816dd0ac008f3e459cedd9f2bd4ee8632890a823d13930401"}
-SEGMENT_SOURCES = (SLICE_SOURCES, TOKEN_SEGMENT_SOURCES)
+SEGMENT_SOURCES = (SLICE_SOURCES, ALIGNED_SEGMENT_SOURCES, TOKEN_SEGMENT_SOURCES)
 PAGED_SOURCES = (*SEGMENT_SOURCES, PAGED_SLICE_SOURCES)
 SLICE_VERSIONS = (*PAGED_SOURCES, TOKEN_SLICE_SOURCES, DECODE_REPLICA_SLICE_SOURCES, ALIGNED_SLICE_SOURCES, TP2_TP4_SLICE_SOURCES)
 SLICE_CONNECTORS = tuple(pins[CONNECTOR] for pins in SLICE_VERSIONS)
@@ -872,7 +873,7 @@ def _pilot_slice_interval(manager, chunk, peer, session, target_tp):
     interval = chunk.index_slice
     pages = peer.dst_kv_indices
     if (manager.kv_args.page_size not in (1, 2, 4) or not 1 <= manager.attn_tp_size < target_tp <= 8
-            or target_tp % manager.attn_tp_size or manager.kv_args.total_kv_head_num % target_tp
+            or not head_slice_geometry(manager.kv_args.total_kv_head_num, manager.attn_tp_size, target_tp)
             or not 1 <= len(pages) <= 2048
             or type(interval.start) is not int or type(interval.stop) is not int
             or not 0 <= interval.start < interval.stop <= len(pages) or interval.step not in (None, 1)
@@ -1168,6 +1169,12 @@ def _transfer_source(events, room, row, required):
     return proof
 
 
+def supports_segment_receipt(pins, edge):
+    return ("segments" not in edge or pins == SLICE_SOURCES
+            or pins in (ALIGNED_SEGMENT_SOURCES, TOKEN_SEGMENT_SOURCES) and edge["heads"] % edge["target_tp"] == 0
+            and (pins == ALIGNED_SEGMENT_SOURCES or edge["page_size"] == 1))
+
+
 def valid_head_transfer(item, rank, p, *, ranked=False):
     if isinstance(item, dict) and {"segments", "chunk_locations_sha256"} & item.keys():
         from .pd_slice_segments import valid_segment_manifest
@@ -1390,7 +1397,7 @@ def inspect_site_prefill(frozen, room, read_window):
         if (ranked or pins in SLICE_VERSIONS) and frozen["loaded_connector_sha256"] == pins[CONNECTOR]:
             slices = _completed_slices(events, room, rank, len(gpus), required.get(rank), ranked=ranked,
                                        segmented=pins in SEGMENT_SOURCES and frozen.get("head_slice_sources") == pins)
-            if slices and all("segments" not in edge or pins == SLICE_SOURCES or edge["page_size"] == 1 for edge in slices):
+            if slices and all(supports_segment_receipt(pins, edge) for edge in slices):
                 for edge in slices:
                     if (pins not in PAGED_SOURCES and edge["page_size"] != 1
                             or pins not in (*PAGED_SOURCES, TOKEN_SLICE_SOURCES) and edge["heads"] < len(gpus)

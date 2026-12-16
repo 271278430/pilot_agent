@@ -9,7 +9,7 @@ def _sha(value):
 def valid_segment_manifest(edge, width):
     parts = edge.get("segments")
     if (type(parts) is not list or not 2 <= len(parts) <= 32 or not _sha(edge.get("chunk_locations_sha256"))
-            or edge["page_size"] not in (1, 2, 4) or not width < edge["target_tp"] or edge["heads"] % edge["target_tp"]
+            or edge["page_size"] not in (1, 2, 4) or not width < edge["target_tp"]
             or not {"payload_sha256", "target_layout_sha256", "aux_sends"} <= edge.keys()):
         return False
     location = hashlib.sha256()
@@ -107,8 +107,8 @@ def completed_segments(events, schedules, binding, sample, room, rank, width):
                     or not valid_head_transfer(part, rank, width) or part["target_tp"] != payload["target_tp"]
                     or part["target"] not in targets or part["target"] in peers or part["pages"] != stop - start
                     or part["page_size"] not in (1, 2, 4) or bool(logical) != (part["page_size"] > 1)
-                    or part["heads"] % payload["target_tp"] or part["buffers"] != summary["kv_buffers"]
-                    or summary["pages"] * part["page_size"] * part["buffers"] * part["head_bytes"] * (part["heads"] // width) != summary["kv_bytes"]):
+                    or part["buffers"] != summary["kv_buffers"]
+                    or summary["pages"] * part["page_size"] * part["buffers"] * part["head_bytes"] * max(1, part["heads"] // width) != summary["kv_bytes"]):
                 return []
             target = part["target"]
             if last_return.get(target, -1) >= window[pos]["seq"]:
