@@ -151,7 +151,6 @@ class InfraService:
         p = InfraPlan.model_validate(plan)
         if p.kind == "capacity_calibration" and not p.authorization_id:
             raise ValueError("Capacity calibration requires an approved resource proposal")
-        self.assets.validate(p)
         if p.target_task_id:
             target = self.store.get(p.target_task_id)
             if target["plan"]["kind"] != "deploy_verify":
@@ -172,6 +171,10 @@ class InfraService:
                 )
             if not set(p.candidate_ids).issubset(ids):
                 raise ValueError("Comparison candidate does not exist in the target")
+            if target["plan"].get("authorization_id"):
+                self.assets.validate(p, target_plan=target["plan"])
+                return p
+        self.assets.validate(p)
         return p
 
     def available_test_launch(self, task):

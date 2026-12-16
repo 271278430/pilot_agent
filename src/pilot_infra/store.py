@@ -751,8 +751,12 @@ class AssetRegistry:
         )
         return value
 
-    def validate(self, plan, cleanup=False):
+    def validate(self, plan, cleanup=False, *, target_plan=None):
         plan = InfraPlan.model_validate(plan)
+        authority = InfraPlan.model_validate(target_plan) if target_plan is not None else plan
+        if target_plan is not None and (not plan.target_task_id or plan.authorization_id or
+                                        authority.kind != "deploy_verify" or not authority.authorization_id):
+            raise ValueError("关联任务须沿用目标部署的原授权")
         if not cleanup and plan.kind == "capacity_calibration" and not plan.authorization_id:
             raise ValueError("Capacity calibration requires an approved resource proposal")
         machine, model, image = deployment_assets(
@@ -765,7 +769,7 @@ class AssetRegistry:
         if not cleanup and image.get("backend", "docker") != "docker":
             raise ValueError("Model deployment requires Docker; host-process runtimes are retired")
         if not cleanup and plan.workload.operator_profile and (image.get("engine", "sglang") != "sglang" or plan.kind != "deploy_verify"
-                or image.get("server_id") and (machine.get("service_profile_supported") is not True or not plan.authorization_id)):
+                or image.get("server_id") and (machine.get("service_profile_supported") is not True or not authority.authorization_id)):
             raise ValueError("Service profiles require a managed SGLang deployment and a capable approved executor for remote collection")
         if not cleanup and image.get("engine", "sglang") not in {"sglang", "vllm"}:
             raise ValueError("Engine has no admitted container adapter")
@@ -780,10 +784,15 @@ class AssetRegistry:
             scheduler_args(plan.serving.model_dump(), image.get("engine", "sglang"), image)
         if cleanup:
             pass
-        elif plan.authorization_id:
+        elif authority.authorization_id:
             if self.authority_validator is None:
                 raise ValueError("Reviewed task authority is unavailable")
-            self.authority_validator(plan)
+            grant = self.authority_validator(authority)
+            if target_plan is not None:
+                if not grant or grant.get("task_id") != plan.target_task_id:
+                    raise ValueError("该授权不属于目标部署")
+                if plan.serving.mem_fraction_static > authority.serving.mem_fraction_static:
+                    raise ValueError("单机部署显存比例超过目标部署的获批上限")
         elif plan.serving.mem_fraction_static > DEFAULT_DEPLOYMENT_MEMORY_LIMIT:
             raise ValueError("提高单机部署显存比例需要独立资源审批")
         elif plan.serving.mem_fraction_static > machine.get("max_deployment_memory_fraction", DEFAULT_DEPLOYMENT_MEMORY_LIMIT):
@@ -803,7 +812,7 @@ class AssetRegistry:
         if plan.engine_source_profile and not cleanup:
             from .engine_source import profile
 
-            if image.get("server_id") and not (machine.get("operator_module_supported") is True and plan.authorization_id and plan.workload.operator_profile):
+            if image.get("server_id") and not (machine.get("operator_module_supported") is True and authority.authorization_id and plan.workload.operator_profile):
                 raise ValueError("远端推理任务尚不支持所选引擎源码制品；请选择已授权且支持采样的单模块配方")
             recipe = profile(self.root, plan.engine_source_profile)
             if image.get("server_id") or recipe["backend"] == "sglang-node-module":

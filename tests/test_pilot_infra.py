@@ -755,13 +755,67 @@ def test_target_bound_test_and_comparison_keep_actual_deployment_identity(tmp_pa
                 "reason": "只读实验不得改候选",
             },
         )
-    with pytest.raises(ValueError, match="quota"):
+    with pytest.raises(ValueError, match="retain deployment gpu_ids"):
         s.validate(plan(kind="test", target_task_id=target["id"], gpu_ids=[6]))
     job = s.submit(new, "test", "c1")
     run(s.root, job["job_id"], FakeEngine, lambda *a: {})
     assert s.finish(s.store.get(new["id"]))["passed"]
     with pytest.raises(ValueError, match="another task"):
         s.evidence(target, {"path": f"jobs/{job['job_id']}/result.json"})
+
+
+@pytest.mark.parametrize("kind", ["test", "compare", "diagnose_repair"])
+def test_target_bound_task_uses_the_original_reviewed_deployment(tmp_path, kind, monkeypatch):
+    from tests.test_resource_authority import approved, fixture, proposal
+
+    service, resources, observation = fixture(tmp_path)
+    monkeypatch.setattr("pilot_infra.worker.machine_probe", lambda: observation)
+    node = resources.registry.get("a100-server")
+    resources.registry.policy({"server_id": node["id"], "expected_revision": node["revision"],
+                               "policy": {**node["policy"], "max_deployment_memory_fraction": .85}})
+    resources.observe({"server_id": node["id"]})
+    deployment = plan(serving={"mem_fraction_static": .7})
+    original = start(service, approved(resources, proposal(resources, plan=deployment)))
+    for fraction in (.7, .65):
+        service.candidate(original, {"request_id": uuid.uuid4().hex, "reason": "Freeze reviewed settings",
+                                     "serving": {**deployment["serving"], "mem_fraction_static": fraction}})
+    child = plan(kind=kind, target_task_id=original["id"], serving=deployment["serving"],
+                 candidate_ids=["c1", "c2"] if kind == "compare" else [])
+
+    def new_task(draft):
+        return service.dispatch("infra-create", "", "owner", {"request_id": uuid.uuid4().hex, "plan": draft})["task"]
+
+    for key, other in (("machine_id", "other-node"), ("gpu_ids", [6]), ("model_asset", "other-model"),
+                       ("image_asset", "other-image"), ("engine_source_profile", "other-engine")):
+        with pytest.raises(ValueError, match="retain deployment " + key):
+            new_task({**child, key: other})
+    with pytest.raises(ValueError, match="获批上限"):
+        new_task({**child, "serving": {**child["serving"], "mem_fraction_static": .8}})
+    with pytest.raises(ValueError, match="not supported"):
+        new_task({**child, "serving": {**child["serving"], "attention_backend": "unknown"}})
+    foreign = approved(resources, proposal(resources, root="other-review", plan=deployment))
+    with pytest.raises(ValueError, match="only from an approved resource proposal"):
+        new_task({**child, "authorization_id": foreign["plan"]["authorization_id"]})
+    with pytest.raises(ValueError, match="不属于目标部署"):
+        service.assets.validate(child, target_plan=foreign["plan"])
+
+    launched = service.submit(original, "launch", "c1")
+    run(service.root, launched["job_id"], FakeEngine, lambda *args: {})
+    assert service.store.operation(launched["job_id"])["status"] == "completed"
+    draft = new_task(child)
+    assert draft["plan"]["authorization_id"] is None
+    session = "consumer-" + draft["id"]
+    service.dispatch("infra-bind", session, "owner", {"task_id": draft["id"]})
+    running = start(service, service.store.get(draft["id"]))
+    assert service.execution_grant(running)["id"] == original["plan"]["authorization_id"]
+    submitted = service.call_tool("test", session, "infra-lead", {"candidate_id": "c1"})
+    job = service.store.operation(submitted["job_id"])
+    assert job["task_id"] == original["id"] and job["data"]["consumer_task_id"] == draft["id"]
+    run(service.root, job["id"], FakeEngine, lambda *args: {})
+    assert service.store.operation(job["id"])["status"] == "completed"
+    resources.revoke({"grant_id": original["plan"]["authorization_id"]})
+    with pytest.raises(ValueError, match="已撤销"):
+        new_task(child)
 
 
 def test_strategy_changes_same_root_only_with_observed_source_hypothesis(tmp_path):
