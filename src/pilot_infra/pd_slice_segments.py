@@ -9,7 +9,7 @@ def _sha(value):
 def valid_segment_manifest(edge, width):
     parts = edge.get("segments")
     if (type(parts) is not list or not 2 <= len(parts) <= 32 or not _sha(edge.get("chunk_locations_sha256"))
-            or edge["page_size"] != 1 or not width < edge["target_tp"] or edge["heads"] % edge["target_tp"]
+            or edge["page_size"] not in (1, 2, 4) or not width < edge["target_tp"] or edge["heads"] % edge["target_tp"]
             or not {"payload_sha256", "target_layout_sha256", "aux_sends"} <= edge.keys()):
         return False
     location = hashlib.sha256()
@@ -45,7 +45,7 @@ def _terminal_sends(events, room, rank, target, width):
 
 def completed_segments(events, schedules, binding, sample, room, rank, width):
     from .pd_site_content import valid_content
-    from .pd_site_prefill import valid_head_transfer
+    from .pd_site_prefill import request_slice_hashes, valid_head_transfer
 
     summary = sample.get("summary")
     payload = sample.get("head_slices")
@@ -53,13 +53,19 @@ def completed_segments(events, schedules, binding, sample, room, rank, width):
             or sample.get("rid") != binding.get("rid") or not _sha(sample.get("location_sha256"))
             or not _sha(sample.get("chunk_locations_sha256")) or not valid_content(summary) or summary["state_buffers"]
             or "reused_prefix" in sample or not schedules[-2]["seq"] < sample["seq"] < schedules[-1]["seq"]
-            or type(payload) is not dict or set(payload) != {"target_tp", "payloads", "target_layout_sha256"}
+            or type(payload) is not dict or not {"target_tp", "payloads", "target_layout_sha256"} <= payload.keys()
             or not _sha(payload["target_layout_sha256"]) or type(payload["target_tp"]) is not int
             or not width < payload["target_tp"] <= 8 or payload["target_tp"] % width or type(payload["payloads"]) is not dict):
         return []
     fanout = payload["target_tp"] // width
     targets = range(rank * fanout, (rank + 1) * fanout)
     if set(payload["payloads"]) != {str(t) for t in targets} or not all(_sha(v) for v in payload["payloads"].values()):
+        return []
+    fields = set(payload) - {"target_tp", "payloads", "target_layout_sha256"}
+    if fields and fields != {"input_tokens", "request_payloads"}:
+        return []
+    logical = request_slice_hashes(payload, rank, width) if fields else {}
+    if fields and not logical:
         return []
     windows = {}
     cursor = 0
@@ -100,8 +106,9 @@ def completed_segments(events, schedules, binding, sample, room, rank, width):
                               "head_bytes", "completed_bytes", "source_location_sha256", "destination_location_sha256"}
                     or not valid_head_transfer(part, rank, width) or part["target_tp"] != payload["target_tp"]
                     or part["target"] not in targets or part["target"] in peers or part["pages"] != stop - start
-                    or part["page_size"] != 1 or part["heads"] % payload["target_tp"] or part["buffers"] != summary["kv_buffers"]
-                    or summary["pages"] * part["buffers"] * part["head_bytes"] * (part["heads"] // width) != summary["kv_bytes"]):
+                    or part["page_size"] not in (1, 2, 4) or bool(logical) != (part["page_size"] > 1)
+                    or part["heads"] % payload["target_tp"] or part["buffers"] != summary["kv_buffers"]
+                    or summary["pages"] * part["page_size"] * part["buffers"] * part["head_bytes"] * (part["heads"] // width) != summary["kv_bytes"]):
                 return []
             target = part["target"]
             if last_return.get(target, -1) >= window[pos]["seq"]:
@@ -129,7 +136,8 @@ def completed_segments(events, schedules, binding, sample, room, rank, width):
         edge = {**edges[target], "pages": summary["pages"], "source_location_sha256": sample["location_sha256"],
                 "completed_bytes": sum(part["completed_bytes"] for part in parts), "payload_sha256": payload["payloads"][str(target)],
                 "target_layout_sha256": payload["target_layout_sha256"], "segments": parts,
-                "chunk_locations_sha256": sample["chunk_locations_sha256"]}
+                "chunk_locations_sha256": sample["chunk_locations_sha256"],
+                **({"input_tokens": payload["input_tokens"], "request_payload_sha256": logical[target]} if logical else {})}
         if not valid_head_transfer(edge, rank, width):
             return []
         result.append(edge)

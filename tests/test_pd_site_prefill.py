@@ -668,16 +668,20 @@ def paged_scheduler(archived_prefill_sources):
     source = pd.build_slice_sources(archived_prefill_sources)[pd.SCHEDULER]
     names = {"_pilot_prefill_expected", "_pilot_pd_content", "_pilot_pd_ranges", "head_slice_geometry", "_pilot_slice_payloads"}
     hooks = {"_pilot_prefill_measured":set()}
-    exec("\n".join(ast.unparse(fn) for fn in ast.parse(source).body if isinstance(fn, ast.FunctionDef) and fn.name in names), hooks)
+    tree = ast.parse(source)
+    names.add("send_kv_chunk")
+    exec("from __future__ import annotations\n" + "\n".join(ast.unparse(fn) for fn in ast.walk(tree)
+         if isinstance(fn, ast.FunctionDef) and fn.name in names), hooks)
     return hooks
 
 
-def capture_paged_source(hooks, manager, pool, slots, monkeypatch, *, boundaries=(), room=71):
+def capture_paged_source(hooks, manager, pool, slots, monkeypatch, *, boundaries=(), room=71, submitted=None):
     tokens = list(range(len(slots)))
     class Row:
         def __getitem__(self, key):
-            assert key == (3, slice(None, len(tokens)))
-            return SimpleNamespace(detach=lambda:SimpleNamespace(cpu=lambda:SimpleNamespace(tolist=lambda:slots)))
+            row, selection = key
+            assert row == 3 and isinstance(selection, slice)
+            return SimpleNamespace(detach=lambda:SimpleNamespace(cpu=lambda:SimpleNamespace(tolist=lambda:slots[selection])))
     request = SimpleNamespace(start_send_idx=0, extend_range=SimpleNamespace(end=len(tokens)), origin_input_ids=tokens,
                               rid="r"*128, bootstrap_room=room, req_pool_idx=3)
     scheduler = SimpleNamespace(disagg_prefill_bootstrap_queue=SimpleNamespace(kv_manager=manager, token_to_kv_pool=pool),
@@ -689,10 +693,13 @@ def capture_paged_source(hooks, manager, pool, slots, monkeypatch, *, boundaries
         patch.setitem(sys.modules, "sglang.srt.disaggregation.mooncake.conn", connector)
         patch.setattr(pd, "_pilot_emit_rank", lambda mgr,event:events.append(event))
         hooks["_pilot_prefill_measured"].clear()
+        scheduler.disagg_metadata_buffers = SimpleNamespace(set_buf=lambda req: None)
+        request.disagg_kv_sender = SimpleNamespace(should_send_kv_chunk=lambda n, last: n > 0 or last,
+            send=lambda pages, state: submitted.append(list(pages)) if submitted is not None else None)
+        patch.setitem(hooks, "kv_to_page_indices", lambda row, size: [index // size for index in row.detach().cpu().tolist()[::size]])
         for end in boundaries:
-            hooks["_pilot_prefill_expected"](scheduler, request, False, end)
-            request.start_send_idx = end
-        hooks["_pilot_prefill_expected"](scheduler, request, True, len(tokens))
+            hooks["send_kv_chunk"](scheduler, request, False, end)
+        hooks["send_kv_chunk"](scheduler, request, True)
     event, = events
     assert event["kind"] == "expected_content" and event["rid"] == request.rid
     assert len(json.dumps({"sequence":512,"event":event}, separators=(",", ":")).encode()) <= 2048
@@ -740,9 +747,10 @@ def test_ranked_candidates_copy_four_registered_head_slices_and_attribute_every_
     receiver, scheduler = {}, {"_pilot_prefill_measured": set()}
     for source, names, scope in (
             (decode[pd_site_decode.DECODE], {"_pilot_pd_content", "_pilot_ranked_leaf", "_pilot_ranked_received"}, receiver),
-            (prefill[pd.SCHEDULER], {"_pilot_prefill_expected", "_pilot_pd_content", "_pilot_pd_ranges",
+            (prefill[pd.SCHEDULER], {"send_kv_chunk", "_pilot_prefill_expected", "_pilot_pd_content", "_pilot_pd_ranges",
                                      "_pilot_ranked_aux_target", "_pilot_ranked_slice_payloads"}, scheduler)):
-        exec("\n".join(ast.unparse(fn) for fn in ast.parse(source).body if isinstance(fn, ast.FunctionDef) and fn.name in names), scope)
+        exec("from __future__ import annotations\n" + "\n".join(ast.unparse(fn) for fn in ast.walk(ast.parse(source))
+             if isinstance(fn, ast.FunctionDef) and fn.name in names), scope)
     test_original_head_slice_connector_copies_the_planned_heads_and_preserves_neighbor_slots(
         archived_prefill_sources, receiver["_pilot_ranked_received"], scheduler, 4, 2, 8, False, 1, 0, "ranked", monkeypatch)
 

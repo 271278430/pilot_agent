@@ -11,7 +11,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from pilot_infra import pd_site_bundle, pd_site_capture, pd_site_control
+from pilot_infra import pd_site_bundle, pd_site_capture, pd_site_control, pd_site_decode
 from pilot_infra import pd_site_prefill as pd
 from pilot_infra.asset_service import AssetService
 from pilot_infra.pd_site_collection import check_prefill_diagnostic
@@ -30,13 +30,14 @@ from tests.test_pd_site_prefill import (
     archived_prefill_sources,
     archived_site_sources,
     capture_paged_source,
+    paged_content,
     paged_scheduler,
 )
 
-__all__ = ["archived_prefill_sources", "archived_site_sources", "control", "exported_site_archive", "paged_scheduler", "ranked_site_archive"]
+__all__ = ["archived_prefill_sources", "archived_site_sources", "control", "exported_site_archive", "paged_content", "paged_scheduler", "ranked_site_archive"]
 
 
-def replay(originals, scheduler, room, monkeypatch, *, fail_middle=False):
+def replay(originals, scheduler, receiver, room, monkeypatch, *, page=1, padding=0, fail_middle=False, damage=None):
     source = pd.build_slice_sources(originals)[pd.CONNECTOR]
     namespace = {"np": NS(arange=lambda n, dtype: Slots(range(n)), int64=int), "concurrent": concurrent,
                  "head_slice_geometry": pd.head_slice_geometry, "_pilot_site_pages": pd._pilot_site_pages}
@@ -45,42 +46,56 @@ def replay(originals, scheduler, room, monkeypatch, *, fail_middle=False):
     exec("from __future__ import annotations\n" + "\n".join(ast.unparse(f) for f in functions), namespace)
     monkeypatch.setitem(sys.modules, "torch", NS(is_tensor=lambda t: isinstance(t, Buffer), uint8=Buffer.dtype, strided=Buffer.layout))
     monkeypatch.setitem(pd._pilot_site_pages, (os.getpid(), "rank-0"), ([1],))
-    mem = bytearray([211]) * 65536
+    mem = bytearray([211]) * 100000
     src_pages, dst_pages = [4, 0, 6, 2], [1, 7, 3, 0]
+    src_slots, dst_slots = ([n * page + i for n in pages for i in range(page)] for pages in (src_pages, dst_pages))
+    tokens = len(src_slots) - padding
     def buffers(rank, heads, base):
         width = heads * 32
-        ptrs = [base + i * 2048 for i in range(4)]
-        tensors = [Buffer((8, heads, 16), ptr, rank, memoryview(mem)[ptr:ptr + 8 * width], dtype="torch.bfloat16", element_bytes=2) for ptr in ptrs]
-        return NS(page_size=1, k_buffer=tensors[:2], v_buffer=tensors[2:]), NS(
-            pp_rank=0, gpu_id=rank, page_size=1, engine_rank=rank, total_kv_head_num=4, kv_head_num=heads,
-            kv_data_ptrs=ptrs, kv_data_lens=[8 * width] * 4, kv_item_lens=[width] * 4, kv_layer_ids=[], num_draft_entries=0,
+        slots = 8 * page
+        ptrs = [base + i * 5000 for i in range(4)]
+        tensors = [Buffer((slots, heads, 16), ptr, rank, memoryview(mem)[ptr:ptr + slots * width], dtype="torch.bfloat16", element_bytes=2) for ptr in ptrs]
+        return NS(page_size=page, k_buffer=tensors[:2], v_buffer=tensors[2:]), NS(
+            pp_rank=0, gpu_id=rank, page_size=page, engine_rank=rank, total_kv_head_num=4, kv_head_num=heads,
+            kv_data_ptrs=ptrs, kv_data_lens=[slots * width] * 4, kv_item_lens=[width * page] * 4, kv_layer_ids=[], num_draft_entries=0,
             state_types=[], state_data_lens=[], state_item_lens=[], state_data_ptrs=[], state_layer_ids=[])
     source_pool, args = buffers(0, 4, 1000)
     for i, ptr in enumerate(args.kv_data_ptrs):
-        for token, page in enumerate(src_pages):
-            mem[ptr + page * 128:ptr + (page + 1) * 128] = bytes((n + i + token) % 199 for n in range(128))
+        for token, slot in enumerate(src_slots):
+            mem[ptr + slot * 128:ptr + (slot + 1) * 128] = bytes((n + i + token) % 199 for n in range(128))
     expected = bytearray(mem)
-    destinations = [buffers(t, 2, 16000 + t * 12000) for t in range(2)]
+    destinations = [buffers(t, 2, 30000 + t * 30000) for t in range(2)]
     peers, registrations = {}, {}
     for target, (_, dst) in enumerate(destinations):
         sid = f"target-{target}"
         peer = peers[sid] = NS(mooncake_session_id=sid, room=room, is_dummy=False, endpoint="cpu", dst_port=7000 + target,
                                dst_kv_indices=dst_pages, required_dst_info_num=2)
         registrations[sid] = NS(mooncake_session_id=sid, endpoint=peer.endpoint, dst_port=peer.dst_port, dst_tp_rank=target,
-                                dst_attn_tp_size=2, dst_kv_item_len=64, dst_kv_ptrs=dst.kv_data_ptrs, dst_kv_layer_ids=[])
+                                dst_attn_tp_size=2, dst_kv_item_len=64 * page, dst_kv_ptrs=dst.kv_data_ptrs, dst_kv_layer_ids=[])
         for sp, dp in zip(args.kv_data_ptrs, dst.kv_data_ptrs, strict=True):
-            for s, d in zip(src_pages, dst_pages, strict=True):
+            for s, d in zip(src_slots, dst_slots, strict=True):
                 begin = sp + 128 * s + 64 * target
                 expected[dp + 64 * d:dp + 64 * (d + 1)] = mem[begin:begin + 64]
     def transfer(sid, src, dst, sizes):
         assert sid in peers
         for s, d, n in zip(src, dst, sizes, strict=True):
+            if damage == "short_write" and sid == "target-0" and d == registrations[sid].dst_kv_ptrs[0] + dst_slots[page] * 64:
+                continue
             mem[d:d + n] = mem[s:s + n]
         return 0
     manager = NS(kv_args=args, attn_tp_rank=0, attn_tp_size=1, attn_dp_rank=0, attn_cp_size=1, pp_size=1,
                  transfer_infos={room: peers}, decode_kv_args_table=registrations, engine=NS(batch_transfer_sync=transfer),
                  get_mha_kv_ptrs_with_pp=lambda a, b: (a[:2], a[2:], b[:2], b[2:], 2))
-    sample = capture_paged_source(scheduler, manager, source_pool, src_pages, monkeypatch, boundaries=(1, 3), room=room)
+    def measure(pool, dst):
+        if page == 1:
+            return _pilot_pd_content(pool, dst, dst_pages, None, 2), {}
+        (measurement, _, _), details = receiver(pool, dst, dst_pages, None, 2, 0, list(range(tokens)))
+        return measurement, details
+    before = [_pilot_pd_content(pool, dst, dst_pages, None, 2) for pool, dst in destinations]
+    submitted = []
+    sample = capture_paged_source(scheduler, manager, source_pool, src_slots[:tokens], monkeypatch,
+                                  boundaries=(page + int(page > 1), 3 * page), room=room, submitted=submitted)
+    assert submitted == [src_pages[:1], src_pages[1:3], src_pages[3:]]
     assert "chunk_locations_sha256" in sample and "head_slices" in sample
     events = []
     def emit(kind, interval, final, **facts):
@@ -92,7 +107,9 @@ def replay(originals, scheduler, room, monkeypatch, *, fail_middle=False):
     emit("request_binding", slice(None), False, rid=sample["rid"], fake=False)
     writes = []
     with concurrent.futures.ThreadPoolExecutor(2) as workers:
-        for start, stop in ((0, 1), (1, 3), (3, 4)):
+        stop = 0
+        for actual_pages in submitted:
+            start, stop = stop, stop + len(actual_pages)
             final = stop == 4
             interval = slice(start, stop)
             if final:
@@ -101,18 +118,18 @@ def replay(originals, scheduler, room, monkeypatch, *, fail_middle=False):
             for sid, peer in peers.items():
                 registration = registrations[sid]
                 target = registration.dst_tp_rank
-                chunk = NS(room=room, index_slice=interval, is_last_chunk=final, prefill_kv_indices=Slots(src_pages[interval]))
+                chunk = NS(room=room, index_slice=interval, is_last_chunk=final, prefill_kv_indices=Slots(actual_pages))
                 emit("peer", interval, final, dummy=False)
                 emit("slice", interval, final)
                 if fail_middle and start == 1 and target == 0:
                     with monkeypatch.context() as failure:
                         failure.setattr(manager.engine, "batch_transfer_sync", lambda *_: -7)
                         assert namespace["send_kvcache_slice"](manager, sid, chunk.prefill_kv_indices, registration.dst_kv_ptrs,
-                            Slots(dst_pages[interval]), target, 2, 64, workers, [], pilot_scope=(chunk, peer)) == -7
+                            Slots(dst_pages[interval]), target, 2, 64 * page, workers, [], pilot_scope=(chunk, peer)) == -7
                     assert events[-1]["kind"] == "slice"
                     continue
                 assert namespace["send_kvcache_slice"](manager, sid, chunk.prefill_kv_indices, registration.dst_kv_ptrs, Slots(dst_pages[interval]),
-                    target, 2, 64, workers, [], pilot_scope=(chunk, peer)) == 0
+                    target, 2, 64 * page, workers, [], pilot_scope=(chunk, peer)) == 0
                 assert events[-1]["kind"] == "slice_complete"
                 if final:
                     sample_aux = {"room": room, "rank": 0, "buffer_index": 0, "buffer_count": 1, "aux_index": 3, "payload_bytes": 4, "payload_sha256": "b" * 64}
@@ -120,20 +137,44 @@ def replay(originals, scheduler, room, monkeypatch, *, fail_middle=False):
                                         ("aux_tcp", {}), ("aux_tcp_send", {**sample_aux, "target_rank": target, "target_tp": 2}), ("aux_return", {"return_code": 0})]:
                         emit(kind, interval, final, **extra)
                     writes.append({**sample_aux, "rank": target})
-    assert (mem == expected) is not fail_middle
-    received = [_pilot_pd_content(pool, dst, dst_pages, None, 2)[:2] for pool, dst in destinations]
+    assert (mem == expected) == (not fail_middle and damage != "short_write")
+    if damage in ("padding", "token"):
+        assert padding
+        slot = dst_slots[-1 if damage == "padding" else tokens - 1]
+        mem[destinations[0][1].kv_data_ptrs[0] + 64 * slot] ^= 1
+    received = []
+    for target, (pool, dst) in enumerate(destinations):
+        old, location, old_leaves = before[target]
+        (current, destination, leaves), details = measure(pool, dst)
+        common = {"room": room, "rank": target, "rid": "decode-request", "input_tokens": tokens, "page_size": page, "aux_index": 3}
+        frames = [(1, {**common, "kind": "receive_before", "location_sha256": location, "content": old}),
+                  (4, {**common, "kind": "receive_after", "location_sha256": destination, "content": current, **details, "metadata_room": room,
+                       "changed_segments": sum(a != b for a, b in zip(old_leaves, leaves, strict=True))})]
+        for _, event in frames:
+            pd_site_decode._receive_event(event, target)
+        received.append(pd_site_decode._received_content(frames, 5, common, [(3, common)]))
+    if damage in ("padding", "token", "short_write"):
+        source = pd._completed_slices(events, room, 0, 1, set(), segmented=True)[0]
+        assert len(source["segments"]) == 3
+        assert received[0]["received_content"]["payload_sha256"] != source["payload_sha256"]
+        assert (received[0]["received_tokens"]["request_payload_sha256"] == source["request_payload_sha256"]) == (damage == "padding")
     return events, received, writes
 
 
-def test_original_widening_batches_bind_segments_to_request_pages_and_one_peer(archived_prefill_sources, paged_scheduler, monkeypatch):
-    events, received, _ = replay(archived_prefill_sources, paged_scheduler, 71, monkeypatch)
+@pytest.mark.parametrize(("page", "padding"), [(1, 0), (2, 1), (4, 2), (4, 0)])
+def test_original_widening_batches_bind_segments_to_request_pages_and_one_peer(archived_prefill_sources, paged_scheduler, paged_content, monkeypatch, page, padding):
+    events, received, _ = replay(archived_prefill_sources, paged_scheduler, paged_content, 71, monkeypatch, page=page, padding=padding)
     def proof(events):
         return pd._completed_slices(events, 71, 0, 1, set(), segmented=True)
     edges = proof(events)
     assert len(edges) == 2
-    for edge, (content, location) in zip(edges, received, strict=True):
-        assert [part["completed_bytes"] for part in edge["segments"]] == [256, 512, 256]
-        assert edge["destination_location_sha256"] == location and edge["payload_sha256"] == content["payload_sha256"]
+    for edge, row in zip(edges, received, strict=True):
+        assert [part["completed_bytes"] for part in edge["segments"]] == [256 * page, 512 * page, 256 * page]
+        assert edge["destination_location_sha256"] == row["received_location_sha256"] and edge["payload_sha256"] == row["received_content"]["payload_sha256"]
+        if page > 1:
+            assert row["received_tokens"] == {"page_size": page, "input_tokens": 4 * page - padding,
+                                              "request_payload_sha256": edge["request_payload_sha256"]}
+            assert (edge["payload_sha256"] != edge["request_payload_sha256"]) == bool(padding)
     assert not pd._completed_slices(events, 71, 0, 1, set())
     for defect in ("source_location_sha256", "peer_session_sha256", "destination_location_sha256", "completed_bytes", "range", "omitted", "duplicate"):
         changed = copy.deepcopy(events)
@@ -151,8 +192,23 @@ def test_original_widening_batches_bind_segments_to_request_pages_and_one_peer(a
         for i, e in enumerate(changed, 1):
             e["seq"] = i
         assert not proof(changed), defect
-    failed, _, _ = replay(archived_prefill_sources, paged_scheduler, 71, monkeypatch, fail_middle=True)
+    failed, _, _ = replay(archived_prefill_sources, paged_scheduler, paged_content, 71, monkeypatch, page=page, padding=padding, fail_middle=True)
     assert not proof(failed)
+    if page > 1:
+        for change in ({"input_tokens": 3 * page}, {"input_tokens": 4 * page + 1}, {"request_payloads": "x"},
+                       {"target_tp": 4}, {"request_payloads": None}):
+            changed = copy.deepcopy(events)
+            next(e["head_slices"] for e in changed if e["kind"] == "expected_content").update(change)
+            assert not proof(changed), change
+
+
+@pytest.mark.parametrize(("page", "prefill", "decode", "heads"), [(8, 1, 2, 4), (2, 2, 4, 2), (4, 4, 8, 2), (2, 4, 2, 8), (4, 2, 3, 6)])
+def test_segment_observation_requires_reviewed_pages_and_widening_without_replicas(page, prefill, decode, heads):
+    manager = NS(kv_args=NS(page_size=page, total_kv_head_num=heads), attn_tp_size=prefill)
+    chunk = NS(index_slice=slice(0, 1), is_last_chunk=False)
+    peer = NS(dst_kv_indices=[4, 2], endpoint="cpu", dst_port=7000)
+    with pytest.raises(ValueError, match="Unsupported segmented"):
+        pd._pilot_slice_interval(manager, chunk, peer, "original", decode)
 
 
 def sealed_prefill(tmp_path, monkeypatch, task, scope, identity, room, events):
@@ -192,8 +248,12 @@ def sealed_prefill(tmp_path, monkeypatch, task, scope, identity, room, events):
     return PDSiteObserver._sealed_prefill(reader, scope, body, frozen)
 
 
-@pytest.mark.parametrize("damage", [False, True])
-def test_reviewed_widening_reopens_only_complete_segment_receipts(tmp_path, monkeypatch, archived_prefill_sources, paged_scheduler, damage):
+@pytest.mark.parametrize(("page", "padding", "damage"), [
+    (1, 0, None), (1, 0, "middle"), (2, 1, None), (4, 2, None), (4, 2, "middle"), (4, 2, "padding"), (4, 2, "token"), (2, 1, "token_count"),
+    (2, 1, "short_write"),
+])
+def test_reviewed_widening_reopens_only_complete_segment_receipts(tmp_path, monkeypatch, archived_prefill_sources, paged_scheduler,
+                                                                 paged_content, page, padding, damage):
     call, domain, runtime, _ = prepare_host_site(tmp_path, monkeypatch)
     assets = domain.infra.assets.read()
     models, images = assets["models"], assets["images"]
@@ -202,6 +262,8 @@ def test_reviewed_widening_reopens_only_complete_segment_receipts(tmp_path, monk
     for model in models:
         model["manifest"]["config"]["num_hidden_layers"] = 2
     raw = tcp_plan(asymmetric_catalog((domain, servers, observations, models, images), [0], [0, 1], heads=4, dtype="bfloat16"))
+    if page > 1:
+        raw["pd_page_size"] = page
     monkeypatch.setattr(AssetService, "projected", lambda self: (models, images))
     task = call("create", **raw)
     review = call("review", task_id=task["id"])
@@ -213,37 +275,52 @@ def test_reviewed_widening_reopens_only_complete_segment_receipts(tmp_path, monk
         role, result = reply["scope"]["role"], reply["result"]
         room = (result["diagnostic"] if role == "prefill" else result)["route"]["bootstrap_room"]
         if not materials:
-            events, received, writes = replay(archived_prefill_sources, paged_scheduler, room, monkeypatch)
+            events, received, writes = replay(archived_prefill_sources, paged_scheduler, paged_content, room, monkeypatch,
+                                              page=page, padding=padding, damage=damage)
             materials.update(events=events, received=received, writes=writes)
         if role == "prefill":
             result.update(sealed_prefill(tmp_path, monkeypatch, runtime.task, reply["scope"], result["engine_identity"], room, materials["events"]))
             row, = result["diagnostic"]["ranks"]
             assert row["head_slice_calls"] == 6 and len(row["completed_slices"]) == 2
-            if damage:
+            if damage == "middle":
                 del row["completed_slices"][0]["segments"][1]
         else:
             result["aux_tcp_writes"] = materials["writes"]
-            for row, (content, location) in zip(result["ranks"], materials["received"], strict=True):
-                row.update(received_content=content, received_location_sha256=location)
+            for row, received in zip(result["ranks"], materials["received"], strict=True):
+                row.update(received)
+            if damage == "token_count":
+                result["ranks"][0]["received_tokens"]["input_tokens"] += 1
     runtime.content = False
     runtime.mutate = observe
     result = call("start", task_id=task["id"], expected_digest=review["review_digest"])
     inspected = call("inspect", task_id=task["id"], run_id=result["run_id"])["formal_run"]
-    assert (result["status"] == "running") is not damage, (result.get("error"), inspected["transfer_verification"])
+    assert (result["status"] == "running") == (damage is None), (result.get("error"), inspected["transfer_verification"])
     closed = call("stop", task_id=task["id"])
     assert closed["restored"] and not lock_count(domain)
     archived = call("inspect", task_id=task["id"], run_id=result["run_id"])["formal_run"]
-    assert archived["request_verified"] is not damage
+    assert archived["request_verified"] == (damage is None)
     if not damage:
         assert archived["transfer_verification"]["segments_per_target"] == 3
+        if page > 1:
+            proof = archived["transfer_verification"]
+            assert (proof["page_size"], proof["input_tokens"], proof["padding_slots"]) == (page, 4 * page - padding, padding)
         previous = copy.deepcopy(result)
         previous["review"]["scope"]["head_slice_sources"]["prefill"] = pd.PAGED_SLICE_SOURCES
         node = next(n for n in previous["plan"]["nodes"] if n["role"] == "prefill")
         with pytest.raises(ValueError):
             check_prefill_diagnostic(previous, node, result["site_collection"]["prefill"]["receipt"]["diagnostic"])
+        previous["review"]["scope"]["head_slice_sources"]["prefill"] = pd.TOKEN_SEGMENT_SOURCES
+        diagnostic = result["site_collection"]["prefill"]["receipt"]["diagnostic"]
+        if page == 1:
+            check_prefill_diagnostic(previous, node, diagnostic)
+        else:
+            with pytest.raises(ValueError):
+                check_prefill_diagnostic(previous, node, diagnostic)
 
 
-def test_previous_default_single_segment_acceptance_reopens_after_upgrade(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("old", "case"), [(pd.PAGED_SLICE_SOURCES, None), (pd.TOKEN_SEGMENT_SOURCES, "paged_partial")],
+                         ids=["single-token-page", "partial-four-token-page"])
+def test_previous_default_single_segment_acceptance_reopens_after_upgrade(tmp_path, monkeypatch, old, case):
     from tests.test_pd_host_lifecycle import (
         test_head_slices_use_the_owner_review_original_request_and_two_node_restoration as run,
     )
@@ -251,27 +328,37 @@ def test_previous_default_single_segment_acceptance_reopens_after_upgrade(tmp_pa
     host = prepare_host_site(tmp_path, monkeypatch)
     call, _, runtime, _ = host
     with monkeypatch.context() as previous:
-        previous.setattr(pd, "SLICE_SOURCES", pd.PAGED_SLICE_SOURCES)
-        run(host, previous, 2, 4, 8, None, 0)
+        previous.setattr(pd, "SLICE_SOURCES", old)
+        run(host, previous, 2, 4, 8, case, 0)
     task = runtime.task
-    assert task["review"]["scope"]["head_slice_sources"]["prefill"] == pd.PAGED_SLICE_SOURCES
+    assert task["review"]["scope"]["head_slice_sources"]["prefill"] == old
     summary = call("inspect", task_id=task["id"], run_id=task["run_id"])["formal_run"]
     assert summary["request_verified"] and "segments_per_target" not in summary["transfer_verification"]
+    if case == "paged_partial":
+        assert summary["transfer_verification"]["page_size"] == 4 and summary["transfer_verification"]["padding_slots"] == 1
 
 
-def test_previous_default_and_source_rank_archives_keep_their_reviewed_bytes(tmp_path, exported_site_archive, ranked_site_archive):
+@pytest.mark.parametrize("single_token_segments", [False, True])
+def test_previous_default_and_source_rank_archives_keep_their_reviewed_bytes(tmp_path, exported_site_archive, ranked_site_archive, single_token_segments):
     current_digest, current, original = exported_site_archive
     previous = dict(current)
     manifest = json.loads(current["manifest.json"])
     originals = {key: original[key] for key in pd.PREFILL_ORIGINAL}
-    for name, source in pd._single_slice_sources(originals).items():
+    if single_token_segments:
+        sources = pd.build_slice_sources(originals)
+        sources[pd.CONNECTOR] = sources[pd.CONNECTOR].replace("manager.kv_args.page_size not in (1, 2, 4) or not 1 <=", "manager.kv_args.page_size != 1 or not 1 <=")
+        sources[pd.SCHEDULER] = sources[pd.SCHEDULER].replace("if not cached and (slices :=", "if not cached and (not boundaries or page_size == 1) and (slices :=")
+        old = "7e8bfba351faab72f152e35daf098162ac011b17b488bb792f954d28c1753257"
+    else:
+        sources = pd._single_slice_sources(originals)
+        old = "8f14bb65aa031ff6117588e18f63705b60d477a9ea99ad0e4a40132acb2353d6"
+    for name, source in sources.items():
         path = "prefill/" + name
         previous[path] = source.encode()
         manifest["files"][path]["candidate_sha256"] = hashlib.sha256(previous[path]).hexdigest()
     previous["manifest.json"] = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()
     path = tmp_path / "previous.zip"
     path.write_bytes(pd_site_bundle.archive_bytes(previous))
-    old = "8f14bb65aa031ff6117588e18f63705b60d477a9ea99ad0e4a40132acb2353d6"
     assert hashlib.sha256(path.read_bytes()).hexdigest() == old
     assert pd_site_bundle.checked_archive(path, old) == previous
     assert ranked_site_archive[0] == "6b4e9d08cdf9e4060f0f49129465f4fccdcde85ad94f6553f87b52c7c770d0a2"
@@ -280,8 +367,9 @@ def test_previous_default_and_source_rank_archives_keep_their_reviewed_bytes(tmp
         pd_site_bundle.checked_archive(path, current_digest)
 
 
+@pytest.mark.parametrize("old", [pd.PAGED_SLICE_SOURCES, pd.TOKEN_SEGMENT_SOURCES], ids=["paged", "single-token-segments"])
 @pytest.mark.parametrize("submitted", [True, False])
-def test_old_site_admission_never_substitutes_the_new_sender(control, monkeypatch, submitted):
+def test_old_site_admission_never_substitutes_the_new_sender(control, monkeypatch, submitted, old):
     ctl, backend, _, envelope = control
     def request(operation, pins):
         value = envelope(operation)
@@ -289,7 +377,6 @@ def test_old_site_admission_never_substitutes_the_new_sender(control, monkeypatc
         value["body"].update(transport="ssh_tcp", head_slice_sources=pins)
         value["body"]["node"]["role"] = "prefill"
         return value
-    old = pd.PAGED_SLICE_SOURCES
     with monkeypatch.context() as version:
         version.setattr(pd_site_control, "head_slice_sources", lambda *args, **kw: old)
         ctl.handle(request("admit", old))

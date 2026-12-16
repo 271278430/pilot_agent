@@ -10,12 +10,11 @@ from .pd_site_capture import _SiteCapture, _write_once
 from .pd_site_decode import verify_sender_watermarks
 from .pd_site_prefill import (
     FULL_TRANSFER_SOURCES,
-    PAGED_SLICE_SOURCES,
+    PAGED_SOURCES,
     PREFILL_CANDIDATE,
     RANKED_SLICE_SOURCES,
     RDMA_SOURCES,
     SINGLE_CHUNK_SOURCES,
-    SLICE_SOURCES,
     SLICE_VERSIONS,
     TOKEN_SLICE_SOURCES,
     _sequence_contiguous,
@@ -70,7 +69,7 @@ def _observed_request(frozen, packets):
 def prefill_capture_sources(reviewed):
     if reviewed is not None:
         return (reviewed,) if reviewed in (*SLICE_VERSIONS, RANKED_SLICE_SOURCES) else ()
-    return PREFILL_CANDIDATE, SLICE_SOURCES, PAGED_SLICE_SOURCES, TOKEN_SLICE_SOURCES, RDMA_SOURCES
+    return PREFILL_CANDIDATE, *PAGED_SOURCES, TOKEN_SLICE_SOURCES, RDMA_SOURCES
 
 
 class SitePrefillCapture(_SiteCapture):
