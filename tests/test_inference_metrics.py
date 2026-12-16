@@ -48,6 +48,8 @@ def test_registered_engine_emits_benchmark_origin_from_the_checked_command(tmp_p
     (("vllm", "vllm"), "ranked-long", None, True),
     pytest.param(("vllm", "vllm"), "ranked-four", None, True, marks=pytest.mark.pilot_scenario("resource_selection")),
     (("vllm", "vllm"), "ranked-missing", "awaiting_tests", True),
+    pytest.param(("vllm", "vllm"), "ranked-sites", None, False, marks=pytest.mark.pilot_scenario("resource_selection", workflow="measured_placement_archive")),
+    (("vllm", "vllm"), "ranked-sites-missing", "awaiting_tests", False),
 ])
 def test_measured_placements_use_one_client_and_engine_and_archive_exact_scope(tmp_path, monkeypatch, capsys, engines, defect, reason, on_one_node):
     from types import SimpleNamespace
@@ -94,11 +96,20 @@ def test_measured_placements_use_one_client_and_engine_and_archive_exact_scope(t
         servers["node-0"]["policy"]["approvable_gpu_ids"] = [0, 1]
         observations["node-0"]["gpus"].append({**observations["node-0"]["gpus"][0], "index": 1, "uuid": "GPU-second-card"})
     ranked = (defect or "").startswith("ranked")
+    ranked_sites = (defect or "").startswith("ranked-sites")
     if ranked:
-        env = images[0]["environment"]
-        env.update(parallel_image()["environment"])
-        env["packages"]["vllm"] = "0.10.2"
-        env["cli_diagnostics"]["vllm_server_help"]["available_flags"].append("--worker-cls")
+        for i, selected in enumerate(images if ranked_sites else images[:1]):
+            env = selected["environment"]
+            env.update(parallel_image()["environment"])
+            env["packages"]["vllm"] = "0.10.2"
+            env["cli_diagnostics"]["vllm_server_help"]["available_flags"].append("--worker-cls")
+            if ranked_sites:
+                key = selected["server_id"]
+                ids = [2 * i, 2 * i + 1]
+                card = observations[key]["gpus"][0]
+                observations[key]["gpus"] = [{**card, "index": n, "uuid": "GPU-" + str(UUID(int=n + 1))} for n in ids]
+                servers[key]["policy"]["approvable_gpu_ids"] = ids
+                query["single_node_gpu_count"] = 2
         if defect == "ranked-four":
             cards = observations["node-0"]["gpus"]
             cards.extend({**cards[0], "index": i} for i in range(2, 8))
@@ -154,7 +165,8 @@ def test_measured_placements_use_one_client_and_engine_and_archive_exact_scope(t
             if not (i and defect == "warmup"):
                 case["warmup_payload_digests"] = [digest(benchmark.payload(base, length, workload, f"{case['concurrency']}:warmup-{j}",
                                                   benchmark.model_vocabulary(model))) for j in range(2)]
-            if ranked and not (defect == "ranked-missing" and option["topology"] == "single_node_pp"):
+            if ranked and not (option["topology"] == "single_node_pp" and
+                               (defect == "ranked-missing" or defect == "ranked-sites-missing" and i == 1)):
                 record_layout_probe(plan, option["parallel_layout"], result, launch)
                 if option["topology"] == "single_node_pp":
                     for row in case["rows"]:
@@ -180,7 +192,8 @@ def test_measured_placements_use_one_client_and_engine_and_archive_exact_scope(t
         for option in [final["preferred"], *final["alternatives"]]]
     if reason:
         if ranked:
-            missing = next(o for o in (final["preferred"], *final["alternatives"]) if o["topology"] == "single_node_pp")
+            missing = next(o for o in (final["preferred"], *final["alternatives"]) if o["topology"] == "single_node_pp"
+                           and (not ranked_sites or o["nodes"][0]["server_id"] == "node-1"))
             assert missing["observed_baseline"]["reason"] == "parallel_execution_unverified"
             assert report["tested_layouts"] == report["total_layouts"] - 1 and report["status"] == "awaiting_tests"
         else:
@@ -197,7 +210,11 @@ def test_measured_placements_use_one_client_and_engine_and_archive_exact_scope(t
             types = {"single_node_tp", "single_node_pp", "single_node_dcp"}
             assert report["single_node_gpu_count"] == 4 and report["unmeasured_topologies"] == ["single_node_mixed", "single_node_pcp"]
             assert report["winner"]["parallel"]["pipeline_parallel_size"] == report["winner"]["parallel"]["tensor_parallel_size"] == 2
-        assert len(eligible) == report["tested_layouts"] == len(types)
+        if ranked_sites:
+            types = {"single_node_tp", "single_node_pp"}
+            assert {r["server_id"] for r in report["results"]} == set(servers)
+            assert all({r["topology"] for r in report["results"] if r["server_id"] == server} == types for server in servers)
+        assert len(eligible) == report["tested_layouts"] == len(types) * (2 if ranked_sites else 1)
         assert {o["topology"] for o in eligible} == types
         assert report["winner"]["topology"] == "single_node_pp"
         for option in eligible:

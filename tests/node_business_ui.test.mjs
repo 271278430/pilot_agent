@@ -1745,6 +1745,12 @@ test('calibrated trials submit separate reviews and layout decisions stay tied t
   archivedReport={...archivedReport,results:ranked,winner:ranked[0]}
   await entryButton().props.onClick()
   assert.ok(text(archive.render()).includes('TP 1 · PP 2')&&text(archive.render()).includes(tr('独立请求的 rank 记录')))
+  const rankedSites=ranked.map((row,i)=>({...row,server_id:peers[i].server_id}))
+  archivedReport={...archivedReport,comparison_scope:'across_servers',server_ids:['site-0','site-1'],results:rankedSites,winner:rankedSites[0]}
+  await entryButton().props.onClick()
+  assert.ok(text(archive.render()).includes(tr('同负载跨服务器比较'))&&text(archive.render()).includes('TP 1 · PP 2'))
+  assert.ok(rankedSites.every(row=>text(archive.render()).includes(row.rank_evidence_sha256)))
+  archivedReport={...archivedReport,comparison_scope:'within_server',server_ids:undefined,results:ranked,winner:ranked[0]}
   archivedReport={...archivedReport,single_node_gpu_count:2}
   await entryButton().props.onClick();assert.ok(text(archive.render()).includes(tr('单机 GPU 数')+' 2'))
   archivedReport={...archivedReport,single_node_gpu_count:8}

@@ -40,8 +40,6 @@ def attach_layout_comparison(advice, runs, *, server_ids=()):
     calibration = advice.get("calibration") or {}
     targets = [t for t in calibration.get("targets", []) if t.get("proposal_template")]
     site = len({o["nodes"][0]["server_id"] for o in eligible} | {t["server_id"] for t in targets}) > 1
-    if site:
-        eligible = [o for o in eligible if o["topology"] in ("single_gpu", "single_node_tp")]
     engine = advice.get("comparison_engine")
     if not engine and not site:
         engines = {o["engine"] for o in eligible} | {t["engine"] for t in targets}
