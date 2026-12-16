@@ -278,12 +278,14 @@ def test_single_export_is_admitted_for_both_roles_and_frozen_widths(exported_sit
     f.scope["plan_digest"] = frozen["plan_digest"]
     f.docker.rows[f.docker.holder]["Config"]["Labels"]["pilot.pd.plan"] = frozen["plan_digest"]
     monkeypatch.setattr(pd_site_docker.worker, "musa_capacity", lambda: (dict.fromkeys(range(4), 10000), set()))
+    installed_folders = {checksum: tmp_path / str(index) for index, checksum in enumerate(archives)}
     for checksum, entries in archives.items():
-        write_sources(f.state / "docker-candidates" / checksum, entries)
+        write_sources(installed_folders[checksum], entries)
     monkeypatch.setattr(site_bundle, "_trusted", lambda *_, **__: None)
     def installed(state, archive_sha256, role, *, with_pins):
         assert with_pins
-        files = site_bundle._installed(state / "docker-candidates" / archive_sha256, archive_sha256)
+        assert state == f.state
+        files = site_bundle._installed(installed_folders[archive_sha256], archive_sha256)
         pins = {name.split("/", 1)[1]: item["candidate_sha256"] for name, item in files.items() if name.startswith(role + "/")}
         return {name: f"/installed/{archive_sha256}/{role}/{name}" for name in pins}, pins
     monkeypatch.setattr(site_bundle, "verified_sources", installed)
