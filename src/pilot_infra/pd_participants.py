@@ -3,6 +3,21 @@
 import re
 
 
+CROSS_DP_SITE_SCOPE = "内置站点的逐请求采集器目前只支持单个 DP 组。单组配方仍需通过模型、设备和传输审阅。"
+CROSS_DP_REQUEST_EVIDENCE = {
+    "prefill": (
+        "把请求和 bootstrap room 对应到实际选中的 Prefill 组，核对显式组号、启用的 room 路由规则或按 room 查询的结果。",
+        "核对每个参与 rank 唯一登记的进程、GPU、传输端点和最终发送记录。",
+        "核对同一时间窗口内其余 Prefill 组没有为该请求发送。",
+    ),
+    "decode": (
+        "把同一请求和 bootstrap room 对应到实际选中的 Decode 组、传输会话和已注册的目标缓冲区。",
+        "核对目标 GPU 收到的 K/V、辅助槽内容及 Decode 对该请求的提交。",
+        "核对同一时间窗口内其余 Decode 组没有为该请求接收或提交。",
+    ),
+}
+
+
 def prefill_state_requirements(manifest, scope, gpus):
     """Bind the independent per-rank state inventory to the reviewed model, image and node."""
     fields = {"schema_version", "inspection_complete", "image_digest", "model_digest", "node_identity", "ranks"}
@@ -48,39 +63,65 @@ def device_partition(value):
     return groups
 
 
+def reviewed_node_partition(plan_digest, dp_size, node, row):
+    try:
+        layout = row["pd_device_partition"]
+        if (not isinstance(layout, dict) or type(layout.get("schema_version")) is not int
+                or layout["schema_version"] != 1 or layout.get("inspection_complete") is not True
+                or not isinstance(plan_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", plan_digest)
+                or layout.get("plan_digest") != plan_digest or layout.get("role") != node["role"]
+                or row["server_id"] != node["server_id"] or type(dp_size) is not int or not 1 <= dp_size <= 8):
+            return None
+        for field, pattern in (("node_identity", r"[a-f0-9]{64}"), ("model_digest", r"[a-f0-9]{64}"),
+                               ("image_digest", r"sha256:[a-f0-9]{64}"), ("executor_epoch", r"[a-f0-9]{32}")):
+            if (not isinstance(row.get(field), str) or not re.fullmatch(pattern, row[field])
+                    or layout.get(field) != row[field]):
+                return None
+        physical = layout.get("physical_gpu_ids")
+        if (not isinstance(physical, list) or any(type(n) is not int for n in physical)
+                or physical != node["gpu_ids"]):
+            return None
+        groups = device_partition(layout.get("groups"))
+        if len(groups) == dp_size and set.union(*groups.values()) == set(range(len(physical))):
+            return groups
+    except (KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
 def reviewed_device_partitions(task):
     """Read both inspector inventories from the review, never from transfer evidence."""
     try:
         plan = task["plan"]
-        dp_size = plan["pd_parallel"]["dp_size"]
-        if plan.get("pd_runtime") is None or type(dp_size) is not int or not 1 <= dp_size <= 8:
-            return None
         reviewed = task["review"]["scope"]["nodes"]
-        if not isinstance(reviewed, list) or len(reviewed) != 2:
+        if plan.get("pd_runtime") is None or not isinstance(reviewed, list) or len(reviewed) != 2:
             return None
         partitions = {}
         for node in plan["nodes"]:
             row = next(row for row in reviewed if row["server_id"] == node["server_id"])
-            layout = row.get("pd_device_partition")
-            if (not isinstance(layout, dict) or type(layout.get("schema_version")) is not int
-                    or layout["schema_version"] != 1 or layout.get("inspection_complete") is not True
-                    or not isinstance(layout.get("plan_digest"), str)
-                    or not re.fullmatch(r"[a-f0-9]{64}", layout["plan_digest"])
-                    or layout["plan_digest"] != task["plan_digest"] or layout.get("role") != node["role"]):
-                return None
-            for field, pattern in (("node_identity", r"[a-f0-9]{64}"), ("model_digest", r"[a-f0-9]{64}"),
-                                   ("image_digest", r"sha256:[a-f0-9]{64}"), ("executor_epoch", r"[a-f0-9]{32}")):
-                if (not isinstance(row.get(field), str) or not re.fullmatch(pattern, row[field])
-                        or layout.get(field) != row[field]):
-                    return None
-            physical = layout.get("physical_gpu_ids")
-            if (not isinstance(physical, list) or any(type(n) is not int for n in physical)
-                    or physical != node["gpu_ids"]):
-                return None
-            groups = device_partition(layout.get("groups"))
-            if len(groups) != dp_size or set.union(*groups.values()) != set(range(len(physical))):
+            groups = reviewed_node_partition(task["plan_digest"], plan["pd_parallel"]["dp_size"], node, row)
+            if groups is None:
                 return None
             partitions[node["role"]] = groups
         return partitions if set(partitions) == {"prefill", "decode"} else None
     except (KeyError, TypeError, ValueError, StopIteration):
         return None
+
+
+def cross_dp_review(plan, plan_digest=None, inventories=()):
+    dp_size = (plan.get("pd_parallel") or {}).get("dp_size", 1)
+    if plan["mode"] != "sglang_pd" or dp_size <= 1:
+        return {}
+    roles = []
+    for node in plan["nodes"]:
+        matches = [r for r in inventories if isinstance(r, dict) and r.get("server_id") == node["server_id"]]
+        groups = (reviewed_node_partition(plan_digest, dp_size, node, matches[0])
+                  if plan.get("pd_runtime") and len(matches) == 1 else None)
+        roles.append({"role": node["role"], "server_id": node["server_id"], "configured_gpu_ids": node["gpu_ids"],
+                      "reviewed_groups": [{"attention_dp_rank": rank, "gpu_ids": [node["gpu_ids"][i] for i in sorted(groups[rank])]}
+                                          for rank in sorted(groups)] if groups else None,
+                      "required_request_evidence": list(CROSS_DP_REQUEST_EVIDENCE[node["role"]])})
+    return {"cross_dp_review": {"dp_size": dp_size, "runtime_configured": plan.get("pd_runtime") is not None,
+                                "builtin_site_scope": CROSS_DP_SITE_SCOPE,
+                                "required_source_evidence": "按角色核对本次进程实际加载的源码版本，覆盖 room 选组、rank 映射、缓冲区注册、数据传输与状态帧。",
+                                "roles": roles}}

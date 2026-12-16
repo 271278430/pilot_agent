@@ -3271,6 +3271,44 @@ test('site enrollment downloads each reviewed node in the selected language and 
  }
 })
 
+test('cross-DP preparation and review display the configured GPUs, verified groups and request evidence for each role',async()=>{
+ const id='a'.repeat(32),plan={mode:'sglang_pd',title:'DP2',nodes:[
+   {role:'prefill',server_id:'left',gpu_ids:[1,3],ports:{api:31001}},
+   {role:'decode',server_id:'right',gpu_ids:[2,6],ports:{api:31002}}]}
+ const task={id,status:'draft',plan,plan_digest:'c'.repeat(64)}
+ const source='核对每个参与 rank 唯一登记的进程、GPU、传输端点和最终发送记录。'
+ const target='核对目标 GPU 收到的 K/V、辅助槽内容及 Decode 对该请求的提交。'
+ const scope='内置站点的逐请求采集器目前只支持单个 DP 组。单组配方仍需通过模型、设备和传输审阅。'
+ const loaded='按角色核对本次进程实际加载的源码版本，覆盖 room 选组、rank 映射、缓冲区注册、数据传输与状态帧。'
+ const review={dp_size:2,runtime_configured:true,builtin_site_scope:scope,required_source_evidence:loaded,roles:plan.nodes.map((node,i)=>({
+   role:node.role,server_id:node.server_id,configured_gpu_ids:node.gpu_ids,required_request_evidence:[i?target:source],
+   reviewed_groups:i?null:[{attention_dp_rank:0,gpu_ids:[3]},{attention_dp_rank:1,gpu_ids:[1]}]}))}
+ for(const language of ['zh','en']){
+   const label=s=>language==='en'?english[s]:s
+   const detail=fixture(op=>{
+     assert.equal(op,'distributed-inspect')
+     return {ok:true,value:{task_id:id,integrity:true,status:'draft',mode:plan.mode,nodes:[],cross_dp_review:review}}
+   },'DistributedPreparation',{taskId:id},language)
+   const workbench=fixture(op=>{
+     if(op==='resource-catalog')return {ok:true,value:{servers:[],assets:{models:[],images:[]}}}
+     if(op==='distributed-catalog')return {ok:true,value:[task]}
+     assert.equal(op,'distributed-review')
+     return {ok:true,value:{task,review_digest:null,preflight:{ready_for_review:true,ready_for_execution:false,cross_dp_review:review}}}
+   },'DistributedWorkbench',{},language)
+   detail.render();workbench.render();await settle()
+   await nodes(workbench.render()).find(n=>n.type==='button'&&text(n)===label('重新预检')).props.onClick()
+   for(const ui of [detail,workbench]){
+     const results=nodes(ui.render()).find(n=>n.type==='details'&&n.children.some(c=>c?.type==='summary'&&text(c).includes(label('跨 DP 请求取证'))))
+     assert.ok(text(results).includes(label('已填写运行配方'))&&text(results).includes(label(scope)))
+     assert.ok(text(results).includes(label(loaded)))
+     const [prefill,decode]=nodes(results).filter(n=>n.type==='section')
+     assert.ok(text(prefill).includes('Prefill · left')&&text(prefill).includes('DP 0 → GPU 3 / DP 1 → GPU 1')&&text(prefill).includes(label(source)))
+     assert.ok(text(decode).includes('Decode · right')&&text(decode).includes('2, 6')&&text(decode).includes(label('待核验该角色的设备分组清单'))&&text(decode).includes(label(target)))
+     assert.equal(nodes(ui.render()).find(n=>n.type==='button'&&text(n)===label('批准并启动此方案')),undefined)
+   }
+ }
+})
+
 test('PD review shows the inventory and admission result on each node before offering a launch',async()=>{
  const id='a'.repeat(32),digest='b'.repeat(64)
  const plan={title:'PD',mode:'sglang_pd',nodes:[

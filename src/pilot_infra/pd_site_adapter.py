@@ -16,7 +16,7 @@ from .node_authority import require_operation
 from .node_source import node_source
 from .pd_capacity import head_slice_eligible
 from .pd_online_client import PDOnlineClient
-from .pd_participants import prefill_state_requirements
+from .pd_participants import CROSS_DP_SITE_SCOPE, prefill_state_requirements
 from .pd_site_check import ssh_route_status
 from .pd_site_probe import CONCURRENT_PROTOCOL, ONLINE_PROTOCOLS, probe_body, verified_probe_reply
 from .pd_site_protocol import (
@@ -482,13 +482,14 @@ class PDSiteAdapter(PDOnlineClient):
         nodes = {n["role"]: n for n in task["plan"]["nodes"]}
         unequal = len(nodes["prefill"]["gpu_ids"]) != len(nodes["decode"]["gpu_ids"])
         scope = task["review"]["scope"]
-        if ((task["plan"].get("pd_parallel") or {}).get("dp_size", 1) != 1
-                or ("pd_aux_protocol" in scope) != (task["plan"].get("pd_aux_protocol") is not None)
+        if (task["plan"].get("pd_parallel") or {}).get("dp_size", 1) != 1:
+            raise UnsupportedSiteObservation(CROSS_DP_SITE_SCOPE)
+        if (("pd_aux_protocol" in scope) != (task["plan"].get("pd_aux_protocol") is not None)
                 or scope.get("pd_aux_protocol") != task["plan"].get("pd_aux_protocol") or unequal and
                 (not head_slice_eligible(task["plan"], scope.get("kv_shard_layout"))
                  or checked.get("kv_shard_layout") != scope["kv_shard_layout"]
                  or head_slice_scope(scope["kv_shard_layout"], aux_protocol=task["plan"].get("pd_aux_protocol"))["head_slice_sources"] != scope.get("head_slice_sources"))):
-            raise UnsupportedSiteObservation("当前 PD 逐请求采集器需要一个 DP 组，不等宽 TP 还需要与审阅一致的头切片布局和辅助传输协议。")
+            raise UnsupportedSiteObservation("不等宽 TP 需要与审阅一致的头切片布局和辅助传输协议。")
         if task["plan"].get("pd_online_serving") and any(row.get("platform") != "musa" for row in checked["nodes"]):
             raise UnsupportedSiteObservation("当前在线 PD 站点适配器需要两组已登记的 MUSA 设备。")
         protocol = task["plan"].get("pd_online_protocol")

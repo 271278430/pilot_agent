@@ -495,6 +495,11 @@ def test_multi_dp_requirements_are_recorded_but_cannot_render_legacy_recipe(tmp_
     assert service.create(value)["id"] == task["id"]
     result = service.preflight(value)
     assert not result["ready_for_review"] and not result["ready_for_execution"]
+    review = result["cross_dp_review"]
+    assert review["dp_size"] == 8 and not review["runtime_configured"]
+    assert all(row["reviewed_groups"] is None and row["configured_gpu_ids"] == list(range(8)) for row in review["roles"])
+    assert "cross_dp_review" not in service.preflight(plan())
+    assert "cross_dp_review" not in service.preflight({**value, "pd_parallel": {**value["pd_parallel"], "dp_size": 1}})
     assert any("逐请求参与设备" in issue for issue in result["issues"])
     with pytest.raises(ValueError, match="仅记录需求"):
         render_commands(value)
@@ -525,6 +530,7 @@ def test_agent_inspects_one_draft_without_exposing_connections_or_mutating_it(tm
     assert preparations[0]["server_cli"]["action"] == "complete_runtime_recipe"
     assert "router_cli" in preparations[0] and "router_cli" not in preparations[1]
     assert result["integrity"] and result["pd_parallel"] == parallel_requirements()
+    assert not result["cross_dp_review"]["runtime_configured"]
     assert result["status"] == "draft" and result["ready_for_execution"] is False
     assert "正式启动和独立验收" in result["formal_execution_blocker"]
     assert result["nodes"][0]["registered_model_label"] == "35B fixture"

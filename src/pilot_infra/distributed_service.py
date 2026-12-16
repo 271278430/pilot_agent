@@ -49,7 +49,7 @@ from .pd_capacity import (
     sglang_attention_layout,
     shard_transfer_blocker,
 )
-from .pd_participants import reviewed_device_partitions
+from .pd_participants import CROSS_DP_SITE_SCOPE, cross_dp_review, reviewed_device_partitions, reviewed_node_partition
 from .pd_site_probe import ONLINE_PROTOCOL
 from .rdma_topology import mapped_paths
 from .resource_assessment import (
@@ -558,7 +558,8 @@ class DistributedService:
             blockers = ["Ray 模型推理需要选用已登记的 CUDA Ray 站点。"]
         if plan.pd_parallel is not None:
             blockers.append("执行并行配方需要核验本次环境、角色分组及每个请求实际参与的设备。")
-        return {"plan": plan.model_dump(), "nodes": nodes, "issues": issues,
+        raw = plan.model_dump()
+        return {"plan": raw, "nodes": nodes, "issues": issues, **cross_dp_review(raw),
                 **({"kv_shard_layout": shards} if shards else {}),
                 "ready_for_review": not issues, "ready_for_execution": False,
                 "execution_blockers": blockers,
@@ -745,7 +746,7 @@ class DistributedService:
 
     def inspect_for_agent(self, args, *, session_id=None):
         """Give the agent a bounded summary without node addresses or paths."""
-        from .pd_site_adapter import last_site_review
+        from .pd_site_adapter import PDSiteAdapter, last_site_review
 
         request = DistributedInspection.model_validate(args)
         task = self.get(request.task_id)
@@ -851,6 +852,21 @@ class DistributedService:
             baselines = matching_baselines(db, baseline_targets)
         archived = self._archived_observations(request, task, plan)
         site_review = last_site_review(task)
+        cross_dp = {}
+        if task.get("status") == "draft" and plan.pd_parallel and plan.pd_parallel.dp_size > 1:
+            review = task.get("review")
+            scope = review.get("scope") if isinstance(review, dict) else None
+            inventories = []
+            if isinstance(scope, dict) and scope.get("plan_digest") == task["plan_digest"] and review.get("digest") == digest(scope):
+                if isinstance(scope.get("nodes"), list) and len(scope["nodes"]) == 2:
+                    inventories = scope["nodes"]
+            elif site_review:
+                saved = task["last_site_review"].get("dp_inventories")
+                verified = [r["server_id"] for r in site_review["site_checks"] if r["inventory"] == "verified"]
+                if isinstance(saved, list) and len(saved) <= 2:
+                    inventories = [r for r in saved if isinstance(r, dict) and r.get("server_id") in verified]
+            cross_dp = cross_dp_review(task["plan"], task["plan_digest"], inventories)
+        cross_dp_blocker = CROSS_DP_SITE_SCOPE if cross_dp and type(self.adapter) is PDSiteAdapter else None
         ray_result = {}
         if plan.ray_site and self.verified_evidence(task, task.get("evidence")):
             records = task["evidence"]["ray"]["workers"]
@@ -871,6 +887,7 @@ class DistributedService:
             "pd_transport": plan.pd_transport if plan.mode == "sglang_pd" else None,
             "nodes": nodes,
             **({"last_site_review": site_review} if site_review is not None else {}),
+            **cross_dp,
             **({"kv_shard_layout": shards} if shards else {}),
             **ray_result,
             **archived,
@@ -884,7 +901,8 @@ class DistributedService:
             "ready_for_execution": False,
             "formal_execution_blocker": ("需要审阅独占 Ray 网络和 CUDA 卡。" if plan.ray_site else
                                          "Ray 模型推理需要选用已登记的 CUDA Ray 站点。" if plan.mode != "sglang_pd"
-                                          else shard_transfer_blocker(shards) if shards and not head_slice_eligible(task["plan"], shards) else self.execution_blocker),
+                                          else shard_transfer_blocker(shards) if shards and not head_slice_eligible(task["plan"], shards)
+                                          else self.execution_blocker or cross_dp_blocker),
             "limitations": ["准备检查使用已登记资产和整机观测；模型标签是当前登记名称。",
                             "试跑回执用于诊断；正式部署还需受管启动和独立请求验收。"],
         }
@@ -1049,6 +1067,9 @@ class DistributedService:
                 if (not isinstance(facts, dict) or set(facts) != fields
                         or not isinstance(facts["pd_site_binding"], dict) or not facts["pd_site_binding"]):
                     raise ValueError("站点独立观测缺少审阅所需的身份或清单")
+                if checked.get("cross_dp_review") and reviewed_node_partition(
+                        task["plan_digest"], task["plan"]["pd_parallel"]["dp_size"], node, {**row, **facts}) is None:
+                    raise ValueError("站点独立观测的模型状态或设备分组与当前草稿不匹配")
             except (KeyError, OSError, ValueError) as error:
                 if not report_checks:
                     raise
@@ -1060,7 +1081,9 @@ class DistributedService:
             observed[node["server_id"]] = facts
             checks.append(site_check_row(node, "verified"))
         if len(observed) != len(reports):
-            return {**checked, "site_checks": checks, "ready_for_execution": False,
+            nodes = [{**row, "pd_device_partition": observed[row["server_id"]]["pd_device_partition"]}
+                     if checked.get("cross_dp_review") and row["server_id"] in observed else row for row in checked["nodes"]]
+            return {**checked, "nodes": nodes, "site_checks": checks, "ready_for_execution": False,
                     "execution_blockers": list(dict.fromkeys(r["issue"] for r in checks if "issue" in r))}
         return {**checked, **({"site_checks": checks} if report_checks else {}),
                 "nodes": [{**row, **observed[row["server_id"]]} for row in checked["nodes"]]}
@@ -1167,6 +1190,7 @@ class DistributedService:
     def _finish_review(self, task, checked, *, review=None, enrollment=None):
         from .pd_site_adapter import last_site_review
 
+        checked = {**checked, **cross_dp_review(task["plan"], task["plan_digest"], checked.get("nodes", ()))}
         with self.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
             current = json.loads(db.execute("SELECT data FROM pd_tasks WHERE id=?", (task["id"],)).fetchone()[0])
@@ -1177,6 +1201,10 @@ class DistributedService:
             if "site_checks" in checked:
                 current["last_site_review"] = {"task_id": current["id"], "plan_digest": current["plan_digest"],
                     "review_revision": current["review_revision"], "checked_at": self.clock(), "site_checks": checked["site_checks"]}
+                if review is None and checked.get("cross_dp_review"):
+                    fields = ("server_id", "node_identity", "model_digest", "image_digest", "executor_epoch", "pd_device_partition")
+                    current["last_site_review"]["dp_inventories"] = [
+                        {key: row[key] for key in fields} for row in checked["nodes"] if row.get("pd_device_partition")]
                 if last_site_review(current) is None:
                     raise ValueError("站点独立观测缺少审阅所需的身份或清单")
             if review is not None:

@@ -1257,6 +1257,100 @@ def test_last_pair_review_is_bound_to_the_draft_and_readable_without_contacting_
     assert len(runtime.calls) == before
 
 
+def test_cross_dp_draft_reads_each_reviewed_role_without_granting_a_run(host_site, tmp_path, capsys):
+    from pilot_infra.distributed_recipes import render_commands
+    from pilot_infra.pd_participants import CROSS_DP_SITE_SCOPE
+    from pilot_infra.pd_site_adapter import load_pd_site_adapter, site_check_row
+    from tests.test_pd_runtime_recipe import runtime_plan
+
+    call, data, runtime, _ = host_site
+    draft = plan(runtime_plan())
+    draft["pd_parallel"].update(dp_size=2, ep_size=2)
+    for node, gpus in zip(draft["nodes"], ([1, 3], [2, 6]), strict=True):
+        node["gpu_ids"] = gpus
+        server = data.registry.get(node["server_id"])
+        server["policy"].update(approvable_gpu_ids=gpus, network_ports=list(node["ports"].values()))
+        observation = data.infra.resources.latest(node["server_id"])
+        observation["gpus"] = [{**observation["gpus"][0], "index": gpu, "uuid": f"gpu-{gpu}"} for gpu in gpus]
+    commands = render_commands(draft)
+    for image in data.infra.assets.read()["images"]:
+        flags = image["environment"]["cli_diagnostics"]
+        flags["sglang_server_help"]["available_flags"] = sorted({
+            arg for role in ("prefill", "decode") for arg in commands[role] if arg.startswith("--")})
+        flags["sglang_router_help"]["available_flags"] = sorted({arg for arg in commands["router"] if arg.startswith("--")})
+    task_id = call("create", **draft)["id"]
+    static = call("preflight", **draft)
+    assert static["ready_for_review"], static["issues"]
+    requirements = static["cross_dp_review"]
+    assert requirements["runtime_configured"] and all(row["reviewed_groups"] is None for row in requirements["roles"])
+    prefill, decode = requirements["roles"]
+    assert "bootstrap room" in prefill["required_request_evidence"][0] and "最终发送" in prefill["required_request_evidence"][1]
+    assert "传输会话" in decode["required_request_evidence"][0] and "辅助槽" in decode["required_request_evidence"][1]
+    assert "其余 Prefill" in prefill["required_request_evidence"][2] and "其余 Decode" in decode["required_request_evidence"][2]
+
+    def inventory(action, reply):
+        assert action == "inventory"
+        scope = reply["scope"]
+        node = next(n for n in draft["nodes"] if n["role"] == scope["role"])
+        if scope["role"] == "decode" and missing_decode:
+            return
+        reply["result"]["pd_device_partition"] = {
+            **{k: v for k, v in scope.items() if k != "server_id"}, "schema_version": 1, "inspection_complete": True,
+            "physical_gpu_ids": node["gpu_ids"], "groups": [{"attention_dp_rank": i, "logical_gpus": [1-i]} for i in range(2)]}
+
+    runtime.mutate = inventory
+    for missing_decode in (True, False, True):
+        reviewed = call("review", task_id=task_id)
+        checked = reviewed["preflight"]
+        assert not checked["ready_for_execution"] and reviewed["review_digest"] is None
+        result = checked["cross_dp_review"]
+        assert result["builtin_site_scope"] == CROSS_DP_SITE_SCOPE
+        source, target = (row["reviewed_groups"] for row in result["roles"])
+        assert source == [{"attention_dp_rank": 0, "gpu_ids": [3]}, {"attention_dp_rank": 1, "gpu_ids": [1]}]
+        if missing_decode:
+            assert target is None and checked["site_checks"][1]["issue_code"] == "inventory_unconfirmed"
+        else:
+            assert target == [{"attention_dp_rank": 0, "gpu_ids": [6]}, {"attention_dp_rank": 1, "gpu_ids": [2]}]
+            assert CROSS_DP_SITE_SCOPE in checked["execution_blockers"]
+        before = len(runtime.calls)
+        inspected = call("inspect", task_id=task_id)
+        assert result == inspected["cross_dp_review"] and inspected["formal_execution_blocker"] == CROSS_DP_SITE_SCOPE
+        agent = data.infra.call_tool("distributed_inspect", "session", "infra-lead", {"task_id": task_id})
+        assert agent["cross_dp_review"] == result
+        business(["--root", str(tmp_path), "distributed", "inspect", "--task-id", task_id])
+        assert json.loads(capsys.readouterr().out)["cross_dp_review"] == result
+        with pytest.raises(ValueError):
+            call("start", task_id=task_id, expected_digest="a"*64)
+        assert len(runtime.calls) == before and not lock_count(data)
+    old = data.get(task_id)
+    for stale in (True, False):
+        if stale:
+            old["last_site_review"]["dp_inventories"][0]["pd_device_partition"]["executor_epoch"] = "c"*32
+        else:
+            del old["last_site_review"]["dp_inventories"]
+        with data.store.db() as db:
+            db.execute("UPDATE pd_tasks SET data=? WHERE id=?", (json.dumps(old), task_id))
+        assert all(row["reviewed_groups"] is None for row in call("inspect", task_id=task_id)["cross_dp_review"]["roles"])
+
+    builtin = load_pd_site_adapter(tmp_path)
+    class CustomAdapter:
+        def __getattr__(self, name):
+            return getattr(builtin, name)
+
+        def preflight(self, candidate, checked):
+            return [site_check_row(node, "verified", "verified") for node in candidate["plan"]["nodes"]]
+
+    missing_decode = False
+    custom = DistributedService(data.infra, adapter=CustomAdapter())
+    approved = custom.review(task_id)
+    assert approved["review_digest"] and approved["preflight"]["ready_for_execution"]
+    assert "dp_inventories" not in approved["task"]["last_site_review"]
+    read = custom.inspect_for_agent({"task_id": task_id})
+    assert read["cross_dp_review"] == approved["preflight"]["cross_dp_review"]
+    assert all(row["reviewed_groups"] for row in read["cross_dp_review"]["roles"])
+    assert read["formal_execution_blocker"] is None and not lock_count(data)
+
+
 def test_cli_formal_start_uses_same_owner_host_and_exact_review(tmp_path, monkeypatch, capsys):
     calls = []
     def owner(root, api, operation, payload, **options):

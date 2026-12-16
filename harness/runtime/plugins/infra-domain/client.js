@@ -1326,6 +1326,7 @@ window.__ModuleLoader__.load({
             data.last_site_review&&siteReviewDetails(data.last_site_review.site_checks,data.last_site_review.checked_at),
             rayCapacity(data.mode,data.ray_capacity),
             shardDetails(data.kv_shard_layout),
+            crossDPDetails(data.cross_dp_review),
             !rayRun&&(data.formal_execution_blocker||!data.formal_run)&&h('p',{className:'infra-meta'},T(data.formal_execution_blocker??'正式跨机推理待验收')),
             rayRun,
             data.mode==='sglang_pd'&&formalPDRun(data.formal_run,data.pd_decode_radix_cache,data.pd_transport,data.pd_aux_protocol),
@@ -2467,6 +2468,22 @@ window.__ModuleLoader__.load({
           h(SavedLayoutDecisions,{openTask,updated:savedDecision,conversation}))
       }
       const siteReviewStates=localizedMap({verified:'已确认',unconfirmed:'未确认',unchecked:'尚未检查'})
+      function crossDPDetails(review) {
+        if(!review)return null
+        return h('details',{className:'infra-evidence'},
+          h('summary',null,T('跨 DP 请求取证')+' · '+T('DP 数量')+' '+review.dp_size),
+          h('p',null,T(review.runtime_configured?'已填写运行配方':'待补齐运行配方')),
+          h('p',null,T(review.builtin_site_scope)),
+          h('p',null,T(review.required_source_evidence)),
+          ...review.roles.map(row=>h('section',{key:row.role},
+            h('h4',null,(row.role==='prefill'?'Prefill':'Decode')+' · '+row.server_id),
+            h('p',null,T('草稿所选 GPU')+' · '+row.configured_gpu_ids.join(', ')),
+            row.reviewed_groups?h('p',null,T('已核验的设备分组')+' · '+row.reviewed_groups.map(group=>
+              'DP '+group.attention_dp_rank+' → GPU '+group.gpu_ids.join(', ')).join(' / ')):
+              h('p',null,T('待核验该角色的设备分组清单')),
+            h('p',null,T('该角色待核对的请求证据')),
+            h('ul',null,...row.required_request_evidence.map(item=>h('li',{key:item},T(item)))))))
+      }
       function validSiteRows(rows,nodes) {
         return Array.isArray(rows)&&rows.length===2&&Array.isArray(nodes)&&nodes.length===2&&
           ['prefill','decode'].every(role=>{
@@ -2967,6 +2984,7 @@ window.__ModuleLoader__.load({
           result&&h('section',null,h('h3',null,result.ready_for_review?T('静态条件已满足'):T('静态条件待处理')),h('p',null,T('方案：')+(result.plan?.title??'')),...(result.issues??[]).map((x,i)=>h('p',{key:i},domainDiagnostic(x))),...(result.execution_blockers??[]).map((x,i)=>h('p',{key:'block-'+i,className:'infra-meta'},T('执行待完成：')+T(x))),...(result.limitations??[]).map((x,i)=>h('p',{key:'limit-'+i,className:'infra-meta'},T(x))),
             !result.approval&&rayCapacity(result.plan?.mode,result.nodes?.find(n=>n.capacity_inputs)?.capacity_inputs),
             shardDetails(result.kv_shard_layout),
+            crossDPDetails(result.cross_dp_review),
             siteReviewDetails(result.siteChecks),
             !result.approval&&result.plan?.pd_decode_radix_cache===true&&h('p',null,T('本方案启用 Decode 设备前缀缓存')),
             result.plan?.pd_page_size>1&&h('p',null,T('每个 KV 页的 token 数')+' '+result.plan.pd_page_size),
