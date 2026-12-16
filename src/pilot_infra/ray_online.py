@@ -20,6 +20,7 @@ else:
 CHAT = "ray-chat-sse-v1"
 TEXT = "ray-sse-v1"
 TERMINAL_STATUS = {"engine_error": "failed", "client_cancelled": "cancelled"}
+UNPUBLISHED_FILES = {"arm.pending", "disarmed.pending", "renew"}
 
 
 def encoded(value):
@@ -83,6 +84,10 @@ def locked(path):
         yield
 
 
+def contains_only(directory, names):
+    return all(path.name in names and path.is_file() for path in directory.iterdir())
+
+
 def arm(root, config, key):
     fields = {"attempt", "request_id", "service_id", "deadline", "max_tokens", "wire_sha256"}
     if (set(key) != fields or type(key["deadline"]) not in (int, float) or not math.isfinite(key["deadline"])
@@ -94,9 +99,16 @@ def arm(root, config, key):
     with locked(root / ".lock"):
         objects = [p for p in root.iterdir() if p.is_dir()]
         directory = root / key["attempt"]
+        registration = directory / "arm.json"
+        renewal = directory / "renew"
         if directory.exists():
-            if (directory / "disarmed.json").is_file() or load(directory / "arm.json") != key:
+            if (directory / "disarmed.json").exists() or not registration.is_file() or load(registration) != key:
                 raise ValueError("Ray attempt identity changed")
+            if not renewal.is_file():
+                if not contains_only(directory, {"arm.json", "renew"}):
+                    raise ValueError("Original Ray attempt may already have been dispatched")
+                with renewal.open("a"):
+                    pass
             return {"armed": True}
         if len(objects) >= 4096:
             raise ValueError("Ray request ledger exhausted")
@@ -104,7 +116,12 @@ def arm(root, config, key):
         for entry in objects:
             if (entry / "disarmed.json").is_file():
                 continue
-            prior = load(entry / "arm.json")
+            prior_registration = entry / "arm.json"
+            if not prior_registration.is_file():
+                if contains_only(entry, UNPUBLISHED_FILES):
+                    continue
+                raise ValueError("Ray attempt has records without its registration")
+            prior = load(prior_registration)
             if (prior["service_id"], prior["request_id"]) == (key["service_id"], key["request_id"]):
                 raise ValueError("Ray request already has an original attempt")
             if not (entry / "settled").exists() and (prior["deadline"] > time.time() or (entry / "claim").exists()):
@@ -112,8 +129,8 @@ def arm(root, config, key):
         if active >= config["max_concurrency"]:
             raise ValueError("Ray request concurrency exhausted")
         directory.mkdir(mode=0o700)
-        save(directory / "arm.json", key)
-        (directory / "renew").touch()
+        renewal.touch()
+        save(registration, key)
     return {"armed": True}
 
 
@@ -127,16 +144,20 @@ def disarm(root, value):
                 raise ValueError("Ray request ledger exhausted")
             directory.mkdir(mode=0o700)
         marker = directory / "disarmed.json"
-        if any((directory / name).exists() for name in ("claim", "forward.json", "finished.json")):
+        registration = directory / "arm.json"
+        allowed = UNPUBLISHED_FILES
+        if registration.is_file() or marker.is_file():
+            allowed = allowed | {"arm.json", "disarmed.json", "cancel"}
+        if not contains_only(directory, allowed):
             raise ValueError("Original Ray attempt may already have been dispatched")
-        if (directory / "arm.json").exists():
-            original = load(directory / "arm.json")
+        if registration.exists():
+            original = load(registration)
             if any(original[k] != v for k, v in value.items()):
                 raise ValueError("Ray withdrawal belongs to a different attempt")
         if marker.exists() and load(marker) != value:
             raise ValueError("Ray withdrawal identity changed")
         save(marker, value)
-        (directory / "arm.json").unlink(missing_ok=True)
+        registration.unlink(missing_ok=True)
     return {"disarmed": True}
 
 

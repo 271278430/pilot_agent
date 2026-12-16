@@ -3,6 +3,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -318,6 +319,32 @@ def test_ray_draft_uses_each_selected_card_driver_and_budget(tmp_path, monkeypat
     site.observations["node-1"]["gpus"][0]["driver"] = "550"
     checked = site.service.preflight(site.raw)
     assert not checked["ready_for_review"] and any("驱动" in issue for issue in checked["issues"]) and not choices()
+
+
+def test_ray_online_source_change_preserves_original_run_and_requires_new_review(tmp_path, monkeypatch, loopback_vllm):
+    from pilot_infra import ray_site
+
+    site = managed_ray_site(tmp_path, monkeypatch, loopback_vllm)
+    service = site.service
+    pending = service.create({**site.raw, "request_id": "pending-ray-review"})["id"]
+    started = service.create(site.raw)["id"]
+    current_source = ray_site.source
+    with monkeypatch.context() as old:
+        old.setattr(ray_site, "source", lambda name: current_source(name) + ("\n" if name == "ray_online" else ""))
+        frozen = source_digests(online=True)
+        offline = source_digests()
+        grant = service.review(pending)["review_digest"]
+        running = service.start(started, service.review(started)["review_digest"])
+        assert running["status"] == "running"
+    assert source_digests() == offline
+    assert [name for name, value in source_digests(online=True).items() if value != frozen[name]] == ["ray_online"]
+    assert service.stop(started)["restored"]
+    original = service.inspect_for_agent({"task_id": started})["ray_model_run"]
+    assert original["restored"] and original["run_id"] == running["run_id"] and len(original["workers"]) == 2
+    with pytest.raises(ValueError, match="请重新审阅"):
+        service.start(pending, grant)
+    assert sum(action == "launch" for _, action in site.events) == 2
+    assert service.review(pending)["review_digest"] != grant
 
 
 @pytest.mark.pilot_scenario("cross_node", workflow="ray_worker_restore")
@@ -864,6 +891,119 @@ def test_ray_compiled_dag_records_only_completed_model_runner_forward(tmp_path, 
     finished = ray_online.load(terminal)
     assert finished["event"] == "request_finished" and finished["wire_sha256"] == "c" * 64 and finished["engine_request_id"] == key
     assert finished["rank"] == 1 and finished["gpu_uuid"] == captured["gpu_uuid"] and sync == [True] * 3
+
+
+@pytest.fixture
+def ray_registration(tmp_path, monkeypatch):
+    if sys.platform == "win32":
+        monkeypatch.setitem(sys.modules, "fcntl", SimpleNamespace(LOCK_EX=1, flock=lambda *_: None))
+    config = {"version": ray_online.TEXT, "role": "head", "model": "fixture", "deadline": time.time() + 60, "max_tokens": 3, "max_concurrency": 1}
+
+    def request(char):
+        attempt = char * 32
+        body = ray_online.request_body("fixture", attempt, "one", 1)
+        return {"service_id": "ray", "request_id": char, "attempt": attempt, "deadline": config["deadline"],
+                "max_tokens": 1, "wire_sha256": ray_online.generation_protocol(body)["wire_sha256"]}
+
+    def call(action, value):
+        return ray_online.dispatch(tmp_path, config, action, value)
+
+    return call, request
+
+
+@pytest.mark.parametrize(("action", "partial_write"), [("arm", False), ("arm", True), ("disarm", False), ("disarm", True)])
+def test_interrupted_ray_registration_does_not_block_other_requests(tmp_path, monkeypatch, ray_registration, action, partial_write):
+    call, request = ray_registration
+    first = request("a")
+    identity = {k: first[k] for k in ("attempt", "request_id", "service_id")}
+    directory = tmp_path / first["attempt"]
+
+    def interrupt(path, value):
+        if partial_write:
+            path.with_suffix(".pending").write_bytes(b"{")
+        raise OSError("interrupted before publication")
+
+    with monkeypatch.context() as crash:
+        crash.setattr(ray_online, "save", interrupt)
+        with pytest.raises(OSError, match="interrupted before publication"):
+            call(action, first if action == "arm" else identity)
+    assert directory.is_dir() and not (directory / "arm.json").exists()
+    assert call("arm", request("b")) == {"armed": True}
+    with pytest.raises(ValueError, match="concurrency exhausted"):
+        call("arm", request("c"))
+    with pytest.raises(FileNotFoundError):
+        call("generate", {**identity, "prompt": "one"})
+    with pytest.raises(ValueError):
+        call("arm", first)
+    assert call("disarm", identity) == call("disarm", identity) == {"disarmed": True}
+    with pytest.raises(ValueError):
+        call("arm", first)
+    assert not (directory / "claim").exists()
+
+
+def test_published_ray_registration_and_withdrawal_survive_lost_acknowledgements(tmp_path, monkeypatch, ray_registration):
+    call, request = ray_registration
+    first = request("a")
+    identity = {k: first[k] for k in ("attempt", "request_id", "service_id")}
+    directory = tmp_path / first["attempt"]
+    save = ray_online.save
+
+    def lose_acknowledgement(path, value):
+        save(path, value)
+        raise OSError("lost acknowledgement")
+
+    for action, value in (("arm", first), ("disarm", identity)):
+        with monkeypatch.context() as crash:
+            crash.setattr(ray_online, "save", lose_acknowledgement)
+            with pytest.raises(OSError, match="lost acknowledgement"):
+                call(action, value)
+        assert ray_online.load(directory / "arm.json") == first
+        if action == "arm":
+            assert (directory / "renew").is_file() and call("arm", first) == {"armed": True}
+    with pytest.raises(ValueError, match="withdrawn before dispatch"):
+        call("generate", {**identity, "prompt": "one"})
+    assert call("arm", request("b")) == {"armed": True}
+    assert call("disarm", identity) == {"disarmed": True}
+    assert not (directory / "arm.json").exists() and not (directory / "claim").exists()
+
+
+@pytest.mark.parametrize("record", ["claim", "forward.tmp", "forward.json", "finished.json", "receipt.json"])
+def test_ray_dispatch_evidence_survives_a_missing_registration(tmp_path, ray_registration, record):
+    call, request = ray_registration
+    first = request("a")
+    directory = tmp_path / first["attempt"]
+    directory.mkdir()
+    evidence = directory / record
+    evidence.write_bytes(b"original")
+    (directory / "arm.pending").write_bytes(b"{")
+    with pytest.raises(ValueError):
+        call("arm", request("b"))
+    with pytest.raises(ValueError):
+        call("disarm", {k: first[k] for k in ("attempt", "request_id", "service_id")})
+    assert evidence.read_bytes() == b"original" and not (directory / "disarmed.json").exists()
+    assert not (tmp_path / request("b")["attempt"]).exists()
+
+
+def test_original_ray_registration_can_finish_its_first_renewal(tmp_path, ray_registration):
+    call, request = ray_registration
+    first = request("a")
+    directory = tmp_path / first["attempt"]
+    directory.mkdir()
+    ray_online.save(directory / "arm.json", first)
+    renew = directory / "renew"
+    with pytest.raises(ValueError):
+        call("arm", {**first, "request_id": "different"})
+    assert not renew.exists()
+    claim = directory / "claim"
+    claim.touch()
+    with pytest.raises(ValueError):
+        call("arm", first)
+    assert not renew.exists() and claim.is_file()
+    claim.unlink()
+    assert call("arm", first) == {"armed": True} and renew.is_file()
+    os.utime(renew, (1, 1))
+    timestamp = renew.stat().st_mtime_ns
+    assert call("arm", first) == {"armed": True} and renew.stat().st_mtime_ns == timestamp
 
 
 def test_ray_online_failure_keeps_a_single_claim_and_redacted_receipt(tmp_path, monkeypatch, loopback_vllm):
