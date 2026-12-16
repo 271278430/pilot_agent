@@ -641,6 +641,55 @@ def test_lost_response_is_unknown_and_cannot_create_a_second_download(tmp_path):
     assert service.refresh(current["operation_id"])["status"] == "running"
 
 
+@pytest.mark.parametrize(("observed", "lost_reply"), [
+    ("submitted", True), ("running", True), ("completed", True), ("completed", False),
+    ("failed", True), ("cancelled", True),
+])
+def test_asset_prepare_preserves_node_status_observed_before_submit_returns(tmp_path, monkeypatch, observed, lost_reply):
+    from pilot_infra.service import InfraService
+
+    service, transport, server = fleet(tmp_path)
+    monkeypatch.setattr("pilot_infra.asset_service.FleetTransport", lambda _: transport)
+    infra = InfraService(tmp_path)
+
+    def owner(endpoint, args):
+        return infra.dispatch(endpoint, "", "owner", args)
+
+    asset = owner("asset-save", model_request(server["id"]))
+    call = transport.call
+    terminal = observed in {"completed", "failed", "cancelled"}
+
+    def observed_before_reply(server, executor, action, payload):
+        reply = call(server, executor, action, payload)
+        if action == "submit":
+            op = payload["operation_id"]
+            transport.jobs[op] = {"status": observed, "progress": {"received_bytes": 10}}
+            if observed == "completed":
+                transport.jobs[op]["result"] = {"manifest": {"digest": "c" * 64}}
+            assert owner("asset-refresh", {"operation_id": op})["status"] == observed
+            if terminal:
+                assert [r["id"] for r in owner("asset-monitor", {})] == [op]
+                owner("asset-notified", {"operation_id": op})
+            if lost_reply:
+                raise TimeoutError("Submit reply lost after independent node observation")
+        return reply
+
+    monkeypatch.setattr(transport, "call", observed_before_reply)
+    args = {"asset_id": asset["asset_id"], "expected_revision": 1, "request_id": uuid.uuid4().hex}
+    submitted = owner("asset-prepare", args)
+    assert submitted["status"] == observed and submitted["node"]["progress"] == {"received_bytes": 10}
+    assert submitted["notified"] is terminal
+    current = service.asset(asset["asset_id"])
+    assert current["operation_id"] == (None if terminal else submitted["id"])
+    asset_status = {"completed": "ready", "failed": "failed", "cancelled": "cancelled"}
+    assert current["status"] == asset_status.get(observed, "preparing")
+    if observed == "completed":
+        assert submitted["node"]["result"] == current["prepared"] == {"manifest": {"digest": "c" * 64}}
+    assert owner("asset-prepare", args) == submitted
+    assert owner("asset-monitor", {}) == []
+    assert sum(action == "submit" for action, _ in transport.calls) == 1
+
+
 @pytest.mark.parametrize(("code", "header", "expected"), [(503, "Thu, 01 Jan 2026 00:00:00 GMT", 1767225600),
     (429, "invalid", None), (429, "999999999999", None), (429, None, None), (404, "15", None)])
 def test_terminal_download_exposes_only_the_source_retry_time(tmp_path, code, header, expected):

@@ -917,10 +917,15 @@ class AssetService:
                 server, executor, "submit", {"operation_id": op, "request": payload}
             )
         except Exception:
-            value["status"] = "unknown"
-            self.update_operation(value)
-            raise ValueError("提交响应丢失；核对原资产操作，不能重新提交") from None
-        return value
+            with self.registry.db() as db:
+                changed = db.execute(
+                    """UPDATE fleet_operations SET data=json_set(data,'$.status','unknown') WHERE id=?
+                    AND json_extract(data,'$.status')='submitted' AND json_type(data,'$.node') IS NULL""",
+                    (op,),
+                ).rowcount
+            if changed:
+                raise ValueError("提交响应丢失；核对原资产操作，不能重新提交") from None
+        return self.operation(op)
 
     def request_prepare(self, args, root_session):
         request = AssetAction.model_validate(args)
@@ -1070,12 +1075,6 @@ class AssetService:
                 (json.dumps(operation), operation_id),
             )
         return {"notified": True}
-
-    def update_operation(self, value):
-        with self.registry.db() as db:
-            db.execute(
-                "UPDATE fleet_operations SET data=? WHERE id=?", (json.dumps(value), value["id"])
-            )
 
     def refresh(self, operation_id, cancel=False, reconcile=False):
         value = self.operation(operation_id)
