@@ -21,6 +21,7 @@ from .resource_contracts import (
     SecretCreate,
     ServerSave,
     TrustHost,
+    deployment_memory_limit,
 )
 from .store import digest
 
@@ -359,6 +360,7 @@ class ResourceRegistry:
                 if policy["mode"] == "review" and server["enabled"]
                 else [],
                 approvable_gpu_ids=policy["approvable_gpu_ids"],
+                max_deployment_memory_fraction=deployment_memory_limit(policy),
                 policy_revision=server["policy_revision"],
                 executor_available=server["connection"]["transport"] == "local",
                 transport=server["connection"]["transport"],

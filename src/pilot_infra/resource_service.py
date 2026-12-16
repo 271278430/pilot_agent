@@ -9,7 +9,7 @@ import uuid
 
 from repopilot.storage import now
 
-from .contracts import CreateTask, InfraPlan
+from .contracts import DEFAULT_DEPLOYMENT_MEMORY_LIMIT, CreateTask, InfraPlan
 from .fleet_worker import (
     check_pcp_instance_budget,
     checked_page_size,
@@ -38,6 +38,7 @@ from .resource_contracts import (
     ResourceProposal,
     RevokeGrant,
     check_cpu_affinity,
+    deployment_memory_limit,
 )
 from .resource_registry import ResourceRegistry, ResourceVault
 from .resource_transport import ConnectionFailure, ResourceTransport
@@ -257,7 +258,7 @@ class ResourceService:
         if not 0 <= age <= 600:
             raise ValueError("整机观测已过期，需重新观测和制定方案")
 
-    def within_policy(self, server, plan, limits, observation=None):
+    def within_policy(self, server, plan, limits, observation=None, *, distributed_role=False):
         from .node_authority import require_operation
 
         require_operation(server, "inference")
@@ -269,6 +270,8 @@ class ResourceService:
         policy = server["policy"]
         if not server["enabled"] or policy["mode"] != "review":
             raise ValueError("该服务器仅允许观测或已停用")
+        if not distributed_role and plan["serving"]["mem_fraction_static"] > deployment_memory_limit(policy):
+            raise ValueError("单机部署显存比例超过节点所有者上限")
         if pid_budget(limits.get("pid_limit")) > pid_budget(policy.get("max_pid_limit")):
             raise ValueError("容器 pid_limit 超过所有者上限，请重新制定资源方案")
         if plan.get("engine_source_profile") and not policy["allow_source_edit"]:
@@ -808,6 +811,13 @@ class ResourceService:
             if candidate["serving"].get("weight_load_mode") != plan["serving"].get("weight_load_mode"):
                 raise ValueError("候选权重加载方式与获批方案不符")
         if not grant_id:
+            requested = plan["serving"]["mem_fraction_static"]
+            if candidate:
+                requested = max(requested, candidate["serving"].get("mem_fraction_static", requested))
+            if requested > DEFAULT_DEPLOYMENT_MEMORY_LIMIT:
+                raise ValueError("提高单机部署显存比例需要独立资源审批")
+            if requested > deployment_memory_limit(server["policy"]):
+                raise ValueError("单机部署显存比例超过节点所有者上限")
             if (plan["serving"].get("parallel") or {}).get("prefill_context_parallel_size", 1) > 1 and uses_mla_pcp(
                     self.snapshot_assets(plan)["image"], plan["serving"]):
                 raise ValueError("MLA PCP 需要独立资源审批绑定两张物理 GPU 和算力")

@@ -18,6 +18,7 @@ class Contract(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+DEFAULT_DEPLOYMENT_MEMORY_LIMIT = 0.6
 Degree = Annotated[int, Field(strict=True, ge=1, le=16)]
 IDLE_PAUSE_REASON = "本轮结束但尚未交付；已保留证据，可继续。"
 
@@ -38,7 +39,7 @@ class ParallelLayout(Contract):
 
 class ServingConfig(Contract):
     context_length: int = Field(default=4096, ge=512, le=32768)
-    mem_fraction_static: float = Field(default=0.18, ge=0.05, le=0.6)
+    mem_fraction_static: float = Field(default=0.18, ge=0.05, lt=1)
     disable_cuda_graph: bool = True
     attention_backend: str = Field(default='triton',pattern=r'^[a-z0-9_]{1,40}$')
     max_new_tokens: int = Field(default=96, ge=8, le=1024)

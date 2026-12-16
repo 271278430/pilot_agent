@@ -1207,6 +1207,24 @@ def test_calibration_requires_a_matching_collector_and_available_reviewable_devi
     assert advice["preferred"] is None and not service.list()
 
 
+@pytest.mark.parametrize(("ceiling", "admitted"), [(0.6, False), (0.82, True)])
+def test_hybrid_calibration_respects_the_node_memory_fraction_and_dynamic_headroom(tmp_path, monkeypatch, ceiling, admitted):
+    service, _, observation, model, _, resources = calibration_fleet(tmp_path, monkeypatch, [0], free_mib=10000)
+    with service.registry.db() as db:
+        db.execute("UPDATE servers SET data=json_set(data, '$.policy.max_deployment_memory_fraction', ?)", (ceiling,))
+    resources.observe({"server_id": "node-0"})
+    args = {"model_asset": model["id"], "server_ids": ["node-0"]}
+    target, = service.readiness(args, owner=True)["deployment_advice"]["calibration"]["targets"]
+    if not admitted:
+        assert target["review_blocker"] == "verify_rank_capacity" and "proposal_template" not in target
+        return
+    proposal = target["proposal_template"]
+    fraction = proposal["plan"]["serving"]["mem_fraction_static"]
+    assert 0.6 < fraction <= ceiling and (1 - fraction) * observation["gpus"][0]["free_mib"] >= 2048
+    review = resources.propose({"request_id": "calibrate-higher-allowance", **proposal}, "calibration-ceiling-session")
+    assert review["plan"]["serving"]["mem_fraction_static"] == fraction
+
+
 def test_calibration_selects_the_smallest_supported_group_for_the_known_memory_floor(fleet):
     service, servers, observations, models, images = fleet
     configure_hybrid(models[0], images[0])

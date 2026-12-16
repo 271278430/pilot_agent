@@ -323,7 +323,7 @@ class DistributedService:
                 if plan.pd_runtime is not None or plan.mode != "sglang_pd":
                     report["capacity_inputs"] = sizing
                 try:
-                    self.infra.resources.within_policy(server, mini_plan, limits)
+                    self.infra.resources.within_policy(server, mini_plan, limits, distributed_role=True)
                 except ValueError as exc:
                     problems.append(str(exc))
                 check = server.get("last_node_check") or {}

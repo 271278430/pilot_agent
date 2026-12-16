@@ -674,6 +674,12 @@ def test_sglang_recommendation_accounts_for_weight_inside_static_budget():
     assert 0.18 < fraction <= 0.6
     plan["serving"]["mem_fraction_static"] = fraction
     assert check_capacity(observation, plan, limits, model, "/data/pilot", "sglang")["known"]
+    large = {**observation, "gpus": [{**observation["gpus"][0], "total_mib": 256 * 1024, "free_mib": 256 * 1024}]}
+    for limit in (0.05, 0.12):
+        restricted = {**server, "policy": {**server["policy"], "max_deployment_memory_fraction": limit}}
+        lower = assess(restricted, large, assets, model_id="model", context=512, concurrency=1, root="/data/pilot")
+        assert lower["recommendation_ready"] and lower["suggested_serving"]["mem_fraction_static"] == limit
+        assert check_capacity(large, {**plan, "serving": lower["suggested_serving"]}, limits, model, "/data/pilot", "sglang")["known"]
     assets["images"].append({"id": "vllm", "server_id": "node", "engine": "vllm", "platform": "cuda"})
     mixed = assess(server, observation, assets, model_id="model", context=512, concurrency=1, root="/data/pilot")
     assert mixed["recommendation_ready"]

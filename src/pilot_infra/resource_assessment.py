@@ -9,6 +9,7 @@ from itertools import accumulate
 from pathlib import Path
 
 from .fleet_worker import PCP_MAX_SEQS, layout_observer_available, pcp_cuda_device, uses_mla_pcp
+from .resource_contracts import deployment_memory_limit
 from .stack_catalog import supported_devices
 from .store import digest
 
@@ -470,7 +471,7 @@ def assess(server, observation, assets, model_id=None, context=4096, concurrency
             for item in compatible:
                 if gpu["index"] not in image_devices[item["id"]]:
                     continue
-                bounds = suggested_fraction_bounds(item["engine"], static, gpu["free_mib"], gpu["total_mib"])
+                bounds = suggested_fraction_bounds(item["engine"], static, gpu["free_mib"], gpu["total_mib"], deployment_memory_limit(policy))
                 if bounds:
                     choices.append((item["id"], *bounds))
             if choices:
@@ -674,10 +675,11 @@ def memory_budget_mib(engine, static, free, total):
     raise ValueError("需要已核验的推理引擎以估算显存")
 
 
-def suggested_fraction_bounds(engine, static, free, total):
+def suggested_fraction_bounds(engine, static, free, total, ceiling):
     basis, minimum, maximum = memory_budget_mib(engine, static, free, total)
-    lower = max(0.18 if engine == "sglang" else 0.05, math.ceil(minimum / basis * 1000) / 1000)
-    upper = min(0.6, maximum / basis)
+    preferred = min(0.18, ceiling) if engine == "sglang" else 0.05
+    lower = max(preferred, math.ceil(minimum / basis * 1000) / 1000)
+    upper = min(ceiling, maximum / basis)
     return (lower, upper) if lower <= upper else None
 
 

@@ -14,7 +14,7 @@ from pathlib import Path
 from repopilot.environment import process_running, process_start_id
 from repopilot.storage import atomic_json, now
 
-from .contracts import InfraPlan
+from .contracts import DEFAULT_DEPLOYMENT_MEMORY_LIMIT, InfraPlan
 
 
 def digest(value):
@@ -784,6 +784,10 @@ class AssetRegistry:
             if self.authority_validator is None:
                 raise ValueError("Reviewed task authority is unavailable")
             self.authority_validator(plan)
+        elif plan.serving.mem_fraction_static > DEFAULT_DEPLOYMENT_MEMORY_LIMIT:
+            raise ValueError("提高单机部署显存比例需要独立资源审批")
+        elif plan.serving.mem_fraction_static > machine.get("max_deployment_memory_fraction", DEFAULT_DEPLOYMENT_MEMORY_LIMIT):
+            raise ValueError("单机部署显存比例超过节点所有者上限")
         elif not set(plan.gpu_ids).issubset(machine["allowed_gpu_ids"]):
             raise ValueError("GPU is outside the machine execution quota")
         if (not cleanup and not machine.get("executor_available", True)) or (

@@ -161,6 +161,52 @@ def test_three_stage_placement_finds_uneven_cuts_for_mixed_cards_and_freezes_the
     assert parallel_environment(plan["serving"]["parallel"]) == {"VLLM_PP_LAYER_PARTITION": "1,5,1"}
 
 
+@pytest.mark.pilot_scenario("resource_selection", workflow="pipeline_capacity_admission")
+def test_owner_memory_ceiling_changes_available_placement_and_binds_trial(tmp_path, monkeypatch):
+    domain, observation, model, resources, _ = pipeline_fleet(tmp_path, monkeypatch, [3], 3)
+    card = observation["gpus"][0]
+    card.update(total_mib=3100, free_mib=3100, driver="550", uuid="GPU-" + str(uuid.UUID(int=4)))
+    query = {"model_asset": model["id"], "server_ids": ["node-0"], "context_length": 512, "single_node_gpu_count": 1}
+    def preferred():
+        resources.observe({"server_id": "node-0"})
+        return domain.readiness(query, owner=True)["deployment_advice"]["preferred"]
+    def ceiling(value):
+        node = resources.registry.get("node-0")
+        updated = resources.registry.policy({"server_id": "node-0", "expected_revision": node["revision"],
+                                             "policy": {**node["policy"], "max_deployment_memory_fraction": value}})
+        with pytest.raises(ValueError):
+            domain.assets.executor("node-0")
+        resources.registry.node_check_result("node-0", updated["revision"], {**node["last_node_check"], "server_revision": updated["revision"]})
+        with domain.registry.db() as db:
+            db.execute("UPDATE fleet_executors SET data=json_set(data, '$.server_revision', ?, '$.server_snapshot', json(?)) WHERE server_id=?",
+                       (updated["revision"], json.dumps(updated), "node-0"))
+    assert preferred() is None
+    ceiling(0.8)
+    candidate = preferred()
+    fraction = candidate["mem_fraction_static"]
+    assert 0.6 < fraction <= 0.8
+    assessed = resources.assessment({"server_id": "node-0", "model_asset": model["id"], "context_length": 512, "concurrency": 1})
+    assert assessed["suggested_serving"]["mem_fraction_static"] == fraction
+    proposal = candidate["proposal_template"]
+    review = resources.propose({"request_id": "review-higher-fraction", **proposal}, "capacity-session")
+    args = {"proposal_id": review["id"], "expected_digest": review["digest"]}
+    resources.decide({**args, "decision": "allowed-once"}, owner=True)
+    task = resources.activate(args, owner=True)["task"]
+    assert task["plan"]["serving"]["mem_fraction_static"] == fraction
+    command = node_engine_command({"recipe": {"engine": "vllm"}, "model": model,
+                                   "candidate": {"serving": task["plan"]["serving"]}, "gpu_ids": [3]}, "job", None)
+    assert command[command.index("--gpu-memory-utilization") + 1] == str(fraction)
+    resources.check_task(task, "validate")
+    with pytest.raises(ValueError, match="独立|independent"):
+        resources.check_task({**task, "plan": {**task["plan"], "authorization_id": None}}, "validate")
+    ceiling(0.55)
+    assert preferred() is None
+    with pytest.raises(ValueError):
+        resources.check_task(task, "validate")
+    with pytest.raises(ValueError, match="显存比例"):
+        resources.propose({"request_id": "recheck-old-fraction", **proposal}, "capacity-second-session")
+
+
 def test_multistage_memory_partitions_agree_with_exhaustive_contiguous_cuts():
     from pilot_infra.resource_assessment import (
         balanced_pipeline_partition,

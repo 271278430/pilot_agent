@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, model_serializer, model_validator
 
-from .contracts import Contract, InfraPlan
+from .contracts import DEFAULT_DEPLOYMENT_MEMORY_LIMIT, Contract, InfraPlan
 
 PidLimit = Annotated[int, Field(strict=True, ge=64, le=1024)]
 PROPOSAL_SCOPE_FIELDS = ("plan", "limits", "server_id", "server_revision", "policy_revision", "observation_id",
@@ -61,6 +61,10 @@ class ServerSave(Contract):
     docker: DockerAccess | None = None
 
 
+def deployment_memory_limit(policy):
+    return policy.get("max_deployment_memory_fraction") or DEFAULT_DEPLOYMENT_MEMORY_LIMIT
+
+
 class Authority(Contract):
     mode: Literal["observe", "review"] = "observe"
     approvable_gpu_ids: list[Annotated[int, Field(strict=True, ge=0, le=127)]] = Field(
@@ -68,6 +72,7 @@ class Authority(Contract):
     )
     max_cpu_cores: int = Field(default=8, ge=1, le=256)
     max_pid_limit: PidLimit | None = None
+    max_deployment_memory_fraction: float | None = Field(default=None, strict=True, ge=0.05, lt=1)
     max_memory_gib: float = Field(default=20, ge=0.5, le=4096)
     max_disk_gib: float = Field(default=10, ge=0.1, le=100000)
     max_duration_seconds: int = Field(default=3600, ge=60, le=86400)
@@ -82,6 +87,8 @@ class Authority(Contract):
         fields = handler(self)
         if self.max_pid_limit is None:
             fields.pop("max_pid_limit", None)
+        if self.max_deployment_memory_fraction is None:
+            fields.pop("max_deployment_memory_fraction", None)
         return fields
 
     @model_validator(mode="after")

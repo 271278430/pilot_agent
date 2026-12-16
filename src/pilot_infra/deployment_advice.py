@@ -32,6 +32,7 @@ from .resource_assessment import (
     suggested_host_limits,
     workspace_disk,
 )
+from .resource_contracts import deployment_memory_limit
 from .stack_catalog import device_groups, select_stacks, supported_devices
 from .store import digest
 
@@ -86,7 +87,7 @@ def advice_result(request, candidates=(), checks=(), exploratory=(), *, hybrid_c
     }
 
 
-def _gpu_group(image, devices, statics):
+def _gpu_group(image, devices, statics, ceiling):
     """Find a group that can share one engine memory setting on every rank."""
     engine = image["engine"]
     ranges = {}
@@ -95,7 +96,7 @@ def _gpu_group(image, devices, statics):
         if not all(type(v) in (float, int) and math.isfinite(v) for v in (free, total)) or not 2048 < free <= total:
             continue
         ranges[gpu["index"]] = {static: bounds for static in set(statics)
-                                if (bounds := suggested_fraction_bounds(engine, static, free, total))}
+                                if (bounds := suggested_fraction_bounds(engine, static, free, total, ceiling))}
     rank_order = sorted(range(len(statics)), key=lambda rank: -statics[rank])
     fractions = sorted({lo for card in ranges.values() for lo, _ in card.values()})
     best = None
@@ -125,12 +126,12 @@ def _gpu_group(image, devices, statics):
     return (-best[1], best[2], best[3]) if best else None
 
 
-def _pipeline_partitions(devices, requirements, layout):
+def _pipeline_partitions(devices, requirements, layout, ceiling):
     tp, stages = layout["tensor_parallel_size"], layout["pipeline_parallel_size"]
     costs = pipeline_costs(requirements, tp)
     balanced = balanced_pipeline_partition(costs, stages)
     yield {**layout, "pipeline_layers": balanced}
-    cards = [(gpu["total_mib"], min(600, math.floor(gpu["free_mib"] / gpu["total_mib"] * 1000))) for gpu in devices
+    cards = [(gpu["total_mib"], math.floor(min(ceiling, gpu["free_mib"] / gpu["total_mib"]) * 1000)) for gpu in devices
              if all(type(gpu.get(k)) in (int, float) and math.isfinite(gpu[k]) for k in ("free_mib", "total_mib"))
              and 2048 < gpu["free_mib"] <= gpu["total_mib"]]
     if len({total for total, _ in cards}) < 2:
@@ -148,20 +149,20 @@ def _pipeline_partitions(devices, requirements, layout):
             yield {**layout, "pipeline_layers": lengths}
 
 
-def _placement_for_layout(image, devices, requirements, ranks, layout):
+def _placement_for_layout(image, devices, requirements, ranks, layout, ceiling):
     layouts = [layout]
     if layout and layout.get("pipeline_parallel_size") == 2 and requirements.get("pipeline_weights"):
         layers = requirements["layer_count"]
         layouts = ({**layout, "pipeline_layers": [cut, layers - cut]} for cut in range(1, layers))
     elif layout and layout.get("pipeline_parallel_size", 1) > 2 and requirements.get("pipeline_weights"):
-        layouts = _pipeline_partitions(devices, requirements, layout)
+        layouts = _pipeline_partitions(devices, requirements, layout, ceiling)
     best = None
     for choice in layouts:
         try:
             statics, pipeline = layout_memory(requirements, ranks, choice)
         except ValueError:
             continue
-        group = _gpu_group(image, devices, statics)
+        group = _gpu_group(image, devices, statics, ceiling)
         if not group:
             continue
         free, fraction, ids = group
@@ -220,7 +221,7 @@ def workload_evidence(context, engine, length, output):
     return {"input_tokens": length, "output_tokens": output}
 
 
-def _calibration_targets(image, model, asset, observation, devices, capacity, executor, limits, selection):
+def _calibration_targets(image, model, asset, observation, devices, capacity, executor, limits, selection, ceiling):
     groups = {}
     for gpu in devices:
         free, total = gpu.get("free_mib"), gpu.get("total_mib")
@@ -239,8 +240,8 @@ def _calibration_targets(image, model, asset, observation, devices, capacity, ex
             free = group[ranks - 1]["free_mib"]
             if static <= free - 2048:
                 choice = (ranks, -free, sorted(g["index"] for g in group[:ranks]))
-                fraction = min(0.6, math.floor((1 - 2048 / free) * 1000) / 1000)
-                bounded = (name and driver and fraction >= 0.18 and static <= free * fraction and free * (1 - fraction) >= 2048
+                fraction = min(ceiling, math.floor((1 - 2048 / free) * 1000) / 1000)
+                bounded = (name and driver and fraction >= min(0.18, ceiling) and static <= free * fraction and free * (1 - fraction) >= 2048
                            and _compatible_image(image, {**observation, "gpus": group[:ranks]}, model["manifest"]["config"], model["manifest"]["digest"]))
                 choices.append((*choice, fraction if bounded else None))
     binding = calibration_binding(executor)
@@ -336,7 +337,7 @@ def calibrated_trial(target, model, observation, ttft_slo_ms):
                                   "reason": "Run an independent serving trial at the calibrated placement and workload."}}, None
 
 
-def _pcp_placement(image, model, devices, context, concurrency):
+def _pcp_placement(image, model, devices, context, concurrency, ceiling):
     reason = prefill_context_readiness(image, model["manifest"]["config"])
     if reason != "pcp_mla_capacity_and_capture_unverified":
         return None, reason
@@ -350,12 +351,13 @@ def _pcp_placement(image, model, devices, context, concurrency):
     eligible = [gpu for gpu in devices if pcp_cuda_device(gpu)]
     if len(eligible) < 2:
         return None, "pcp_flashmla_devices_unverified"
-    group = _gpu_group(image, eligible, [capacity["planning_static_mib_per_rank"]] * 2)
+    group = _gpu_group(image, eligible, [capacity["planning_static_mib_per_rank"]] * 2, ceiling)
     return ((layout, None, group), None) if group else (None, "pcp_rank_memory_insufficient")
 
 
 def single_node_candidates(request, server, row, observation, executor, matches, images, local_root, *, prefill_context_checks=None):
     policy = server["policy"]
+    ceiling = deployment_memory_limit(policy)
     gaps = set(row["next_checks"]) & {"prepare_executor", "verify_node", "refresh_observation", "no_available_devices"}
     if observation and not re.fullmatch(r"[a-f0-9]{64}", str(observation.get("digest"))):
         gaps.add("refresh_observation")
@@ -388,7 +390,7 @@ def single_node_candidates(request, server, row, observation, executor, matches,
             limit = min(8, len(devices))
             ranks = [n for n in range(2, limit + 1, 2) if request.single_node_gpu_count in (None, n)]
             if ranks:
-                selection, reason = _pcp_placement(image, model, devices, context, concurrency)
+                selection, reason = _pcp_placement(image, model, devices, context, concurrency, ceiling)
                 if selection and 2 in ranks:
                     pcp_options[image["id"]] = selection
                 missing = [] if selection and 2 in ranks else ["single_node_pcp"]
@@ -422,7 +424,7 @@ def single_node_candidates(request, server, row, observation, executor, matches,
             continue
         if capacity:
             remote = executor if server["connection"]["transport"] in {"ssh", "ssh_chain", "existing_tunnel"} else None
-            targets = _calibration_targets(image, model, asset, observation, devices, capacity, remote, limits, request.workload_selection)
+            targets = _calibration_targets(image, model, asset, observation, devices, capacity, remote, limits, request.workload_selection, ceiling)
             if request.single_node_gpu_count:
                 targets = [t for t in targets if len(t["gpu_ids"]) == request.single_node_gpu_count]
             calibrations.extend(targets)
@@ -445,7 +447,7 @@ def single_node_candidates(request, server, row, observation, executor, matches,
         for ranks, topology, layout in layouts:
             tensor_ranks = layout["tensor_parallel_size"] if layout else ranks
             pcp = topology == "single_node_pcp"
-            selection = pcp_options[image["id"]] if pcp else _placement_for_layout(image, devices, requirements, ranks, layout)
+            selection = pcp_options[image["id"]] if pcp else _placement_for_layout(image, devices, requirements, ranks, layout, ceiling)
             if not selection:
                 continue
             layout, pipeline, group = selection
