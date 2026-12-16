@@ -117,6 +117,7 @@ def archived_head_slice_sources(layout, sources, *, aux_protocol=None):
     from .pd_site_prefill import (
         ALIGNED_SLICE_SOURCES,
         DECODE_REPLICA_SLICE_SOURCES,
+        PAGED_SLICE_SOURCES,
         TOKEN_SLICE_SOURCES,
         TP2_TP4_SLICE_SOURCES,
     )
@@ -132,7 +133,7 @@ def archived_head_slice_sources(layout, sources, *, aux_protocol=None):
                 and type(layout.get("kv_heads")) is int and layout["kv_heads"] > 0 and layout["kv_heads"] % 4 == 0
                 and sources == head_slice_scope(layout, aux_protocol=aux_protocol)["head_slice_sources"])
     current = head_slice_scope(layout)["head_slice_sources"]
-    if sources == current:
+    if sources == current or sources == {**current, "prefill": PAGED_SLICE_SOURCES}:
         return True
     if layout.get("page_size", 1) != 1 or type(sources) is not dict or sources.get("decode") != AUX_SOURCES:
         return False

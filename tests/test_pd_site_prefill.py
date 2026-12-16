@@ -672,14 +672,14 @@ def paged_scheduler(archived_prefill_sources):
     return hooks
 
 
-def capture_paged_source(hooks, manager, pool, slots, monkeypatch):
+def capture_paged_source(hooks, manager, pool, slots, monkeypatch, *, boundaries=(), room=71):
     tokens = list(range(len(slots)))
     class Row:
         def __getitem__(self, key):
             assert key == (3, slice(None, len(tokens)))
             return SimpleNamespace(detach=lambda:SimpleNamespace(cpu=lambda:SimpleNamespace(tolist=lambda:slots)))
     request = SimpleNamespace(start_send_idx=0, extend_range=SimpleNamespace(end=len(tokens)), origin_input_ids=tokens,
-                              rid="r"*128, bootstrap_room=71, req_pool_idx=3)
+                              rid="r"*128, bootstrap_room=room, req_pool_idx=3)
     scheduler = SimpleNamespace(disagg_prefill_bootstrap_queue=SimpleNamespace(kv_manager=manager, token_to_kv_pool=pool),
                                 token_to_kv_pool_allocator=SimpleNamespace(page_size=pool.page_size, get_kvcache=lambda:pool),
                                 req_to_token_pool=SimpleNamespace(req_to_token=Row()), model_config=SimpleNamespace(num_hidden_layers=2))
@@ -689,6 +689,9 @@ def capture_paged_source(hooks, manager, pool, slots, monkeypatch):
         patch.setitem(sys.modules, "sglang.srt.disaggregation.mooncake.conn", connector)
         patch.setattr(pd, "_pilot_emit_rank", lambda mgr,event:events.append(event))
         hooks["_pilot_prefill_measured"].clear()
+        for end in boundaries:
+            hooks["_pilot_prefill_expected"](scheduler, request, False, end)
+            request.start_send_idx = end
         hooks["_pilot_prefill_expected"](scheduler, request, True, len(tokens))
     event, = events
     assert event["kind"] == "expected_content" and event["rid"] == request.rid
@@ -793,30 +796,8 @@ def test_original_head_slice_connector_copies_the_planned_heads_and_preserves_ne
     from pilot_infra.pd_capacity import connector_head_slices
     from pilot_infra.pd_site_collection import _unequal_result
     from pilot_infra.pd_site_content import _pilot_pd_content
+    from tests.pd_prefill_cpu_scenario import Slots
     from tests.test_pd_site_content import Buffer
-
-    class Slots(list):
-        def reshape(self, *shape):
-            assert shape in ((-1, 1), (1, -1), (-1,))
-            return Column(self) if shape == (-1, 1) else Slots(self)
-        def astype(self, dtype):
-            return self
-        def tolist(self):
-            return list(self)
-        def tobytes(self):
-            return struct.pack(f"{len(self)}i", *self)
-        def __add__(self, other):
-            if isinstance(other, Slots):
-                assert isinstance(self, Column)
-                return Slots(value + offset for value in self for offset in other)
-            return type(self)(value + other for value in self)
-        __radd__ = __add__
-        def __mul__(self, other):
-            return type(self)(value * other for value in self)
-        __rmul__ = __mul__
-
-    class Column(Slots):
-        pass
 
     original = archived_prefill_sources[pd.CONNECTOR]
     assert hashlib.sha256(original.encode()).hexdigest() == pd.ORIGINAL_SHA256

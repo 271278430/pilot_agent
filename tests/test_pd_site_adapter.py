@@ -209,6 +209,7 @@ def test_unequal_role_recipe_preserves_the_reviewed_observer_pins_on_export_and_
               "model_manifest_sha256": scope["nodes"][0]["model_digest"], "image_digest": scope["nodes"][0]["image_digest"],
               "connector": connector_head_slices(8, roles, routes, {"head_dim": 16, "dtype": "bfloat16"})}
     if ranked:
+        layout.update(schema_version=1, basis="static")
         layout["connector"]["aux_protocol"] = protocol
     scope.update(**head_slice_scope(layout, aux_protocol=protocol), plan_digest=digest(plan), commands_digest=digest(review_material(plan, site=True)))
     pins = scope["head_slice_sources"]

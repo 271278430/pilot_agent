@@ -113,14 +113,18 @@ def _verify_bytes(content, pins, archive_sha256):
         fields.add("pd_aux_protocol")
         pins = _pins(aux_protocol=manifest["pd_aux_protocol"])
     elif type(manifest) is dict and isinstance(files := manifest.get("files"), dict) and files != pins:
+        paged = {**pins, **{"prefill/" + name: {**pins["prefill/" + name], "candidate_sha256": pin}
+                           for name, pin in prefill.PAGED_SLICE_SOURCES.items()}}
         legacy = {**pins, "decode/" + decode.DECODE: {**pins["decode/" + decode.DECODE], "candidate_sha256": decode.CANDIDATE[decode.DECODE]}}
-        for source in (*prefill.SLICE_VERSIONS[1:], prefill.PREFILL_CANDIDATE):
+        for source in (*prefill.SLICE_VERSIONS[2:], prefill.PREFILL_CANDIDATE):
             previous = {**legacy, **{"prefill/" + name: {**pins["prefill/" + name], "candidate_sha256": pin} for name, pin in source.items()}}
             if files == previous:
                 legacy = previous
                 break
         else:
-            raise ValueError("Candidate archive differs from the reviewed role pins")
+            if files != paged:
+                raise ValueError("Candidate archive differs from the reviewed role pins")
+            legacy = paged
         pins = legacy
     if (not isinstance(manifest, dict) or set(manifest) != fields
             or type(manifest["schema"]) is not int or manifest["schema"] != 1

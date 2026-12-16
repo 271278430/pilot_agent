@@ -42,10 +42,12 @@ DECODE_REPLICA_SLICE_SOURCES = {**PREFILL_CANDIDATE, CONNECTOR: "ea989f5558423c1
                  SCHEDULER: "8c6c3836257c5513a4def1ebf9e86228fd5f2387f2351871909bd63071c7752b"}
 TOKEN_SLICE_SOURCES = {**PREFILL_CANDIDATE, CONNECTOR: "769cdbaa4ce45aa15ec01d308f6d9801641bb44a5ec052dfd3cf02f2535ed17d",
                  SCHEDULER: "241cd3d75308d5afa0623059fd2b3427a7ccb5806fba68d9452b1f485b29fb05"}
-SLICE_SOURCES = {**TOKEN_SLICE_SOURCES, SCHEDULER: "7c63ab7ad9e34ce1067d71d0f51f440acdfe61e0bf78fe42a744339f39a272b3"}
-RANKED_SLICE_SOURCES = {**SLICE_SOURCES, CONNECTOR: "62b1e77e8e5884fd1e71a7144fe35e93326bb95794e67d7999b88a23f54c556e",
+PAGED_SLICE_SOURCES = {**TOKEN_SLICE_SOURCES, SCHEDULER: "7c63ab7ad9e34ce1067d71d0f51f440acdfe61e0bf78fe42a744339f39a272b3"}
+SLICE_SOURCES = {**PAGED_SLICE_SOURCES, CONNECTOR: "3bc5011b08fafa0efe3433a3dab48989f4aecef5aa4f14577827cdc0b9282596",
+                 SCHEDULER: "81c21e79a21d2450bd030d4cac1a440abf61df699463b6eb30aa23c5fcc6f025"}
+RANKED_SLICE_SOURCES = {**PAGED_SLICE_SOURCES, CONNECTOR: "62b1e77e8e5884fd1e71a7144fe35e93326bb95794e67d7999b88a23f54c556e",
                         SCHEDULER: "7247decfac599ea816dd0ac008f3e459cedd9f2bd4ee8632890a823d13930401"}
-SLICE_VERSIONS = (SLICE_SOURCES, TOKEN_SLICE_SOURCES, DECODE_REPLICA_SLICE_SOURCES, ALIGNED_SLICE_SOURCES, TP2_TP4_SLICE_SOURCES)
+SLICE_VERSIONS = (SLICE_SOURCES, PAGED_SLICE_SOURCES, TOKEN_SLICE_SOURCES, DECODE_REPLICA_SLICE_SOURCES, ALIGNED_SLICE_SOURCES, TP2_TP4_SLICE_SOURCES)
 SLICE_CONNECTORS = tuple(pins[CONNECTOR] for pins in SLICE_VERSIONS)
 FULL_TRANSFER_SOURCES = {**PREFILL_CANDIDATE, SCHEDULER: "ec34c27fadc546a4efe5c09f4122537be00bb05386f8ef134d31e28d1c7364f1"}
 SINGLE_CHUNK_SOURCES = {**PREFILL_CANDIDATE, SCHEDULER: "23039da8c386fa56b56b41ea4804de8320c4494eff53a07a179a98813a2e5b37",
@@ -781,7 +783,7 @@ def _pilot_slice_payloads(manager, pool, req, args, pages, layers):
         return {}
 
 
-def build_slice_sources(originals):
+def _single_slice_sources(originals):
     result = build_site_prefill_sources(originals)
     def replace(source, before, after):
         if source.count(before) != 1:
@@ -810,7 +812,7 @@ def build_slice_sources(originals):
                                 '                                     **({"head_slices": slices} if not cached and not boundaries and (slices := _pilot_slice_payloads(manager, queue.token_to_kv_pool, req, args, pages, scheduler.model_config.num_hidden_layers)) else {}))') + "\n\n" + inspect.getsource(head_slice_geometry) + "\n\n" + inspect.getsource(_pilot_slice_payloads)
     for name in (CONNECTOR, SCHEDULER):
         compile(result[name], name, "exec")
-    if {k: hashlib.sha256(v.encode()).hexdigest() for k, v in result.items()} != SLICE_SOURCES:
+    if {k: hashlib.sha256(v.encode()).hexdigest() for k, v in result.items()} != PAGED_SLICE_SOURCES:
         raise ValueError("SGLang head-slice observation differs from its reviewed sources")
     return result
 
@@ -858,8 +860,61 @@ def _pilot_ranked_slice_payloads(manager, pool, req, args, layers, summary):
         return {}
 
 
+def _pilot_slice_interval(manager, chunk, peer, session, target_tp):
+    import hashlib
+    import json
+    import operator
+
+    interval = chunk.index_slice
+    pages = peer.dst_kv_indices
+    if (manager.kv_args.page_size != 1 or not 1 <= manager.attn_tp_size < target_tp <= 8
+            or target_tp % manager.attn_tp_size or manager.kv_args.total_kv_head_num % target_tp
+            or not 1 <= len(pages) <= 2048
+            or type(interval.start) is not int or type(interval.stop) is not int
+            or not 0 <= interval.start < interval.stop <= len(pages) or interval.step not in (None, 1)
+            or chunk.is_last_chunk != (interval.stop == len(pages))
+            or type(session) is not str or not 0 < len(session) <= 256):
+        raise ValueError("Unsupported segmented head-slice interval")
+    pages = list(map(operator.index, pages))
+    if min(pages) < 0 or len(set(pages)) != len(pages):
+        raise ValueError("Invalid segmented destination pages")
+    identity = json.dumps([session, peer.endpoint, peer.dst_port], separators=(",", ":")).encode()
+    return pages, hashlib.sha256(identity).hexdigest()
+
+
+def build_slice_sources(originals):
+    result = _single_slice_sources(originals)
+    source = inspect.getsource(_pilot_slice_trace)
+    changes = {
+        " or not chunk.is_last_chunk or chunk.index_slice.start != 0:": ":",
+        "        registered = None": (
+            "        segmented = not chunk.is_last_chunk or chunk.index_slice.start != 0\n"
+            "        if segmented:\n"
+            "            all_targets, peer_digest = _pilot_slice_interval(manager, chunk, peer, session, d)\n"
+            "        registered = None"),
+        "chunk.index_slice.stop != len(src_pages)": "chunk.index_slice.stop - chunk.index_slice.start != len(src_pages)",
+        "target != list(peer.dst_kv_indices)": "target != list(peer.dst_kv_indices[chunk.index_slice] if segmented else peer.dst_kv_indices)",
+        'location(target, dest, [dst_size] * n)}': (
+            'location(all_targets if segmented else target, dest, [dst_size] * n)}\n'
+            '        if segmented:\n'
+            '            info["peer_session_sha256"] = peer_digest'),
+    }
+    for before, after in changes.items():
+        if source.count(before) != 1:
+            raise ValueError("Unsupported SGLang segmented head-slice hook")
+        source = source.replace(before, after)
+    result[CONNECTOR] = result[CONNECTOR].replace(inspect.getsource(_pilot_slice_trace), source) + "\n\n" + inspect.getsource(_pilot_slice_interval)
+    result[SCHEDULER] = result[SCHEDULER].replace("if not cached and not boundaries and (slices :=",
+                                                 "if not cached and (not boundaries or page_size == 1) and (slices :=")
+    for path in (CONNECTOR, SCHEDULER):
+        compile(result[path], path, "exec")
+        if hashlib.sha256(result[path].encode()).hexdigest() != SLICE_SOURCES[path]:
+            raise ValueError("Segmented Prefill observation differs from its reviewed source")
+    return result
+
+
 def build_ranked_slice_sources(originals):
-    result = build_slice_sources(originals)
+    result = _single_slice_sources(originals)
     connector = result[CONNECTOR]
     connector = connector.replace("        if p < d:\n            registration =",
                                   "        if not (p == 4 and d == 2 and heads % 4 == 0 and page == 1\n"
@@ -1111,6 +1166,11 @@ def _transfer_source(events, room, row, required):
 
 
 def valid_head_transfer(item, rank, p, *, ranked=False):
+    if isinstance(item, dict) and {"segments", "chunk_locations_sha256"} & item.keys():
+        from .pd_slice_segments import valid_segment_manifest
+
+        base = {k: v for k, v in item.items() if k not in {"segments", "chunk_locations_sha256"}}
+        return not ranked and valid_head_transfer(base, rank, p) and valid_segment_manifest(item, p)
     fields = {"target", "target_tp", "heads", "head_start", "head_end", "pages", "page_size", "buffers", "head_bytes",
               "completed_bytes", "source_location_sha256", "destination_location_sha256"}
     proof = {"payload_sha256", "target_layout_sha256", "aux_sends", "input_tokens", "request_payload_sha256"}
@@ -1143,13 +1203,17 @@ def valid_head_transfer(item, rank, p, *, ranked=False):
             and unit > 0 and 0 < pages * page * buffers * unit * (end - start) == item["completed_bytes"] <= 64 * 1024**2)
 
 
-def _completed_slices(events, room, rank, p, required, *, ranked=False):
+def _completed_slices(events, room, rank, p, required, *, ranked=False, segmented=False):
     selected = sorted((e for e in events if e["room"] == room), key=lambda e: e["seq"])
     if required != set() or not _sequence_contiguous(events):
         return []
     bindings = [e for e in selected if e["kind"] == "request_binding"]
     samples = [e for e in selected if e["kind"] == "expected_content"]
     schedules = [e for e in selected if e["kind"] == "schedule"]
+    if segmented and not ranked and len(schedules) > 1 and len(bindings) == len(samples) == 1:
+        from .pd_slice_segments import completed_segments
+
+        return completed_segments(selected, schedules, bindings[0], samples[0], room, rank, p)
     if len(bindings) != 1 or len(samples) != 1 or len(schedules) != 1:
         return []
     sample, schedule = samples[0], schedules[0]
@@ -1311,11 +1375,12 @@ def inspect_site_prefill(frozen, room, read_window):
         pins = frozen.get("loaded_sources")
         ranked = pins == RANKED_SLICE_SOURCES and frozen.get("head_slice_sources") == pins
         if (ranked or pins in SLICE_VERSIONS) and frozen["loaded_connector_sha256"] == pins[CONNECTOR]:
-            if slices := _completed_slices(events, room, rank, len(gpus), required.get(rank), ranked=ranked):
+            if slices := _completed_slices(events, room, rank, len(gpus), required.get(rank), ranked=ranked,
+                                           segmented=pins == SLICE_SOURCES and frozen.get("head_slice_sources") == pins):
                 for edge in slices:
-                    if (pins != SLICE_SOURCES and edge["page_size"] != 1
-                            or pins not in (SLICE_SOURCES, TOKEN_SLICE_SOURCES) and edge["heads"] < len(gpus)
-                            or pins not in (SLICE_SOURCES, TOKEN_SLICE_SOURCES, DECODE_REPLICA_SLICE_SOURCES) and edge["heads"] < edge["target_tp"]
+                    if (pins not in (SLICE_SOURCES, PAGED_SLICE_SOURCES) and edge["page_size"] != 1
+                            or pins not in (SLICE_SOURCES, PAGED_SLICE_SOURCES, TOKEN_SLICE_SOURCES) and edge["heads"] < len(gpus)
+                            or pins not in (SLICE_SOURCES, PAGED_SLICE_SOURCES, TOKEN_SLICE_SOURCES, DECODE_REPLICA_SLICE_SOURCES) and edge["heads"] < edge["target_tp"]
                             or pins == TP2_TP4_SLICE_SOURCES and (len(gpus), edge["target_tp"]) != (2, 4)):
                         edge.pop("target_layout_sha256", None)
                 result[-1]["completed_slices"] = slices

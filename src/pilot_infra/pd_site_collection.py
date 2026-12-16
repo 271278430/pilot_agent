@@ -119,6 +119,9 @@ def check_prefill_diagnostic(task, node, value):
             or type(value["ranks"]) is not list or len(value["ranks"]) != len(node["gpu_ids"])):
         raise ValueError("Prefill 诊断缺少本次请求的已封存观察")
     ranked = task["plan"].get("pd_aux_protocol") == "source_rank_v1"
+    from .pd_site_prefill import SLICE_SOURCES
+
+    segmented = (task["review"]["scope"].get("head_slice_sources") or {}).get("prefill") == SLICE_SOURCES
     flags = {"complete_direct_kv", "reviewed_state_slots_covered", "observed_sync_aux"}
     for i, row in enumerate(value["ranks"]):
         fields = flags | {"rank", "gpu_id", "aux_tcp_sends"}
@@ -127,6 +130,7 @@ def check_prefill_diagnostic(task, node, value):
                 or "completed_slices" in row and (type(row.get("head_slice_calls")) is not int or type(row["completed_slices"]) is not list
                     or not 1 <= len(row["completed_slices"]) <= min(8, row["head_slice_calls"])
                     or any(not valid_head_transfer(edge, i, len(value["ranks"]), ranked=ranked) for edge in row["completed_slices"])
+                    or any("segments" in edge and not segmented for edge in row["completed_slices"])
                     or any("aux_sends" in edge and not _valid_samples(edge["aux_sends"], edge["target"], route["bootstrap_room"], source_rank=i if ranked else None)
                            for edge in row["completed_slices"])
                     or len({edge["target"] for edge in row["completed_slices"]}) != len(row["completed_slices"]))
@@ -332,7 +336,8 @@ def _unequal_result(prefill, decode, layout=None):
     replica_payloads = {}
     projected_edges = set()
     writes = decode.get("aux_tcp_writes", [])
-    if any(len({e["source_location_sha256"] for e in row.get("completed_slices", [])}) > 1 for row in prefill["ranks"]):
+    if any(len({(e["source_location_sha256"], e.get("chunk_locations_sha256")) for e in row.get("completed_slices", [])}) > 1
+           for row in prefill["ranks"]):
         gaps.append("source_location_mismatch")
     for row in prefill["ranks"]:
         for edge in row.get("completed_slices", []):
@@ -374,8 +379,12 @@ def _unequal_result(prefill, decode, layout=None):
             covered.add((row["rank"], edge["target"]))
     if observed:
         result["completed_slices"] = observed
-        if any(len(row.get("completed_slices", [])) != row.get("head_slice_calls", 0) for row in prefill["ranks"]):
+        intervals = {tuple((s["start"], s["stop"]) for s in e.get("segments", [])) for row in prefill["ranks"] for e in row.get("completed_slices", [])}
+        if (len(intervals) > 1 or any(sum(len(e["segments"]) if "segments" in e else 1 for e in row.get("completed_slices", []))
+                                      != row.get("head_slice_calls", 0) for row in prefill["ranks"])):
             gaps.append("unresolved_slice_attempts")
+        elif intervals and (ranges := next(iter(intervals))):
+            result["segments_per_target"] = len(ranges)
     required = {(i,j) for i in range(p) for j in range(d) if i * d < (j+1) * p and j * p < (i+1) * d}
     if merging:
         merged_sources = _merged_auxiliary_sources(prefill, writes)

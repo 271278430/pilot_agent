@@ -56,7 +56,7 @@ def _approval(scope):
     return {key: value for key, value in scope.items() if key != "run_id"}
 
 
-def _recipe(scope, body):
+def _recipe(scope, body, *, submitted=False):
     required = {"node", "peers", "model_path", "served_model_name", "transport", "duration_seconds",
                 "pd_parallel", "pd_runtime", "material"}
     if "rdma_model" in body:
@@ -65,8 +65,14 @@ def _recipe(scope, body):
         rdma_model_material(body["rdma_model"], scope["role"])
         required.add("rdma_model")
     if "head_slice_sources" in body:
+        from .pd_site_decode import AUX_SOURCES
+        from .pd_site_prefill import SLICE_VERSIONS
+
+        pins = body["head_slice_sources"]
+        historical = (submitted and "pd_aux_protocol" not in body and
+                      (pins in SLICE_VERSIONS if scope["role"] == "prefill" else pins == AUX_SOURCES))
         if (body.get("transport") != "ssh_tcp"
-                or body["head_slice_sources"] != head_slice_sources(scope["role"], aux_protocol=body.get("pd_aux_protocol"))):
+                or not historical and pins != head_slice_sources(scope["role"], aux_protocol=body.get("pd_aux_protocol"))):
             raise ValueError("Head-slice capture requires the original role's approved SSH/TCP sources")
         required.add("head_slice_sources")
     if "pd_aux_protocol" in body:
@@ -298,7 +304,8 @@ class PDSiteControl:
         baseline, lease = body.get("baseline_sha256"), body.get("lease_deadline")
         recipe = {k: v for k, v in body.items() if k not in {"baseline_sha256", "lease_deadline"}}
         if (type(baseline) is not str or not re.fullmatch("[a-f0-9]{64}", baseline) or not _finite(lease)
-                or _recipe(scope, recipe) != approved or not 0 < lease - self.clock() <= recipe["duration_seconds"]):
+                or _recipe(scope, recipe, submitted=bool(run and run["phase"] == "submitted")) != approved
+                or not 0 < lease - self.clock() <= recipe["duration_seconds"]):
             raise ValueError("Launch differs from approved site recipe, baseline or lease")
         receipt = {"submitted": True, "baseline_sha256": baseline}
         if run:

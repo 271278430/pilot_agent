@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import select
+import struct
 import subprocess
 import sys
 import time
@@ -16,6 +17,30 @@ from types import MethodType, SimpleNamespace
 from pilot_infra import pd_site_capture, pd_site_prefill
 from pilot_infra.pd_site_docker import _channel
 from pilot_infra.pd_site_prefill_capture import SitePrefillCapture, diagnostic_digest
+
+
+class Slots(list):
+    def reshape(self, *shape):
+        assert shape in ((-1, 1), (1, -1), (-1,))
+        return Column(self) if shape == (-1, 1) else Slots(self)
+    def astype(self, dtype):
+        return self
+    def tolist(self):
+        return list(self)
+    def tobytes(self):
+        return struct.pack(f"{len(self)}i", *self)
+    def __add__(self, other):
+        if isinstance(other, Slots):
+            assert isinstance(self, Column)
+            return Slots(value + offset for value in self for offset in other)
+        return type(self)(value + other for value in self)
+    __radd__ = __add__
+    def __mul__(self, other):
+        return type(self)(value * other for value in self)
+    __rmul__ = __mul__
+
+class Column(Slots):
+    pass
 
 
 def prefill_content_packets(frozen, room, rid, summaries, destination_locations, *, aux_sends=None):
