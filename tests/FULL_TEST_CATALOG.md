@@ -9,7 +9,7 @@
 下方 Python 数字是静态定义数量，参数化后的实际用例数以 pytest 结果为准。
 自动化测试中的模拟和条件跳过不等于真实模型、GPU 或远端业务验收。
 
-Python 测试脚本：155；Node 测试脚本：24；辅助脚本：11。
+Python 测试脚本：156；Node 测试脚本：24；辅助脚本：11。
 
 ## Python 功能与业务回归
 
@@ -63,7 +63,7 @@ Python 测试脚本：155；Node 测试脚本：24；辅助脚本：11。
 - [test_host_settings_contract.py](test_host_settings_contract.py)：10 个测试定义；Applied settings bridge, native profile layering and Owner preflight.
 - [test_inference_controls.py](test_inference_controls.py)：14 个测试定义
 - [test_inference_metrics.py](test_inference_metrics.py)：20 个测试定义
-- [test_inference_optimization.py](test_inference_optimization.py)：16 个测试定义
+- [test_inference_optimization.py](test_inference_optimization.py)：17 个测试定义
 - [test_inference_rollout_scenario.py](test_inference_rollout_scenario.py)：2 个测试定义
 - [test_infra.py](test_infra.py)：10 个测试定义
 - [test_infra_benchmark.py](test_infra_benchmark.py)：2 个测试定义
@@ -96,6 +96,7 @@ Python 测试脚本：155；Node 测试脚本：24；辅助脚本：11。
 - [test_pd_model_transport_ports.py](test_pd_model_transport_ports.py)：11 个测试定义
 - [test_pd_model_verification.py](test_pd_model_verification.py)：4 个测试定义；Owner weight verification reads the registered model once for a pair of runs.
 - [test_pd_node_submission.py](test_pd_node_submission.py)：9 个测试定义
+- [test_pd_official_dp_routing.py](test_pd_official_dp_routing.py)：2 个测试定义；Replay DP2 routing and Mooncake frames from the published SGLang 0.5.17 wheel.
 - [test_pd_owned_run.py](test_pd_owned_run.py)：13 个测试定义；Contract checks for pre-provisioned, trial-only container driving and resource settlement.
 - [test_pd_parallel_trace.py](test_pd_parallel_trace.py)：8 个测试定义
 - [test_pd_peer_data.py](test_pd_peer_data.py)：9 个测试定义
@@ -125,7 +126,7 @@ Python 测试脚本：155；Node 测试脚本：24；辅助脚本：11。
 - [test_pd_site_rdma_holder.py](test_pd_site_rdma_holder.py)：15 个测试定义
 - [test_pd_site_server.py](test_pd_site_server.py)：8 个测试定义；Exercise the node daemon's authenticated single-frame protocol and socket ownership.
 - [test_pd_site_serving.py](test_pd_site_serving.py)：18 个测试定义
-- [test_pd_slice_segments.py](test_pd_slice_segments.py)：5 个测试定义
+- [test_pd_slice_segments.py](test_pd_slice_segments.py)：6 个测试定义
 - [test_pd_source_reference.py](test_pd_source_reference.py)：2 个测试定义
 - [test_pd_staging_recovery.py](test_pd_staging_recovery.py)：2 个测试定义
 - [test_pd_standby.py](test_pd_standby.py)：7 个测试定义

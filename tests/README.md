@@ -122,6 +122,7 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_pd_model_transport_ports.py](test_pd_model_transport_ports.py) | 验证模型传输端口与对应进程、设备及容器的归属，覆盖重绑和观测不完整的情形。 |
 | [test_pd_model_verification.py](test_pd_model_verification.py) | 验证两轮运行能共用一次权重核查，并覆盖额度、内容不符和权限撤回等情形。 |
 | [test_pd_node_submission.py](test_pd_node_submission.py) | 验证节点提交的参数限制、附件完整性、原程序行为和启动前拒绝。 |
+| [test_pd_official_dp_routing.py](test_pd_official_dp_routing.py) | 用公开 SGLang 源码回放双组路由、端点登记与接收确认。 |
 | [test_pd_owned_run.py](test_pd_owned_run.py) | 验证pd 自有 run相关行为与边界。 |
 | [test_pd_parallel_trace.py](test_pd_parallel_trace.py) | 验证pd parallel trace相关行为与边界。 |
 | [test_pd_peer_data.py](test_pd_peer_data.py) | 验证两端数据帧的授权、顺序、流量限制、到期关闭及冻结配方。 |

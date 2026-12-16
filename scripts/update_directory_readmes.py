@@ -176,6 +176,7 @@ FILES = {
     "pd_source_reference.py": "在 Owner 原始数据库的同一只读快照中复核和导出角色源码清单。",
     "test_pd_site_dp_sources.py": "验证两种源码读取用途的登记、容器代次与有界导出。",
     "test_pd_source_reference.py": "验证角色清单导出、只读事务及并发更新时的快照一致性。",
+    "test_pd_official_dp_routing.py": "用公开 SGLang 源码回放双组路由、端点登记与接收确认。",
     "test_pd_hicache_source_replay.py": "回放 Decode 主存前缀恢复，区分实际复制、设备完成与单纯就绪。",
     "pd_site_candidates.py": "分别导出站点服务运行包与固定 SGLang 源码的角色观测候选，提供文件和包的 SHA-256。",
     "pd_site_bundle.py": "核对候选归档、清单与固定源码，按摘要原子安装，并复核容器使用的只读文件。",
