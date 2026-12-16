@@ -2,7 +2,6 @@
 
 import re
 
-
 CROSS_DP_SITE_SCOPE = "内置站点的逐请求采集器目前只支持单个 DP 组。单组配方仍需通过模型、设备和传输审阅。"
 CROSS_DP_REQUEST_EVIDENCE = {
     "prefill": (

@@ -49,7 +49,12 @@ from .pd_capacity import (
     sglang_attention_layout,
     shard_transfer_blocker,
 )
-from .pd_participants import CROSS_DP_SITE_SCOPE, cross_dp_review, reviewed_device_partitions, reviewed_node_partition
+from .pd_participants import (
+    CROSS_DP_SITE_SCOPE,
+    cross_dp_review,
+    reviewed_device_partitions,
+    reviewed_node_partition,
+)
 from .pd_site_probe import ONLINE_PROTOCOL
 from .rdma_topology import mapped_paths
 from .resource_assessment import (
