@@ -422,7 +422,7 @@ def read_engine_packet(receiver, *, sequenced=True):
     return {"pid": credentials[0][0], "uid": credentials[0][1], **frame}
 
 
-def verify_sender_watermarks(frozen, packets, marks):
+def verify_sender_watermarks(frozen, packets, marks, *, allow_empty=False):
     slots = {frozen["route_pid"]: "route", **{pid: f"rank-{i}" for i, pid in enumerate(frozen["rank_pids"])}}
     counts = {slot: 0 for slot in slots.values()}
     for packet in packets:
@@ -437,7 +437,7 @@ def verify_sender_watermarks(frozen, packets, marks):
     for slot, count in counts.items():
         mark = marks[slot]
         if (type(mark) is not dict or set(mark) != {"attempts", "lost", "busy"}
-                or type(mark["attempts"]) is not int or mark["attempts"] != count or count == 0
+                or type(mark["attempts"]) is not int or mark["attempts"] != count or not allow_empty and count == 0
                 or mark["lost"] is not False or mark["busy"] is not False):
             raise ValueError("PD sender reported a gap, failed delivery or unfinished event")
 

@@ -632,7 +632,7 @@ class DistributedService:
                     raise ValueError("跨机草稿属于其他会话")
                 return task
             if plan.get("pd_online_serving"):
-                plan["pd_online_protocol"] = ONLINE_PROTOCOL
+                plan.setdefault("pd_online_protocol", ONLINE_PROTOCOL)
             self.store.require_available_assets(*(node[k] for node in plan["nodes"] for k in ("image_asset", "model_asset")))
             if adoption:
                 self._check_adoption(db, plan, adoption, proposal)

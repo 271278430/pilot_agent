@@ -1,6 +1,7 @@
 """CPU coverage for the dedicated Decode capture and host process-generation binding."""
 
 import copy
+import hashlib
 import inspect
 import json
 import os
@@ -371,11 +372,11 @@ def test_generation_changes_after_restart_and_wrong_container_is_refused(tmp_pat
         _inspect(tmp_path, watch, netns)
 
 
-@pytest.mark.parametrize("case", ["ok", "lost", "overflow", "earlier_room", "foreign_early", "expired", "tail_drop"])
-def test_capture_thread_seals_only_the_original_window(tmp_path, capture, monkeypatch, case):
+@pytest.fixture
+def capture_transport(capture, monkeypatch):
     from pilot_infra import pd_site_capture as site
 
-    request, frozen, window, _ = capture
+    _, frozen, _, _ = capture
     monkeypatch.setattr(site, "_private_root", lambda root: root)
     monkeypatch.setattr(site, "_sync_directory", lambda _: None)
     monkeypatch.setattr(site, "observe_runtime", lambda *_: frozen["engine_identity"])
@@ -389,6 +390,13 @@ def test_capture_thread_seals_only_the_original_window(tmp_path, capture, monkey
         return receiver
     monkeypatch.setattr(site, "_bind", bind)
     monkeypatch.setattr(site, "read_engine_packet", lambda r: json.loads(r.recv(4096)))
+    return site
+
+
+@pytest.mark.parametrize("case", ["ok", "lost", "overflow", "earlier_room", "foreign_early", "expired", "tail_drop"])
+def test_capture_thread_seals_only_the_original_window(tmp_path, capture, capture_transport, monkeypatch, case):
+    site = capture_transport
+    request, frozen, window, _ = capture
     if case == "overflow":
         monkeypatch.setattr(site, "MAX_PACKETS", 2)
     def reserve():
@@ -427,6 +435,102 @@ def test_capture_thread_seals_only_the_original_window(tmp_path, capture, monkey
     assert (recording.folder / "claim.json").is_file() and not recording.socket_path.exists()
     with pytest.raises(FileExistsError):
         reserve()
+
+
+@pytest.mark.parametrize("case", ["complete", "cancel", "shared_room", "predates", "lost", "missing_tail", "expired", "quota"])
+def test_concurrent_capture_preserves_original_sequences_and_own_seals(tmp_path, capture, capture_transport, monkeypatch, case):
+    from pilot_infra.pd_site_observer import PDSiteObserver
+
+    request, frozen, original, _ = capture
+    key_a = frozen["scope"]["run_id"], "service", "first", "1" * 32
+    key_b = key_a[0], "service", "second", "2" * 32
+    high_room = 2**64 - 1
+    emitted = []
+    def envelope(key):
+        return {**request, "body": {**request["body"], "request_id": key[-1]}}
+    with capture_transport.SiteDecodeCapture(tmp_path, frozen["scope"], frozen["acceptance_probe_id"], frozen["lease_deadline"]) as recorder:
+        recorder.concurrent_limit = 2
+        recorder.keep_channel = True
+        recorder.arm(frozen)
+        deadline = frozen["lease_deadline"] - 1
+        def emit(index, key, room):
+            original_packet = original["packets"][index]
+            event = {**original_packet["event"], "room": room}
+            if index == 0:
+                event["marker"] = key[-1]
+                slot = "route"
+            else:
+                event.update(metadata_room=room, rid=key[2])
+                slot = f"rank-{index - 1}"
+            watermark = recorder.pages[slot]
+            watermark[2] = 1
+            seq = int.from_bytes(watermark[8:16], "big") + 1
+            watermark[8:16] = seq.to_bytes(8, "big")
+            packet = {**original_packet, "event": event, "sequence": seq}
+            emitted.append(packet)
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+                sender.sendto(json.dumps(packet).encode(), recorder.receiver.getsockname())
+            watermark[2] = 0
+        for index in range(3):
+            emit(index, (None, None, "deployment", frozen["acceptance_probe_id"]), 12)
+        recorder.collect(request)
+        emitted.clear()
+        recorder.arm_attempt(key_a, deadline)
+        recorder.arm_attempt(key_a, deadline)
+        emit(0, key_a, high_room)
+        if case == "predates":
+            emit(0, key_b, 14)
+        recorder.arm_attempt(key_b, deadline)
+        room_b = high_room if case == "shared_room" else 14
+        if case != "predates":
+            emit(0, key_b, room_b)
+        for index in (1, 2):
+            emit(index, key_b, room_b)
+            emit(index, key_a, high_room)
+        if case == "lost":
+            recorder.pages["rank-1"][1] = 1
+        elif case == "missing_tail":
+            recorder.pages["rank-1"][8:16] = (3).to_bytes(8, "big")
+        elif case == "expired":
+            recorder.attempts[key_b]["end"] = time.monotonic() - 1
+        if case == "cancel":
+            recorder.cancel_attempt(key_b)
+            recorder.cancel_attempt(key_b)
+            with pytest.raises(FileExistsError):
+                recorder.arm_attempt(key_b, deadline)
+        elif case == "quota":
+            with monkeypatch.context() as limited:
+                limited.setattr(capture_transport, "MAX_ONLINE_ARCHIVE_BYTES", recorder.online_archive_bytes + 1)
+                with pytest.raises(ValueError, match="byte limit"):
+                    recorder.collect_attempt(key_b, envelope(key_b))
+        elif case != "complete":
+            with pytest.raises(ValueError):
+                recorder.collect_attempt(key_b, envelope(key_b))
+        else:
+            recorder.collect_attempt(key_b, envelope(key_b))
+        assert key_a in recorder.attempts and recorder.pages["route"][0] == 1
+        if case in ("lost", "missing_tail", "shared_room"):
+            with pytest.raises(ValueError):
+                recorder.collect_attempt(key_a, envelope(key_a))
+        else:
+            recorder.collect_attempt(key_a, envelope(key_a))
+        assert sum(f.stat().st_size for folder in recorder.folder.glob("online-*") for f in folder.iterdir()) == recorder.online_archive_bytes
+        for key, room in ((key_a, high_room), (key_b, 14)):
+            folder = recorder.folder / ("online-" + key[-1])
+            if case != "complete" and (key == key_b or case in ("lost", "missing_tail", "shared_room")):
+                assert not (folder / "window.json").exists()
+                continue
+            result = json.loads((folder / "result.json").read_bytes())
+            reader = SimpleNamespace(_original_capture=lambda *_, source=folder: (source, [7, 5]))
+            seal = PDSiteObserver._sealed_online_window(reader, frozen["scope"], envelope(key)["body"], frozen, key, result)
+            trace = json.dumps(emitted, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+            assert seal["trace_sha256"] == hashlib.sha256(trace).hexdigest()
+            assert seal["room"] == str(room) and seal["attempt"] == key[-1] and seal["end"] == [2, 2, 2]
+            assert seal["start"] == ([0, 0, 0] if key == key_a else [1, 0, 0])
+            assert all(row["engine_request_id"] == key[2] and row["bootstrap_room"] == room for row in result["ranks"])
+            (folder / "window.json").write_text(json.dumps({**seal, "start": seal["end"]}))
+            with pytest.raises(ValueError):
+                PDSiteObserver._sealed_online_window(reader, frozen["scope"], envelope(key)["body"], frozen, key, result)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux pathname socket and kernel sender PIDs")

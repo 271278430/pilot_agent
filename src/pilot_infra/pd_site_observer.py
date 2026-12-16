@@ -49,7 +49,7 @@ from .pd_site_prefill_capture import (
     diagnostic_receipt,
     prefill_capture_sources,
 )
-from .pd_site_probe import ONLINE_PROTOCOL, _reject_number, _unique
+from .pd_site_probe import CONCURRENT_PROTOCOL, ONLINE_PROTOCOL, _reject_number, _unique
 from .pd_site_protocol import rdma_model_material
 from .pd_site_runtime import observe_runtime
 from .pd_site_serving import PDOnlineRequests
@@ -461,6 +461,37 @@ class PDSiteObserver:
             raise ValueError("Sealed Prefill diagnostic differs from its original capture")
         return diagnostic_receipt(record)
 
+    def _sealed_online_window(self, scope, body, frozen, key, receipt):
+        folder, gpus = self._original_capture(scope, body, frozen, key)
+        if (folder / "cancelled.json").exists():
+            raise ValueError("Online capture was cancelled")
+        enrolled = _capture_json(folder, "armed.json")
+        window = _capture_json(folder, "window.json")
+        prefill = scope["role"] == "prefill"
+        record = _capture_json(folder, "diagnostic.json" if prefill else "capture.json",
+                               max_bytes=min(MAX_PACKETS, (len(gpus) + 1) * 512) * 4096)
+        route = receipt["diagnostic"]["route"] if prefill else receipt["route"]
+        slots = ["route", *(f"rank-{i}" for i in range(len(gpus)))]
+        if (type(enrolled) is not dict or type(window) is not dict or type(route) is not dict
+                or set(enrolled) != {"epoch", "deadline", "starts"} or not _time(enrolled["deadline"])
+                or enrolled["deadline"] > frozen["lease_deadline"] or type(enrolled["starts"]) is not dict or set(enrolled["starts"]) != set(slots)
+                or type(enrolled["epoch"]) is not str or not re.fullmatch("[a-f0-9]{32}", enrolled["epoch"])
+                or not _sha(record.get("packets_sha256")) or type(record.get("watermarks")) is not dict
+                or set(record["watermarks"]) != set(slots)
+                or any(type(m) is not dict or m.get("lost") is not False or m.get("busy") is not False
+                       or type(m.get("attempts")) is not int for m in record["watermarks"].values())):
+            raise ValueError("Online capture lacks its original producer interval")
+        starts = [enrolled["starts"][s] for s in slots]
+        ends = [record["watermarks"][s]["attempts"] for s in slots]
+        if (any(type(s) is not int or type(e) is not int or not 0 <= s < e <= 512 for s, e in zip(starts, ends, strict=True))
+                or type(route.get("bootstrap_room")) is not int or not 0 < route["bootstrap_room"] < 2**64
+                or type(window.get("start")) is not list or type(window.get("end")) is not list
+                or any(type(n) is not int for n in [*window["start"], *window["end"]])
+                or window != {"version": CONCURRENT_PROTOCOL, "attempt": key[-1], "role": scope["role"], "room": str(route["bootstrap_room"]),
+                              "epoch": enrolled["epoch"], "start": starts, "end": ends, "trace_sha256": record["packets_sha256"]}):
+            raise ValueError("Online capture differs from its sealed role receipt")
+        return window
+
     def _collect(self, request):
         scope = request["scope"]
         record = self._record(scope)
@@ -471,7 +502,7 @@ class PDSiteObserver:
             capture = self._captures.get(scope["run_id"])
         if capture is not None and request["action"] == "collect":
             with capture.lock:
-                if not capture.closed and capture.thread is not None and capture.online_key is None:
+                if not capture.closed and capture.thread is not None and capture.online_key is None and not capture.attempts:
                     result = diagnostic_receipt(capture.collect_diagnostic(request)) if prefill else capture.collect(request)
                     self._record(scope)
                     return result
@@ -530,9 +561,13 @@ class PDSiteObserver:
         action, scope, body = request["action"], request["scope"], request["body"]
         if action == "inventory":
             return self._inventory(scope, body)
-        if action == "serving_capability" and not body and type(scope) is dict and "run_id" not in scope:
+        if action == "serving_capability" and type(scope) is dict and "run_id" not in scope:
             _site_scope({**scope, "run_id": "0" * 32})
-            return {"online_protocol": ONLINE_PROTOCOL}
+            if not body:
+                return {"online_protocol": ONLINE_PROTOCOL}
+            if body == {"online_protocol": CONCURRENT_PROTOCOL}:
+                return {"online_protocol": CONCURRENT_PROTOCOL}
+            raise ValueError("Unsupported online observation protocol")
         _site_scope(scope)
         if action.startswith("serving_"):
             return self.online.handle(request)
@@ -549,7 +584,10 @@ class PDSiteObserver:
 
                         if _digest(plan) != scope["plan_digest"] or not online_rank_capture(plan):
                             raise ValueError("Online capture requires its original reviewed plan")
-                        self._captures[scope["run_id"]].keep_channel = True
+                        capture = self._captures[scope["run_id"]]
+                        capture.keep_channel = True
+                        if plan["pd_online_protocol"] == CONCURRENT_PROTOCOL:
+                            capture.concurrent_limit = plan["max_concurrency"]
                 return result
         if action == "readiness" and not body:
             return self._readiness(scope)

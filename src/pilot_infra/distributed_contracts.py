@@ -145,7 +145,7 @@ class DistributedPlan(Contract):
     pd_memory_fraction: float | None = Field(default=None, strict=True, gt=0, lt=1, allow_inf_nan=False)
     pd_decode_radix_cache: bool = Field(default=False, strict=True)
     pd_online_serving: bool = Field(default=False, strict=True)
-    pd_online_protocol: Literal["pd-sse-v2"] | None = None
+    pd_online_protocol: Literal["pd-sse-v2", "pd-sse-v3"] | None = None
     nodes: list[DistributedNode] = Field(min_length=2, max_length=2)
     served_model_name: str = Field(pattern=r"^[A-Za-z0-9_.-]{1,80}$")
     context_length: int = Field(default=4096, ge=512, le=262144)
@@ -208,6 +208,11 @@ class DistributedPlan(Contract):
                 raise ValueError("KV pages of 2 or 4 tokens require single-group SSH/TCP head slicing")
         if self.pd_online_protocol and not self.pd_online_serving:
             raise ValueError("An online PD protocol requires online serving approval")
+        if self.pd_online_protocol == "pd-sse-v3":
+            from .pd_site_protocol import online_rank_capture
+
+            if not online_rank_capture(self.model_dump()):
+                raise ValueError("Concurrent PD capture requires equal SSH/TCP ranks, default runtime settings, no Decode prefix cache and concurrency 2 to 8")
         if self.pd_online_serving and (self.mode != "sglang_pd" or self.pd_transport != "ssh_tcp"
                 or len(self.nodes[0].gpu_ids) != len(self.nodes[1].gpu_ids) or self.pd_parallel and self.pd_parallel.dp_size != 1):
             raise ValueError("Online PD serving requires a reviewed SSH/TCP plan with equal TP groups and one DP group")

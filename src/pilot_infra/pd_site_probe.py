@@ -16,6 +16,8 @@ from .pd_site_runtime import observe_runtime, verify_router_connection
 PATH = "/v1/chat/completions"
 MAX_RESPONSE = 64 * 1024
 ONLINE_PROTOCOL = "pd-sse-v2"
+CONCURRENT_PROTOCOL = "pd-sse-v3"
+ONLINE_PROTOCOLS = (ONLINE_PROTOCOL, CONCURRENT_PROTOCOL)
 
 
 def _matches(value, pattern):
@@ -40,9 +42,11 @@ def encode_generation(payload):
     return json.dumps(payload, separators=(",", ":"), allow_nan=False).encode()
 
 
-def generation_protocol(payload, encoded):
+def generation_protocol(payload, encoded, *, version=ONLINE_PROTOCOL):
+    if version not in ONLINE_PROTOCOLS:
+        raise ValueError("Unsupported PD generation protocol")
     canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
-    return {"version": ONLINE_PROTOCOL, "method": "POST", "path": PATH, "model": payload["model"],
+    return {"version": version, "method": "POST", "path": PATH, "model": payload["model"],
             "stream": payload["stream"], "max_tokens": payload["max_tokens"], "temperature": payload["temperature"],
             "enable_thinking": payload["chat_template_kwargs"]["enable_thinking"],
             "request_sha256": hashlib.sha256(canonical).hexdigest(), "wire_sha256": hashlib.sha256(encoded).hexdigest()}
@@ -63,7 +67,7 @@ def verified_probe_reply(http, model, marker, protocol):
     if protocol is None:
         return True
     payload = short_answer_body(marker, model)
-    return protocol == ONLINE_PROTOCOL and matches_protocol(http["generation_protocol"], generation_protocol(payload, encode_generation(payload)))
+    return protocol in ONLINE_PROTOCOLS and matches_protocol(http["generation_protocol"], generation_protocol(payload, encode_generation(payload), version=protocol))
 
 
 def probe_body(probe_id, model, port, router_identity, *, protocol=None):
@@ -72,7 +76,7 @@ def probe_body(probe_id, model, port, router_identity, *, protocol=None):
     if (type(router_identity) is not dict or set(router_identity) != {"container_id", "runtime_sha256"}
             or any(not _matches(i, r"[a-f0-9]{64}") for i in router_identity.values())):
         raise ValueError("Invalid frozen PD router generation")
-    if protocol not in (None, ONLINE_PROTOCOL):
+    if protocol is not None and protocol not in ONLINE_PROTOCOLS:
         raise ValueError("Unsupported PD generation protocol")
     return {"request_id": probe_id, "path": PATH, "port": port, "router_identity": dict(router_identity),
             **({"generation_protocol_version": protocol} if protocol else {}), **short_answer_body(probe_id, model)}
@@ -216,7 +220,7 @@ def probe_site_http(request, lookup_run, claim_probe, *, observe_router_now=None
         if time.time() >= until:
             raise TimeoutError("PD probe response arrived after its deadline")
         if protocol:
-            result["generation_protocol"] = generation_protocol(payload, encoded)
+            result["generation_protocol"] = generation_protocol(payload, encoded, version=protocol)
         return result
     finally:
         if timer is not None:

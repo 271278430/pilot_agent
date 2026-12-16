@@ -10,6 +10,7 @@ from .pd_site_aux import FIELDS as SAMPLE
 from .pd_site_aux import received_buffer
 from .pd_site_content import valid_content, valid_received_tokens, valid_reuse
 from .pd_site_prefill import valid_head_transfer
+from .pd_site_probe import CONCURRENT_PROTOCOL
 from .store import digest
 
 
@@ -19,6 +20,17 @@ def _hash(value):
 
 def _rid(value):
     return type(value) is str and 0 < len(value) <= 128 and bool(value.strip())
+
+
+def valid_online_window(window, role, attempt, room, ranks):
+    if (type(window) is not dict or set(window) != {"version", "attempt", "role", "room", "epoch", "start", "end", "trace_sha256"}
+            or window["version"] != CONCURRENT_PROTOCOL or window["attempt"] != attempt or window["role"] != role
+            or type(room) is not int or not 0 < room < 2**64 or window["room"] != str(room)
+            or type(window["epoch"]) is not str or not re.fullmatch("[0-9a-f]{32}", window["epoch"]) or not _hash(window["trace_sha256"])):
+        return False
+    start, end = window["start"], window["end"]
+    return (type(start) is list and type(end) is list and len(start) == len(end) == 1 + ranks
+            and all(type(a) is int and type(b) is int and 0 <= a < b <= 512 for a, b in zip(start, end, strict=True)))
 
 
 def _valid_vf(vf):
@@ -453,6 +465,12 @@ def transfer_verification(task, collection, *, online_attempt=None):
             receipt = part["receipt"]
             if receipt["engine_identity"] != ready_component_identity(task, node, "engine"):
                 return {**missing, "reason": "request_mismatch", "role": role}
+            if online_attempt is not None and plan.get("pd_online_protocol") == CONCURRENT_PROTOCOL:
+                events = receipt["diagnostic"] if role == "prefill" else receipt
+                if not valid_online_window(part.get("capture_window"), role, online_attempt, events["route"]["bootstrap_room"], len(node["gpu_ids"])):
+                    return {**missing, "reason": "capture_window_mismatch", "role": role}
+            elif "capture_window" in part:
+                return {**missing, "reason": "capture_window_mismatch", "role": role}
             receipts[role] = receipt
         prefill = receipts["prefill"].get("diagnostic")
         if prefill is None:

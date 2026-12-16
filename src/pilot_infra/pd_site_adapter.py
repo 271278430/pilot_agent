@@ -18,7 +18,7 @@ from .pd_capacity import head_slice_eligible
 from .pd_online_client import PDOnlineClient
 from .pd_participants import prefill_state_requirements
 from .pd_site_check import ssh_route_status
-from .pd_site_probe import ONLINE_PROTOCOL, probe_body, verified_probe_reply
+from .pd_site_probe import CONCURRENT_PROTOCOL, ONLINE_PROTOCOLS, probe_body, verified_probe_reply
 from .pd_site_protocol import (
     ADMISSION,
     ADMISSION_ISSUES,
@@ -232,7 +232,7 @@ def _relay():
     actions = {"control": {"admit", "lane_probe", "launch", "fence", "settle"},
                "observer": {"inventory", "baseline", "readiness", "probe", "read_probe", "collect", "read_collection",
                             "close_observation", "restoration", "serving_capability", "serving_identity", "serving_begin", "serving_read", "serving_cancel",
-                            "serving_arm_transfer", "serving_collect_transfer"}}
+                            "serving_arm_transfer", "serving_collect_transfer", "serving_cancel_transfer"}}
     uid = inputs["uid"]
     if (role not in actions or request["action"] not in actions[role]
             or type(uid) is not int or uid <= 0 or request["protocol"] != "pilot-pd-site-v1"):
@@ -435,7 +435,7 @@ class PDSiteAdapter(PDOnlineClient):
         if len(rows) != 1:
             raise ValueError("PD 站点操作缺少唯一的节点审阅")
         row = rows[0]
-        cleanup = action in {"fence", "settle", "close_observation", "restoration", "serving_cancel"}
+        cleanup = action in {"fence", "settle", "close_observation", "restoration", "serving_cancel", "serving_cancel_transfer"}
         original = row.get("pd_site_binding") or {}
         rdma = "rdma_namespace_sha256" in original
         server, binding = self._binding(node, row, cleanup=cleanup, rdma=rdma and not cleanup)
@@ -490,7 +490,8 @@ class PDSiteAdapter(PDOnlineClient):
             raise UnsupportedSiteObservation("当前 PD 逐请求采集器需要一个 DP 组，不等宽 TP 还需要与审阅一致的头切片布局和辅助传输协议。")
         if task["plan"].get("pd_online_serving") and any(row.get("platform") != "musa" for row in checked["nodes"]):
             raise UnsupportedSiteObservation("当前在线 PD 站点适配器需要两组已登记的 MUSA 设备。")
-        if task["plan"].get("pd_online_serving") and task["plan"].get("pd_online_protocol") != ONLINE_PROTOCOL:
+        protocol = task["plan"].get("pd_online_protocol")
+        if task["plan"].get("pd_online_serving") and protocol not in ONLINE_PROTOCOLS:
             raise UnsupportedSiteObservation("请新建在线 PD 草稿并审阅生成协议后再启动。")
         row = next(r for r in checked["nodes"] if r["role"] == "prefill")
         requirements = prefill_state_requirements(row["pd_state_manifest"], row, nodes["prefill"]["gpu_ids"])
@@ -505,10 +506,10 @@ class PDSiteAdapter(PDOnlineClient):
             checks = []
             for node in planned_nodes:
                 try:
-                    capability = self._call(task, node, "serving_capability")
+                    capability = self._call(task, node, "serving_capability", {"online_protocol": protocol} if protocol == CONCURRENT_PROTOCOL else {})
                 except (ValueError, TimeoutError):
                     capability = None
-                checks.append(site_check_row(node, "verified") if capability == {"online_protocol": ONLINE_PROTOCOL}
+                checks.append(site_check_row(node, "verified") if capability == {"online_protocol": protocol}
                               else site_check_row(node, "verified", "unconfirmed", "online_protocol"))
             if any("issue_code" in row for row in checks):
                 raise SiteAdmissionPending(checks)

@@ -64,7 +64,7 @@ class Site:
             result = ({"pd_state_manifest": _fixture_pd_manifest(body["node"], scope)}
                       if scope["role"] == "prefill" else {})
         elif action == "serving_capability":
-            result = {"online_protocol": "pd-sse-v2"}
+            result = {"online_protocol": body.get("online_protocol", "pd-sse-v2")}
         elif action == "admit":
             result = dict.fromkeys(ADMISSION, True)
         elif action == "baseline":
@@ -93,7 +93,7 @@ class Site:
                 )
 
                 payload = short_answer_body(body["request_id"], body["model"])
-                result["generation_protocol"] = generation_protocol(payload, encode_generation(payload))
+                result["generation_protocol"] = generation_protocol(payload, encode_generation(payload), version=body["generation_protocol_version"])
         elif action == "collect":
             evidence = simulated_evidence(self.task)["kv_transfer"]
             result = {"route": next(r for r in evidence["route_evidence"] if r["role"] == scope["role"]),

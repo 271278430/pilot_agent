@@ -340,7 +340,8 @@ def request_proof(side, pin, request, attempt):
         return chat_request_proof(pin["alias"], attempt, request.prompt, request.max_tokens)
     if side == "pd":
         body = pd_site_probe.generation_body(pin["alias"], attempt, request.prompt, request.max_tokens, stream=True)
-        return pd_site_probe.generation_protocol(body, pd_site_probe.encode_generation(body))
+        return pd_site_probe.generation_protocol(body, pd_site_probe.encode_generation(body),
+                                                 version=pin.get("pd_online_protocol", pd_site_probe.ONLINE_PROTOCOL))
     chat = pin["chat_generation"]
     body = chat_payload(pin["alias"], pin["serving"], chat["adapter_options"], request.prompt, limit=request.max_tokens)
     body.update(stream=True, user=attempt)
@@ -426,7 +427,8 @@ class ServingComparison:
                 return False
             for side in pins.keys() - {"single"}:
                 pin = pins[side]
-                source = (side, pin["task_id"], pin["candidate_digest"], pin["launch_id"], pin["test_id"], pin["acceptance_sha256"])
+                source = (side, pin["task_id"], pin["candidate_digest"], pin["launch_id"], pin["test_id"], pin["acceptance_sha256"],
+                          pin.get("pd_online_protocol"))
                 if source not in checked:
                     checked[source] = False
                     row = db.execute("SELECT data FROM pd_tasks WHERE id=?", (pin["task_id"],)).fetchone()
@@ -436,7 +438,8 @@ class ServingComparison:
                     if (task and task.get("id") == pin["task_id"] and task.get("execution_backend") == BACKENDS[side]
                             and task.get("run_id") == pin["launch_id"] and task.get("acceptance_probe_id") == pin["test_id"]
                             and (task.get("review") or {}).get("digest") == pin["candidate_digest"]
-                            and digest(task.get("evidence")) == pin["acceptance_sha256"]):
+                            and digest(task.get("evidence")) == pin["acceptance_sha256"]
+                            and (side != "pd" or task["plan"].get("pd_online_protocol") == pin.get("pd_online_protocol", pd_site_probe.ONLINE_PROTOCOL))):
                         checked[source] = DistributedService.verified_evidence(task, task["evidence"])
                 if not checked[source]:
                     return False
@@ -534,6 +537,8 @@ class ServingComparison:
                            test_task_id=job["consumer_task_id"], acceptance_sha256=job["result"]["evidence_sha256"])
             else:
                 pin.update(alias=verified.task["plan"]["served_model_name"], acceptance_sha256=digest(verified.task["evidence"]))
+                if side == "pd" and verified.task["plan"].get("pd_online_protocol") == pd_site_probe.CONCURRENT_PROTOCOL:
+                    pin["pd_online_protocol"] = pd_site_probe.CONCURRENT_PROTOCOL
                 if side == "ray":
                     pin["ray_ranks"] = ray_rank_bindings(verified.task["evidence"]["ray"]["workers"])
             pins[side] = pin

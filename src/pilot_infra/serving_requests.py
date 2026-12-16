@@ -224,6 +224,8 @@ class ServingRequests:
             target["allocated_gpu_ids"] = frozen["gpu_ids"]
         if "allocated_nodes" in frozen:
             target.update(backend=frozen["backend"], allocated_nodes=frozen["allocated_nodes"], run_id=frozen["run_id"])
+            if "pd_online_protocol" in frozen:
+                target["pd_online_protocol"] = frozen["pd_online_protocol"]
         evidence = {"deployment": target}
         if route is not None:
             evidence.update(comparison_id=route["comparison_id"], comparison_step=route["step"])

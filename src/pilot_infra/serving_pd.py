@@ -5,7 +5,7 @@ import re
 import time
 import uuid
 
-from .pd_site_probe import ONLINE_PROTOCOL
+from .pd_site_probe import CONCURRENT_PROTOCOL, ONLINE_PROTOCOLS
 from .store import digest
 
 
@@ -27,7 +27,7 @@ def snapshot(task):
 
     plan, evidence = task["plan"], task.get("evidence")
     if (task["status"] != "running" or task.get("execution_backend") != "pd_site_v1" or task.get("restored")
-            or plan.get("pd_online_serving") is not True or plan.get("pd_online_protocol") != ONLINE_PROTOCOL or plan.get("mode") != "sglang_pd"
+            or plan.get("pd_online_serving") is not True or plan.get("pd_online_protocol") not in ONLINE_PROTOCOLS or plan.get("mode") != "sglang_pd"
             or plan.get("pd_transport") != "ssh_tcp" or (plan.get("pd_parallel") or {}).get("dp_size", 1) != 1
             or type(task.get("deadline")) not in (int, float) or not math.isfinite(task["deadline"])
             or time.time() >= task["deadline"] or not DistributedService.verified_evidence(task, evidence)):
@@ -46,6 +46,7 @@ def snapshot(task):
             "allocated_nodes": [{k: n[k] for k in ("server_id", "role", "gpu_ids")} for n in nodes],
             "collection_digest": evidence["site_collection_sha256"], "max_output_tokens": plan["max_new_tokens"],
             "max_concurrency": plan["max_concurrency"], "deadline": task["deadline"],
+            **({"pd_online_protocol": CONCURRENT_PROTOCOL} if plan["pd_online_protocol"] == CONCURRENT_PROTOCOL else {}),
             "site_generations": {"prefill": {"engine": ids["prefill"], "router": ids["router"]}, "decode": {"engine": ids["decode"]}}}
 
 
@@ -116,7 +117,7 @@ class PDReplica:
                 return False
             before, text = prior.get("output_chars", 0), result.get("text")
             if (sample["completion_tokens"] > prior["max_tokens"] or sample["output_chars"] < before
-                    or self.task["plan"].get("pd_online_protocol") == ONLINE_PROTOCOL
+                    or self.task["plan"].get("pd_online_protocol") in ONLINE_PROTOCOLS
                     and prior.get("pd_expected_protocol_sha256") != digest(sample.get("generation_protocol"))
                     or sample["output_chars"] == before and sample["output_sha256"] != prior.get("output_sha256")
                     or text is not None and before and hashlib.sha256(text[:before].encode()).hexdigest() != prior["output_sha256"]):

@@ -6,7 +6,8 @@ import time
 from .inference_stream import matches_protocol, valid_serving_sample
 from .pd_evidence import ready_component_identity
 from .pd_site_probe import (
-    ONLINE_PROTOCOL,
+    CONCURRENT_PROTOCOL,
+    ONLINE_PROTOCOLS,
     PATH,
     encode_generation,
     generation_body,
@@ -22,7 +23,7 @@ class PDOnlineClient:
         evidence = task.get("evidence")
         if (task.get("status") != "running" or task.get("execution_backend") != "pd_site_v1"
                 or task["plan"].get("pd_transport") != "ssh_tcp" or task["plan"].get("pd_online_serving") is not True
-                or task["plan"].get("pd_online_protocol") != ONLINE_PROTOCOL
+                or task["plan"].get("pd_online_protocol") not in ONLINE_PROTOCOLS
                 or self.clock() >= task["deadline"] or not isinstance(evidence, dict) or not evidence.get("site_collection_sha256")
                 or not DistributedService.verified_evidence(task, evidence)):
             raise ValueError("Online PD requires the original accepted running deployment")
@@ -44,12 +45,18 @@ class PDOnlineClient:
             identities[node["role"]] = expected
         return identities
 
-    def online_transfer(self, task, service_id, request_id, attempt, *, arm=False, deadline=None):
+    def online_transfer(self, task, service_id, request_id, attempt, *, arm=False, cancel=False, deadline=None):
         from .pd_site_adapter import SiteReceiptUnavailable
-        from .pd_site_collection import check_decode_receipt, check_prefill_diagnostic
+        from .pd_site_collection import (
+            check_decode_receipt,
+            check_prefill_diagnostic,
+            valid_online_window,
+        )
 
         collection = {"run_id": task["run_id"], "review_digest": task["review"]["digest"], "request_id": attempt,
                       "service_id": service_id, "serving_request_id": request_id}
+        if cancel and (arm or task["plan"].get("pd_online_protocol") != CONCURRENT_PROTOCOL):
+            raise ValueError("Only a concurrent capture claim can be cancelled separately")
         arm_deadline = (self.clock() + deadline) / 2 if arm else None
         for node in task["plan"]["nodes"]:
             role = node["role"]
@@ -57,7 +64,10 @@ class PDOnlineClient:
                     "receipt_sha256": digest(task["site_collection"][role]["receipt"]),
                     "service_id": service_id, "request_id": request_id, "attempt": attempt}
             try:
-                if arm:
+                if cancel:
+                    response = self._call(task, node, "serving_cancel_transfer", body, call_deadline=deadline)
+                    collection[role] = {"status": "cancelled" if response == {"cancelled": True} else "unconfirmed"}
+                elif arm:
                     response = self._call(task, node, "serving_arm_transfer", {**body, "deadline": deadline}, call_deadline=arm_deadline)
                     collection[role] = {"status": "armed" if response == {"armed": True} else "unconfirmed"}
                 else:
@@ -67,6 +77,14 @@ class PDOnlineClient:
                         response = self._call(task, node, "serving_collect_transfer", body, call_deadline=deadline)
                     if type(response) is not dict or response.get("engine_identity") != body["engine_identity"]:
                         raise ValueError("Original online capture identity changed")
+                    material = {}
+                    if task["plan"].get("pd_online_protocol") == CONCURRENT_PROTOCOL:
+                        raw = response["diagnostic"] if role == "prefill" else response
+                        window = response.get("capture_window")
+                        if not valid_online_window(window, role, attempt, raw["route"]["bootstrap_room"], len(node["gpu_ids"])):
+                            raise ValueError("The request does not match the observed concurrent capture window")
+                        material["capture_window"] = window
+                        response = {k: v for k, v in response.items() if k != "capture_window"}
                     if role == "prefill":
                         if set(response) != {"diagnostic", "engine_identity"}:
                             raise ValueError("Invalid original online Prefill receipt")
@@ -76,11 +94,11 @@ class PDOnlineClient:
                         if (response["route"]["observed_marker"] != attempt or any(row["request_id"] != attempt for row in response["ranks"])
                                 or "model_elf_sha256" in response):
                             raise ValueError("Invalid original online Decode receipt")
-                    collection[role] = {"status": "collected", "receipt": response}
+                    collection[role] = {"status": "collected", "receipt": response, **material}
             except (KeyError, OSError, RuntimeError, TypeError, ValueError):
                 collection[role] = {"status": "unconfirmed"}
-        if arm:
-            return all(collection[role]["status"] == "armed" for role in ("prefill", "decode"))
+        if arm or cancel:
+            return all(collection[role]["status"] == ("cancelled" if cancel else "armed") for role in ("prefill", "decode"))
         return {"collection": collection, "collection_sha256": digest(collection)}
 
     def online_attempt(self, task, service_id, request_id, attempt, *, cancel=False, renew=False, deadline=None):
@@ -97,7 +115,7 @@ class PDOnlineClient:
                                    or "generation_protocol" in sample and not _online_protocol(sample["generation_protocol"], plan)):
             raise ValueError("Invalid original online PD measurement")
         if result["status"] == "succeeded" and (not valid_serving_sample(sample, result.get("text"), plan["max_new_tokens"], complete=True)
-                or plan.get("pd_online_protocol") == ONLINE_PROTOCOL and "generation_protocol" not in sample):
+                or plan.get("pd_online_protocol") in ONLINE_PROTOCOLS and "generation_protocol" not in sample):
             raise ValueError("No complete original online PD attempt measurement")
         return result
 
@@ -112,7 +130,8 @@ class PDOnlineClient:
         capture_roles = set()
         identities = self.online_identity(task, deadline=end, capture_roles=capture_roles)
         payload = generation_body(task["plan"]["served_model_name"], attempt, request.prompt, request.max_tokens, stream=True)
-        expected = generation_protocol(payload, encode_generation(payload))
+        protocol = task["plan"]["pd_online_protocol"]
+        expected = generation_protocol(payload, encode_generation(payload), version=protocol)
         prefill = next(node for node in task["plan"]["nodes"] if node["role"] == "prefill")
         body = {"plan": task["plan"], "components": identities["prefill"], "deadline": end, "attempt": attempt,
                 "receipt_sha256": digest(task["site_collection"]["prefill"]["receipt"]), "prompt_b64": base64.b64encode(request.prompt.encode()).decode("ascii"),
@@ -126,10 +145,15 @@ class PDOnlineClient:
         pause = .15
         retry_read = True
         capture = capture_roles == {"prefill", "decode"}
+        concurrent_claim = capture and protocol == CONCURRENT_PROTOCOL
         submitted = False
         try:
             if capture:
-                self.online_transfer(*key, arm=True, deadline=end)
+                armed = self.online_transfer(*key, arm=True, deadline=end)
+                if concurrent_claim and not armed:
+                    self.online_transfer(*key, cancel=True, deadline=end)
+                    concurrent_claim = False
+            if capture or protocol == CONCURRENT_PROTOCOL:
                 progress({"pd_transfer": {"decision": {"status": "unconfirmed", "reason": "observation_missing"}}})
                 if self.clock() >= end or cancelled():
                     raise InterruptedError("Online PD attempt expired before generation")
@@ -178,6 +202,8 @@ class PDOnlineClient:
                 pause = min(1, pause * 1.5)
             raise InterruptedError("Online PD request cancelled or expired")
         finally:
+            if concurrent_claim and not success:
+                self.online_transfer(*key, cancel=True, deadline=self.clock() + 5)
             if submitted and not success:
                 try:
                     receipt = self.online_attempt(*key, cancel=True)
@@ -198,6 +224,7 @@ def _online_protocol(value, plan):
     if (type(limit) is not int or not 1 <= limit <= plan["max_new_tokens"]
             or not all(type(value.get(k)) is str and re.fullmatch("[a-f0-9]{64}", value[k]) for k in ("request_sha256", "wire_sha256"))):
         return False
-    return matches_protocol(value, {"version": ONLINE_PROTOCOL, "method": "POST", "path": PATH, "model": plan["served_model_name"],
+    protocol = plan.get("pd_online_protocol")
+    return protocol in ONLINE_PROTOCOLS and matches_protocol(value, {"version": protocol, "method": "POST", "path": PATH, "model": plan["served_model_name"],
                                     "stream": True, "temperature": 0, "enable_thinking": False, "max_tokens": limit,
                                     "request_sha256": value["request_sha256"], "wire_sha256": value["wire_sha256"]})

@@ -89,9 +89,13 @@ def topology():
 def online_site(tmp_path, monkeypatch, router, request):
     call, data, runtime, _ = prepare_host_site(tmp_path, monkeypatch)
     value = topology()
+    session = getattr(request, "param", None)
+    if isinstance(session, tuple):
+        session, protocol = session
+        value.update(pd_online_protocol=protocol, max_concurrency=2)
     value["nodes"][0]["ports"]["router"] = router.server_port
     data.registry.get("node-0")["policy"]["network_ports"].append(router.server_port)
-    tid = (data.create(value, session_id=request.param) if hasattr(request, "param") else call("create", **value))["id"]
+    tid = (data.create(value, session_id=session) if session else call("create", **value))["id"]
     review = call("review", task_id=tid)
     assert review["review_digest"], review["preflight"]
     task = call("start", task_id=tid, expected_digest=review["review_digest"])
@@ -377,6 +381,30 @@ def test_old_observer_blocks_review_before_any_device_is_started(tmp_path, monke
     assert not any(action == "launch" for _, action, _ in runtime.calls)
 
 
+def test_concurrent_generation_keeps_unsettled_attempts_in_their_original_slots(online_site):
+    from pilot_infra.pd_site_probe import CONCURRENT_PROTOCOL, ONLINE_PROTOCOL
+
+    online = online_site.sites["prefill"].online
+    run = online_site.task["run_id"]
+    with online.store._db(write=True) as db:
+        def insert(name, status, binding):
+            db.execute("INSERT INTO online_requests VALUES(?,?,?,?,?,?,?,NULL)",
+                       (run, "service", name, name, binding, time.time() + 60, status))
+        insert("never-dispatched", "cancelled", None)
+        insert("interrupted", "cancelled", "approved")
+        online.capacity(db, run, 2, protocol=CONCURRENT_PROTOCOL)
+        with pytest.raises(ValueError, match="no confirmed completion"):
+            online.capacity(db, run, 2, protocol=ONLINE_PROTOCOL)
+        insert("sibling", "running", "approved")
+        with pytest.raises(ValueError, match="no confirmed free slot"):
+            online.capacity(db, run, 2, protocol=CONCURRENT_PROTOCOL)
+        db.execute("UPDATE online_requests SET status='succeeded' WHERE run_id=? AND request='sibling'", (run,))
+        online.capacity(db, run, 2, protocol=CONCURRENT_PROTOCOL)
+        insert("unsettled", "failed", "approved")
+        with pytest.raises(ValueError, match="no confirmed free slot"):
+            online.capacity(db, run, 2, protocol=CONCURRENT_PROTOCOL)
+
+
 def test_unversioned_online_run_retains_its_original_review_history_and_can_retire(tmp_path, monkeypatch):
     call, data, runtime, _ = prepare_host_site(tmp_path, monkeypatch)
     value = topology()
@@ -441,17 +469,12 @@ def test_owner_attaches_generates_reopens_and_retires_the_original_two_nodes(onl
     assert restored["request_verified"] and restored["restored_roles"] == {"prefill": True, "decode": True}
 
 
-@pytest.mark.pilot_scenario("cross_node", workflow="pd_online_retirement")
-@pytest.mark.parametrize("online_site", ["rank-evidence-session"], indirect=True)
-def test_online_requests_rearm_original_channels_and_reopen_only_their_own_rank_receipts(online_site, tmp_path, monkeypatch):
+def attach_online_channels(s, monkeypatch):
     from pilot_infra import pd_site_capture, pd_site_decode, pd_site_prefill
     from pilot_infra.pd_site_prefill_capture import SitePrefillCapture
-    from pilot_infra.serving_control import ServingControl
-    from pilot_infra.serving_pd import PDReplica, archive_online_transfer
     from tests.pd_prefill_cpu_scenario import prefill_content_packets
     from tests.test_pd_site_content import decode_content_packets
 
-    s = online_site
     task = s.task
     captures = {}
     def bind(path, gid):
@@ -492,7 +515,7 @@ def test_online_requests_rearm_original_channels_and_reopen_only_their_own_rank_
             enrolled.setattr(site.store, "baseline", lambda *a, **kw: {"state_sha256": "f"*64})
             enrolled.setattr(site, "_capture_required", lambda *_: True)
             with pytest.raises(ValueError, match="reviewed plan"):
-                site.handle({**baseline, "body": {**baseline["body"], "online_capture_plan": {**task["plan"], "max_concurrency": 2}}})
+                site.handle({**baseline, "body": {**baseline["body"], "online_capture_plan": {**task["plan"], "max_concurrency": 8}}})
             site.handle(baseline)
         assert cap.keep_channel
         cap.arm(frozen)
@@ -523,7 +546,10 @@ def test_online_requests_rearm_original_channels_and_reopen_only_their_own_rank_
                 for packet in packets:
                     slot = "route" if packet["pid"] == cap.frozen["route_pid"] else "rank-0"
                     watermark = cap.pages[slot]
-                    assert watermark[0] == 1 and int.from_bytes(watermark[8:16], "big") + 1 == packet["sequence"]
+                    assert watermark[0] == 1
+                    if task["plan"]["pd_online_protocol"] == "pd-sse-v2":
+                        assert packet["sequence"] == int.from_bytes(watermark[8:16], "big") + 1
+                    packet["sequence"] = int.from_bytes(watermark[8:16], "big") + 1
                     watermark[8:16] = packet["sequence"].to_bytes(8, "big")
                     producer.sendto(json.dumps(packet).encode(), cap.receiver.getsockname())
 
@@ -534,6 +560,17 @@ def test_online_requests_rearm_original_channels_and_reopen_only_their_own_rank_
         (cap.collect_diagnostic if role == "prefill" else cap.collect)(collect)
         assert not cap.closed and cap.thread is None
     s.router.capture_request = emit
+
+
+@pytest.mark.pilot_scenario("cross_node", workflow="pd_online_retirement")
+@pytest.mark.parametrize("online_site", ["rank-evidence-session"], indirect=True)
+def test_online_requests_rearm_original_channels_and_reopen_only_their_own_rank_receipts(online_site, tmp_path, monkeypatch):
+    from pilot_infra.serving_control import ServingControl
+    from pilot_infra.serving_pd import PDReplica, archive_online_transfer
+
+    s = online_site
+    task = s.task
+    attach_online_channels(s, monkeypatch)
     collect_transfer = PDReplica.collect_transfer
     def collect_settled(replica, sid, rid, attempt, deadline):
         with s.data.store.db() as db:
@@ -611,6 +648,63 @@ def test_online_requests_rearm_original_channels_and_reopen_only_their_own_rank_
     with s.data.store.db() as db:
         db.execute("UPDATE serving_pd_transfers SET collection=? WHERE service_id=? AND request_id=?", (json.dumps(damaged), "live-pd", "separate"))
     assert owner("view", request_id="separate")["receipt"]["pd_transfer"] == {"decision": {"status": "unconfirmed", "reason": "observation_missing"}}
+
+
+@pytest.mark.pilot_scenario("cross_node", workflow="pd_online_retirement")
+@pytest.mark.parametrize("online_site", [("concurrent-scope", "pd-sse-v3")], indirect=True)
+def test_two_online_requests_reopen_their_own_overlapping_capture_windows(online_site, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from pilot_infra.pd_site_collection import transfer_verification
+
+    s = online_site
+    attach_online_channels(s, monkeypatch)
+    arrivals = threading.Barrier(2)
+    published = threading.Barrier(2)
+    posting = threading.Lock()
+    emit = s.router.capture_request
+
+    def overlap(marker):
+        arrivals.wait(12)
+        with posting:
+            emit(marker)
+        published.wait(12)
+
+    s.router.capture_request = overlap
+    def owner(op, **args):
+        return HostDomain(tmp_path).call("infra-serving-" + op, role="owner", arguments={"service_id": "together", **args})
+
+    installed = owner("create", task_id=s.task["id"], policy={"per_replica": 2, "max_concurrency": 2})
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(owner, "generate", request_id=rid, prompt=rid, expected_output="春天", max_tokens=8, timeout_seconds=45)
+                       for rid in ("first", "second")]
+            replies = [future.result(timeout=55) for future in futures]
+        records = []
+        for rid, reply in zip(("first", "second"), replies, strict=True):
+            assert reply["status"] == "succeeded" and reply["generation_protocol"]["version"] == "pd-sse-v3", reply
+            proof = owner("view", request_id=rid)["receipt"]["pd_transfer"]
+            assert proof["decision"] == {"status": "verified", "verified_ranks": 1}, proof
+            collection = proof["collection"]
+            for role in ("prefill", "decode"):
+                window = collection[role]["capture_window"]
+                assert window["attempt"] == reply["attempt_id"] and window["role"] == role and window["start"] == [0, 0]
+                assert all(end > 0 for end in window["end"])
+            assert collection["prefill"]["capture_window"]["room"] == collection["decode"]["capture_window"]["room"]
+            records.append(collection)
+        left, right = records
+        for role in ("prefill", "decode"):
+            a, b = left[role]["capture_window"], right[role]["capture_window"]
+            assert a["epoch"] == b["epoch"] and a["room"] != b["room"] and a["attempt"] != b["attempt"]
+        for damaged in (None, right["decode"]["capture_window"], {**left["decode"]["capture_window"], "start": [True, 0]},
+                        {**left["decode"]["capture_window"], "end": [1, 513]}):
+            changed = {**left, "decode": {**left["decode"], "capture_window": damaged}}
+            assert transfer_verification(s.task, changed, online_attempt=left["request_id"])["status"] == "unconfirmed"
+    finally:
+        owner("retire", request_id="finish", expected_revision=installed["revision"])
+        owner("reconcile")
+    assert s.data.get(s.task["id"])["restored"]
+    assert owner("view", request_id="second")["receipt"]["pd_transfer"]["collection"] == right
 
 
 def test_expiry_preserves_confirmed_prefix_and_original_binding(online_site):

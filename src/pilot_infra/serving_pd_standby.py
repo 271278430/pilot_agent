@@ -6,7 +6,7 @@ import re
 from repopilot.environment import process_running, process_start_id
 
 from . import serving_pd, serving_ray
-from .pd_site_probe import ONLINE_PROTOCOL
+from .pd_site_probe import CONCURRENT_PROTOCOL, ONLINE_PROTOCOLS
 from .ray_online import CHAT, TEXT
 from .store import digest
 
@@ -39,11 +39,13 @@ def freeze(task, now):
             raise ValueError("Ray standby requires both reviewed CUDA ranks and an approved online protocol")
     else:
         backend = "pd_site_v1"
-        if (plan["mode"] != "sglang_pd" or plan.get("pd_online_serving") is not True or plan.get("pd_online_protocol") != ONLINE_PROTOCOL
+        if (plan["mode"] != "sglang_pd" or plan.get("pd_online_serving") is not True or plan.get("pd_online_protocol") not in ONLINE_PROTOCOLS
                 or plan.get("pd_transport") != "ssh_tcp" or scope.get("auxiliary_transport") != "tcp"
                 or (plan.get("pd_parallel") or {}).get("dp_size", 1) != 1 or len(nodes[0]["gpu_ids"]) != len(nodes[1]["gpu_ids"])
                 or not all(n.get("pd_site_binding") and n.get("platform") == "musa" for n in rows)):
             raise ValueError("PD standby requires a reviewed online SSH/TCP topology with matching device groups")
+        if plan.get("pd_online_protocol") == CONCURRENT_PROTOCOL:
+            input_settings["pd_online_protocol"] = CONCURRENT_PROTOCOL
     return {"backend": backend, "task_id": task["id"], "candidate_id": task["id"], "digest": review["digest"],
             **input_settings,
             "standby_review_revision": task["review_revision"], "deadline": at + plan["duration_seconds"],

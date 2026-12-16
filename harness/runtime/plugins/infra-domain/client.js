@@ -2127,12 +2127,16 @@ window.__ModuleLoader__.load({
       function PairDraftAdoption({proposal,query,onSaved}){
         const [title,setTitle]=useState(T('双节点推理方案')),[model,setModel]=useState('')
         const [prefix,setPrefix]=useState(false),[online,setOnline]=useState(false)
+        const [concurrentEvidence,setConcurrentEvidence]=useState(false)
         const [pageSize,setPageSize]=useState(1)
         const [site,setSite]=useState({prefill:{},decode:{}}),[busy,setBusy]=useState(false),[error,setError]=useState(''),[saved,setSaved]=useState(null)
         const submission=useRef({}),current=useRef(true)
         useEffect(()=>{current.current=true;return ()=>{current.current=false}},[])
         const limits=proposal.limits_per_node,rdma=proposal.proposed_transport==='rdma'
         const tunable=!rdma&&proposal.tensor_ranks_by_role===undefined
+        const canCapture=tunable&&online&&!prefix&&proposal.next_checks.includes('review_musa_tcp_site')&&
+          Number.isInteger(proposal.max_concurrency)&&proposal.max_concurrency>=2&&proposal.max_concurrency<=8
+        useEffect(()=>{if(!canCapture)setConcurrentEvidence(false)},[canCapture])
         const ports=role=>role==='prefill'?['api','bootstrap','router']:['api']
         const field=(role,name,label,type='text')=>h('label',{key:name},label,h('input',{type,required:true,disabled:busy||Boolean(saved),
           value:site[role][name]??'',...(type==='number'?{min:1024,max:65535,step:1}:{}),
@@ -2156,6 +2160,7 @@ window.__ModuleLoader__.load({
           if(proposal.pd_aux_protocol)plan.pd_aux_protocol=proposal.pd_aux_protocol
           else if(!rdma&&proposal.tensor_ranks_by_role&&pageSize!==1)plan.pd_page_size=pageSize
           if(tunable&&online)Object.assign(plan,{pd_online_serving:true,max_new_tokens:proposal.max_new_tokens??32})
+          if(canCapture&&concurrentEvidence)plan.pd_online_protocol='pd-sse-v3'
           const key=JSON.stringify(plan)
           if(submission.current.key!==key)submission.current={key,id:crypto.randomUUID()}
           plan.request_id=submission.current.id;submission.current.busy=true;setBusy(true);setError('')
@@ -2165,6 +2170,7 @@ window.__ModuleLoader__.load({
             if(!jobId(task?.id)||!evidenceSha(task.plan_digest)||task.adoption?.sha256!==proposal.adoption_sha256||!sameFields(query,task.adoption.query)||
               task.plan?.request_id!==plan.request_id||!sameFields(plan,task.plan)||
               task.plan.pd_aux_protocol!==plan.pd_aux_protocol||
+              !sameOnlineProtocol(plan,task.plan)||
               (task.plan.pd_page_size??1)!==(plan.pd_page_size??1)||
               ['pd_online_serving','pd_decode_radix_cache'].some(key=>(task.plan[key]===true)!==(plan[key]===true)))
               throw new Error(T('返回的准备状态与当前方案不一致。请重新读取。'))
@@ -2179,6 +2185,7 @@ window.__ModuleLoader__.load({
             !rdma&&proposal.tensor_ranks_by_role&&kvPageSizeField(pageSize,setPageSize,busy||Boolean(saved)),
           tunable&&h('label',{className:'infra-check'},h('input',{type:'checkbox',checked:prefix,disabled:busy||Boolean(saved),onChange:e=>setPrefix(e.target.checked)}),T('启用 Decode 设备前缀缓存')),
           tunable&&h('label',{className:'infra-check'},h('input',{type:'checkbox',checked:online,disabled:busy||Boolean(saved),onChange:e=>setOnline(e.target.checked)}),T('验收通过后允许在线请求')),
+          canCapture&&concurrentCaptureField(concurrentEvidence,setConcurrentEvidence,busy||Boolean(saved)),
           tunable&&online&&onlineRunScope({pd_online_serving:true,max_concurrency:proposal.max_concurrency,max_new_tokens:proposal.max_new_tokens??32,duration_seconds:limits.duration_seconds}),
           ...proposal.roles.map(row=>h('fieldset',{key:row.role},h('legend',null,row.role+' · '+row.server_id),
             field(row.role,'address',T('节点专用 IPv4')),...ports(row.role).map(name=>field(row.role,name,T('端口')+' · '+name,'number')),
@@ -2474,7 +2481,7 @@ window.__ModuleLoader__.load({
         return enrollment
       }
       const transferReasons=localizedMap({
-        observation_missing:'缺少本次请求的站点观察',
+        observation_missing:'缺少本次请求的站点观察',capture_window_mismatch:'请求与站点记录的并发采集窗口不符',
         rdma_request_evidence_missing:'缺少此请求在两端的 RDMA 传输证据',
         rdma_sender_unconfirmed:'发送端的原生写入及完成事件尚未核实',rdma_sender_mismatch:'原生发送字节与本次 KV 或状态不一致',
         rdma_target_mismatch:'RDMA 实际写入范围与 Decode 注册的 KV 目标不符',
@@ -2631,10 +2638,21 @@ window.__ModuleLoader__.load({
           verified&&Array.isArray(value.chunks_per_rank)&&' · '+T('各 rank 传输段数')+' '+value.chunks_per_rank.join(' / '),
           rdmaTransferProgress(value),prefixReceipt(value,prefixEnabled))
       }
+      function sameOnlineProtocol(submitted,saved){
+        if(submitted.pd_online_protocol==='pd-sse-v3')return saved?.pd_online_protocol==='pd-sse-v3'&&
+          saved.pd_online_serving===true&&(saved.pd_decode_radix_cache===undefined||saved.pd_decode_radix_cache===false)&&
+          saved.pd_parallel==null&&saved.pd_runtime==null&&sameFields(submitted,saved)
+        if(submitted.pd_online_protocol!==undefined)return saved?.pd_online_protocol===submitted.pd_online_protocol
+        return saved?.pd_online_protocol===undefined||submitted.pd_online_serving===true&&saved?.pd_online_protocol==='pd-sse-v2'
+      }
+      function concurrentCaptureField(value,change,disabled){
+        return h('label',{className:'infra-check'},h('input',{type:'checkbox',checked:value,disabled,onChange:e=>change(e.target.checked)}),T('按请求保存并发 KV 传输证据'))
+      }
       function onlineRunScope(plan){
         if(plan?.pd_online_serving!==true&&plan?.ray_online_serving!==true)return null
         return h('p',null,T('在线请求限于本次双端验收通过的运行和原租约'),' · ',T('最大并发'),' ',String(plan.max_concurrency),
           ' · ',T('每次请求输出 token 上限'),' ',String(plan.max_new_tokens),' · ',T('任务时限（秒）'),' ',String(plan.duration_seconds),
+          plan.pd_online_protocol==='pd-sse-v3'&&' · '+T('按请求保存并发 KV 传输证据'),
           plan.ray_online_serving===true&&' · '+T('Ray 请求协议')+' '+T(plan.ray_online_protocol==='ray-chat-sse-v1'?'聊天消息':'文本补全'),
           plan.ray_online_serving===true&&' · '+T('每个 Ray 运行最多登记 4096 次尝试，含撤回。用满后须排空并启动新运行。'))
       }
@@ -2705,6 +2723,7 @@ window.__ModuleLoader__.load({
         const [memoryFraction,setMemoryFraction]=useState('')
         const [decodePrefix,setDecodePrefix]=useState(false)
         const [rankedAux,setRankedAux]=useState(false)
+        const [concurrentEvidence,setConcurrentEvidence]=useState(false)
         const [pageSize,setPageSize]=useState(1)
         const [onlinePD,setOnlinePD]=useState(false),[onlineLimits,setOnlineLimits]=useState({max_concurrency:'2',max_new_tokens:'32',duration_seconds:'1800'})
         const [onlineRay,setOnlineRay]=useState(false),[rayProtocol,setRayProtocol]=useState('text')
@@ -2728,6 +2747,9 @@ window.__ModuleLoader__.load({
         const p=numberList(left.gpus).length,d=numberList(right.gpus).length
         const paged=mode==='sglang_pd'&&pdTransport==='ssh_tcp'&&!recordParallel&&p>0&&p<d&&d<=8&&d%p===0
         const canMerge=mode==='sglang_pd'&&musaPair&&pdTransport==='ssh_tcp'&&!recordParallel&&p===4&&d===2
+        const canCapture=prefixSupported&&p>0&&musaPair&&onlinePD&&!decodePrefix&&Number.isInteger(Number(onlineLimits.max_concurrency))&&
+          Number(onlineLimits.max_concurrency)>=2&&Number(onlineLimits.max_concurrency)<=8
+        useEffect(()=>{if(!canCapture)setConcurrentEvidence(false)},[canCapture])
         useEffect(()=>{if(!canMerge)setRankedAux(false)},[canMerge])
         const rayOnlineSupported=mode==='vllm_ray'&&Boolean(raySite)
         useEffect(()=>{if(!prefixSupported){setDecodePrefix(false);setOnlinePD(false)}},[prefixSupported])
@@ -2767,6 +2789,7 @@ window.__ModuleLoader__.load({
           if(prefixSupported&&decodePrefix)tuning.pd_decode_radix_cache=true
           if(paged&&pageSize!==1)tuning.pd_page_size=pageSize
           if(canMerge&&rankedAux)tuning.pd_aux_protocol='source_rank_v1'
+          if(canCapture&&concurrentEvidence)tuning.pd_online_protocol='pd-sse-v3'
           if(prefixSupported&&onlinePD||rayOnlineSupported&&onlineRay){
             const c=Number(rayOnlineSupported?rayConcurrency:onlineLimits.max_concurrency),n=Number(onlineLimits.max_new_tokens),s=Number(onlineLimits.duration_seconds)
             if(![c,n,s].every(Number.isInteger)||c<1||c>8||n<8||n>256||s<120||s>14400)
@@ -2799,7 +2822,7 @@ window.__ModuleLoader__.load({
           try{
             const value=await rpc('distributed-'+action,args)
             if(action==='preflight'){
-              if(value?.plan?.pd_aux_protocol!==args.pd_aux_protocol)throw new Error(T('返回的准备状态与当前方案不一致。请重新读取。'))
+              if(value?.plan?.pd_aux_protocol!==args.pd_aux_protocol||!sameOnlineProtocol(args,value?.plan))throw new Error(T('返回的准备状态与当前方案不一致。请重新读取。'))
               if(selection===inspectionRevision.current)setResult({...value,approval:null,enrollment:null})
             }
             else if(action==='review'){
@@ -2808,6 +2831,7 @@ window.__ModuleLoader__.load({
               if(value.task?.id!==args.task_id||!draft||draft.plan_digest&&draft.plan_digest!==value.task.plan_digest||
                 (draft.plan?.pd_page_size??1)!==(value.task.plan?.pd_page_size??1)||
                 draft.plan?.pd_aux_protocol!==value.task.plan?.pd_aux_protocol||
+                draft.plan?.pd_online_protocol!==value.task.plan?.pd_online_protocol||
                 (draft.plan?.pd_decode_radix_cache===true)!==(value.task.plan?.pd_decode_radix_cache===true)||
                 (draft.plan?.pd_online_serving===true)!==(value.task.plan?.pd_online_serving===true)||
                 (draft.plan?.ray_online_serving===true)!==(value.task.plan?.ray_online_serving===true)||
@@ -2825,7 +2849,7 @@ window.__ModuleLoader__.load({
               setResult({...value.preflight,plan:value.task.plan,siteChecks,enrollment,reviewedTask:canStart?value.task:null,
                 approval:canStart?{taskId:args.task_id,digest:value.review_digest,scope:value.task.review.scope}:null})
             }else if(action==='create'){
-              if(value?.plan?.pd_aux_protocol!==args.pd_aux_protocol)throw new Error(T('返回的准备状态与当前方案不一致。请重新读取。'))
+              if(value?.plan?.pd_aux_protocol!==args.pd_aux_protocol||!sameOnlineProtocol(args,value?.plan))throw new Error(T('返回的准备状态与当前方案不一致。请重新读取。'))
               await refresh()
             }
           }catch(e){if(action!=='review'||selection===inspectionRevision.current)setError(e.message)}
@@ -2874,6 +2898,7 @@ window.__ModuleLoader__.load({
             prefixSupported&&decodePrefix&&h('p',{className:'infra-meta'},T('两端须使用相同数量的 TP 卡，模型须为纯 K/V。验收分别记录复用页和传输页。')),
             prefixSupported&&h('label',{className:'infra-check'},h('input',{type:'checkbox',checked:onlinePD,disabled:busy,
               onChange:e=>{setOnlinePD(e.target.checked);setResult(null)}}),T('验收通过后允许在线请求')),
+            canCapture&&concurrentCaptureField(concurrentEvidence,v=>{setConcurrentEvidence(v);setResult(null)},busy),
             rayOnlineSupported&&h('label',{className:'infra-check'},h('input',{type:'checkbox',checked:onlineRay,disabled:busy,
               onChange:e=>{setOnlineRay(e.target.checked);setResult(null)}}),T('验收通过后允许在线请求')),
             rayOnlineSupported&&onlineRay&&h('label',null,T('Ray 请求协议'),h('select',{value:rayProtocol,disabled:busy,
@@ -2920,7 +2945,7 @@ window.__ModuleLoader__.load({
               h('details',null,h('summary',null,T('完整拓扑与审阅记录')),h('pre',null,JSON.stringify({plan:result.plan,scope:result.approval.scope},null,2))),
               result.standbyService?h('p',{role:'status'},T('已登记为弹性备用拓扑')+' · '+result.standbyService):
                 btn(T('批准并启动此方案'),()=>act('start',{task_id:result.approval.taskId,expected_digest:result.approval.digest}),busy,true),
-              !result.standbyService&&(result.plan.pd_online_protocol==='pd-sse-v2'||
+              !result.standbyService&&(['pd-sse-v2','pd-sse-v3'].includes(result.plan.pd_online_protocol)||
                 result.plan.mode==='vllm_ray'&&result.plan.ray_site&&result.plan.ray_online_serving)&&h(DistributedStandbyEnrollment,{
                 key:result.approval.taskId+result.approval.digest,task:result.reviewedTask,disabled:busy,
                 onRegistered:id=>setResult(prior=>prior?.approval?.digest===result.approval.digest?{...prior,standbyService:id}:prior)})),
@@ -4086,17 +4111,29 @@ window.__ModuleLoader__.load({
           ['prefill','decode'].every(role=>nodes.some(n=>n?.role===role&&Array.isArray(n.gpu_ids)&&n.gpu_ids.length===decision.verified_ranks))){
           return h('p',null,T('Host 已核验的 rank 数')+' '+decision.verified_ranks+' · '+T('完整原件可在 Owner 的单条请求详情中查看。'))
         }
-        const bound=jobId(attempt)&&evidenceSha(proof.collection_sha256)&&jobId(deployment.run_id)&&evidenceSha(deployment.digest)&&
+        const concurrent=deployment.pd_online_protocol==='pd-sse-v3'
+        const bound=jobId(attempt)&&proof.attempt_id===attempt&&proof.run_id===deployment.run_id&&
+          evidenceSha(proof.collection_sha256)&&jobId(deployment.run_id)&&evidenceSha(deployment.digest)&&
           collection?.run_id===deployment.run_id&&collection.review_digest===deployment.digest&&collection.service_id===receipt.service_id&&
           collection.serving_request_id===receipt.request_id&&collection.request_id===attempt&&Array.isArray(nodes)&&nodes.length===2&&
           collection.prefill?.status==='collected'&&collection.decode?.status==='collected'&&observed?.status==='observed'&&
           observed.request_id===attempt&&decoded?.route?.observed_marker===attempt&&['prefill','decode'].every(role=>{
             const node=nodes.find(n=>n?.role===role),rows=role==='prefill'?observed.ranks:decoded.ranks
+            const window=collection[role].capture_window
+            if(concurrent){
+              if(receipt.generation_protocol?.version!=='pd-sse-v3'||!window||window.version!=='pd-sse-v3'||window.role!==role||
+                window.attempt!==attempt||!jobId(window.epoch)||!evidenceSha(window.trace_sha256)||typeof window.room!=='string'||
+                !/^[1-9][0-9]{0,19}$/.test(window.room)||BigInt(window.room)>=(1n<<64n)||
+                window.room!==collection.prefill.capture_window?.room||Number(window.room)!==observed.route?.bootstrap_room||Number(window.room)!==decoded.route?.bootstrap_room||
+                !Array.isArray(window.start)||!Array.isArray(window.end)||window.start.length!==1+decision?.verified_ranks||
+                window.end.length!==window.start.length||!window.start.every((a,i)=>Number.isInteger(a)&&Number.isInteger(window.end[i])&&
+                  a>=0&&a<window.end[i]&&window.end[i]<=512))return false
+            }else if(window!==undefined)return false
             return Array.isArray(node?.gpu_ids)&&node.gpu_ids.length===decision?.verified_ranks&&Array.isArray(rows)&&rows.length===node.gpu_ids.length&&
               node.gpu_ids.every((id,i)=>Number.isSafeInteger(id)&&id>=0&&rows.some(r=>r?.rank===i&&r.gpu_id===id&&
                 (role==='prefill'||r.request_id===attempt&&r.status==='committed')))
           })
-        return transferVerification(bound?decision:{status:'unconfirmed',reason:'request_mismatch'},false,'ssh_tcp')
+        return transferVerification(bound?decision:{status:'unconfirmed',reason:concurrent?'capture_window_mismatch':'request_mismatch'},false,'ssh_tcp')
       }
       function ServingObservation({service,sessionId,taskId}){
         const [query,setQuery]=useState(''),[result,setResult]=useState(null),[error,setError]=useState(''),[busy,setBusy]=useState(false)

@@ -344,7 +344,7 @@ class ServingControl:
                 "input_protocol": input_protocol(frozen),
                 "task_allocation": serving_allocation(db, {**frozen, "task_id": member["task_id"]}),
                 **{k: frozen[k] for k in ("candidate_id", "machine_id", "gpu_ids", "max_output_tokens", "backend", "run_id",
-                                           "allocated_nodes", "deadline", "max_concurrency") if k in frozen},
+                                           "allocated_nodes", "deadline", "max_concurrency", "pd_online_protocol") if k in frozen},
                 "gpu_seconds": round(member["gpu_seconds"] + elapsed * frozen["gpus"], 2)}
 
     def view(self, request, *, single, allowed=None, visible=None, own_groups=False, transfer_details=False):

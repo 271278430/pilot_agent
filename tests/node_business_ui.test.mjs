@@ -1006,12 +1006,14 @@ test('model recommendations compare explicit content and transport without savin
  assert.deepEqual(opened,[id]);assert.equal(ui.calls.length,1)
 })
 test('owner completes only private site fields for a PD recommendation and retries the original draft',async()=>{
- for(const [language,unequal] of [['zh',false],['en',false],['zh',true],['en',true],['zh','merge'],['en','merge']]){
+ for(const [language,unequal,concurrent=false] of [['zh',false],['en',false],['zh',true],['en',true],['zh','merge'],['en','merge'],
+    ['zh',false,true],['en',false,true]]){
   const merge=unequal==='merge'
   const tr=key=>language==='en'?english[key]:key
   const servers=[{id:'left'},{id:'right'}],query={model_asset:'weights',server_ids:[],objective:'resource_efficiency'}
-  const proposal={adoption_sha256:'2'.repeat(64),context_length:1024,max_concurrency:1,tensor_ranks_per_node:2,
-   mem_fraction_static:0.45,proposed_transport:language==='zh'?'ssh_tcp':'rdma',next_checks:['compose_pair_draft'],
+  const proposal={adoption_sha256:'2'.repeat(64),context_length:1024,max_concurrency:concurrent?3:1,tensor_ranks_per_node:2,
+   mem_fraction_static:0.45,proposed_transport:language==='zh'||concurrent?'ssh_tcp':'rdma',
+   next_checks:concurrent?['review_musa_tcp_site','compose_pair_draft']:['compose_pair_draft'],
    limits_per_node:{cpu_cores:3,memory_gib:12,disk_gib:4,duration_seconds:600},
    roles:servers.map((s,i)=>({role:i?'decode':'prefill',server_id:s.id,gpu_ids:[i+2,i+4],model_asset:'m'+i,image_asset:'i'+i}))}
   if(unequal){
@@ -1032,6 +1034,7 @@ test('owner completes only private site fields for a PD recommendation and retri
   },'PDRecommendation',{tasks:[],models:[{id:'weights'}],servers,onAdopted:id=>jumps.push(id)},language)
   const choose=()=>nodes(selection.render()).find(n=>n.type==='input')
   choose().props.onChange({target:{value:'weights'}})
+  if(concurrent)nodes(selection.render()).find(n=>n.type==='input'&&n.props.max===8).props.onChange({target:{value:'3'}})
   const compare=()=>nodes(selection.render()).find(n=>n.type==='button'&&text(n)===tr('比较当前条件')).props.onClick()
   await compare()
   const adoption=()=>nodes(selection.render()).find(n=>n.type?.name==='PairDraftAdoption')
@@ -1055,7 +1058,8 @@ test('owner completes only private site fields for a PD recommendation and retri
   const child=fixture(async(op,args)=>{
    assert.equal(op,'distributed-adopt')
    if(++attempt===1){await new Promise(done=>{release=done});return {ok:false,error:{message:'reply lost'}}}
-   const returned=attempt===2?(merge?{...args.plan,pd_aux_protocol:undefined}:{...args.plan,[language==='zh'?'pd_decode_radix_cache':'pd_online_serving']:true}):args.plan
+   const returned=attempt===2?(concurrent?{...args.plan,pd_online_protocol:'pd-sse-v2'}:
+     merge?{...args.plan,pd_aux_protocol:undefined}:{...args.plan,[language==='zh'?'pd_decode_radix_cache':'pd_online_serving']:true}):args.plan
    return {ok:true,value:{id:'a'.repeat(32),status:'draft',plan:returned,plan_digest:'b'.repeat(64),adoption:{sha256:args.expected_digest,query:args.query}}}
   },'PairDraftAdoption',offer,language)
   const tree=()=>nodes(child.render()),input=(label,target=tree())=>nodes(target.find(n=>n.type==='label'&&text(n).trim()===label)).find(n=>n.type==='input')
@@ -1072,6 +1076,19 @@ test('owner completes only private site fields for a PD recommendation and retri
   if(proposal.proposed_transport==='ssh_tcp'&&!unequal){
     assert.equal(online.props.checked,false);online.props.onChange({target:{checked:true}})
   }else{assert.equal(online,undefined);assert.equal(input(tr('启用 Decode 设备前缀缓存')),undefined)}
+  const evidence=()=>input(tr('按请求保存并发 KV 传输证据'))
+  if(concurrent){
+    const other=fixture(()=>assert.fail('No draft was submitted'),'PairDraftAdoption',
+      {...offer,proposal:{...proposal,next_checks:['verify_site_backend','compose_pair_draft']}},language)
+    const otherControls=()=>nodes(other.render()).filter(n=>n.type==='label')
+    nodes(otherControls().find(n=>text(n).trim()===tr('验收通过后允许在线请求'))).find(n=>n.type==='input').props.onChange({target:{checked:true}})
+    assert.ok(!otherControls().some(n=>text(n).includes(tr('按请求保存并发 KV 传输证据'))))
+    assert.equal(evidence().props.checked,false);evidence().props.onChange({target:{checked:true}})
+    const prefix=()=>input(tr('启用 Decode 设备前缀缓存'))
+    prefix().props.onChange({target:{checked:true}});assert.equal(evidence(),undefined)
+    prefix().props.onChange({target:{checked:false}});assert.equal(evidence().props.checked,false)
+    evidence().props.onChange({target:{checked:true}})
+  }else assert.equal(evidence(),undefined)
   for(const [i,role] of ['prefill','decode'].entries()){
    const fields=()=>nodes(tree().find(n=>n.type==='fieldset'&&text(n.children[0])===role+' · '+servers[i].id))
    set(input(tr('节点专用 IPv4'),fields()),'10.6.0.'+(i+1))
@@ -1087,9 +1104,10 @@ test('owner completes only private site fields for a PD recommendation and retri
   assert.equal(sent.expected_digest,proposal.adoption_sha256)
   assert.equal(sent.plan.pd_online_serving,proposal.proposed_transport==='ssh_tcp'&&!unequal?true:undefined)
   assert.equal(sent.plan.pd_decode_radix_cache,undefined)
+  assert.equal(sent.plan.pd_online_protocol,concurrent?'pd-sse-v3':undefined)
   assert.equal(sent.plan.pd_page_size,unequal&&!merge?4:undefined)
   assert.equal(sent.plan.pd_aux_protocol,merge?'source_rank_v1':undefined)
-  assert.equal(sent.plan.pd_memory_fraction,0.45);assert.equal(sent.plan.max_concurrency,1);assert.equal(sent.plan.duration_seconds,600)
+  assert.equal(sent.plan.pd_memory_fraction,0.45);assert.equal(sent.plan.max_concurrency,proposal.max_concurrency);assert.equal(sent.plan.duration_seconds,600)
   assert.deepEqual(Array.from(sent.plan.nodes,n=>[n.server_id,...n.gpu_ids,n.model_asset,n.image_asset,n.limits.memory_gib]),[['left',...(merge?[0,2,3,6]:[2,4]),'m0','i0',12],['right',...(unequal&&!merge?[0,2,3,6]:[3,5]),'m1','i1',12]])
   assert.equal(sent.plan.nodes[0].rdma_devices.length,proposal.proposed_transport==='rdma'?2:0)
   assert.equal(sent.plan.nodes[0].ports.router,30002);assert.equal(sent.plan.nodes[1].address,'10.6.0.2')
@@ -3362,6 +3380,68 @@ test('PD online limits and Decode prefix caching are opt-in on eligible drafts a
  }
 })
 
+test('manual concurrent PD capture submits the chosen limit and refuses mismatched preflight, draft and approval',async()=>{
+ for(const language of ['zh','en']){
+  const tr=key=>language==='en'?english[key]:key
+  const servers=['left','right'].map(id=>({id,label:id,observation:{accelerator_platform:'musa'},connection:{transport:'ssh'}}))
+  const assets={models:servers.map(s=>({id:'weights',label:'weights',server_id:s.id})),images:servers.map(s=>({id:'sglang',label:'sglang',server_id:s.id}))}
+  const digest='a'.repeat(64),taskId='b'.repeat(32)
+  let changed={},tasks=[]
+  const ui=fixture((op,args)=>{
+   if(op==='resource-catalog')return {ok:true,value:{servers,assets}}
+   if(op==='distributed-catalog')return {ok:true,value:tasks}
+   if(op==='distributed-preflight')return {ok:true,value:{plan:{...args,...changed},ready_for_review:true,nodes:[]}}
+   if(op==='distributed-create'){
+    const task={id:taskId,status:'draft',plan_digest:digest,plan:{...args,...changed}}
+    if(!Object.keys(changed).length)tasks=[task]
+    return {ok:true,value:task}
+   }
+   assert.equal(op,'distributed-review')
+   return {ok:true,value:{task:{...tasks[0],plan:{...tasks[0].plan,...changed},review:{digest,scope:{plan_digest:digest,nodes:[]}}},
+    review_digest:digest,preflight:{ready_for_execution:true,ready_for_review:true,nodes:[]}}}
+  },'DistributedWorkbench',{},language)
+  const tree=()=>nodes(ui.render())
+  const field=(name,within=tree())=>nodes(within.find(n=>n.type==='label'&&text(n).trimStart().startsWith(tr(name)))).find(n=>['input','select'].includes(n.type))
+  const set=(input,value)=>input.props.onChange({target:{value}}),toggle=(input,checked)=>input.props.onChange({target:{checked}})
+  const btn=name=>tree().find(n=>n.type==='button'&&text(n)===tr(name))
+  const capture=()=>field('按请求保存并发 KV 传输证据'),prefix=()=>field('启用 Decode 设备前缀缓存')
+  const preflight=async()=>{btn('静态预检').props.onClick();await settle();return ui.calls.filter(c=>c.op==='distributed-preflight').at(-1).payload}
+  const submit=async()=>{tree().find(n=>n.type==='form').props.onSubmit({preventDefault(){}});await settle()}
+  const bad=()=>tree().some(n=>n.props.role==='alert'&&text(n).includes(tr('返回的准备状态与当前方案不一致。请重新读取。')))
+  ui.render();await settle()
+  set(field('统一服务模型名'),'kv-service')
+  for(const [i,role] of ['prefill','decode'].entries()){
+   const controls=()=>nodes(tree().find(n=>n.type==='fieldset'&&text(n.children[0])===role))
+   set(field('节点专用 IPv4',controls()),'10.8.0.'+(i+1));set(field('GPU 编号（逗号分隔）',controls()),i?'2,4':'1,3')
+   set(field('已核验模型',controls()),'weights');set(field('已核验镜像',controls()),'sglang')
+  }
+  assert.equal(capture(),undefined)
+  toggle(field('验收通过后允许在线请求'),true)
+  assert.equal(capture().props.checked,false);toggle(capture(),true)
+  set(field('最大并发'),'8')
+  let sent=await preflight();assert.equal(sent.pd_online_protocol,'pd-sse-v3');assert.equal(sent.max_concurrency,8)
+  set(field('最大并发'),'1');assert.equal(capture(),undefined);assert.equal((await preflight()).pd_online_protocol,undefined)
+  set(field('最大并发'),'2');assert.equal(capture().props.checked,false);toggle(capture(),true)
+  toggle(prefix(),true);assert.equal(capture(),undefined)
+  sent=await preflight();assert.equal(sent.pd_decode_radix_cache,true);assert.equal(sent.pd_online_protocol,undefined)
+  toggle(prefix(),false);assert.equal(capture().props.checked,false);toggle(capture(),true)
+  for(changed of [{pd_online_protocol:'pd-sse-v2'},{max_concurrency:1},{pd_decode_radix_cache:true},{pd_online_serving:false}]){
+   await preflight();assert.ok(bad())
+   await submit();assert.ok(bad());assert.equal(tasks.length,0)
+  }
+  changed={};await submit();assert.equal(tasks.length,1)
+  assert.equal(tasks[0].plan.pd_online_protocol,'pd-sse-v3');assert.equal(tasks[0].plan.max_concurrency,2)
+  assert.equal(tasks[0].plan.pd_decode_radix_cache,undefined)
+  for(changed of [{pd_online_protocol:'pd-sse-v2'},{max_concurrency:3},{pd_decode_radix_cache:true}]){
+   await btn('重新预检').props.onClick();assert.ok(bad());assert.equal(btn('批准并启动此方案'),undefined)
+  }
+  changed={};await btn('重新预检').props.onClick();assert.ok(btn('批准并启动此方案'))
+  const review=tree().find(n=>n.type==='section'&&text(n.children[0])===tr('本次启动范围'))
+  assert.ok(text(review).includes(tr('按请求保存并发 KV 传输证据')))
+  assert.equal(ui.calls.filter(c=>c.op==='distributed-start').length,0)
+ }
+})
+
 function onlinePDCase(){
  const digest='c'.repeat(64),model='d'.repeat(64),id='a'.repeat(32),run='b'.repeat(32)
  const nodes=[{server_id:'left',role:'prefill',gpu_ids:[1,3]},{server_id:'right',role:'decode',gpu_ids:[2,4]}]
@@ -3661,13 +3741,26 @@ test('only opted-in managed PD runs expose the online entry and request receipts
   const collection={...scope,serving_request_id:request_id,service_id,request_id:attempt_id,
     prefill:{status:'collected',receipt:{diagnostic:{status:'observed',request_id:attempt_id,ranks:rows([1,3])}}},
     decode:{status:'collected',receipt:{route:{observed_marker:attempt_id},ranks:rows([2,4])}}}
-  receipt.pd_transfer={collection_sha256:'d'.repeat(64),collection,decision:{status:'verified',verified_ranks:2}}
+  receipt.pd_transfer={attempt_id,run_id:scope.run_id,collection_sha256:'d'.repeat(64),collection,decision:{status:'verified',verified_ranks:2}}
   const lookup=async()=>{await tree().find(n=>n.type==='button').props.onClick();return text(ui.render())}
   assert.ok((await lookup()).includes(tr('逐 rank 传输已核验')))
   for(const alter of [c=>{c.serving_request_id='other'},c=>{c.prefill.receipt.diagnostic.request_id='other'},c=>{c.decode.receipt.ranks[1].gpu_id=3}]){
    const changed=structuredClone(collection);alter(changed);receipt.pd_transfer.collection=changed
    assert.ok((await lookup()).includes(tr('逐 rank 传输待核验')))
    assert.ok(!text(ui.render()).includes(tr('逐 rank 传输已核验')))
+  }
+  receipt.deployment.pd_online_protocol='pd-sse-v3'
+  receipt.generation_protocol={version:'pd-sse-v3'}
+  const both=structuredClone(collection),room='10000000000000000001'
+  for(const role of ['prefill','decode'])both[role].capture_window={version:'pd-sse-v3',attempt:attempt_id,role,room,epoch:'c'.repeat(32),
+    start:[0,1,1],end:[2,12,14],trace_sha256:'a'.repeat(64)}
+  both.prefill.receipt.diagnostic.route={bootstrap_room:Number(room)}
+  both.decode.receipt.route.bootstrap_room=Number(room)
+  receipt.pd_transfer.collection=both
+  assert.ok((await lookup()).includes(tr('逐 rank 传输已核验')))
+  for(const amend of [w=>{w.room='10000000000000000002'},w=>{w.end[1]=513},w=>{w.attempt='b'.repeat(32)},w=>{delete w.epoch}]){
+    receipt.pd_transfer.collection=structuredClone(both);amend(receipt.pd_transfer.collection.decode.capture_window)
+    assert.ok((await lookup()).includes(tr('请求与站点记录的并发采集窗口不符')))
   }
   receipt.pd_transfer={decision:{status:'verified',verified_ranks:2},attempt_id,run_id:scope.run_id,collection_sha256:'d'.repeat(64)}
   assert.ok((await lookup()).includes(tr('Host 已核验的 rank 数')+' 2'))

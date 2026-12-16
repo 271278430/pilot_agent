@@ -84,35 +84,38 @@ class SitePrefillCapture(_SiteCapture):
             self.sources = dict(frozen["loaded_sources"])
             super().arm(frozen)
 
-    def collect_diagnostic(self, request):
+    def collect_diagnostic(self, request, *, window=None):
         """Verify all enrolled sender slots independently before correlating the request."""
         with self.lock:
             if self.closed or self.thread is None:
                 raise ValueError("Original Prefill diagnostic interval is unavailable")
             until = request.get("expires_at")
+            concurrent = window is not None
+            marker = window["request_id"] if concurrent else self.marker
+            destination = self.folder / ("online-" + marker) if concurrent else self.window_folder
             if (request.get("protocol") != "pilot-pd-site-v1" or request.get("scope") != self.scope
                     or request.get("action") != "collect" or type(request.get("nonce")) is not str
                     or not re.fullmatch(r"[a-f0-9]{32}", request["nonce"]) or type(until) not in (float, int)
                     or not math.isfinite(until) or until <= time.time()
-                    or request.get("body") != {"request_id": self.marker, "engine_identity": self.frozen["engine_identity"]}):
+                    or request.get("body") != {"request_id": marker, "engine_identity": self.frozen["engine_identity"]}):
                 raise ValueError("Foreign request cannot seal the Prefill capture")
-            private = {"scope": self.scope, "request_id": self.marker, "engine_identity": self.frozen["engine_identity"],
+            private = {"scope": self.scope, "request_id": marker, "engine_identity": self.frozen["engine_identity"],
                        "source_sha256": self.sources, "formal_acceptance": False, "producer_tail_verified": False}
             try:
-                window = self._seal(self.frozen, self.marker)
+                if window is None:
+                    window = self._seal(self.frozen, marker)
                 private.update(watermarks=window["watermarks"], packet_count=len(window["packets"]))
                 verify_sender_watermarks(self.frozen, window["packets"], window["watermarks"])
                 private["producer_tail_verified"] = True
-                binding = {**self.frozen, "acceptance_probe_id": self.marker}
+                binding = {**self.frozen, "acceptance_probe_id": marker}
                 room, rid, packets = _observed_request(binding, window["packets"])
                 diagnostic = inspect_site_prefill(binding, room, lambda *_: {**window, "room": room, "packets": packets})
                 diagnostic["missing_evidence"].remove("request_marker_and_engine_rid")
                 diagnostic["missing_evidence"].remove("sealed_producer_watermarks")
-                raw = json.dumps(window["packets"], sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
                 if time.time() >= min(until, self.lease):
                     raise TimeoutError("Prefill diagnostic expired")
                 private.update(status="observed", engine_request_id=rid,
-                               packets_sha256=hashlib.sha256(raw).hexdigest(), diagnostic=diagnostic)
+                               packets_sha256=window["trace_sha256"] if concurrent else diagnostic_digest(window["packets"]), diagnostic=diagnostic)
                 if "model_elf_sha256" in window:
                     if (self.sources != RDMA_SOURCES or window["model_elf_sha256"] != self.frozen.get("native_elf_sha256")
                             or not isinstance(window["model_elf_sha256"], str) or not re.fullmatch("[0-9a-f]{64}", window["model_elf_sha256"])):
@@ -125,13 +128,14 @@ class SitePrefillCapture(_SiteCapture):
             except (ValueError, TimeoutError, KeyError, TypeError, OSError):
                 private["status"] = "unconfirmed"
             finally:
-                self.finish()
-            _write_once(self.window_folder, "diagnostic.json", private)
+                if not concurrent:
+                    self.finish()
+            _write_once(destination, "diagnostic.json", private, reserve=self._reserve_bytes if concurrent else None)
             # Written last. A crash before publication leaves an incomplete capture,
             # including when all diagnostic fields have already reached disk.
-            _write_once(self.window_folder, "diagnostic-seal.json", {
+            _write_once(destination, "diagnostic-seal.json", {
                 "diagnostic_sha256": diagnostic_digest(private), "gpu_ids": self.frozen["gpu_ids"],
-            })
+            }, reserve=self._reserve_bytes if concurrent else None)
             return private
 
 

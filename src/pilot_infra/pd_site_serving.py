@@ -12,7 +12,8 @@ import time
 
 from .inference_stream import GenerationStream
 from .pd_site_probe import (
-    ONLINE_PROTOCOL,
+    CONCURRENT_PROTOCOL,
+    ONLINE_PROTOCOLS,
     PATH,
     _current_netns,
     _reject_number,
@@ -40,14 +41,14 @@ def _key(scope, body):
 
 def _components(observer, scope, plan, *, receipt=None):
     if (type(plan) is not dict or _digest(plan) != scope["plan_digest"] or plan.get("pd_online_serving") is not True
-            or plan.get("pd_online_protocol") != ONLINE_PROTOCOL or plan.get("mode") != "sglang_pd" or plan.get("pd_transport") != "ssh_tcp"):
+            or plan.get("pd_online_protocol") not in ONLINE_PROTOCOLS or plan.get("mode") != "sglang_pd" or plan.get("pd_transport") != "ssh_tcp"):
         raise ValueError("This PD run has no approved online traffic")
     node, = [n for n in plan["nodes"] if n["role"] == scope["role"] and n["server_id"] == scope["server_id"]]
     record = observer._record(scope)
     frozen = record["enrollment"]
     if scope["role"] == "prefill" and (record["lifecycle"] != "active" or record["probe_state"] != "completed"
             or plan["served_model_name"] != frozen.get("served_model_name")
-            or not verified_probe_reply(record.get("completion"), frozen["served_model_name"], frozen["acceptance_probe_id"], ONLINE_PROTOCOL)):
+            or not verified_probe_reply(record.get("completion"), frozen["served_model_name"], frozen["acceptance_probe_id"], plan["pd_online_protocol"])):
         raise ValueError("Online PD requires its original accepted router")
     live = observer._readiness(scope, arm=False)
     if (set(live) != ({"engine", "router"} if scope["role"] == "prefill" else {"engine"})
@@ -209,7 +210,7 @@ class OnlineStream:
             conn.request("POST", PATH, encoded, {"Content-Type": "application/json", "X-Request-ID": body["attempt"],
                                                  "Accept-Encoding": "identity"})
             with self.lock:
-                self.protocol = generation_protocol(payload, encoded)
+                self.protocol = generation_protocol(payload, encoded, version=body["plan"]["pd_online_protocol"])
             with conn.getresponse() as response:
                 self.consume(response, model, body["max_tokens"])
             self.check()
@@ -278,8 +279,10 @@ class PDOnlineRequests:
             identities, _ = _components(self.observer, scope, body["plan"], receipt=body.get("receipt_sha256"))
             capture = self.observer._captures.get(scope["run_id"])
             return {"components": identities, **({"rank_capture": True} if capture and capture.keep_channel and not capture.closed
+                                                  and (body["plan"]["pd_online_protocol"] != CONCURRENT_PROTOCOL
+                                                       or capture.concurrent_limit == body["plan"]["max_concurrency"])
                                                   and online_rank_capture(body["plan"]) else {})}
-        if action in {"serving_arm_transfer", "serving_collect_transfer"}:
+        if action in {"serving_arm_transfer", "serving_collect_transfer", "serving_cancel_transfer"}:
             return self.transfer(request)
         if scope["role"] != "prefill":
             raise ValueError("Online requests require the original Prefill router")
@@ -325,9 +328,13 @@ class PDOnlineRequests:
         scope, body = request["scope"], request["body"]
         key = _key(scope, body)
         arm = request["action"] == "serving_arm_transfer"
+        cancel = request["action"] == "serving_cancel_transfer"
         fields = {"plan", "service_id", "request_id", "attempt", "receipt_sha256", "engine_identity"}
         if set(body) != (fields | {"deadline"} if arm else fields) or not online_rank_capture(body["plan"]):
             raise ValueError("Invalid online transfer capture")
+        concurrent = body["plan"]["pd_online_protocol"] == CONCURRENT_PROTOCOL
+        if cancel and not concurrent:
+            raise ValueError("Cancellation requires the concurrent observation protocol")
         components, frozen = _components(self.observer, scope, body["plan"], receipt=body["receipt_sha256"])
         if body["engine_identity"] != components["engine"] or key[-1] == frozen["acceptance_probe_id"]:
             raise ValueError("Original online transfer engine or attempt differs")
@@ -336,29 +343,48 @@ class PDOnlineRequests:
         if capture and capture.keep_channel and not capture.closed:
             self.observer._readiness(scope)
             with capture.lock:
-                if arm or capture.online_key == key:
-                    if arm:
-                        deadline = body["deadline"]
-                        if type(deadline) not in (int, float) or not math.isfinite(deadline) or deadline > time.time() + 300:
-                            raise ValueError("Invalid online transfer deadline")
+                if concurrent and capture.concurrent_limit != body["plan"]["max_concurrency"]:
+                    raise ValueError("Original concurrent capture enrollment differs from the plan")
+                if arm:
+                    deadline = body["deadline"]
+                    if type(deadline) not in (int, float) or not math.isfinite(deadline) or deadline > time.time() + 300:
+                        raise ValueError("Invalid online transfer deadline")
+                    if concurrent:
+                        capture.arm_attempt(key, deadline)
+                    else:
                         capture.start_online(key, deadline)
-                        return {"armed": True}
-                    collect = {**request, "action": "collect", "body": observe}
+                    return {"armed": True}
+                if cancel:
+                    capture.cancel_attempt(key)
+                    return {"cancelled": True}
+                collect = {**request, "action": "collect", "body": observe}
+                if concurrent:
+                    capture.collect_attempt(key, collect)
+                elif capture.online_key == key:
                     if scope["role"] == "prefill":
                         capture.collect_diagnostic(collect)
                     else:
                         capture.collect(collect)
-        if arm:
+        if arm or cancel:
             raise ValueError("Original online capture channel is unavailable")
         read = self.observer._sealed_prefill if scope["role"] == "prefill" else self.observer._sealed_decode
-        return read(scope, observe, frozen, key)
+        receipt = read(scope, observe, frozen, key)
+        if concurrent:
+            return {**receipt, "capture_window": self.observer._sealed_online_window(scope, observe, frozen, key, receipt)}
+        return receipt
 
-    def capacity(self, db, run_id, concurrency):
+    def capacity(self, db, run_id, concurrency, *, protocol=None):
         count, active = db.execute("SELECT count(*),count(*) FILTER (WHERE status='running' AND deadline>?) "
                                    "FROM online_requests WHERE run_id=?", (time.time(), run_id)).fetchone()
         if count >= 4096 or concurrency is not None and active >= concurrency:
             raise ValueError("Approved PD request capacity exhausted")
         if concurrency is None:
+            return
+        if protocol == CONCURRENT_PROTOCOL:
+            occupied = db.execute("SELECT count(*) FROM online_requests WHERE run_id=? AND binding IS NOT NULL AND status!='succeeded'",
+                                  (run_id,)).fetchone()[0]
+            if occupied >= concurrency:
+                raise ValueError("Approved PD request capacity has no confirmed free slot")
             return
         for row in db.execute("SELECT * FROM online_requests WHERE run_id=? AND binding IS NOT NULL AND status!='succeeded' LIMIT 9", (run_id,)):
             stream = self.live.get((run_id, row["service"], row["request"], row["attempt"]))
@@ -392,7 +418,7 @@ class PDOnlineRequests:
                     if prior["attempt"] != key[3] or prior["binding"] != binding:
                         raise ValueError("Online PD attempt was already bound or cancelled")
                     return {"status": "unknown" if prior["status"] == "running" and key not in self.live else prior["status"]}
-                self.capacity(db, key[0], plan["max_concurrency"])
+                self.capacity(db, key[0], plan["max_concurrency"], protocol=plan["pd_online_protocol"])
                 if len(self.live) >= 64:
                     released = next((k for k, v in self.live.items() if v.delivered and v.status != "running"), None)
                     if released is None:

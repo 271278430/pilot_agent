@@ -7,7 +7,7 @@ AUX_TCP_ENV = "SGLANG_MOONCAKE_SEND_AUX_TCP"
 CONTROL = frozenset({"admit", "lane_probe", "launch", "fence", "settle"})
 OBSERVER = frozenset({"inventory", "baseline", "readiness", "probe", "read_probe", "collect", "read_collection",
                       "close_observation", "restoration", "serving_capability", "serving_identity", "serving_begin", "serving_read", "serving_cancel",
-                      "serving_arm_transfer", "serving_collect_transfer"})
+                      "serving_arm_transfer", "serving_collect_transfer", "serving_cancel_transfer"})
 ADMISSION = frozenset({"container_isolation", "device_mapping", "port_isolation", "idle_devices",
                        "asset_digests", "lease_expiry", "durable_fencing"})
 ADMISSION_ISSUES = {
@@ -53,11 +53,13 @@ def rdma_model_layout(plan):
 
 
 def online_rank_capture(plan):
-    from .pd_site_probe import ONLINE_PROTOCOL
+    from .pd_site_probe import CONCURRENT_PROTOCOL, ONLINE_PROTOCOL
 
     return (type(plan) is dict and plan.get("mode") == "sglang_pd" and plan.get("pd_online_serving") is True
-            and plan.get("pd_online_protocol") == ONLINE_PROTOCOL and plan.get("pd_transport") == "ssh_tcp"
-            and type(plan.get("max_concurrency")) is int and plan["max_concurrency"] == 1
+            and plan.get("pd_transport") == "ssh_tcp" and type(plan.get("max_concurrency")) is int
+            and (plan.get("pd_online_protocol") == ONLINE_PROTOCOL and plan["max_concurrency"] == 1
+                 or plan.get("pd_online_protocol") == CONCURRENT_PROTOCOL and 2 <= plan["max_concurrency"] <= 8
+                 and not plan.get("pd_decode_radix_cache"))
             and not plan.get("pd_parallel") and not plan.get("pd_runtime") and type(plan.get("nodes")) is list
             and len(plan["nodes"]) == 2 and all(type(n) is dict and type(n.get("gpu_ids")) is list and 1 <= len(n["gpu_ids"]) <= 8 for n in plan["nodes"])
             and {n.get("role") for n in plan["nodes"]} == {"prefill", "decode"} and len({len(n["gpu_ids"]) for n in plan["nodes"]}) == 1)
@@ -110,7 +112,7 @@ SITE_TIMEOUTS = {"inventory": 30, "admit": 60, "lane_probe": 20, "baseline": 30,
                  "fence": 30, "settle": 120,
                  "close_observation": 15, "restoration": 60,
                  "serving_capability": 15, "serving_identity": 15, "serving_begin": 15, "serving_read": 15, "serving_cancel": 15,
-                 "serving_arm_transfer": 15, "serving_collect_transfer": 15}
+                 "serving_arm_transfer": 15, "serving_collect_transfer": 15, "serving_cancel_transfer": 15}
 
 
 def site_socket_path(role):
