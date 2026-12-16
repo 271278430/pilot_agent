@@ -245,15 +245,16 @@ pilot-harness business --root "$OWNER_ROOT" distributed export-source-reference 
 "source_qualification": {
   "package": "/opt/example/python/sglang",
   "output_dir": "/srv/example/source-review",
-  "purposes": ["cross_dp", "decode_host_cache"],
+  "purposes": ["cross_dp", "cross_dp_transport", "decode_host_cache"],
   "reference_sha256": "<Owner 导出回执的 SHA-256>"
 }
 ```
 
-当前站点已登记的 SSH/TCP CPU 中继、镜像和角色需与本次审批一致。Prefill 可登记 `cross_dp`，Decode 可登记上述两种目的。控制账户按已登记目的执行命令。
+当前站点已登记的 SSH/TCP CPU 中继、镜像和角色需与本次审批一致。两种角色均可分别登记 `cross_dp` 与 `cross_dp_transport`。前者读取组注册、控制器与调度源码，后者读取本角色的请求入口、基础连接器、Mooncake 收发、载荷编解码及数据缓冲区映射与完成状态。已有的路由读取授权只覆盖原用途。Decode 还可登记 `decode_host_cache`。控制账户按已登记目的执行命令。
 
 ```sh
 python3 -I -S -B "$SITE_RUNTIME" qualify-sources --state-dir "$CONTROL_STATE" --task-id "$TASK_ID" --purpose cross_dp
+python3 -I -S -B "$SITE_RUNTIME" qualify-sources --state-dir "$CONTROL_STATE" --task-id "$TASK_ID" --purpose cross_dp_transport
 python3 -I -S -B "$SITE_RUNTIME" qualify-sources --state-dir "$CONTROL_STATE" --task-id "$TASK_ID" --purpose decode_host_cache
 ```
 

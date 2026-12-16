@@ -22,8 +22,16 @@ SOURCE_SETS = {
                  "srt/managers/data_parallel_controller.py", "srt/managers/schedule_batch.py", "srt/managers/scheduler.py"),
     "decode_host_cache": ("srt/disaggregation/decode_hicache_mixin.py", "srt/managers/schedule_policy.py",
                           "srt/managers/cache_controller.py", "srt/mem_cache/hiradix_cache.py", "srt/mem_cache/pool_host/mha.py"),
+    "cross_dp_transport": ("srt/disaggregation/{role}.py", "srt/disaggregation/base/conn.py",
+                           "srt/disaggregation/common/utils.py", "srt/disaggregation/mooncake/conn.py", "srt/disaggregation/utils.py"),
 }
 MAX_INVENTORY = 8 * 1024**2
+
+
+def source_paths(purpose, role):
+    if role not in {"prefill", "decode"} or purpose == "decode_host_cache" and role != "decode":
+        raise ValueError("Source purpose does not apply to this role")
+    return {name.format(role=role) for name in SOURCE_SETS[purpose]}
 
 
 def _inventory_owners(profile):
@@ -68,6 +76,7 @@ def _inventory(state, profile, scope, grant, purpose):
             or type(value["count"]) is not int or not 5 <= value["count"] == len(value["files"]) <= 10_000):
         raise ValueError("Reference inventory origin, role, image or count differs")
     rows = value["files"]
+    selected = source_paths(purpose, scope["role"])
     pins = {}
     last = ""
     total = 0
@@ -82,13 +91,13 @@ def _inventory(state, profile, scope, grant, purpose):
             raise ValueError("Invalid or duplicate source inventory entry")
         last = name
         total += size
-        if name in SOURCE_SETS[purpose]:
+        if name in selected:
             pins[name] = (size, sha, mode)
     from .pd_engine_inventory import engine_inventory_bytes
 
     if (total > 128 * 1024**2 or worker.digest(rows) != value["tree_sha256"]
             or hashlib.sha256(engine_inventory_bytes(rows)).hexdigest() != value["snapshot_sha256"]
-            or set(pins) != set(SOURCE_SETS[purpose]) or any(not 0 < row[0] <= 1_048_576 for row in pins.values())
+            or pins.keys() != selected or any(not 0 < row[0] <= 1_048_576 for row in pins.values())
             or sum(row[0] for row in pins.values()) > 1_500_000):
         raise ValueError("Complete role inventory, original node snapshot or selected source bounds differ")
     return {k: v for k, v in value.items() if k != "files"}, pins

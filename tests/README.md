@@ -140,7 +140,7 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_pd_site_control.py](test_pd_site_control.py) | 验证并发、未知提交、进程退出、租约到期及原控制回执的恢复。 |
 | [test_pd_site_decode.py](test_pd_site_decode.py) | 验证 Decode 事件的内核发送者、进程代次、设备映射、提交与中止状态。 |
 | [test_pd_site_docker.py](test_pd_site_docker.py) | 验证冻结配方与设备、Docker 容器身份、实际沙箱限制和原运行的故障回收。 |
-| [test_pd_site_dp_sources.py](test_pd_site_dp_sources.py) | 验证两种源码读取用途的登记、容器代次与有界导出。 |
+| [test_pd_site_dp_sources.py](test_pd_site_dp_sources.py) | 验证跨组路由、传输协议与主存缓存的独立读取授权、容器代次和有界导出。 |
 | [test_pd_site_lane.py](test_pd_site_lane.py) | 验证双端 CPU 收发摘要、原 Prefill 会话和确认阶段，拦截外来报文和被替换的收据。 |
 | [test_pd_site_model_elf.py](test_pd_site_model_elf.py) | 验证正式模型的 RDMA 传输库取证、代次匹配和缺证据时的结果。 |
 | [test_pd_site_observer.py](test_pd_site_observer.py) | 验证独立观测的范围、时效、运行代次、一次性探针、逐 rank 捕获和恢复状态。 |

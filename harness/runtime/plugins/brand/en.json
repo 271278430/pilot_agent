@@ -1505,7 +1505,7 @@
   "重试读取说明": "Retry reading instructions",
   "刷新说明": "Refresh instructions",
   "正在读取当前功能与登记条件…": "Reading current functions and registration conditions...",
-  "需要审阅跨 DP 或 Decode 主存缓存源码时，Owner 用 distributed export-source-reference 从原运行导出该角色的完整清单。站点管理员登记清单摘要、读取目的和本地输出目录后，控制账户运行 qualify-sources 取得五份核验过的源码。": "To review cross-DP routing or the decode host cache, the owner exports the role inventory from the original run with distributed export-source-reference. After a site administrator registers its digest, purpose and local output directory, the control account runs qualify-sources to export the five verified files.",
+  "需要审阅跨 DP 或 Decode 主存缓存源码时，Owner 用 distributed export-source-reference 从原运行导出该角色的完整清单。由站点管理员按角色登记清单摘要、读取目的和本地输出目录。控制账户用 qualify-sources 分别取回获批的路由、传输协议或主存缓存源码，每种用途五个文件。": "To review cross-DP routing or the decode host cache, the owner exports the role inventory from the original run with distributed export-source-reference. The site administrator registers the inventory digest, purpose and local output directory for the role. The control account uses qualify-sources for each separately approved routing, transport protocol or host-cache source set. Each set contains five verified files.",
   "说明更新：": "Updated: ",
   "Owner 从原运行导出逐角色引擎清单。站点对照已登记的镜像、原中继和角色清单，按获批用途读取固定源码。推理验收另行保存同一次请求的运行证据。": "The owner exports the engine inventory for a role from the original run. The site checks its enrolled image, relay and role inventory before reading the files approved for that purpose. Inference acceptance uses separate evidence from the same request.",
   " · 共": " · ",

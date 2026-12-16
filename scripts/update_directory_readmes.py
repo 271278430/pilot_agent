@@ -174,7 +174,7 @@ FILES = {
     "pd_site_prefill_capture.py": "由独立观察进程采集 Prefill 各 rank 对同一请求的逐块传输，封存现场诊断和未确认项。",
     "pd_site_dp_sources.py": "核验站点已审批用途、角色清单与原中继，从容器导出固定源码供审阅。",
     "pd_source_reference.py": "在 Owner 原始数据库的同一只读快照中复核和导出角色源码清单。",
-    "test_pd_site_dp_sources.py": "验证两种源码读取用途的登记、容器代次与有界导出。",
+    "test_pd_site_dp_sources.py": "验证跨组路由、传输协议与主存缓存的独立读取授权、容器代次和有界导出。",
     "test_pd_source_reference.py": "验证角色清单导出、只读事务及并发更新时的快照一致性。",
     "test_pd_official_dp_routing.py": "用公开 SGLang 源码回放双组路由、端点登记与接收确认。",
     "test_pd_hicache_source_replay.py": "回放 Decode 主存前缀恢复，区分实际复制、设备完成与单纯就绪。",

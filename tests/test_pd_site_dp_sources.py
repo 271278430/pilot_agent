@@ -41,8 +41,8 @@ def checked_fixture(tmp_path, monkeypatch, purpose="cross_dp", role="prefill", i
     f.target.mkdir(mode=0o700)
     f.package = tmp_path / "package" / "sglang"
     f.pins, f.contents = {}, {}
-    for name in sources.SOURCE_SETS[purpose]:
-        data = ("# fixture for " + name + image_label + "\n").encode()
+    for name in sources.source_paths(purpose, role):
+        data = (repr(name + image_label) + "\n").encode()
         path = f.package / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
@@ -96,7 +96,8 @@ def checked_fixture(tmp_path, monkeypatch, purpose="cross_dp", role="prefill", i
 
 
 @pytest.mark.parametrize(("purpose", "role", "image_label"), [("cross_dp", "prefill", "one"), ("cross_dp", "prefill", "two"),
-                                                                   ("cross_dp", "decode", "one"), ("decode_host_cache", "decode", "three")])
+                                                                   ("cross_dp", "decode", "one"), ("decode_host_cache", "decode", "three"),
+                                                                   ("cross_dp_transport", "prefill", "two"), ("cross_dp_transport", "decode", "three")])
 def test_qualified_sources_from_original_holder_are_published_once(tmp_path, monkeypatch, purpose, role, image_label):
     f = checked_fixture(tmp_path, monkeypatch, purpose, role, image_label)
     result = sources.export(f.backend, f.task, purpose)
@@ -105,9 +106,14 @@ def test_qualified_sources_from_original_holder_are_published_once(tmp_path, mon
     assert exported.parent == f.target and hashlib.sha256(exported.read_bytes()).hexdigest() == result["archive_sha256"]
     with zipfile.ZipFile(exported) as archive:
         assert set(archive.namelist()) == {*f.pins, "manifest.json"}
+        if purpose == "cross_dp_transport":
+            assert set(f.pins) == {f"srt/disaggregation/{role}.py", "srt/disaggregation/base/conn.py",
+                                   "srt/disaggregation/common/utils.py", "srt/disaggregation/mooncake/conn.py", "srt/disaggregation/utils.py"}
         assert {k: archive.read(k) for k in f.pins} == f.contents
         manifest = json.loads(archive.read("manifest.json"))
     assert manifest["holder"]["container_id"] == f.holder and manifest["holder"]["pid"] == 322
+    with pytest.raises(ValueError, match="purpose"):
+        sources.export(f.backend, f.task, "cross_dp" if purpose == "cross_dp_transport" else "cross_dp_transport")
     assert manifest["scope"]["image_digest"] == f.image and manifest["scope"]["role"] == role
     assert manifest["reference"]["tree_sha256"] == f.reference["tree_sha256"] and manifest["formal_acceptance"] is False
     with pytest.raises(FileExistsError):
@@ -230,7 +236,7 @@ def test_packaged_site_command_uses_only_its_serialized_reader(tmp_path):
     export_site_runtime(output)
     command = [sys.executable, "-I", "-S", "-B"]
     usage = subprocess.run([*command, str(output), "qualify-sources", "--help"], capture_output=True, text=True, check=True, timeout=15)
-    assert "--purpose {cross_dp,decode_host_cache}" in usage.stdout and "--source" not in usage.stdout
+    assert "--purpose {cross_dp,decode_host_cache,cross_dp_transport}" in usage.stdout and "--source" not in usage.stdout
     snippet = """import sys,json,base64,hashlib
 sys.path.insert(0,sys.argv[1])
 from pilot_infra.pd_site_dp_sources import _collect
