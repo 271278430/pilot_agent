@@ -2,7 +2,11 @@
 
 ATTENTION_DP_WHEEL = "14f5aed92a0243e0bf5b1e0cc2617295bc21f56687feb2c01a7a8eb768160340"
 
+ENGINE = "srt/distributed/device_communicators/mooncake_transfer_engine.py"
+ORIGINAL_ENGINE = "14b672668a09728ad09afbe826780657db40641d06a0e0c645c8a70fd5be3054"
+
 _COMMON = {
+    ENGINE: ORIGINAL_ENGINE,
     "srt/disaggregation/base/conn.py": "c3d84c421281ed0c5c4da6309a1efaafc5f66a802ce8a778c63c01903cfeec0b",
     "srt/disaggregation/common/conn.py": "ba33d63c6920f87b55cf57f9224bb7d08af67e1476bd70b8e1a70067f33a29d7",
     "srt/disaggregation/common/staging_handler.py": "4a68a7078fbbbce4185e421546b4bb3339f16b92bee632c71206d646f5ddc5e0",
