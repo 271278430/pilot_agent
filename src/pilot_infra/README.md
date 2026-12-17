@@ -63,6 +63,10 @@
 | [parallel_layout.py](parallel_layout.py) | 按模型和镜像能力编译并核对 rank、设备和层分段。 |
 | [parallel_measurement.py](parallel_measurement.py) | 复核同请求的 rank 和层测量，用层耗时与参数显存预算计算连续分段。 |
 | [pd_accept.py](pd_accept.py) | Bounded socket admission for an experimental isolated PD relay. |
+| [pd_attention_dp.py](pd_attention_dp.py) | 为两个角色生成请求路由、KV 读写与 Decode 提交的诊断补丁。 |
+| [pd_attention_dp_native.py](pd_attention_dp_native.py) | 核验原生传输初始化、进程代次以及实际监听套接字。 |
+| [pd_attention_dp_runtime.py](pd_attention_dp_runtime.py) | 独立采集双组请求窗口，对照物理设备、监听端点、发送和提交。 |
+| [pd_attention_dp_sources.py](pd_attention_dp_sources.py) | 保存双组 Attention DP 发行版本、原件和诊断配方的固定摘要。 |
 | [pd_baseline_history.py](pd_baseline_history.py) | 按物理节点、模型内容与镜像匹配已成功的单机生成，给新方案返回带来源的历史实测。 |
 | [pd_baseline_report.py](pd_baseline_report.py) | 重建两次单机冻结配方，核对权重、运行材料和测量条件，给出单项调优的实测差异。 |
 | [pd_batch_comparison.py](pd_batch_comparison.py) | 重建传输批宽变更涉及的引擎源码，逐角色核对实际文件、冻结环境、权重与受管请求。 |

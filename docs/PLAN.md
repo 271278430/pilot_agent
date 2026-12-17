@@ -109,13 +109,15 @@ Linux 管理员可从同一固定运行包为站点已有的控制、观察与�
 
 第 05、07 项的站点源码审阅支持原镜像与已加载采集补丁的引擎。Owner 可从同一次已封存运行重建四份补丁输入和对应的运行时文件，为原镜像导出独立清单。站点按角色、用途和管理员批准的清单摘要读回原件并记录实际文件模式。默认清单继续核对运行时文件。[角色清单与复核](../tests/test_pd_source_reference.py) · [站点取材与权限](../tests/test_pd_site_dp_sources.py)
 
-一次 35B 双卡试跑因连线中断而待恢复。连接恢复后，Pilot 沿用原作业取回退出码 247 和权重加载器创建线程失败的记录，未取得生成样本。原容器已清理，两张卡的任务锁释放。按实验前清单复核容器、镜像、资产、策略、GPU 占用、任务目录和执行器，七项一致。两台八卡节点均已重新取得观测，当前每端可审批两张卡，均缺正式 PD 控制和观察服务。
+一次 35B 双卡试跑因连线中断而待恢复。连接恢复后，Pilot 沿用原作业取回退出码 247 和权重加载器创建线程失败的记录，未取得生成样本。原容器已清理，任务锁释放。按实验前清单复核容器、镜像、资产、策略、GPU 占用、任务目录和执行器，七项一致。
 
 第 17、24 项可从同一容器代次的失败原件复核 PID 限额事件。在这次 35B 原件的 155 次采样中，`pids.events` 的 `max` 从 0 增至 1，两端采样相隔约 185 秒。内核未提供 `pids.events.local`。任务详情同时显示计数器名称和窗口；具体触发线程仍未确定。历史结果读回时重新核对原件，保留原始回执摘要。
 
 第 30、31 项使用失败经验时，会核验原作业开始时的授权和已归档的失败原件。Host 断线后晚到的结算时间可晚于原租约；原授权内开始的失败作业仍可支持一次串行加载建议。新试验按当前资源另行审批。
 
 没有可提交方案时，第 30 项还可核对原精度单节点驻留的容量差额。Pilot 从完整模型清单求权重文件字节数，从最新整机观测求策略内物理显存，按指定卡数选择显存最大的卡计算上界。Web、CLI 和 Agent 显示清单来源、节点、卡数及两项容量；这项估算适用于单节点的一整份权重。KV、运行时、跨节点分片与卸载各需另算。
+
+第 04、05、06 项的跨 DP 实现限定在固定 SGLang 0.5.17、双端各两个单卡 Attention DP 组、BF16 纯 KV 和一次请求。Owner 可核对每个角色的源码、物理卡分组及启动参数。原生函数回放证实，两个 Decode 组都可能登记为本地 rank 0；选错 Prefill 时，Decode 仍可能提交输出。诊断配方分别观察真实传输、目标内容、提交和未选组。在独立核对 SSH 通道两端、运行中加载的配方和正式模型前，草稿保留在待审阅状态。[角色配方](../tests/test_pd_runtime_recipe.py) · [原函数回放](../tests/test_pd_official_dp_routing.py) · [站点观察](../tests/test_pd_attention_dp_runtime.py)
 
 第 07 项的 Prefill 上下文并行需另选引擎。SGLang 1.0.0 的非 DSA DeepSeek MLA 有实验性实现，上游列出的验证组合是 Hopper、FA3、单请求、DeepEP 和 EP=TP。该实现可从各 rank 的实际位置和 latent KV 的 all-gather 取证。Pilot 当前尚缺这套版本适配和对应硬件验收。[版本化发布文件](https://pypi.org/project/sglang/1.0.0/#files) · [模型约束](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/srt/arg_groups/model_overrides/deepseek_v2.py#L208) · [位置与通信](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/srt/layers/cp/zigzag.py#L499)
 

@@ -451,7 +451,8 @@ def test_fresh_fleet_without_executors_needs_preparation_while_other_node_is_sta
         assert db.execute("SELECT COUNT(*) FROM locks").fetchone()[0] == 0
 
 
-@pytest.mark.parametrize("change", ["historical", "one_card", "fits", "stale", "wrong_digest", "missing_card", "unknown_processes"])
+@pytest.mark.parametrize("change", [pytest.param("historical", marks=pytest.mark.pilot_scenario("resource_selection", workflow="checkpoint_capacity")),
+                                   "one_card", "fits", "stale", "wrong_digest", "missing_card", "unknown_processes"])
 def test_unprepared_node_compares_archived_weight_files_with_the_largest_policy_cards(fleet, change):
     service, servers, observations, models, _ = fleet
     from tests.test_pd_runtime_recipe import asymmetric_catalog
@@ -836,7 +837,7 @@ def test_available_calibration_or_deployment_remains_the_next_step_after_another
     assert ready["next_experiment"] == "compare_ttft" and ready["blocking_checks"] == []
 
 
-@pytest.mark.parametrize("archive_changed_before_dispatch", [False, True])
+@pytest.mark.parametrize("archive_changed_before_dispatch", [pytest.param(False, marks=pytest.mark.pilot_scenario("resource_selection", workflow="recovered_calibration_retry")), True])
 def test_thread_failure_requires_an_independent_sequential_calibration_and_retains_mode_in_trial(reviewable_calibration, monkeypatch, archive_changed_before_dispatch):
     from pilot_infra import worker
     from pilot_infra.contracts import ServingConfig

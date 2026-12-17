@@ -1257,6 +1257,7 @@ def test_last_pair_review_is_bound_to_the_draft_and_readable_without_contacting_
     assert len(runtime.calls) == before
 
 
+@pytest.mark.pilot_scenario("cross_node", workflow="attention_dp_draft")
 def test_dp2_fixed_owner_recipe_binds_original_sources_and_refuses_legacy_admission(host_site, tmp_path, capsys):
     from pilot_infra.pd_attention_dp_sources import ATTENTION_DP_WHEEL, attention_dp_sources
     from pilot_infra.pd_participants import ATTENTION_DP_PENDING

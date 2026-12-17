@@ -214,6 +214,7 @@
         "Owner 批准冻结的 PD 配方后，控制端管理各角色和租约。Prefill 观察器核对请求页表、状态槽与实际发送，Decode 观察器在原分配和提交之间比对写入前后内容。Host 关联请求、进程代次、目标位置和逐 rank 摘要。分段传输还核对所有段的范围、字节、同一传输会话，以及整份收端内容。断线后读取同一次请求的封存回执。串行在线请求独占计数窗口。使用 v3 的并发请求共享站点采集器，每次尝试单独登记房间、两端进程代次和各 rank 的序列窗口。Host 按冻结的协议、服务、运行和尝试读回收发原件。",
         "SGLang 的额外状态返回值可纳入传输成功判断。试跑对固定源码候选验证摘要，按 rank 记录实际返回和缺失项。",
         "Owner 从原运行导出逐角色引擎清单。站点对照已登记的镜像、原中继和角色清单，按获批用途读取固定源码。推理验收另行保存同一次请求的运行证据。",
+        "双组 Attention DP 按角色冻结源码和启动参数。独立观察器分别记录选中组与未选组的进程、设备和监听端点，在同一请求内核对原生写入与 Decode 提交。",
         "服务校验revision、幂等标识、登记资产、候选身份和任务授权。",
         "业务SQLite和文件保存进度；它们不是另一份对话历史。"
       ],
@@ -244,6 +245,10 @@
         "src/pilot_infra/pd_engine_inventory.py",
         "src/pilot_infra/pd_source_reference.py",
         "src/pilot_infra/pd_site_dp_sources.py",
+        "src/pilot_infra/pd_attention_dp_sources.py",
+        "src/pilot_infra/pd_attention_dp.py",
+        "src/pilot_infra/pd_attention_dp_native.py",
+        "src/pilot_infra/pd_attention_dp_runtime.py",
         "src/pilot_infra/pd_pair_retest.py",
         "src/pilot_infra/pd_workload_timing.py",
         "src/pilot_infra/pd_model_verification.py",

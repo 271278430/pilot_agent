@@ -1516,6 +1516,7 @@
   "用 distributed export-source-reference 导出原运行的角色清单。要读取原镜像中的文件，可加 --source-view image_inputs，复核四份补丁输入并取得新清单。站点管理员按角色登记清单摘要、用途和输出目录，控制账户用 qualify-sources 读取该用途的五份路由、传输或主存缓存源码。": "Export the role inventory from the original run with distributed export-source-reference. For the original image, add --source-view image_inputs to verify the four patch inputs and obtain a new inventory. The site administrator registers the digest, purpose and output directory for that role. The control account uses qualify-sources to read the five files approved for routing, transport or the host cache.",
   "说明更新：": "Updated: ",
   "Owner 从原运行导出逐角色引擎清单。站点对照已登记的镜像、原中继和角色清单，按获批用途读取固定源码。推理验收另行保存同一次请求的运行证据。": "The owner exports the engine inventory for a role from the original run. The site checks its enrolled image, relay and role inventory before reading the files approved for that purpose. Inference acceptance uses separate evidence from the same request.",
+  "双组 Attention DP 按角色冻结源码和启动参数。独立观察器分别记录选中组与未选组的进程、设备和监听端点，在同一请求内核对原生写入与 Decode 提交。": "Two-group Attention DP pins source files and launch arguments for each role. The independent observer records processes, devices and listeners for the selected and idle groups, then matches native writes and the Decode commit to the same request.",
   " · 共": " · ",
   "项功能": " features",
   "当前登记条件": "Current registration conditions",

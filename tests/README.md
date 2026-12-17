@@ -112,6 +112,8 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_node_registration.py](test_node_registration.py) | 验证节点 登记相关行为与边界。 |
 | [test_operator_experiment.py](test_operator_experiment.py) | 验证算子 experiment相关行为与边界。 |
 | [test_parallel_layout.py](test_parallel_layout.py) | 验证parallel layout相关行为与边界。 |
+| [test_pd_attention_dp_native.py](test_pd_attention_dp_native.py) | 核对原生传输的 RPC 和数据监听，覆盖错进程、错端口和代次变化。 |
+| [test_pd_attention_dp_runtime.py](test_pd_attention_dp_runtime.py) | 验证双组采集、空闲组归属以及进程或监听套接字发生变化时的拒绝。 |
 | [test_pd_baseline_report.py](test_pd_baseline_report.py) | 验证pd baseline report相关行为与边界。 |
 | [test_pd_batch_comparison.py](test_pd_batch_comparison.py) | 验证批宽归因需要完整引擎树和真实冻结条件，覆盖文件漂移、缺失回执与抽样不符。 |
 | [test_pd_container.py](test_pd_container.py) | 验证pd 容器相关行为与边界。 |
