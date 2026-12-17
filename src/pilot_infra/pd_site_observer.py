@@ -188,7 +188,7 @@ class PDSiteObserver:
         return record
 
     def _capture_required(self, role, frozen):
-        return role == "decode" or "head_slice_sources" in frozen or "rdma_model" in frozen or (self.root / "prefill-channel.json").exists()
+        return role == "decode" or "head_slice_sources" in frozen or "rdma_model" in frozen or "dp_capture_sources" in frozen or (self.root / "prefill-channel.json").exists()
 
     def _reserve(self, scope, frozen):
         with self._lock:
@@ -211,6 +211,10 @@ class PDSiteObserver:
                     or Path(published).is_relative_to(self.root) or self.root.is_relative_to(Path(published))):
                 raise ValueError("Published Decode channels must be outside the private observation store")
             capture_type = SiteDecodeCapture if role == "decode" else SitePrefillCapture
+            if "dp_capture_sources" in frozen:
+                from .pd_attention_dp_runtime import AttentionDPDiagnosticCapture
+
+                capture_type = AttentionDPDiagnosticCapture
             self._captures[key] = capture_type(
                 captures, scope, frozen["acceptance_probe_id"], frozen["lease_deadline"],
                 writer_gid=config["writer_gid"], channel_root=published)
@@ -263,6 +267,28 @@ class PDSiteObserver:
     def _engine_binding(self, scope, frozen, info):
         source = info.get("capture")
         fields = {"route_pid", "rank_pids", "engine_uid", "parallel", "loaded_sources"}
+        if "dp_capture_sources" in frozen:
+            from .fleet_worker import digest
+            from .pd_attention_dp_sources import attention_dp_candidate_sources
+            from .pd_participants import reviewed_node_partition
+
+            if (type(source) is not dict or set(source) != fields | {"rank_endpoints", "review_scope"}
+                    or frozen.get("pd_dp_protocol") != "attention_dp2_tcp_v1" or source["loaded_sources"] != frozen["dp_capture_sources"]
+                    or source["loaded_sources"] != attention_dp_candidate_sources(scope["role"])
+                    or source["parallel"] != {"tp": 2, "dp": 2, "pp": 1} or any(type(v) is not int for v in source["parallel"].values())
+                    or type(source["review_scope"]) is not dict or digest(source["review_scope"]) != scope["review_digest"]
+                    or source["review_scope"].get("plan_digest") != scope["plan_digest"]):
+                raise ValueError("DP2 role, sources or approved worker generation differ")
+            rows = [r for r in source["review_scope"]["nodes"] if type(r) is dict and all(r.get(k) == scope[k]
+                    for k in ("server_id", "role", "node_identity", "image_digest", "model_digest", "executor_epoch"))]
+            node = {"server_id": scope["server_id"], "role": scope["role"], "gpu_ids": info["gpu_ids"]}
+            if len(rows) != 1 or reviewed_node_partition(scope["plan_digest"], 2, node, rows[0]) != {0: {0}, 1: {1}}:
+                raise ValueError("DP2 rank-to-device review differs from the published topology")
+            if scope["role"] == "prefill" and any(prefill_state_requirements(rows[0]["pd_state_manifest"], scope, info["gpu_ids"]).values()):
+                raise ValueError("DP2 capture requires a pure KV model")
+            return {**{k: source[k] for k in fields | {"rank_endpoints"}}, "scope": scope, "gpu_ids": info["gpu_ids"],
+                    "pd_dp_protocol": frozen["pd_dp_protocol"], "engine_watch": info["watch"], "engine_netns": info["netns"],
+                    "engine_identity": info["identity"], "acceptance_probe_id": frozen["acceptance_probe_id"], "lease_deadline": frozen["lease_deadline"]}
         prefill = scope["role"] == "prefill"
         allowed = (fields, fields | {"review_scope"}) if prefill or "rdma_receiver_vf" in frozen else (fields,)
         pins = prefill_capture_sources(frozen.get("head_slice_sources")) if prefill else DECODE_PINS
@@ -500,6 +526,23 @@ class PDSiteObserver:
             raise ValueError("Original Prefill probe has no completed observation")
         with self._lock:
             capture = self._captures.get(scope["run_id"])
+        if "dp_capture_sources" in record["enrollment"]:
+            from .pd_attention_dp_runtime import _role_events
+
+            if capture is not None and request["action"] == "collect":
+                with capture.lock:
+                    if not capture.closed and capture.thread is not None:
+                        capture.collect(request)
+            body = request["body"]
+            folder, gpus = self._original_capture(scope, body, record["enrollment"])
+            window = _capture_json(folder, "dp2-window.json", max_bytes=4 * 1024**2)
+            if (window["scope"] != scope or window["request_id"] != body["request_id"]
+                    or window["engine_identity"] != body["engine_identity"] or window["source_sha256"] != record["enrollment"]["dp_capture_sources"]
+                    or [row["gpu_id"] for row in window["before"]["ranks"]] != gpus):
+                raise ValueError("Foreign DP2 diagnostic archive")
+            _role_events(window, scope["role"])
+            self._record(scope)
+            return {"engine_identity": window["engine_identity"], "dp2_diagnostic": window}
         if capture is not None and request["action"] == "collect":
             with capture.lock:
                 if not capture.closed and capture.thread is not None and capture.online_key is None and not capture.attempts:

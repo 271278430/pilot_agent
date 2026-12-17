@@ -82,6 +82,8 @@ def _slice_binding(role, material):
 
 
 def _pinned_fields(frozen, fields):
+    if {"pd_dp_protocol", "dp_capture_sources"}.intersection(frozen):
+        fields = fields | _dp_binding(frozen["scope"]["role"], frozen).keys()
     if "head_slice_sources" in frozen or "pd_aux_protocol" in frozen:
         fields = fields | _slice_binding(frozen["scope"]["role"], frozen).keys()
     if "native_elf_sha256" in frozen:
@@ -106,6 +108,17 @@ def _pinned_fields(frozen, fields):
             raise ValueError("Managed model baseline requires its original transport library and VF")
         fields = fields | {"rdma_model"}
     return fields
+
+
+def _dp_binding(role, material):
+    from .pd_attention_dp_sources import attention_dp_candidate_sources
+
+    if not {"pd_dp_protocol", "dp_capture_sources"}.intersection(material):
+        return {}
+    if (material.get("pd_dp_protocol") != "attention_dp2_tcp_v1" or material.get("dp_capture_sources") != attention_dp_candidate_sources(role)
+            or {"rdma_model", "native_elf_sha256", "pd_aux_protocol", "head_slice_sources", "online_capture_plan"}.intersection(material)):
+        raise ValueError("DP2 observation requires the exact diagnostic protocol and role sources")
+    return {k: material[k] for k in ("pd_dp_protocol", "dp_capture_sources")}
 
 
 def _verified_baseline(raw, expected):
@@ -242,6 +255,7 @@ class PDObserverStore:
                 if (pending["boot"] != frozen["boot_id"] or pending["expires"] <= self.clock()
                         or pending["monotonic_deadline"] <= time.monotonic()
                         or _slice_binding(scope["role"], binding) != _slice_binding(scope["role"], frozen)
+                        or _dp_binding(scope["role"], binding) != _dp_binding(scope["role"], frozen)
                         or any(frozen.get(key) != value for key, value in binding.items())):
                     raise ValueError("Prelaunch sample differs from the pending Host request")
             existing = db.execute("SELECT lifecycle,frozen FROM runs WHERE run_id=?", (run_id,)).fetchone()
@@ -274,6 +288,7 @@ class PDObserverStore:
             raise ValueError("Invalid independent baseline sampling request")
         binding = {"scope": scope, "acceptance_probe_id": marker, "served_model_name": model, "lease_deadline": lease}
         binding.update(_slice_binding(scope["role"], body))
+        binding.update(_dp_binding(scope["role"], body))
         if "rdma_model" in body:
             binding["rdma_model"] = rdma_model_material(body["rdma_model"], scope["role"])
         if scope["role"] == "prefill":
@@ -344,6 +359,8 @@ class PDObserverStore:
                 raise ValueError("Baseline request differs from original local enrollment")
             if ("rdma_model" in body or "rdma_model" in original) and body.get("rdma_model") != original.get("rdma_model"):
                 raise ValueError("Managed model baseline differs from the requested original enrollment")
+            if _dp_binding(scope["role"], original) != _dp_binding(scope["role"], body):
+                raise ValueError("DP2 baseline differs from the original diagnostic enrollment")
             if any((key in body) != (key in original) or body.get(key) != original.get(key)
                    for key in ("head_slice_sources", "pd_aux_protocol")):
                 raise ValueError("Head-slice baseline differs from the requested original enrollment")
@@ -400,7 +417,7 @@ class PDObserverStore:
                     raise ValueError("Observer run already fenced or bound to another enrollment")
             else:
                 # Older standalone HTTP observers can still enroll. They have no prelaunch receipt.
-                if {"rdma_sender_vf", "head_slice_sources"} & frozen.keys() or (directory / (run_id + ".before.json")).exists():
+                if {"rdma_sender_vf", "head_slice_sources", "pd_dp_protocol"} & frozen.keys() or (directory / (run_id + ".before.json")).exists():
                     raise ValueError("Capture the trusted prelaunch baseline before enrolling the router")
                 baseline = _read(directory / (run_id + ".baseline"), 2 * 1024 * 1024)
                 _verified_baseline(baseline, frozen["baseline_sha256"])

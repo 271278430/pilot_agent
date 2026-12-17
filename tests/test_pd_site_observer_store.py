@@ -268,7 +268,7 @@ def test_unsafe_local_enrollment_permissions_are_rejected(site):
 def prelaunch(root, frozen, role):
     fields = ("scope", "acceptance_probe_id", "served_model_name", "lease_deadline", "boot_id", "site_netns", "baseline_sha256")
     before = {key: copy.deepcopy(frozen[key]) for key in fields}
-    for key in ("native_elf_sha256", "rdma_sender_vf", "rdma_receiver_vf", "rdma_model", "head_slice_sources", "pd_aux_protocol"):
+    for key in ("native_elf_sha256", "rdma_sender_vf", "rdma_receiver_vf", "rdma_model", "head_slice_sources", "pd_aux_protocol", "pd_dp_protocol", "dp_capture_sources"):
         if key in frozen:
             before[key] = copy.deepcopy(frozen[key])
     before["scope"]["role"] = role
@@ -285,7 +285,7 @@ def prelaunch(root, frozen, role):
                 "body": {"acceptance_probe_id": before["acceptance_probe_id"], "lease_deadline": before["lease_deadline"],
                          "served_model_name": before["served_model_name"], "node": {"role": role,
                              "server_id": before["scope"]["server_id"], "ports": {"router": frozen["router_port"]} if role == "prefill" else {}}}}
-    for key in ("rdma_model", "head_slice_sources", "pd_aux_protocol"):
+    for key in ("rdma_model", "head_slice_sources", "pd_aux_protocol", "pd_dp_protocol", "dp_capture_sources"):
         if key in before:
             envelope["body"][key] = copy.deepcopy(before[key])
     return before, envelope

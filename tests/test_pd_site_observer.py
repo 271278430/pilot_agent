@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from pilot_infra import pd_site_capture, pd_site_observer, pd_site_prefill
+from pilot_infra.pd_attention_dp_sources import attention_dp_candidate_sources
 from pilot_infra.pd_site_observer import PDSiteObserver, observation_digest
 from tests import test_pd_site_prefill
 from tests.test_pd_site_decode import capture as capture
@@ -38,6 +39,22 @@ def observer(root):
     service = PDSiteObserver(root)
     service.store.boot_id = lambda: BOOT
     return service
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_dp2_diagnostic_baseline_requires_original_role_sources(site, role):
+    root, _, frozen, _, _ = site
+    frozen.update(pd_dp_protocol="attention_dp2_tcp_v1", dp_capture_sources=attention_dp_candidate_sources(role))
+    before, envelope = prelaunch(root, frozen, role)
+    service = observer(root)
+    scope = envelope["scope"]
+    service.store.capture_baseline(scope["task_id"], scope["run_id"])
+    assert service.store.baseline(envelope) == {"state_sha256": frozen["baseline_sha256"]}
+    for change in ({"dp_capture_sources": attention_dp_candidate_sources("decode" if role == "prefill" else "prefill")},
+                   {"pd_dp_protocol": None}, {"head_slice_sources": {}}):
+        with pytest.raises(ValueError):
+            service.store.baseline({**envelope, "body": {**envelope["body"], **change}})
+    assert before["dp_capture_sources"] == envelope["body"]["dp_capture_sources"]
 
 
 def record_before(service, root, frozen):
