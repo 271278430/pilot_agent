@@ -37,7 +37,7 @@ SCENARIO_WORKFLOWS = {
         "pd_request_restore": (5, 24), "unequal_tp_restore": (1, 5, 6), "managed_rdma_restore": (5, 6, 24),
         "pd_online_retirement": (5, 25, 26), "ray_worker_restore": (8, 24), "disconnected_recovery": (14, 24),
         "internal_dp_request": (4,), "site_service_handoff": (5, 15, 24),
-        "attention_dp_draft": (4, 5, 6),
+        "attention_dp_draft": (4, 5, 6), "attention_dp_gateway_request": (4, 5, 6, 15, 24),
     },
     "online_optimization": {
         "tuning_canary_rollback": (19, 21, 22, 28), "ordinary_pd_rollout": (25, 26, 28),

@@ -142,7 +142,7 @@ def test_host_rejects_unbound_gateway_material_before_contacting_sites(defect):
         gateway_route(task)
 
 
-@pytest.mark.pilot_scenario("cross_node", workflow="attention_dp_draft")
+@pytest.mark.pilot_scenario("cross_node", workflow="attention_dp_gateway_request")
 @pytest.mark.parametrize("missing_receipt", [False, True])
 def test_owner_enrolls_starts_and_settles_one_two_group_request(tmp_path, monkeypatch, missing_receipt):
     from pilot_infra.pd_site_gateway_control import HOLDER_FIELDS, route_binding
