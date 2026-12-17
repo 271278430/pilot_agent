@@ -27,7 +27,16 @@ from urllib.parse import parse_qsl, urlparse
 import httpx
 import pytest
 
-from pilot_infra.pd_attention_dp_sources import ATTENTION_DP_WHEEL, attention_dp_sources
+from pilot_infra.pd_attention_dp import (
+    CONNECTOR,
+    _pilot_dp_wire_ranges,
+    build_attention_dp_candidate,
+)
+from pilot_infra.pd_attention_dp_sources import (
+    ATTENTION_DP_WHEEL,
+    attention_dp_candidate_sources,
+    attention_dp_sources,
+)
 from pilot_infra.pd_site_candidates import export_site_candidates
 
 MEMBERS = {
@@ -169,6 +178,32 @@ def candidates(release, tmp_path_factory):
     return result
 
 
+@pytest.fixture(scope="module")
+def gateway_candidates(release):
+    result = {}
+    with zipfile.ZipFile(os.environ["PILOT_TEST_SGLANG_0517_WHEEL"]) as wheel:
+        for role in ("prefill", "decode"):
+            originals = {p: wheel.read("sglang/" + p).decode() for p in attention_dp_sources(role)}
+            diagnostic = build_attention_dp_candidate(role, originals)
+            gateway = build_attention_dp_candidate(role, originals, gateway=True)
+            assert {p for p in gateway if gateway[p] != diagnostic[p]} == ({CONNECTOR} if role == "prefill" else set())
+            for path, source in gateway.items():
+                assert hashlib.sha256(source.encode()).hexdigest() == attention_dp_candidate_sources(role, gateway=True)[path]
+                result[role + "/" + path] = ast.parse(source)
+    return result
+
+
+def test_wire_digest_uses_unique_disjoint_uint64_destinations():
+    ranges = [[100, 600, 2], [102, 598, 2]]
+    hashes = sorted(hashlib.sha256(struct.pack("<QQ", dst, length)).hexdigest() for _, dst, length in ranges)
+    expected = hashlib.sha256(json.dumps(hashes, separators=(",", ":")).encode()).hexdigest()
+    assert _pilot_dp_wire_ranges(ranges) == _pilot_dp_wire_ranges([[1, 598, 2], [3, 600, 2]]) == expected
+    for invalid in ([], ranges * 2, [*ranges, [104, 601, 2]], [[100, 2**64 - 1, 2]], [[100, -2, 2]],
+                    [[100, 3, 0]], [[100, 3, True]], [[100, True, 1]]):
+        with pytest.raises(ValueError):
+            _pilot_dp_wire_ranges(invalid)
+
+
 def install_candidate(release, candidates, monkeypatch):
     def install(node):
         namespace = {}
@@ -285,10 +320,11 @@ def exercise_transfer(ns, registration, metadata, source_group, release, monkeyp
 
 
 @pytest.mark.parametrize(("prefill", "decode", "selection"), [(0, 1, "explicit"), (1, 0, "query")])
-@pytest.mark.parametrize("instrumented", [False, True])
-def test_distinct_groups_select_one_endpoint_and_local_success_rank_collides(bootstrap, release, candidates, monkeypatch, prefill, decode, selection, instrumented):
+@pytest.mark.parametrize("mode", ["upstream", "diagnostic", "gateway"])
+def test_distinct_groups_select_one_endpoint_and_local_success_rank_collides(
+        bootstrap, release, candidates, gateway_candidates, monkeypatch, prefill, decode, selection, mode):
     ns, server, port = bootstrap
-    observed = install_candidate(release, candidates, monkeypatch) if instrumented else []
+    observed = install_candidate(release, gateway_candidates if mode == "gateway" else candidates, monkeypatch) if mode != "upstream" else []
     for group in (1, 0):
         register(ns, port, group)
     assert server._is_ready() and {g: server.prefill_port_table[g][0][0][0].rank_port for g in (0, 1)} == {0: 40100, 1: 40101}
@@ -373,7 +409,7 @@ def test_distinct_groups_select_one_endpoint_and_local_success_rank_collides(boo
         assert finished[room] == ns.KVPoll.Success and observer.prefill_response_tracker[room] == {0}
         assert decode_commit(ns, release, monkeypatch, receiver, dst, room, decode) == [30+source_group]
         assert decode_commit(ns, release, monkeypatch, receiver, dst, room+1, decode) == []
-    if instrumented:
+    if mode != "upstream":
         events = [e for _, e in observed if e]
         sends = [e for e in events if e["kind"] == "kv_written"]
         metadata, = [e for e in events if e["kind"] == "metadata_sent"]
@@ -384,6 +420,12 @@ def test_distinct_groups_select_one_endpoint_and_local_success_rank_collides(boo
         assert metadata["peer"] == sends[0]["endpoint"] and metadata["peer"] != sends[1]["endpoint"]
         assert all(e["bytes"] == 2 and e["session"] == metadata["session"] and e["target_sha256"] == metadata["target_sha256"]
                    and e["peer"] == metadata["endpoint"] and e["group"] == e["engine_rank"] for e in sends)
+        if mode == "gateway":
+            hashes = sorted(hashlib.sha256(struct.pack("<QQ", ptr + 7, 1)).hexdigest() for ptr in ptrs[:2])
+            expected = hashlib.sha256(json.dumps(hashes, separators=(",", ":")).encode()).hexdigest()
+            assert all(e["wire_ranges_sha256"] == expected for e in sends)
+        else:
+            assert all("wire_ranges_sha256" not in e for e in sends)
         for i in (0, 1):
             sent = [e["sha256"] for e in events if e["kind"] == "aux_sent" and e["index"] == i]
             received = [e["sha256"] for e in events if e["kind"] == "aux_received" and e["index"] == i]

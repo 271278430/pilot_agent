@@ -150,6 +150,23 @@ def _pilot_dp_batch(session, blocks, status):
             writes[:] = [None]
 
 
+def _pilot_dp_wire_ranges(ranges):
+    import hashlib
+    import struct
+
+    if not 1 <= len(ranges) <= 4096:
+        raise ValueError("Invalid number of native write ranges")
+    previous_end = 0
+    hashes = []
+    for destination, length in sorted((destination, length) for _, destination, length in ranges):
+        if (type(destination) is not int or type(length) is not int or not 0 < destination < 2**64
+                or not 0 < length < 2**64 or destination < previous_end or destination + length > 2**64):
+            raise ValueError("Invalid or overlapping native write destinations")
+        previous_end = destination + length
+        hashes.append(hashlib.sha256(struct.pack("<QQ", destination, length)).hexdigest())
+    return _pilot_dp_hash(sorted(hashes))
+
+
 def _pilot_dp_aux(manager, room, index, aux, data, peer=None):
     import hashlib
 
@@ -227,7 +244,7 @@ def _code(*functions):
     return "\n\n".join(inspect.getsource(fn) for fn in functions)
 
 
-def build_attention_dp_candidate(role, originals):
+def build_attention_dp_candidate(role, originals, *, gateway=False):
     pins = attention_dp_sources(role)
     if set(originals) != set(pins) or any(hashlib.sha256(originals[k].encode()).hexdigest() != v for k, v in pins.items()):
         raise ValueError("DP2 requires the reviewed original role sources")
@@ -287,7 +304,11 @@ def build_attention_dp_candidate(role, originals):
     candidate = {CHAT: chat, ENGINE: instrument_native_engine(originals[ENGINE].encode()).decode(),
                  CONNECTOR: conn + emitter + "\n\n" + common + "\n\n" + content + "\n\n" + _code(_pilot_dp_content),
                  scheduler: queue + "\n\n" + shared + "\n"}
-    expected = attention_dp_candidate_sources(role)
+    if gateway and role == "prefill":
+        field = '"pages_sha256": _pilot_dp_hash(src_pages),'
+        candidate[CONNECTOR] = _hook(candidate[CONNECTOR], field, '"wire_ranges_sha256": _pilot_dp_wire_ranges(ranges), ' + field)
+        candidate[CONNECTOR] += "\n\n" + _code(_pilot_dp_wire_ranges)
+    expected = attention_dp_candidate_sources(role, gateway=gateway)
     if any(hashlib.sha256(source.encode()).hexdigest() != expected[name] for name, source in candidate.items()):
         raise ValueError("DP2 candidate differs from its published measurement sources")
     return candidate

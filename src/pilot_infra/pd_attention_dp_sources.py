@@ -36,7 +36,7 @@ def attention_dp_sources(role):
     return {**_COMMON, f"srt/disaggregation/{role}.py": _SCHEDULERS[role]}
 
 
-def attention_dp_candidate_sources(role):
+def attention_dp_candidate_sources(role, *, gateway=False):
     pins = attention_dp_sources(role)
     pins[ENGINE] = CANDIDATE_ENGINE
     pins["srt/entrypoints/openai/serving_chat.py"] = "666429ac3e9bb5e93bbe71855adf11c28776cb39facf11095d5f33cb2dde3ac1"
@@ -46,4 +46,6 @@ def attention_dp_candidate_sources(role):
         "decode": ("c4e120dbe634cb681389323033ccc36425af540414307d0b7d9f8389f190069a",
                    "b5c44cedbb7c7dcbe337c2a07a3146a0401e90c73819d2a363a63037b0e36d11"),
     }[role]
+    if gateway and role == "prefill":
+        pins["srt/disaggregation/mooncake/conn.py"] = "1fe0537a237dc4ca10069f7b1988753f8213c663af8b22381202975c347c2eaa"
     return pins
