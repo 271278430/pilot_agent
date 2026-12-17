@@ -1549,6 +1549,18 @@ test('hybrid capacity explains the weight files and conventional KV estimate for
   await compare()
   assert.ok(text(ui.render()).includes(tr('历史清单权重文件')+' 68.00 GiB'))
   assert.ok(text(ui.render()).includes(tr('策略内物理显存')+' 32.00 GiB (2 GPU)'))
+  assert.ok(text(ui.render()).includes(tr('权重显存差额')+' 36.00 GiB'))
+  size.whole_node={gpu_count:6,nominal_bytes:96*1024**3,minimum_weight_gpu_count:5}
+  await compare()
+  assert.ok(text(ui.render()).includes(tr('存放权重至少需要的卡数')+' 5'))
+  size.whole_node={gpu_count:4,nominal_bytes:64*1024**3,minimum_weight_gpu_count:null}
+  await compare()
+  assert.ok(text(ui.render()).includes(tr('全节点显存仍低于权重文件大小')+' 4.00 GiB'))
+  for(const corrupt of [{minimum_weight_gpu_count:0},{nominal_bytes:16*1024**3},{gpu_count:1}]){
+   advice.checkpoint_capacity.nodes=[{...size,whole_node:{...size.whole_node,...corrupt}}]
+   await compare()
+   assert.ok(!text(ui.render()).includes(tr('整机物理显存')))
+  }
   for(const other of [{...size,server_id:'outside'},{...size,nominal_bytes:size.weight_bytes},{...size,observation_sha256:''}]){
    advice.checkpoint_capacity.nodes=[other]
    await compare()

@@ -2162,7 +2162,8 @@ window.__ModuleLoader__.load({
               Number.isSafeInteger(n.nominal_bytes)&&n.nominal_bytes>0&&Number.isSafeInteger(n.weight_bytes)&&n.weight_bytes>n.nominal_bytes)
               .map(n=>h('p',{key:'checkpoint-'+n.server_id},n.server_id+' · '+T(n.manifest_basis==='historical'?'历史清单权重文件':'当前清单权重文件')+
                 ' '+(n.weight_bytes/1024**3).toFixed(2)+' GiB · '+T('策略内物理显存')+' '+(n.nominal_bytes/1024**3).toFixed(2)+
-                ' GiB ('+n.gpu_count+' GPU) · '+T('按一份原精度权重整卡驻留估算，KV 和运行时另计。'))),
+                ' GiB ('+n.gpu_count+' GPU) · '+T('权重显存差额')+' '+((n.weight_bytes-n.nominal_bytes)/1024**3).toFixed(2)+' GiB · '+
+                T('按一份原精度权重整卡驻留估算，KV 和运行时另计。'),wholeNodeWeightEstimate(n))),
           advice.ray_preparation?.length>0&&h('p',null,deploymentTopologies.vllm_ray+' · '+advice.ray_preparation.map(label).join(' / ')),
           advice.ray_scan_truncated===true&&h('p',{className:'infra-meta'},T('仅比较了最近匹配的 Ray 草稿。选择目标节点可缩小查询范围。')),
           h('p',null,T('下一项优化实验')+' · '+deploymentExperiments[advice.next_experiment]),
@@ -2170,6 +2171,17 @@ window.__ModuleLoader__.load({
           advice.experiment_protocol?.needs_ttft_slo&&h('p',null,T('请设置首 token 延迟目标，以测量每秒达标请求。')),
           advice.alternatives.length>0&&h('details',null,h('summary',null,T('其他可比较方案')), ...advice.alternatives.map(card)),
           hybridCapacity(advice,modelDigest),deploymentKnowledge(advice,scope))
+      }
+      function wholeNodeWeightEstimate(row){
+        const node=row.whole_node
+        if(!node||!Number.isSafeInteger(node.gpu_count)||node.gpu_count<row.gpu_count||
+           !Number.isSafeInteger(node.nominal_bytes)||node.nominal_bytes<row.nominal_bytes)return null
+        const count=node.minimum_weight_gpu_count
+        if(node.nominal_bytes<row.weight_bytes?count!==null:
+           !Number.isSafeInteger(count)||count<1||count>node.gpu_count)return null
+        return h('small',{className:'infra-meta'},' · '+T('整机物理显存')+' '+(node.nominal_bytes/1024**3).toFixed(2)+' GiB ('+
+          node.gpu_count+' GPU) · '+(count===null?T('全节点显存仍低于权重文件大小')+' '+((row.weight_bytes-node.nominal_bytes)/1024**3).toFixed(2)+' GiB':
+          T('存放权重至少需要的卡数')+' '+count+' · '+T('可用并行布局须另行核验。')))
       }
       function validPairWidths(pair){
         const widths=pair.tensor_ranks_by_role,shared=pair.tensor_ranks_per_node,protocol=pair.pd_aux_protocol

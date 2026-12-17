@@ -452,7 +452,8 @@ def test_fresh_fleet_without_executors_needs_preparation_while_other_node_is_sta
 
 
 @pytest.mark.parametrize("change", [pytest.param("historical", marks=pytest.mark.pilot_scenario("resource_selection", workflow="checkpoint_capacity")),
-                                   "one_card", "fits", "stale", "wrong_digest", "missing_card", "unknown_processes"])
+                                   "one_card", "fits", "stale", "wrong_digest", "missing_card", "unknown_processes",
+                                   "entire_node_short", "exact_fit", "incomplete_node"])
 def test_unprepared_node_compares_archived_weight_files_with_the_largest_policy_cards(fleet, change):
     service, servers, observations, models, _ = fleet
     from tests.test_pd_runtime_recipe import asymmetric_catalog
@@ -462,7 +463,13 @@ def test_unprepared_node_compares_archived_weight_files_with_the_largest_policy_
     for gpu, gib in zip(obs["gpus"], [8, 16], strict=True):
         gpu["total_mib"] = gib * 1024
     obs["gpus"].append({**obs["gpus"][0], "index": 2, "uuid": "outside-policy", "total_mib": 100 * 1024})
-    if change == "stale":
+    if change == "entire_node_short":
+        obs["gpus"][2]["total_mib"] = 4 * 1024
+    elif change == "exact_fit":
+        obs["gpus"][2]["total_mib"] = 14 * 1024
+    elif change == "incomplete_node":
+        del obs["gpus"][2]["total_mib"]
+    elif change == "stale":
         obs["received_at"] = service.clock() - 601
     elif change == "fits":
         obs["gpus"][0]["total_mib"] = 20 * 1024
@@ -482,13 +489,21 @@ def test_unprepared_node_compares_archived_weight_files_with_the_largest_policy_
     advice = view["deployment_advice"]
     assert advice["preferred"] is None and not view["ready_for_execution"]
     assert "prepare_executor" in advice["blocking_checks"] and view["nodes"][0]["idle_authorized_gpu_ids"] is None
-    if change in {"historical", "one_card"}:
+    owner = service.readiness(query, owner=True)["deployment_advice"]
+    if change in {"historical", "one_card", "entire_node_short", "exact_fit", "incomplete_node"}:
         amount, count = (16, 1) if change == "one_card" else (24, 2)
         assert advice["checkpoint_capacity"] == {"model_manifest_sha256": view["model_manifest_digest"], "nodes": [{
             "server_id": "node-0", "gpu_count": count, "nominal_bytes": amount * 1024**3, "weight_bytes": 30 * 1024**3,
             "observation_sha256": obs["digest"], "manifest_basis": "historical"}]}
+        row = owner["checkpoint_capacity"]["nodes"][0]
+        if change == "incomplete_node":
+            assert "whole_node" not in row
+        else:
+            total, minimum = {"entire_node_short": (28, None), "exact_fit": (38, 2)}.get(change, (124, 1))
+            assert row["whole_node"] == {"gpu_count": 3, "nominal_bytes": total * 1024**3, "minimum_weight_gpu_count": minimum}
+        assert "proposal_template" not in row
     else:
-        assert "checkpoint_capacity" not in advice
+        assert "checkpoint_capacity" not in advice and "checkpoint_capacity" not in owner
 
 
 @pytest.mark.parametrize(("change", "action"), [("worker_version", "prepare_executor"), ("fingerprint", "verify_node"), ("platform", "verify_node")])
