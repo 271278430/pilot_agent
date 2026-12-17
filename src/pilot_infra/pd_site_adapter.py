@@ -700,7 +700,10 @@ class PDSiteAdapter(PDOnlineClient):
                 if observed.get("engine_identity") != engines[role]:
                     gap = "request_mismatch"
                     raise ValueError("PD 独立节点采集的引擎已变化")
-                if role == "prefill" and set(observed) == {"engine_identity", "diagnostic"}:
+                if task["plan"].get("pd_dp_protocol"):
+                    if set(observed) != {"engine_identity", "dp2_diagnostic"}:
+                        raise ValueError("跨 DP 请求缺少本站冻结的采集窗口")
+                elif role == "prefill" and set(observed) == {"engine_identity", "diagnostic"}:
                     if isinstance(observed["diagnostic"], dict) and observed["diagnostic"].get("request_id") != probe_id:
                         gap = "request_mismatch"
                     check_prefill_diagnostic(task, node, observed["diagnostic"])

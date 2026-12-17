@@ -1344,6 +1344,111 @@ def test_dp2_fixed_owner_recipe_binds_original_sources_and_refuses_legacy_admiss
     assert "review" not in data.get(task_id)
 
 
+def dp2_collection_fixture():
+    from pilot_infra.distributed_contracts import DistributedPlan
+    from pilot_infra.pd_participants import attention_dp_material
+    from pilot_infra.pd_site_probe import expected_word
+    from pilot_infra.store import digest
+    from tests.test_distributed_planning import tcp_plan
+    from tests.test_pd_attention_dp_runtime import facts
+
+    plan = tcp_plan()
+    plan["pd_dp_protocol"] = "attention_dp2_tcp_v1"
+    for node in plan["nodes"]:
+        node["gpu_ids"] = [1, 3] if node["role"] == "prefill" else [2, 6]
+        node["ports"]["dist_init"] = 31004
+    plan = DistributedPlan.model_validate(plan).model_dump()
+    material = attention_dp_material(plan)
+    task = {"id": "a"*32, "run_id": "b"*32, "acceptance_probe_id": "e"*32, "plan": plan, "plan_digest": digest(plan),
+            "execution_backend": "pd_site_v1", "dp_review_material": material, "site_readiness": {}, "status": "failed"}
+    rows = []
+    for i, node in enumerate(plan["nodes"]):
+        identity = {"node_identity": str(i)*64, "executor_epoch": "1"*32, "image_digest": "sha256:"+"4"*64, "model_digest": "5"*64}
+        partition = {**identity, "schema_version": 1, "inspection_complete": True, "plan_digest": task["plan_digest"], "role": node["role"],
+                     "physical_gpu_ids": node["gpu_ids"], "groups": [{"attention_dp_rank": j, "logical_gpus": [j]} for j in (0, 1)]}
+        row = {**identity, "server_id": node["server_id"], "role": node["role"], "pd_device_partition": partition,
+               "pd_site_binding": {"control_uid": 801, "observer_uid": 802, "route_digest": str(i)*64, "protocol": "pilot-pd-site-v1"}}
+        if node["role"] == "prefill":
+            row["pd_state_manifest"] = {k: row[k] for k in ("model_digest", "image_digest", "node_identity")}
+            row["pd_state_manifest"].update(schema_version=1, inspection_complete=True,
+                ranks=[{"rank": j, "gpu_id": g, "required_types": []} for j, g in enumerate(node["gpu_ids"])])
+        rows.append(row)
+    scope = {"plan_digest": task["plan_digest"], "dp_material_sha256": digest(material), "commands_digest": material["commands_sha256"],
+             "auxiliary_transport": "tcp", "nodes": rows}
+    task["review"] = {"digest": digest(scope), "scope": scope}
+    http = {"request_id": task["acceptance_probe_id"], "model": plan["served_model_name"], "path": "/v1/chat/completions",
+            "status": 200, "output": expected_word(task["acceptance_probe_id"])}
+    receipts = {}
+    for i, (node, row) in enumerate(zip(plan["nodes"], rows, strict=True)):
+        role = node["role"]
+        window = facts(role)
+        window["scope"] = {k: row[k] for k in ("role", "server_id", "node_identity", "model_digest", "image_digest", "executor_epoch")}
+        window["scope"].update(task_id=task["id"], run_id=task["run_id"], review_digest=task["review"]["digest"], plan_digest=task["plan_digest"])
+        engine = {"container_id": str(i+3)*64, "runtime_sha256": str(i+6)*64}
+        for before in ("before", "after"):
+            window[before]["engine_identity"] = engine
+            for rank, gpu in zip(window[before]["ranks"], node["gpu_ids"], strict=True):
+                rank["gpu_id"] = gpu
+        window["engine_identity"] = engine
+        ready = {**window["scope"], **engine, "state": "ready"}
+        task["site_readiness"][node["server_id"]] = {"engine": ready}
+        if role == "prefill":
+            task["site_readiness"][node["server_id"]]["router"] = {**ready, "container_id": "9"*64}
+        receipts[role] = {"engine_identity": engine, "dp2_diagnostic": window}
+    return task, http, receipts
+
+
+def test_dp2_host_binds_both_collections_to_original_review_and_preserves_transport_gap(tmp_path):
+    from pilot_infra.pd_site_adapter import PDSiteAdapter, SiteReceiptUnavailable
+    from pilot_infra.pd_site_collection import collection_digest, transfer_verification
+
+    task, http, receipts = dp2_collection_fixture()
+    site = PDSiteAdapter(tmp_path)
+    calls = []
+    def exchange(_task, node, action, body):
+        calls.append((node["role"], action))
+        if action == "probe":
+            return http
+        if action == "collect" and node["role"] == "decode":
+            raise SiteReceiptUnavailable("response lost after sealing")
+        return receipts[node["role"]]
+    site._call = exchange
+    stored = []
+    result = site.verify_and_record(task, stored.append)
+    assert result["passed"] is False and result["status"] == "diagnostic_only"
+    assert calls == [("prefill", "probe"), ("decode", "collect"), ("decode", "read_collection"), ("prefill", "collect")]
+    raw = stored[-1]
+    checked = raw["transfer_verification"]
+    assert checked == {"status": "unconfirmed", "reason": "attention_dp_gateway_unconfirmed", "prefill_group": 1,
+                       "decode_group": 0, "kv_bytes": 4, "aux_buffers": 1}
+    receipt = collection_digest(raw)
+    original = {**task, "evidence": {"site_collection_sha256": receipt}, "site_collection": raw}
+    assert DistributedService._read_record(json.dumps(original))["site_collection"]["transfer_verification"] == checked
+    for defect in ("task_id", "executor_epoch", "model", "marker", "physical_card", "active_group", "changed_content", "http", "scope", "commitment"):
+        changed = copy.deepcopy(raw)
+        window = changed["decode"]["receipt"]["dp2_diagnostic"]
+        if defect in ("task_id", "executor_epoch"):
+            window["scope"][defect] = "7"*32
+        elif defect == "model":
+            window["scope"]["model_digest"] = "8"*64
+        elif defect == "marker":
+            window["request_id"] = "3"*32
+        elif defect == "physical_card":
+            window["before"]["ranks"][0]["gpu_id"] = 4
+            window["after"]["ranks"][0]["gpu_id"] = 4
+        elif defect == "active_group":
+            window["active_group"] = 1
+        elif defect == "changed_content":
+            window["packets"][-1]["event"]["content"]["payload_sha256"] = "d"*64
+        elif defect == "http":
+            changed["http"]["output"] = "other"
+        elif defect == "scope":
+            changed["review_digest"] = "f"*64
+        verdict = transfer_verification({**task, **({"evidence": {"site_collection_sha256": "a"*64}} if defect == "commitment" else {})}, changed)
+        assert verdict["status"] == "unconfirmed" and "prefill_group" not in verdict, defect
+    assert not DistributedService.verified_evidence(original, {**result, "passed": True})
+
+
 def test_cross_dp_draft_reads_each_reviewed_role_without_granting_a_run(host_site, tmp_path, capsys):
     from pilot_infra.distributed_recipes import render_commands
     from pilot_infra.pd_participants import CROSS_DP_SITE_SCOPE

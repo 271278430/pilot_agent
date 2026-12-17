@@ -2584,6 +2584,7 @@ window.__ModuleLoader__.load({
       }
       const transferReasons=localizedMap({
         attention_dp_collector_pending:'等待跨 DP 双组逐请求采集器核验',
+        attention_dp_gateway_unconfirmed:'两端已核对所选组、KV 内容和 Decode 提交，仍缺本次请求的网关连接证明。',
         observation_missing:'缺少本次请求的站点观察',capture_window_mismatch:'请求与站点记录的并发采集窗口不符',
         rdma_request_evidence_missing:'缺少此请求在两端的 RDMA 传输证据',
         rdma_sender_unconfirmed:'发送端的原生写入及完成事件尚未核实',rdma_sender_mismatch:'原生发送字节与本次 KV 或状态不一致',

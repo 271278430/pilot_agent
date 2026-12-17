@@ -431,12 +431,59 @@ def _unequal_result(prefill, decode, layout=None):
     return {**result, "missing_evidence": gaps}
 
 
+def _attention_dp_collection(task, collection):
+    from .pd_attention_dp_runtime import compare_attention_dp_windows
+    from .pd_participants import attention_dp_material
+    from .pd_site_adapter import PDSiteAdapter
+    from .pd_site_probe import verified_probe_reply
+
+    plan, review = task["plan"], task["review"]
+    scope = review["scope"]
+    material = task["dp_review_material"]
+    stop = {"status": "unconfirmed", "reason": "attention_dp_collector_pending"}
+    if (task.get("execution_backend") != "pd_site_v1" or plan["pd_dp_protocol"] != "attention_dp2_tcp_v1"
+            or plan["pd_transport"] != "ssh_tcp" or scope.get("auxiliary_transport") != "tcp"
+            or material != attention_dp_material(plan) or scope.get("dp_material_sha256") != digest(material)
+            or scope["commands_digest"] != material["commands_sha256"] or plan.get("pd_online_serving")
+            or reviewed_device_partitions(task) != {r: {0: {0}, 1: {1}} for r in ("prefill", "decode")}):
+        return stop
+    if not verified_probe_reply(collection.get("http"), plan["served_model_name"], task["acceptance_probe_id"], None):
+        return {**stop, "reason": "request_mismatch"}
+    commitment = (task.get("evidence") or {}).get("site_collection_sha256")
+    if commitment is not None and commitment != collection_digest(collection):
+        return {**stop, "reason": "request_mismatch"}
+    windows = {}
+    for node in plan["nodes"]:
+        role = node["role"]
+        row, = [r for r in scope["nodes"] if r["server_id"] == node["server_id"] and r["role"] == role]
+        if role == "prefill" and (any(prefill_state_requirements(row["pd_state_manifest"], row, node["gpu_ids"]).values())
+                or collection.get("router_identity") != ready_component_identity(task, node, "router")):
+            return stop
+        part = collection.get(role) or {}
+        if part.get("status") != "collected":
+            return {**stop, "role": role}
+        receipt = part["receipt"]
+        expected = {**PDSiteAdapter._scope(task["plan_digest"], node, row), "task_id": task["id"],
+                    "run_id": task["run_id"], "review_digest": review["digest"]}
+        window = receipt["dp2_diagnostic"]
+        identity = ready_component_identity(task, node, "engine")
+        if (set(receipt) != {"engine_identity", "dp2_diagnostic"} or not row.get("pd_site_binding")
+                or receipt["engine_identity"] != identity or window["engine_identity"] != identity
+                or window["scope"] != expected or window["request_id"] != task["acceptance_probe_id"]
+                or [r["gpu_id"] for r in window["before"]["ranks"]] != node["gpu_ids"]):
+            return {**stop, "reason": "request_mismatch", "role": role}
+        windows[role] = window
+    joined = compare_attention_dp_windows(windows["prefill"], windows["decode"])
+    if joined["status"] != "matched":
+        return {**stop, "reason": "request_mismatch"}
+    return {"status": "unconfirmed", "reason": "attention_dp_gateway_unconfirmed",
+            **{k: joined[k] for k in ("prefill_group", "decode_group", "kv_bytes", "aux_buffers")}}
+
+
 def transfer_verification(task, collection, *, online_attempt=None):
     missing = {"status": "unconfirmed", "reason": "observation_missing"}
     try:
         review, plan = task["review"], task["plan"]
-        if plan.get("pd_dp_protocol"):
-            return {**missing, "reason": "attention_dp_collector_pending"}
         if online_attempt is not None:
             from .pd_site_protocol import online_rank_capture
 
@@ -449,6 +496,8 @@ def transfer_verification(task, collection, *, online_attempt=None):
                 or digest(review["scope"]) != review["digest"] or digest(plan) != task["plan_digest"]
                 or review["scope"]["plan_digest"] != task["plan_digest"]):
             return missing
+        if plan.get("pd_dp_protocol"):
+            return _attention_dp_collection(task, collection) if online_attempt is None else missing
         transport = plan.get("pd_transport", "rdma")
         native = transport == "rdma"
         source = ((collection.get("prefill") or {}).get("receipt") or {}).get("diagnostic") or {}

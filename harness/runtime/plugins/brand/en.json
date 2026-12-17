@@ -4982,6 +4982,7 @@
   "本机分布式初始化端口": "Local distributed rendezvous port",
   "源码与启动配方摘要": "Source and launch recipe digest",
   "两端须分别核对管理端口、原生 RPC 会话和数据监听套接字，再用同一条 SSH 转发流的身份关联两端网关进程、网络命名空间和连接。当前站点登记只绑定网络载体。": "Each role must attribute its manager port, native RPC session and data socket to the correct process. The SSH forwarding stream must bind both gateways, network namespaces and connections. The current site registration identifies the network carrier.",
+  "两端已核对所选组、KV 内容和 Decode 提交，仍缺本次请求的网关连接证明。": "Both sites matched the selected groups, KV contents and Decode commit. The gateway connections for this request still need verification.",
   "等待跨 DP 双组逐请求采集器核验": "Awaiting verification of the two-group DP per-request collector",
   "SSH/TCP方案只保存拓扑与受审阅的传输环境，不代表RDMA；中继、节点启动和真实KV采集尚未接入正式任务。原运行可使用受限恢复入口。": "SSH/TCP saves topology and reviewed transport settings, not RDMA. Relay, node launch and real KV collection are not integrated; a restricted entry point can recover an existing run.",
   "逐GPU的RDMA列表按物理GPU升序绑定并生成显式JSON；镜像只核验映射源码行为，运行时导入和逻辑GPU映射仍需核对。ACTIVE和本机PCIe拓扑不证明跨机链路或KV传输。": "The per-GPU RDMA list is bound in physical GPU order and rendered as explicit JSON. The image check covers source behavior only; runtime imports and logical GPU mapping still require verification. ACTIVE links and local PCIe topology do not prove cross-node connectivity or KV transfer.",
