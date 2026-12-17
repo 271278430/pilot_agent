@@ -54,7 +54,7 @@ def _original(root, name, expected):
     return raw.decode("utf-8")
 
 
-def export_site_candidates(source_root, output, *, aux_protocol=None):
+def export_site_candidates(source_root, output, *, aux_protocol=None, dp_protocol=None):
     """Build a byte-reproducible role archive and publish it only at a new local path."""
     root, target = _local_path(source_root), _local_path(output)
     _checked_directory(target.parent)
@@ -63,6 +63,21 @@ def export_site_candidates(source_root, output, *, aux_protocol=None):
     if os.path.lexists(target):
         raise FileExistsError("Candidate ZIP output already exists")
 
+    if dp_protocol is not None:
+        if dp_protocol != "attention_dp2_tcp_v1" or aux_protocol is not None:
+            raise ValueError("Unsupported combination of PD capture protocols")
+        from .pd_attention_dp import build_attention_dp_candidate
+        from .pd_attention_dp_sources import ATTENTION_DP_WHEEL, attention_dp_sources
+
+        required = {role: attention_dp_sources(role) for role in ("prefill", "decode")}
+        pins = {**required["prefill"], **required["decode"]}
+        originals = {name: _original(root, name, pin) for name, pin in pins.items()}
+        candidates = {role: build_attention_dp_candidate(role, {k: originals[k] for k in hashes})
+                      for role, hashes in required.items()}
+        return _archive_candidates(target, candidates, pins, {"pd_dp_protocol": dp_protocol,
+            "original_wheel_sha256": ATTENTION_DP_WHEEL, "required_originals": required,
+            "observation_scope": {"prefill": "Request group, local manager endpoint, request pages, completed native KV writes and TCP auxiliary sends.",
+                                  "decode": "Resolved Prefill group and endpoint, target registration, delivered auxiliary bytes, request pages and output commit."}})
     if aux_protocol not in (None, "source_rank_v1"):
         raise ValueError("Unknown PD auxiliary frame protocol")
     pins = {**prefill.PREFILL_ORIGINAL, **decode.ORIGINAL}
@@ -72,15 +87,7 @@ def export_site_candidates(source_root, output, *, aux_protocol=None):
     candidates = {"prefill": build_prefill({name: originals[name] for name in prefill.PREFILL_ORIGINAL}),
                   "decode": decode.build_site_decode_sources({name: originals[name] for name in decode.ORIGINAL}, paged=not ranked, ranked=ranked)}
     candidates["decode"][pd_site_aux.CONNECTOR] = pd_site_aux.build_receiver(originals[pd_site_aux.CONNECTOR], ranked=ranked)
-    entries, files = {}, {}
-    for role, sources in candidates.items():
-        for name, source in sources.items():
-            entry = f"{role}/{name}"
-            entries[entry] = source.encode("utf-8")
-            files[entry] = {"role": role, "source_sha256": pins[name],
-                            "candidate_sha256": hashlib.sha256(entries[entry]).hexdigest()}
-    manifest = {
-        "schema": 1, "artifact": "sglang_pd_site_candidates", "formal_acceptance": False, "files": files,
+    return _archive_candidates(target, candidates, pins, {
         **({"pd_aux_protocol": aux_protocol} if ranked else {}),
         "decode_aux_required_originals": {pd_site_aux.CODEC: pd_site_aux.ORIGINAL_CODEC},
         "observation_scope": {
@@ -90,7 +97,18 @@ def export_site_candidates(source_root, output, *, aux_protocol=None):
             "decode": ("Chat marker, bootstrap room and per-rank output commit. For supported layouts, a bounded "
                        "before/after content measurement covers each request-owned destination KV page and state slot."),
         },
-    }
+    })
+
+
+def _archive_candidates(target, candidates, pins, metadata):
+    entries, files = {}, {}
+    for role, sources in candidates.items():
+        for name, source in sources.items():
+            entry = f"{role}/{name}"
+            entries[entry] = source.encode("utf-8")
+            files[entry] = {"role": role, "source_sha256": pins[name],
+                            "candidate_sha256": hashlib.sha256(entries[entry]).hexdigest()}
+    manifest = {"schema": 1, "artifact": "sglang_pd_site_candidates", "formal_acceptance": False, "files": files, **metadata}
     entries["manifest.json"] = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
     return {"archive_sha256": _publish_archive(target, entries),
             "manifest_sha256": hashlib.sha256(entries["manifest.json"]).hexdigest(), "files": files,
@@ -129,6 +147,7 @@ def export_site_runtime(output):
                "pd_site_observer", "pd_site_observer_store", "pd_site_probe", "pd_site_runtime", "pd_site_serving", "inference_stream",
                "pd_site_capture", "pd_site_decode", "pd_site_content", "pd_site_prefill", "pd_site_prefill_capture", "pd_slice_segments",
                "pd_participants", "pd_site_aux", "pd_site_bundle", "pd_site_overlay", "pd_site_packages", "pd_site_dp_sources", "pd_engine_inventory",
+               "pd_attention_dp_sources", "pd_attention_dp_runtime",
                "pd_site_lane", "pd_lanes", "pd_relay", "pd_site_rdma_holder", "pd_site_rdma_runtime", "pd_rdma_events", "pd_rdma_targets",
                "pd_site_model_elf", "pd_site_rdma_model", "rdma_topology", "fleet_worker")
     package = Path(__file__).resolve().parent

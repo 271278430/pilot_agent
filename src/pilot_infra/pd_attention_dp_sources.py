@@ -29,3 +29,15 @@ def attention_dp_sources(role):
     if role not in _SCHEDULERS:
         raise ValueError("Unknown attention DP source role")
     return {**_COMMON, f"srt/disaggregation/{role}.py": _SCHEDULERS[role]}
+
+
+def attention_dp_candidate_sources(role):
+    pins = attention_dp_sources(role)
+    pins["srt/entrypoints/openai/serving_chat.py"] = "666429ac3e9bb5e93bbe71855adf11c28776cb39facf11095d5f33cb2dde3ac1"
+    pins["srt/disaggregation/mooncake/conn.py"], pins[f"srt/disaggregation/{role}.py"] = {
+        "prefill": ("f88c6a6ce749527c5e89c5344389091cc2e839b432f20d4b7fd0bce7aea1c78c",
+                    "42aecc170351749a78dcfe824aa0d063502b0fcd216623ce9c2c1c723f36eb63"),
+        "decode": ("c66b0387335806dc8fa6486ecc274f856bad1b685d7b8ca83d3381375e498323",
+                   "b5c44cedbb7c7dcbe337c2a07a3146a0401e90c73819d2a363a63037b0e36d11"),
+    }[role]
+    return pins
