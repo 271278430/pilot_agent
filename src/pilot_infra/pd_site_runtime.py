@@ -87,21 +87,20 @@ def observe_runtime(watch, netns):
         return current()
 
 
-def _loopback_endpoints(port):
+def _loopback_endpoints(port, ipv4=bytes((127, 0, 0, 1))):
     # Linux renders each 32-bit network address word in host byte order in /proc/net/tcp{,6}.
-    ipv4 = bytes((127, 0, 0, 1))
     def endpoint(raw):
         words = (raw[i:i+4] for i in range(0, len(raw), 4))
         return "".join(f"{int.from_bytes(word, sys.byteorder):08X}" for word in words) + f":{port:04X}"
     return {endpoint(ipv4), endpoint(bytes(10) + b"\xff\xff" + ipv4)}
 
 
-def _accepted_inode(proc, server_addresses, client_addresses):
+def _accepted_inode(proc, server_addresses, client_addresses, *, pid="self"):
     """Return the inode of the exact accepted IPv4 connection inside our current netns."""
     inodes = []
     for name in ("tcp", "tcp6"):
         try:
-            with (proc / "self/net" / name).open("rb") as table:
+            with (proc / str(pid) / "net" / name).open("rb") as table:
                 raw = table.read(2 * 1024**2 + 1)
         except FileNotFoundError:
             if name == "tcp6":
