@@ -188,7 +188,8 @@ def freeze_recipe(raw, role, model_path, *, image_python_path=None, runtime_pack
         from .pd_participants import attention_dp_material
 
         dp = attention_dp_material(plan)
-        recipe.update(pd_dp_protocol=plan["pd_dp_protocol"], upstream_sources=dp["upstream_sources"][role])
+        recipe.update(pd_dp_protocol=plan["pd_dp_protocol"], upstream_sources=dp["upstream_sources"][role],
+                      dp_capture_sources=dp["candidate_sources"][role])
         frozen.update(purpose="attention_dp_source_review", model_launch_authorized=False,
                       dp_material_sha256=worker.digest(dp))
     return frozen

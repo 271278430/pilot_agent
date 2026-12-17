@@ -118,14 +118,15 @@ def reviewed_device_partitions(task):
 
 def attention_dp_material(plan):
     from .distributed_recipes import review_material
-    from .pd_attention_dp_sources import ATTENTION_DP_WHEEL, attention_dp_sources
+    from .pd_attention_dp_sources import ATTENTION_DP_WHEEL, attention_dp_candidate_sources, attention_dp_sources
     from .store import digest
 
     launch = review_material(plan, site=True)
     return {"protocol": plan["pd_dp_protocol"], "plan_digest": digest(plan),
             "launch": launch, "commands_sha256": digest(launch),
             "upstream_wheel_sha256": ATTENTION_DP_WHEEL,
-            "upstream_sources": {role: attention_dp_sources(role) for role in ("prefill", "decode")}}
+            "upstream_sources": {role: attention_dp_sources(role) for role in ("prefill", "decode")},
+            "candidate_sources": {role: attention_dp_candidate_sources(role) for role in ("prefill", "decode")}}
 
 
 def cross_dp_review(plan, plan_digest=None, inventories=()):

@@ -1259,7 +1259,7 @@ def test_last_pair_review_is_bound_to_the_draft_and_readable_without_contacting_
 
 @pytest.mark.pilot_scenario("cross_node", workflow="attention_dp_draft")
 def test_dp2_fixed_owner_recipe_binds_original_sources_and_refuses_legacy_admission(host_site, tmp_path, capsys):
-    from pilot_infra.pd_attention_dp_sources import ATTENTION_DP_WHEEL, attention_dp_sources
+    from pilot_infra.pd_attention_dp_sources import ATTENTION_DP_WHEEL, attention_dp_candidate_sources, attention_dp_sources
     from pilot_infra.pd_participants import ATTENTION_DP_PENDING
     from pilot_infra.pd_site_collection import transfer_verification
     from pilot_infra.pd_site_docker import freeze_recipe
@@ -1326,6 +1326,7 @@ def test_dp2_fixed_owner_recipe_binds_original_sources_and_refuses_legacy_admiss
         assert exported["plan"] == result["plan"]
         assert exported["dp_material_sha256"] == digest(frozen)
         assert exported["recipe"]["upstream_sources"] == attention_dp_sources(role)
+        assert exported["recipe"]["dp_capture_sources"] == frozen["candidate_sources"][role] == attention_dp_candidate_sources(role)
         assert exported["recipe"]["material"]["commands"][role] == frozen["launch"]["commands"][role]
     wrong = {**result, "review": {"digest": "1"*64, "scope": {}}}
     assert not DistributedService.verified_evidence(wrong, {"passed": True})

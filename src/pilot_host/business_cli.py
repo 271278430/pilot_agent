@@ -48,8 +48,9 @@ def run(parser, argv):
     parser.add_argument("--dp-protocol", choices=["attention_dp2_tcp_v1"],
                         help="Review the two-group, one-request MUSA TCP recipe")
     args = parser.parse_args(argv)
-    if args.dp_protocol and (args.category != "distributed" or args.action not in {"create", "preflight"} or not args.file):
-        parser.error("--dp-protocol applies to distributed create or preflight with --file PLAN")
+    if args.dp_protocol and (args.category != "distributed" or args.aux_protocol or
+            not (args.action in {"create", "preflight"} and args.file or args.action == "export-site-candidates")):
+        parser.error("--dp-protocol applies to distributed create/preflight --file PLAN or export-site-candidates")
     if (args.category, args.action) == ("distributed", "export-source-reference"):
         options = {key for key, value in vars(args).items() if value is not None} - {"root", "category", "action"}
         if options - {"source_view"} != {"task_id", "run_id", "role", "output"}:
@@ -185,7 +186,7 @@ def run(parser, argv):
         from pilot_infra.pd_site_candidates import export_site_candidates
 
         try:
-            receipt = export_site_candidates(args.source_root, args.output, aux_protocol=args.aux_protocol)
+            receipt = export_site_candidates(args.source_root, args.output, aux_protocol=args.aux_protocol, dp_protocol=args.dp_protocol)
         except (ValueError, OSError) as exc:
             parser.error(public_error(exc))
         print(json.dumps(receipt, ensure_ascii=False, indent=2))
