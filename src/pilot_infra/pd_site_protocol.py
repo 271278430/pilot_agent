@@ -4,8 +4,8 @@ import re
 
 PROTOCOL = "pilot-pd-site-v1"
 AUX_TCP_ENV = "SGLANG_MOONCAKE_SEND_AUX_TCP"
-CONTROL = frozenset({"admit", "lane_probe", "launch", "fence", "settle"})
-OBSERVER = frozenset({"inventory", "baseline", "readiness", "probe", "read_probe", "collect", "read_collection",
+CONTROL = frozenset({"admit", "lane_probe", "launch", "fence", "settle", "dp_gateway_prepare", "dp_gateway_exchange", "dp_gateway_close"})
+OBSERVER = frozenset({"inventory", "baseline", "readiness", "probe", "read_probe", "collect", "read_collection", "dp_gateway_observe",
                       "close_observation", "restoration", "serving_capability", "serving_identity", "serving_begin", "serving_read", "serving_cancel",
                       "serving_arm_transfer", "serving_collect_transfer", "serving_cancel_transfer"})
 ADMISSION = frozenset({"container_isolation", "device_mapping", "port_isolation", "idle_devices",
@@ -108,6 +108,7 @@ def head_slice_sources(role, *, aux_protocol=None):
 
 
 SITE_TIMEOUTS = {"inventory": 30, "admit": 60, "lane_probe": 20, "baseline": 30, "launch": 60,
+                 "dp_gateway_prepare": 15, "dp_gateway_exchange": 15, "dp_gateway_close": 15, "dp_gateway_observe": 15,
                  "readiness": 15, "probe": 600, "read_probe": 15, "collect": 60, "read_collection": 15,
                  "fence": 30, "settle": 120,
                  "close_observation": 15, "restoration": 60,

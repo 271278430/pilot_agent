@@ -1,11 +1,14 @@
 """Observe an established model-to-gateway TCP pair and the classic Mooncake WRITE stream."""
 
+import base64
 import hashlib
 import ipaddress
+import re
 import struct
 from pathlib import Path
 
 from .pd_model_transport_ports import _identity
+from .pd_relay import FRAME_BYTES
 from .pd_site_runtime import _accepted_inode, _loopback_endpoints, _role_holds_socket
 from .pd_transfer_probe import HEADER_SIZE, OK
 
@@ -111,3 +114,82 @@ class NativeWriteStream:
         if self.failed or self.header or self.remaining or self.ack or not self.writes or self.acknowledged != len(self.writes):
             raise ValueError("Incomplete native TCP WRITE or acknowledgement")
         return [dict(write) for write in self.writes]
+
+
+class GatewayMeasurements:
+    def __init__(self, role):
+        if role not in ("prefill", "decode"):
+            raise ValueError("Invalid gateway role")
+        self.role = role
+        self.flows = {}
+        self.total_bytes = 0
+        self.native_bytes = 0
+        self.failed = False
+
+    def register(self, ident, origin, destination_rank, service, connection):
+        if (self.failed or type(ident) is not str or not re.fullmatch("[a-f0-9]{32}", ident) or ident in self.flows
+                or len(self.flows) >= 256 or origin not in ("prefill", "decode")
+                or type(destination_rank) is not int or destination_rank not in (0, 1) or service not in ("manager", "rpc", "data")
+                or origin != self.role and connection["rank"] != destination_rank):
+            self.failed = True
+            raise ValueError("Invalid or repeated model gateway stream")
+        record = {"id": ident, "origin": origin, "destination_rank": destination_rank, "service": service, "connection": connection}
+        self.flows[ident] = {"record": record, "hashes": [hashlib.sha256(), hashlib.sha256()], "sizes": [0, 0],
+                             "data": [0, 0], "ack": [0, 0], "eof": [False, False],
+                             "native": NativeWriteStream() if service == "data" else None}
+
+    def observe(self, frame, *, outbound):
+        try:
+            state = self.flows[frame["id"]]
+            direction = int(outbound != (self.role == state["record"]["origin"]))
+            kind = frame["type"]
+            if self.failed or kind not in ("data", "ack", "eof"):
+                raise ValueError("Gateway flow aborted")
+            if kind == "data":
+                if (state["eof"][direction] or type(frame["seq"]) is not int or frame["seq"] != state["data"][direction]
+                        or state["ack"][direction] != frame["seq"] or type(frame["data"]) is not str
+                        or len(frame["data"]) > 4*((FRAME_BYTES+2)//3)):
+                    raise ValueError("Uncredited, missing or repeated gateway data")
+                block = base64.b64decode(frame["data"], validate=True)
+                if not 1 <= len(block) <= FRAME_BYTES or self.total_bytes + len(block) > MAX_DATA + 8*1024**2:
+                    raise ValueError("Gateway byte limit exceeded")
+                state["hashes"][direction].update(block)
+                state["sizes"][direction] += len(block)
+                state["data"][direction] += 1
+                self.total_bytes += len(block)
+                if state["native"] is not None:
+                    original = state["native"].total
+                    state["native"].feed(block, reply=bool(direction))
+                    self.native_bytes += state["native"].total - original
+                    if self.native_bytes > MAX_DATA:
+                        raise ValueError("Gateway native WRITE budget exceeded")
+            elif kind == "ack":
+                side = 1-direction
+                if (type(frame["seq"]) is not int or frame["seq"] != state["ack"][side]
+                        or frame["seq"] + 1 != state["data"][side]):
+                    raise ValueError("Gateway credit lacks its original delivered frame")
+                state["ack"][side] += 1
+            else:
+                if state["eof"][direction] or state["data"][direction] != state["ack"][direction]:
+                    raise ValueError("Gateway EOF before delivery")
+                state["eof"][direction] = True
+        except (KeyError, TypeError, ValueError):
+            self.failed = True
+            raise
+
+    def streams(self):
+        if self.failed or not self.flows:
+            raise ValueError("No complete gateway interval")
+        result = []
+        writes = 0
+        for _, state in sorted(self.flows.items()):
+            if state["ack"] != state["data"] or not any(state["sizes"]):
+                raise ValueError("Gateway interval has undelivered or empty streams")
+            native = state["native"].receipt() if state["native"] else []
+            writes += len(native)
+            if writes > MAX_WRITES:
+                raise ValueError("Gateway WRITE count exceeded")
+            sides = {key: {"bytes": state["sizes"][i], "sha256": state["hashes"][i].hexdigest()}
+                     for i, key in enumerate(("forward", "reverse"))}
+            result.append({**state["record"], **sides, "writes": native})
+        return result

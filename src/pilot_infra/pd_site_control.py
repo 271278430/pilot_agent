@@ -59,6 +59,16 @@ def _approval(scope):
 def _recipe(scope, body, *, submitted=False):
     required = {"node", "peers", "model_path", "served_model_name", "transport", "duration_seconds",
                 "pd_parallel", "pd_runtime", "material"}
+    if "pd_dp_protocol" in body:
+        from .pd_attention_dp_sources import attention_dp_candidate_sources, attention_dp_sources
+
+        if (body.get("pd_dp_protocol") != "attention_dp2_gateway_v1" or body.get("transport") != "ssh_tcp"
+                or body.get("upstream_sources") != attention_dp_sources(scope["role"])
+                or body.get("dp_capture_sources") != attention_dp_candidate_sources(scope["role"], gateway=True)
+                or not isinstance(body.get("dp_gateway_profile_sha256"), str)
+                or not re.fullmatch("[0-9a-f]{64}", body["dp_gateway_profile_sha256"])):
+            raise ValueError("Gateway launch requires the reviewed physical DP2 material")
+        required |= {"pd_dp_protocol", "upstream_sources", "dp_capture_sources", "dp_gateway_profile_sha256"}
     if "rdma_model" in body:
         if body.get("transport") != "rdma":
             raise ValueError("RDMA model material requires the reviewed transport")
@@ -102,7 +112,10 @@ def _recipe(scope, body, *, submitted=False):
 
 def _authorize(backend, scope, recipe):
     checks = backend.admit(scope, recipe)
-    if type(checks) is not dict or set(checks) != ADMISSION or any(type(v) is not bool for v in checks.values()):
+    managed = recipe.get("pd_dp_protocol") == "attention_dp2_gateway_v1"
+    if (type(checks) is not dict or set(checks) != ADMISSION | ({"dp_gateway_profile_sha256"} if managed else set())
+            or any(type(checks[k]) is not bool for k in ADMISSION)
+            or managed and checks["dp_gateway_profile_sha256"] != recipe["dp_gateway_profile_sha256"]):
         raise ValueError("Incomplete local site admission")
     return checks
 
@@ -112,6 +125,16 @@ def _managed_engine(value, recipe):
             or any(not isinstance(v, str) or not re.fullmatch("[a-f0-9]{64}", v) for v in value.values())
             or value["holder_profile_sha256"] != recipe["rdma_model"]["holder_profile_sha256"]):
         raise ValueError("The original RDMA model engine has no verified process identity")
+    return value
+
+
+def _gateway_holder(value, recipe):
+    from .pd_site_gateway_control import HOLDER_FIELDS
+
+    if (type(value) is not dict or set(value) != HOLDER_FIELDS or value["profile_sha256"] != recipe["dp_gateway_profile_sha256"]
+            or any(type(value[k]) is not str or not re.fullmatch("[0-9a-f]{64}", value[k]) for k in HOLDER_FIELDS-{"netns"})
+            or type(value["netns"]) is not list or len(value["netns"]) != 2 or any(type(i) is not int or i <= 0 for i in value["netns"])):
+        raise ValueError("Gateway launch lacks its original approved holder")
     return value
 
 
@@ -269,6 +292,13 @@ class PDSiteControl:
                                  (scope["task_id"], scope["run_id"])).fetchone()
             if run and run["scope"] != _json(scope):
                 raise ValueError("Control receipt belongs to another run")
+            if action in {"dp_gateway_prepare", "dp_gateway_exchange", "dp_gateway_close"}:
+                if (not run or run["phase"] != "submitted" or run["boot"] != self.boot or not run["acknowledged"]
+                        or self.clock() >= run["lease"] or self.monotonic() >= run["mono_deadline"]):
+                    raise ValueError("Gateway requires the original submitted model lease")
+                result = self.backend.gateway_operation(action, scope, body)
+                self._live(min(run["lease"], until))
+                return result
             if action == "launch":
                 return self._launch(scope, body, approved, run, until)
             if action == "fence":
@@ -315,6 +345,10 @@ class PDSiteControl:
                     with self._db() as db:
                         row = db.execute("SELECT engine FROM rdma_submissions WHERE run_id=?", (scope["run_id"],)).fetchone()
                     receipt["managed_engine"] = _managed_engine(json.loads(row["engine"]) if row else None, recipe)
+                if recipe.get("pd_dp_protocol") == "attention_dp2_gateway_v1":
+                    with self._db() as db:
+                        row = db.execute("SELECT holder FROM gateway_submissions WHERE run_id=?", (scope["run_id"],)).fetchone()
+                    receipt["dp_gateway_holder"] = _gateway_holder(json.loads(row["holder"]) if row else None, recipe)
                 return receipt
             raise ValueError("Original run has an outstanding, fenced or different launch")
         if not all(_authorize(self.backend, _approval(scope), recipe).values()):
@@ -330,9 +364,14 @@ class PDSiteControl:
         result = self.backend.launch(scope, recipe, baseline, lease)
         if "rdma_model" in recipe:
             receipt["managed_engine"] = _managed_engine(result, recipe)
+        elif recipe.get("pd_dp_protocol") == "attention_dp2_gateway_v1":
+            receipt["dp_gateway_holder"] = _gateway_holder(result, recipe)
         elif result is not True:
             raise ValueError("Original launch has no confirmed submission")
         with self._db(write=True) as db:
+            if "dp_gateway_holder" in receipt:
+                db.execute("CREATE TABLE IF NOT EXISTS gateway_submissions (run_id TEXT PRIMARY KEY, holder TEXT NOT NULL)")
+                db.execute("INSERT INTO gateway_submissions VALUES(?,?)", (scope["run_id"], _json(receipt["dp_gateway_holder"])))
             if "managed_engine" in receipt:
                 db.execute("CREATE TABLE IF NOT EXISTS rdma_submissions (run_id TEXT PRIMARY KEY, engine TEXT NOT NULL)")
                 db.execute("INSERT INTO rdma_submissions VALUES(?,?)", (scope["run_id"], _json(receipt["managed_engine"])))

@@ -495,6 +495,7 @@ class PDSiteDocker:
     def __init__(self, state_dir):
         from .pd_site_lane import CarrierProbe
 
+        self.dp_gateways = {}
         self.state = Path(state_dir).absolute()
         _private(self.state, directory=True)
         self.docker = _docker
@@ -798,7 +799,64 @@ class PDSiteDocker:
         lease = time.time() + recipe["duration_seconds"]
         with _node_lock(_local_path(profile["executor_root"]), scope["executor_epoch"]), self._holder_lock(profile, node, lease):
             self._admit(scope, profile, node, lease)
-        return dict.fromkeys(ADMISSION, True)
+        result = dict.fromkeys(ADMISSION, True)
+        if recipe.get("pd_dp_protocol") == "attention_dp2_gateway_v1":
+            from .pd_site_gateway_control import gateway_profile_sha256
+
+            result["dp_gateway_profile_sha256"] = gateway_profile_sha256(scope, profile)
+        return result
+
+    def gateway_operation(self, action, scope, body):
+        from .pd_site_gateway_control import (
+            GatewayControl,
+            guest_arguments,
+            guest_spec,
+            route_binding,
+        )
+
+        path, record = self._journal(scope)
+        if (not record or record.get("fenced") or not record.get("dp_gateway_holder")
+                or record["deadline"] <= time.time() or record.get("settled")):
+            raise ValueError("No live approved model gateway launch")
+        run = scope["run_id"]
+        gate = self.dp_gateways.get(run)
+        if action == "dp_gateway_prepare":
+            if gate is None:
+                if "dp_gateway_claim" in record:
+                    raise ValueError("Initial gateway already claimed; recover the original run")
+                profile = _read(self.state / "docker-approved" / (scope["task_id"] + ".json"), root_owned=True)
+                route, ports = route_binding(scope, body)
+                if body["holders"][scope["role"]] != record["dp_gateway_holder"]:
+                    raise ValueError("Gateway prepare differs from its accepted site holder")
+                spec = guest_spec(scope, body, route, ports, record["deadline"], profile["capture"]["observer_uid"])
+                argv = b"\x00".join(arg.encode() for arg in guest_arguments(spec)) + b"\x00"
+                record["dp_gateway_claim"] = {"request_id": body["request_id"], "route_sha256": route,
+                                              "command_sha256": hashlib.sha256(argv).hexdigest()}
+                worker.atomic(path, record)
+                gate = GatewayControl(self, scope, body, record, profile)
+                self.dp_gateways[run] = gate
+                record["dp_gateway_process"] = gate.gateway
+                worker.atomic(path, record)
+            if gate.request != body:
+                raise ValueError("Changed model gateway preparation")
+            gate.check()
+            return {"request_id": body["request_id"], "route_sha256": gate.route, "gateway": gate.gateway}
+        if action == "dp_gateway_close" and "dp_gateway_closed" in record:
+            closed = record["dp_gateway_closed"]
+            if body != {k: closed[k] for k in ("request_id", "route_sha256")}:
+                raise ValueError("Foreign sealed gateway request")
+            return closed
+        if gate is None:
+            raise ValueError("Original live gateway unavailable")
+        if action == "dp_gateway_exchange":
+            return gate.exchange(body)
+        if action != "dp_gateway_close":
+            raise ValueError("Unsupported model gateway operation")
+        closed = gate.close(body)
+        record["dp_gateway_closed"] = closed
+        worker.atomic(path, record)
+        self.dp_gateways.pop(run, None)
+        return closed
 
     def _journal(self, scope):
         if not _match(scope.get("run_id"), HEX32) or not _match(scope.get("task_id"), HEX32):
@@ -830,6 +888,12 @@ class PDSiteDocker:
                       "claim": secrets.token_hex(16), "components": {}, "releasing": [], "fenced": False}
             if vf:
                 record["rdma"] = vf
+            if recipe.get("pd_dp_protocol") == "attention_dp2_gateway_v1":
+                from .pd_site_gateway_control import live_holder
+
+                record["dp_gateway_holder"], _ = live_holder(self, scope, profile, lease_deadline)
+                if record["dp_gateway_holder"]["profile_sha256"] != recipe["dp_gateway_profile_sha256"]:
+                    raise ValueError("Gateway holder differs from the original role approval")
             worker.atomic(path, record)
             for gpu in node["gpu_ids"]:
                 worker.atomic(worker.path_in(root, f"locks/musa-{gpu}.json"), self._lock_row(record))
@@ -869,7 +933,7 @@ class PDSiteDocker:
                 engine = record["components"][scope["role"]]
                 return {"container_id": engine["id"], "runtime_sha256": engine["generation"]["runtime_sha256"],
                         "holder_profile_sha256": vf["holder_profile_sha256"]}
-            return True
+            return record.get("dp_gateway_holder", True)
 
     @staticmethod
     def _lock_row(record):
@@ -930,6 +994,13 @@ class PDSiteDocker:
             return True
         record["fenced"] = True
         worker.atomic(path, record)
+        gate = self.dp_gateways.pop(scope["run_id"], None)
+        if gate is not None:
+            gate.abort()
+        if record.get("dp_gateway_claim"):
+            from .pd_site_gateway_control import recover_guest
+
+            recover_guest(self, record)
         if "root" in record:
             with _node_lock(_local_path(record["root"]), scope["executor_epoch"]):
                 _verify_node(self.state, scope["node_identity"])

@@ -86,6 +86,46 @@ def lane_request(request, clock):
     return action
 
 
+def test_gateway_operations_require_the_original_admission_and_persist_the_launched_holder(control, monkeypatch):
+    from pilot_infra.pd_attention_dp_sources import (
+        attention_dp_candidate_sources,
+        attention_dp_sources,
+    )
+
+    service, backend, _, request = control
+    holder = {"profile_sha256": "a"*64, "holder_id": "b"*64, "holder_runtime_sha256": "c"*64, "netns": [1, 550]}
+    fields = {"pd_dp_protocol": "attention_dp2_gateway_v1", "transport": "ssh_tcp", "dp_gateway_profile_sha256": holder["profile_sha256"],
+              "upstream_sources": attention_dp_sources("decode"), "dp_capture_sources": attention_dp_candidate_sources("decode", gateway=True)}
+    admit, launch = request("admit"), request("launch")
+    for req in (admit, launch):
+        req["body"].update(fields)
+    with pytest.raises(ValueError, match="Incomplete local site admission"):
+        service.handle(admit)
+    monkeypatch.setattr(backend, "admit", lambda *_: {**dict.fromkeys(ADMISSION, True), "dp_gateway_profile_sha256": holder["profile_sha256"]})
+    assert service.handle(admit)["dp_gateway_profile_sha256"] == holder["profile_sha256"]
+    monkeypatch.setattr(backend, "launch", lambda *_: holder)
+    actions = []
+    monkeypatch.setattr(backend, "gateway_operation", lambda op, scope, body: actions.append(op) or {"op": op}, raising=False)
+    kinds = ("dp_gateway_prepare", "dp_gateway_exchange", "dp_gateway_close")
+    for kind in kinds:
+        with pytest.raises(ValueError, match="original submitted"):
+            service.handle(request(kind))
+    first = service.handle(launch)
+    assert first["dp_gateway_holder"] == holder
+    assert PDSiteControl(service.root, backend).handle(launch) == first
+    for kind in kinds:
+        assert service.handle(request(kind)) == {"op": kind}
+    foreign = request(kinds[0])
+    foreign["scope"]["run_id"] = "f"*32
+    with pytest.raises(ValueError):
+        service.handle(foreign)
+    service.handle(request("fence"))
+    for kind in kinds:
+        with pytest.raises(ValueError, match="original submitted"):
+            service.handle(request(kind))
+    assert actions == list(kinds)
+
+
 def lane_receipt(scope, body, until):
     bound = binding(scope, body["challenge"])
     request_hash = hashlib.sha256(unpack(body["packet"])).digest()

@@ -113,12 +113,16 @@ def _pinned_fields(frozen, fields):
 def _dp_binding(role, material):
     from .pd_attention_dp_sources import attention_dp_candidate_sources
 
-    if not {"pd_dp_protocol", "dp_capture_sources"}.intersection(material):
+    if not {"pd_dp_protocol", "dp_capture_sources", "dp_gateway_profile_sha256"}.intersection(material):
         return {}
-    if (material.get("pd_dp_protocol") != "attention_dp2_tcp_v1" or material.get("dp_capture_sources") != attention_dp_candidate_sources(role)
+    gateway = material.get("pd_dp_protocol") == "attention_dp2_gateway_v1"
+    if (material.get("pd_dp_protocol") not in ("attention_dp2_tcp_v1", "attention_dp2_gateway_v1")
+            or material.get("dp_capture_sources") != (attention_dp_candidate_sources(role, gateway=True) if gateway else attention_dp_candidate_sources(role))
+            or gateway != ("dp_gateway_profile_sha256" in material)
+            or gateway and (type(material["dp_gateway_profile_sha256"]) is not str or not re.fullmatch("[a-f0-9]{64}", material["dp_gateway_profile_sha256"]))
             or {"rdma_model", "native_elf_sha256", "pd_aux_protocol", "head_slice_sources", "online_capture_plan"}.intersection(material)):
-        raise ValueError("DP2 observation requires the exact diagnostic protocol and role sources")
-    return {k: material[k] for k in ("pd_dp_protocol", "dp_capture_sources")}
+        raise ValueError("DP2 observation requires its reviewed protocol, holder and role sources")
+    return {k: material[k] for k in ({"pd_dp_protocol", "dp_capture_sources"} | ({"dp_gateway_profile_sha256"} if gateway else set()))}
 
 
 def _verified_baseline(raw, expected):

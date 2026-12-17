@@ -111,15 +111,19 @@ def observe_attention_dp_processes(binding, endpoints):
 class AttentionDPDiagnosticCapture(_SiteCapture):
     counters = True
 
-    def __init__(self, root, scope, marker, lease_deadline, **options):
+    def __init__(self, root, scope, marker, lease_deadline, *, protocol="attention_dp2_tcp_v1", **options):
         self.role = scope["role"]
-        self.sources = attention_dp_candidate_sources(self.role)
+        if protocol not in ("attention_dp2_tcp_v1", "attention_dp2_gateway_v1"):
+            raise ValueError("Unknown DP2 observation protocol")
+        self.protocol = protocol
+        self.audit = None
+        self.sources = attention_dp_candidate_sources(self.role, gateway=True) if protocol == "attention_dp2_gateway_v1" else attention_dp_candidate_sources(self.role)
         super().__init__(root, scope, marker, lease_deadline, **options)
 
     def arm(self, frozen):
         with self.lock:
             if (self.closed or self.frozen is not None or self.failed or frozen.get("scope") != self.scope
-                    or frozen.get("pd_dp_protocol") != "attention_dp2_tcp_v1" or frozen.get("loaded_sources") != self.sources
+                    or frozen.get("pd_dp_protocol") != self.protocol or frozen.get("loaded_sources") != self.sources
                     or type(frozen.get("engine_uid")) is not int or frozen["engine_uid"] <= 0):
                 raise ValueError("A fresh, independently enrolled DP2 engine is required")
             self.generation = self.resources.enter_context(runtime_watch(frozen["engine_watch"], frozen["engine_netns"]))
@@ -152,9 +156,11 @@ class AttentionDPDiagnosticCapture(_SiteCapture):
                 if len(pids) != 1 or not pids.issubset(self.frozen["rank_pids"]):
                     raise ValueError("Missing or competing attention DP2 request participants")
                 group = self.frozen["rank_pids"].index(pids.pop())
-                result = {**window, "packets": list(window["packets"]), "pd_dp_protocol": "attention_dp2_tcp_v1", "before": self.before, "after": after,
+                result = {**window, "packets": list(window["packets"]), "pd_dp_protocol": self.protocol, "before": self.before, "after": after,
                           "source_sha256": self.sources, "active_group": group, "formal_acceptance": False,
                           "route_pid": self.frozen["route_pid"], "engine_uid": self.frozen["engine_uid"]}
+                if self.audit and self.audit.finished.wait(1) and self.audit.sealed:
+                    result["gateway_receipt"] = self.audit.receipt
                 _role_events(result, self.role)
                 _write_once(self.folder, "dp2-window.json", result)
                 return result
@@ -166,9 +172,12 @@ def _role_events(window, role):
     def require(value):
         if not value:
             raise ValueError("Incomplete DP2 request evidence")
+    protocol = window["pd_dp_protocol"]
+    require(protocol in ("attention_dp2_tcp_v1", "attention_dp2_gateway_v1"))
+    pins = attention_dp_candidate_sources(role, gateway=True) if protocol == "attention_dp2_gateway_v1" else attention_dp_candidate_sources(role)
     require(window["scope"]["role"] == role and window["formal_acceptance"] is False
             and type(window["request_id"]) is str and re.fullmatch("[0-9a-f]{32}", window["request_id"])
-            and window["pd_dp_protocol"] == "attention_dp2_tcp_v1" and window["source_sha256"] == attention_dp_candidate_sources(role)
+            and window["source_sha256"] == pins
             and window["complete"] is True and window["before"] == window["after"]
             and window["before"]["engine_identity"] == window["engine_identity"] and window["before"]["mtml_version"] == MTML_VERSION
             and window["before"]["request_transport_verified"] is False)
@@ -245,6 +254,7 @@ def compare_attention_dp_windows(prefill, decode):
         a, src, send, sent = _role_events(prefill, "prefill")
         b, dst, recv, received = _role_events(decode, "decode")
         if (a["marker"] != b["marker"] or a["room"] != b["room"] or prefill["request_id"] != decode["request_id"]
+                or prefill["pd_dp_protocol"] != decode["pd_dp_protocol"]
                 or any(prefill["scope"][k] != decode["scope"][k] for k in ("task_id", "run_id", "plan_digest", "review_digest"))
                 or any(prefill["scope"][k] == decode["scope"][k] for k in ("node_identity", "server_id"))
                 or {r["gpu_uuid"] for r in prefill["before"]["ranks"]} & {r["gpu_uuid"] for r in decode["before"]["ranks"]}
@@ -253,7 +263,12 @@ def compare_attention_dp_windows(prefill, decode):
                 or recv["prefill_group"] != prefill["active_group"] or send["peer"] != recv["endpoint"] or recv["peer"] != send["endpoint"]
                 or send["session"] != recv["session"] or send["target_sha256"] != recv["target_sha256"] or src != dst or sent != received):
             raise ValueError("DP2 role windows do not describe the same transfer")
+        confirmed = False
+        if prefill["pd_dp_protocol"] == "attention_dp2_gateway_v1" and all("gateway_receipt" in w for w in (prefill, decode)):
+            from .pd_site_gateway_receipt import verified_gateway_pair
+
+            confirmed = verified_gateway_pair(prefill, decode, send, a["room"])
         return {"status": "matched", "request_id": a["marker"], "room": a["room"], "prefill_group": prefill["active_group"],
-                "decode_group": decode["active_group"], "kv_bytes": src["kv_bytes"], "aux_buffers": len(sent), "formal_acceptance": False}
-    except (IndexError, KeyError, TypeError, ValueError):
+                "decode_group": decode["active_group"], "kv_bytes": src["kv_bytes"], "aux_buffers": len(sent), "formal_acceptance": confirmed}
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
         return {"status": "unconfirmed", "formal_acceptance": False}

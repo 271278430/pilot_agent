@@ -113,7 +113,12 @@ def _check_inventory(result, scope, body):
     if parallel is not None:
         fields.add("pd_device_partition")
     model = type(result) is dict and "rdma_model" in result
-    if (type(result) is not dict or set(result) != fields | ({"rdma_model"} if model else set()) or node.get("role") != scope["role"]
+    gateway = body.get("pd_dp_protocol") == "attention_dp2_gateway_v1"
+    gateway_pin = type(result) is dict and "dp_gateway_profile_sha256" in result
+    if (type(result) is not dict or set(result) != fields | ({"rdma_model"} if model else set()) | ({"dp_gateway_profile_sha256"} if gateway_pin else set())
+            or gateway and (model or body.get("transport") != "ssh_tcp")
+            or gateway_pin and (not gateway or not _sha(result["dp_gateway_profile_sha256"]))
+            or node.get("role") != scope["role"]
             or node.get("server_id") != scope["server_id"] or not _gpu_ids(gpus)):
         raise ValueError("Incomplete independent PD inventory")
     if model:
@@ -217,7 +222,8 @@ class PDSiteObserver:
                 capture_type = AttentionDPDiagnosticCapture
             self._captures[key] = capture_type(
                 captures, scope, frozen["acceptance_probe_id"], frozen["lease_deadline"],
-                writer_gid=config["writer_gid"], channel_root=published)
+                writer_gid=config["writer_gid"], channel_root=published,
+                **({"protocol": frozen["pd_dp_protocol"]} if "dp_capture_sources" in frozen else {}))
 
     def _readiness(self, scope, *, arm=True):
         record = self._record(scope)
@@ -235,11 +241,13 @@ class PDSiteObserver:
             if type(info) is not dict or info.get("state") not in ("boot", "loading", "failed", "ready"):
                 raise ValueError("Unknown site component status")
             report = {**common, "state": info["state"]}
-            if info["state"] == "ready":
+            managed = name == "engine" and frozen.get("pd_dp_protocol") == "attention_dp2_gateway_v1"
+            early = managed and info["state"] == "loading" and type(info.get("capture")) is dict and "rank_native" in info["capture"]
+            if info["state"] == "ready" or early:
                 identity = info.get("identity")
                 if (type(identity) is not dict or set(identity) != {"container_id", "runtime_sha256"}
                         or not all(_sha(v) for v in identity.values()) or info.get("image_digest") != scope["image_digest"]
-                        or type(info.get("health_status")) is not int or info["health_status"] != 200
+                        or not early and (type(info.get("health_status")) is not int or info["health_status"] != 200)
                         or observe_runtime(info.get("watch"), info.get("netns")) != identity):
                     raise ValueError("Site health measurement differs from the live container generation")
                 report.update(identity, image_digest=scope["image_digest"])
@@ -261,6 +269,14 @@ class PDSiteObserver:
                         report["init_runtime_sha256"] = init["runtime_sha256"]
                     if arm and self._capture_required(scope["role"], frozen):
                         self._arm_engine(scope, frozen, info)
+                    if managed:
+                        from .pd_attention_dp_runtime import observe_attention_dp_processes
+
+                        binding = self._engine_binding(scope, frozen, info)
+                        actual = observe_attention_dp_processes(binding, binding["rank_endpoints"])
+                        if arm and actual != self._captures[scope["run_id"]].before:
+                            raise ValueError("Original DP2 rank generation changed during readiness")
+                        report["dp_gateway_ranks"] = actual["ranks"]
             result[name] = report
         return result
 
@@ -276,9 +292,12 @@ class PDSiteObserver:
             )
             from .pd_participants import reviewed_node_partition
 
+            gateway = frozen.get("pd_dp_protocol") == "attention_dp2_gateway_v1"
+            pins = {r: attention_dp_candidate_sources(r, gateway=True) if gateway else attention_dp_candidate_sources(r) for r in ("prefill", "decode")}
             if (type(source) is not dict or set(source) - {"rank_native"} != fields | {"rank_endpoints", "review_scope", "dp_review_material"}
-                    or frozen.get("pd_dp_protocol") != "attention_dp2_tcp_v1" or source["loaded_sources"] != frozen["dp_capture_sources"]
-                    or source["loaded_sources"] != attention_dp_candidate_sources(scope["role"])
+                    or frozen.get("pd_dp_protocol") not in ("attention_dp2_tcp_v1", "attention_dp2_gateway_v1")
+                    or gateway and ("rank_native" not in source or not _sha(frozen.get("dp_gateway_profile_sha256")))
+                    or source["loaded_sources"] != frozen["dp_capture_sources"] or source["loaded_sources"] != pins[scope["role"]]
                     or source["parallel"] != {"tp": 2, "dp": 2, "pp": 1} or any(type(v) is not int for v in source["parallel"].values())
                     or type(source["review_scope"]) is not dict or digest(source["review_scope"]) != scope["review_digest"]
                     or source["review_scope"].get("plan_digest") != scope["plan_digest"]):
@@ -288,17 +307,20 @@ class PDSiteObserver:
                     or material.get("plan_digest") != scope["plan_digest"] or material.get("protocol") != frozen["pd_dp_protocol"]
                     or material.get("upstream_wheel_sha256") != ATTENTION_DP_WHEEL
                     or material.get("upstream_sources") != {role: attention_dp_sources(role) for role in ("prefill", "decode")}
-                    or material.get("candidate_sources") != {role: attention_dp_candidate_sources(role) for role in ("prefill", "decode")}):
+                    or material.get("candidate_sources") != pins):
                 raise ValueError("DP2 diagnostic sources differ from the original Host review")
             rows = [r for r in source["review_scope"]["nodes"] if type(r) is dict and all(r.get(k) == scope[k]
                     for k in ("server_id", "role", "node_identity", "image_digest", "model_digest", "executor_epoch"))]
             node = {"server_id": scope["server_id"], "role": scope["role"], "gpu_ids": info["gpu_ids"]}
             if len(rows) != 1 or reviewed_node_partition(scope["plan_digest"], 2, node, rows[0]) != {0: {0}, 1: {1}}:
                 raise ValueError("DP2 rank-to-device review differs from the published topology")
+            if gateway and rows[0].get("dp_gateway_profile_sha256") != frozen["dp_gateway_profile_sha256"]:
+                raise ValueError("Gateway baseline differs from the original Host review")
             if scope["role"] == "prefill" and any(prefill_state_requirements(rows[0]["pd_state_manifest"], scope, info["gpu_ids"]).values()):
                 raise ValueError("DP2 capture requires a pure KV model")
             return {**{k: source[k] for k in fields | {"rank_endpoints"}}, "scope": scope, "gpu_ids": info["gpu_ids"],
                     **({"rank_native": source["rank_native"]} if "rank_native" in source else {}),
+                    **({"dp_gateway_profile_sha256": frozen["dp_gateway_profile_sha256"]} if gateway else {}),
                     "pd_dp_protocol": frozen["pd_dp_protocol"], "engine_watch": info["watch"], "engine_netns": info["netns"],
                     "engine_identity": info["identity"], "acceptance_probe_id": frozen["acceptance_probe_id"], "lease_deadline": frozen["lease_deadline"]}
         prefill = scope["role"] == "prefill"
@@ -550,8 +572,13 @@ class PDSiteObserver:
             window = _capture_json(folder, "dp2-window.json", max_bytes=4 * 1024**2)
             if (window["scope"] != scope or window["request_id"] != body["request_id"]
                     or window["engine_identity"] != body["engine_identity"] or window["source_sha256"] != record["enrollment"]["dp_capture_sources"]
+                    or window["pd_dp_protocol"] != record["enrollment"]["pd_dp_protocol"]
                     or [row["gpu_id"] for row in window["before"]["ranks"]] != gpus):
                 raise ValueError("Foreign DP2 diagnostic archive")
+            if "gateway_receipt" in window and (window["pd_dp_protocol"] != "attention_dp2_gateway_v1"
+                    or window["gateway_receipt"] != _capture_json(folder, "dp-gateway-window.json", max_bytes=2*1024**2)
+                    or window["gateway_receipt"]["gateway"]["profile_sha256"] != record["enrollment"]["dp_gateway_profile_sha256"]):
+                raise ValueError("Sealed gateway observation differs from the original enrollment")
             _role_events(window, scope["role"])
             self._record(scope)
             return {"engine_identity": window["engine_identity"], "dp2_diagnostic": window}
@@ -646,6 +673,21 @@ class PDSiteObserver:
                 return result
         if action == "readiness" and not body:
             return self._readiness(scope)
+        if action == "dp_gateway_observe":
+            from .pd_site_gateway_observer import GatewayObservation
+
+            self._record(scope)
+            with self._lock:
+                capture = self._captures.get(scope["run_id"])
+            if not capture or capture.closed or getattr(capture, "protocol", None) != "attention_dp2_gateway_v1":
+                raise ValueError("No armed model gateway observation")
+            with capture.lock:
+                if not capture.audit:
+                    capture.audit = GatewayObservation(capture, body)
+                    capture.resources.callback(capture.audit.close)
+                if capture.audit.body != body or capture.audit.finished.is_set():
+                    raise ValueError("Gateway observation was interrupted or replaced")
+                return {"request_id": capture.marker, "route_sha256": capture.audit.route, "observing": True}
         if action == "probe" and scope["role"] == "prefill":
             self._record(scope)
             return self.store.probe(request)
