@@ -714,7 +714,7 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
         from .deployment_advice import calibrated_trial
         from .deployment_history import attach_calibration_observations
 
-        attach_calibration_observations(service, measurement_plan, observations, executors, images_by_node, owner=owner, session_id=session_id)
+        attach_calibration_observations(service, measurement_plan, observations, executors, matches, images_by_node, owner=owner, session_id=session_id)
         for target in measurement_plan["targets"]:
             option, gap = calibrated_trial(target, matches[target["model_asset"]], observations[target["server_id"]], request.ttft_slo_ms)
             if option:

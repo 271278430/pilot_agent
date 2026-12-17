@@ -852,8 +852,20 @@ def test_available_calibration_or_deployment_remains_the_next_step_after_another
     assert ready["next_experiment"] == "compare_ttft" and ready["blocking_checks"] == []
 
 
-@pytest.mark.parametrize("archive_changed_before_dispatch", [pytest.param(False, marks=pytest.mark.pilot_scenario("resource_selection", workflow="recovered_calibration_retry")), True])
-def test_thread_failure_requires_an_independent_sequential_calibration_and_retains_mode_in_trial(reviewable_calibration, monkeypatch, archive_changed_before_dispatch):
+def reverify_calibration_image(domain, old, name):
+    with domain.registry.db() as db:
+        revision, raw = db.execute("SELECT revision,data FROM fleet_assets WHERE id=?", (old,)).fetchone()
+        data = {**json.loads(raw), "asset_id": name, "label": name}
+        db.execute("DELETE FROM fleet_assets WHERE id=?", (old,))
+        db.execute("INSERT INTO fleet_assets VALUES(?,?,?)", (name, revision + 1, json.dumps(data)))
+
+
+@pytest.mark.parametrize(("archive_changed_before_dispatch", "new_registration"), [
+    (False, False), (True, False),
+    pytest.param(False, True, marks=pytest.mark.pilot_scenario("resource_selection", workflow="recovered_calibration_retry")),
+])
+def test_thread_failure_requires_an_independent_sequential_calibration_and_retains_mode_in_trial(
+        reviewable_calibration, monkeypatch, archive_changed_before_dispatch, new_registration):
     from pilot_infra import worker
     from pilot_infra.contracts import ServingConfig
     from pilot_infra.fleet_transport import FleetTransport
@@ -906,14 +918,32 @@ def test_thread_failure_requires_an_independent_sequential_calibration_and_retai
     assert "calibration_failure" not in advice(owner=True)["calibration"]["targets"][0]["proposal_template"]["recommendation_evidence"]
     gpu["uuid"] = original_uuid
     resources.observe({"server_id": "node-0"})
+    if new_registration:
+        reverify_calibration_image(domain, base["plan"]["image_asset"], "reverified-image")
     retry = advice(owner=True)["calibration"]["targets"][0]["proposal_template"]
     reference = retry["recommendation_evidence"]["calibration_failure"]
     assert reference == {"task_id": failed["id"], "job_id": job, "evidence_sha256": domain.store.operation(job)["data"]["result"]["evidence_sha256"],
                          "failure_log_sha256": result["failure_log"]["sha256"]}
-    assert retry["plan"] == {**base["plan"], "serving": {**base["plan"]["serving"], "weight_load_mode": "sequential"}}
+    expected_image = "reverified-image" if new_registration else base["plan"]["image_asset"]
+    assert retry["plan"] == {**base["plan"], "image_asset": expected_image, "serving": {**base["plan"]["serving"], "weight_load_mode": "sequential"}}
     assert retry["limits"] == base["limits"] and retry["recommendation_evidence"]["executor_binding_sha256"] != base["recommendation_evidence"]["executor_binding_sha256"]
     assert "calibration_failure" not in advice(session_id="unrelated")["calibration"]["targets"][0]["proposal_template"]["recommendation_evidence"]
     assert advice(session_id="failed-weights")["calibration"]["targets"][0]["proposal_template"] == retry
+    if new_registration:
+        assert retry["recommendation_evidence"]["image_revision"] != base["recommendation_evidence"]["image_revision"]
+        with domain.registry.db() as db:
+            raw = db.execute("SELECT data FROM fleet_assets WHERE id='model-0'").fetchone()[0]
+            changed = json.loads(raw)
+            changed["prepared"]["manifest"]["config"]["hidden_act"] = "changed"
+            db.execute("UPDATE fleet_assets SET data=? WHERE id='model-0'", (json.dumps(changed),))
+        assert "calibration_failure" not in advice(owner=True)["calibration"]["targets"][0]["proposal_template"]["recommendation_evidence"]
+        with domain.registry.db() as db:
+            db.execute("UPDATE fleet_assets SET data=? WHERE id='model-0'", (raw,))
+            changed = {**executor, "cuda_runtime": {"mode": "device-bind", "driver_mounts": ["/changed"]}}
+            db.execute("UPDATE fleet_executors SET data=? WHERE server_id='node-0'", (json.dumps(changed),))
+        assert "calibration_failure" not in advice(owner=True)["calibration"]["targets"][0]["proposal_template"]["recommendation_evidence"]
+        with domain.registry.db() as db:
+            db.execute("UPDATE fleet_executors SET data=? WHERE server_id='node-0'", (json.dumps(executor),))
     with domain.store.db() as db:
         grant = json.loads(db.execute("SELECT data FROM resource_grants WHERE task_id=?", (failed["id"],)).fetchone()[0])
         ended = grant["expires_at"] + 3600
@@ -961,9 +991,37 @@ def test_thread_failure_requires_an_independent_sequential_calibration_and_retai
     template = advice(owner=True)["preferred"]["proposal_template"]
     assert template["plan"]["serving"]["weight_load_mode"] == "sequential" and template["limits"] == retry["limits"]
     assert template["recommendation_evidence"]["calibration"]["job_id"] == good_job and "calibration_failure" not in template["recommendation_evidence"]
+    if new_registration:
+        reverify_calibration_image(domain, expected_image, "third-image")
+        newest = advice(owner=True)["calibration"]["targets"][0]["proposal_template"]
+        assert "calibration_failure" not in newest["recommendation_evidence"]
+        return
     trial = activate_review_template(domain, "trial-after-retry", template)
     assert advice(session_id="trial-after-retry")["preferred"]["proposal_template"] == template
     run_calibrated_trial_fixture(domain, trial, monkeypatch)
+
+
+def test_weight_retry_requires_the_same_verified_runtime(reviewable_calibration):
+    from pilot_infra.deployment_history import _retry_image_matches
+
+    domain = reviewable_calibration[0]
+    original = domain.assets.projected()[1][0]
+    alias = {**original, "id": "new-id", "label": "New registration", "fleet_asset_revision": 29}
+    assert _retry_image_matches(original, alias)
+    for path, value in (
+        (("runtime_fingerprint",), None), (("runtime_fingerprint", "runtime_sha256"), "1" * 64),
+        (("runtime_fingerprint", "image_digest"), "sha256:" + "2" * 64), (("image_store_sha256",), "3" * 64),
+        (("driver_mounts",), ["/different"]), (("stack_recipe", "device_templates"), ["/dev/other"]),
+        (("environment", "packages", "torch"), "different"), (("environment", "runtime_packages_sha256"), "f" * 64),
+        (("environment", "cli_diagnostics", "sglang_model_class_import", "loaded_kernel"), {"schema": 1}),
+        (("environment", "toolkits"), {"changed": True}), (("digest",), "sha256:" + "c" * 64),
+    ):
+        changed = copy.deepcopy(alias)
+        parent = changed
+        for key in path[:-1]:
+            parent = parent.setdefault(key, {})
+        parent[path[-1]] = value
+        assert not _retry_image_matches(original, changed), path
 
 
 def test_calibrated_trial_fences_changed_resources_protocol_and_evidence(reviewable_calibration, monkeypatch):

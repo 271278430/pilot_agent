@@ -341,9 +341,24 @@ def _calibration_result(service, db, target, observation, executor, owner, sessi
                 "missing_measurements": sorted(missing)}
 
 
-def weight_loading_retry(service, db, target, observation, executor, image, owner, session_id):
+def _retry_image_matches(original, current):
+    from .container_runtime import runtime_digest
+
+    if (original["digest"] != current["digest"] or original["platform"] != current["platform"]
+            or runtime_digest(original) != runtime_digest({**current, "fleet_asset_revision": original["fleet_asset_revision"]})):
+        return False
+    try:
+        return (runtime_conditions(original) == runtime_conditions(current)
+                and all(original["environment"].get(key) == current["environment"].get(key) for key in
+                        ("architecture", "toolkits", "probe_accelerator", "probe_model", "probe_profile", "runtime_packages_sha256")))
+    except Incomparable:
+        return False
+
+
+def weight_loading_retry(service, db, target, observation, executor, model, image, owner, session_id):
     from .calibration_evidence import verified_weight_loader_failure
     from .container_runtime import runtime_digest
+    from .deployment_advice import calibration_binding
     from .resource_contracts import ResourceProposal
 
     template = target["proposal_template"]
@@ -366,8 +381,7 @@ def weight_loading_retry(service, db, target, observation, executor, image, owne
         JOIN resource_proposals p ON p.id=g.proposal_id JOIN operations o ON o.task_id=t.id AND o.action='calibrate'
         WHERE json_valid(t.plan) AND json_extract(t.plan,'$.kind')='capacity_calibration'
           AND json_extract(t.plan,'$.machine_id')=? AND json_extract(t.plan,'$.model_asset')=?
-          AND json_extract(t.plan,'$.image_asset')=? AND json_extract(t.plan,'$.gpu_ids')=json(?)
-          AND json_extract(t.plan,'$.serving.weight_load_mode') IS NULL
+          AND json_extract(p.data,'$.recommendation_evidence.image_digest')=? AND json_extract(t.plan,'$.gpu_ids')=json(?)
           AND (? OR (p.root_session=? AND json_extract(t.state,'$.session_id')=p.root_session
                       AND EXISTS (SELECT 1 FROM bindings WHERE task_id=t.id AND session_id=p.root_session))
                OR EXISTS (SELECT 1 FROM resource_proposals retry JOIN resource_grants rg ON rg.proposal_id=retry.id
@@ -377,17 +391,27 @@ def weight_loading_retry(service, db, target, observation, executor, image, owne
                    AND (rg.task_id IN (SELECT task_id FROM visible)
                         OR rg.task_id IN (SELECT json_extract(proposal,'$.recommendation_evidence.calibration.task_id') FROM visible))))
         ORDER BY o.rowid DESC LIMIT 16
-        """, (session_id, plan["machine_id"], plan["model_asset"], plan["image_asset"], json.dumps(ids), owner is True, session_id))
+        """, (session_id, plan["machine_id"], plan["model_asset"], image["digest"], json.dumps(ids), owner is True, session_id))
     devices = calibration_devices(observation, ids)
     for row in rows:
         old, source, data = (json.loads(row[k]) for k in ("plan", "proposal", "data"))
-        if (any(old.get(k) != plan.get(k) for k in ("serving", "workload", "deadline_seconds", "max_tokens", "strategy", "engine_source_profile"))
+        original_evidence = source["recommendation_evidence"]
+        original_image = source["assets"]["image"]
+        original_model = source["assets"]["model"]
+        mode = old["serving"].get("weight_load_mode")
+        if ({k: v for k, v in old["serving"].items() if k != "weight_load_mode"} != plan["serving"]
+                or any(old.get(k) != plan.get(k) for k in ("workload", "deadline_seconds", "max_tokens", "strategy", "engine_source_profile"))
                 or source["limits"] != limits
-                or any(source["recommendation_evidence"].get(k) != evidence[k] for k in
-                       ("image_digest", "model_manifest_sha256", "model_revision", "image_revision"))):
+                or any(original_evidence.get(k) != evidence[k] for k in ("image_digest", "model_manifest_sha256", "model_revision"))
+                or original_model["id"] != plan["model_asset"] or original_model["fleet_asset_revision"] != evidence["model_revision"]
+                or original_model["manifest_digest"] != model["manifest"]["digest"] or original_model["manifest"]["config"] != model["manifest"]["config"]
+                or original_image["id"] != old["image_asset"] or original_image["fleet_asset_revision"] != original_evidence["image_revision"]
+                or image["id"] != plan["image_asset"] or image["fleet_asset_revision"] != evidence["image_revision"]
+                or not _retry_image_matches(original_image, image)):
             continue
-        if row["status"] != "failed":
-            return
+        if (mode == "sequential" and old["image_asset"] == plan["image_asset"]
+                and all(original_evidence.get(k) == evidence[k] for k in ("image_revision", "executor_binding_sha256"))):
+            continue
         ended = data.get("ended_epoch")
         started = data.get("started_epoch", ended)
         submitted = data.get("submitted_epoch", started)
@@ -398,7 +422,6 @@ def weight_loading_retry(service, db, target, observation, executor, image, owne
         except Incomparable:
             return
         state = json.loads(row["state"])
-        original_evidence = source["recommendation_evidence"]
         if not data.get("calibration_binding"):
             return
         candidate = state["candidates"][0]
@@ -406,15 +429,20 @@ def weight_loading_retry(service, db, target, observation, executor, image, owne
         if (calibration_devices(observed, ids) != devices or original["image"].get("engine") != "sglang"
                 or not observed["identity"]["machine_fingerprint"] == observation["identity"]["machine_fingerprint"] == executor["machine_identity"]
                 or any(scope.get(k) != executor.get(k) for k in ("node_identity", "machine_identity"))
-                or scope.get("boot_id") != executor["probe"]["boot_id"]):
+                or scope.get("boot_id") != executor["probe"]["boot_id"]
+                or scope.get("root") != executor["root"]
+                or calibration_binding({**executor, "probe": {**executor["probe"], "executor_epoch": scope["executor_epoch"],
+                                                              "worker_sha256": scope["worker_sha256"]}}) != original_evidence["executor_binding_sha256"]):
             continue
+        if mode or row["status"] != "failed":
+            return
         if (data["calibration_conditions"] != calibration_conditions(old, limits, original_evidence, observed)
                 or candidate["kind"] != "capacity_calibration" or candidate["serving"] != plan["serving"]
                 or candidate["digest"] != digest({k: v for k, v in candidate.items() if k not in {"digest", "id"}})
                 or candidate["plan_sha256"] != digest(old) or candidate["scope_sha256"] != source["digest"]
                 or not candidate["image_digest"] == original["image"]["digest"] == image["digest"] == target["image_digest"]
                 or not candidate["model_manifest_digest"] == original["model"]["manifest_digest"] == target["model_manifest_sha256"]
-                or not candidate["runtime_digest"] == runtime_digest(original["image"]) == runtime_digest(image)
+                or candidate["runtime_digest"] != runtime_digest(original["image"])
                 or not candidate.get("runtime_packages_sha256") == original["image"].get("environment", {}).get("runtime_packages_sha256")
                 == image.get("environment", {}).get("runtime_packages_sha256")):
             return
@@ -426,10 +454,10 @@ def weight_loading_retry(service, db, target, observation, executor, image, owne
                 "reason": "The original SGLang safetensors loader failed to start a worker thread. Review a fixed calibration with sequential weight loading."}
 
 
-def apply_calibration_history(service, db, target, observation, executor, image, owner, session_id):
+def apply_calibration_history(service, db, target, observation, executor, model, image, owner, session_id):
     result = _calibration_result(service, db, target, observation, executor, owner, session_id)
     if not result:
-        retry = weight_loading_retry(service, db, target, observation, executor, image, owner, session_id)
+        retry = weight_loading_retry(service, db, target, observation, executor, model, image, owner, session_id)
         if retry:
             target["proposal_template"] = retry
             result = _calibration_result(service, db, target, observation, executor, owner, session_id)
@@ -439,7 +467,7 @@ def apply_calibration_history(service, db, target, observation, executor, image,
         target["calibration_observation"] = result
 
 
-def attach_calibration_observations(service, plan, observations, executors, images, *, owner=False, session_id=None):
+def attach_calibration_observations(service, plan, observations, executors, models, images, *, owner=False, session_id=None):
     targets = plan["targets"]
     if not targets or owner is not True and not session_id:
         return
@@ -450,7 +478,8 @@ def attach_calibration_observations(service, plan, observations, executors, imag
                 continue
             node = target["server_id"]
             try:
-                apply_calibration_history(service, db, target, observations[node], executors[node], images[node, target["image_asset"]], owner, session_id)
+                apply_calibration_history(service, db, target, observations[node], executors[node], models[target["model_asset"]],
+                                          images[node, target["image_asset"]], owner, session_id)
             except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, sqlite3.DatabaseError):
                 continue
     if all(not target.get("proposal_template") for target in targets):

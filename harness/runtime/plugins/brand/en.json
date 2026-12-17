@@ -2406,7 +2406,7 @@
   "设备通信超时": "Device communication timed out",
   "引擎编译失败": "Engine compilation failed",
   "引擎退出后，在校准任务查看退出码、OOM 状态和故障分类。两次同容器观测可复核 PID 限额与 OOM kill 的增量。缺少 pids.events.local 时，另列 pids.events 的起止计数、时长及样本数，供审阅下一次试验配额。": "Review the exit code, OOM status and failure category in the calibration task. Two observations from the same container can show PID-limit and OOM-kill deltas. When pids.events.local is unavailable, review the initial and final pids.events counts, duration and sample count before choosing quotas for another trial.",
-  "当日志确认权重加载器无法创建线程，且节点支持串行加载时，部署建议会引用失败作业。核对模型、设备、负载和配额，另行批准仅改为串行加载的复测。": "When the logs confirm that the weight loader could not create a thread and the node supports sequential loading, deployment advice links to the failed job. Review the model, devices, workload and limits, then approve a separate trial that changes only the loading mode.",
+  "当日志确认权重加载器无法创建线程，且节点支持串行加载时，部署建议会引用失败作业。镜像重新登记后，Pilot 会核对镜像摘要、运行库、驱动、模型配置和原设备。核对相同的负载及配额，另行批准串行加载复测。": "When logs confirm that the weight loader could not create a thread and the node supports sequential loading, deployment advice links to the failed job. If the image was registered again, Pilot verifies its digest, runtime packages, driver, model configuration and original devices. Review the same workload and quotas before granting a new sequential trial.",
   "容器退出码": "Container exit code",
   "本次失败的诊断原件未能核实。": "The evidence for this calibration failure could not be verified.",
   "本次请求输出 token 上限": "Output token limit for this request",

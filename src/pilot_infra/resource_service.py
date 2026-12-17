@@ -438,7 +438,7 @@ class ResourceService:
             with self.store.db() as db:
                 db.execute("BEGIN")
                 try:
-                    apply_calibration_history(self, db, target, observation, executor, assets["image"], owner, session_id)
+                    apply_calibration_history(self, db, target, observation, executor, model, assets["image"], owner, session_id)
                 except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
                     raise ValueError("校准原件或其授权已变化，请重新生成建议") from error
             template = target.get("proposal_template")
