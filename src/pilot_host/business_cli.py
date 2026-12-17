@@ -45,7 +45,7 @@ def run(parser, argv):
     parser.add_argument("--output", type=Path)
     parser.add_argument("--source-root", type=Path, help="Installed SGLang package directory for candidate export")
     parser.add_argument("--aux-protocol", choices=["source_rank_v1"], help="Versioned auxiliary frames for TP4 to TP2")
-    parser.add_argument("--dp-protocol", choices=["attention_dp2_tcp_v1"],
+    parser.add_argument("--dp-protocol", choices=["attention_dp2_tcp_v1", "attention_dp2_gateway_v1"],
                         help="Review the two-group, one-request MUSA TCP recipe")
     args = parser.parse_args(argv)
     if args.dp_protocol and (args.category != "distributed" or args.aux_protocol or

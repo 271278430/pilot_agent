@@ -3,6 +3,7 @@
 import re
 
 CROSS_DP_SITE_SCOPE = "内置站点的逐请求采集器目前只支持单个 DP 组。单组配方仍需通过模型、设备和传输审阅。"
+ATTENTION_DP_GATEWAY_REQUIRED = "双组正式验收需要两端各自批准的网关、固定控制通道和两个单卡组的独立观测。"
 ATTENTION_DP_PENDING = "跨 DP 双组配方等待两端逐请求采集器核验。需关联选组、物理端点、KV 和辅助槽写入、Decode 提交及未选组的完整记录。"
 
 
@@ -130,7 +131,47 @@ def attention_dp_material(plan):
             "launch": launch, "commands_sha256": digest(launch),
             "upstream_wheel_sha256": ATTENTION_DP_WHEEL,
             "upstream_sources": {role: attention_dp_sources(role) for role in ("prefill", "decode")},
-            "candidate_sources": {role: attention_dp_candidate_sources(role) for role in ("prefill", "decode")}}
+            "candidate_sources": {role: attention_dp_candidate_sources(role, gateway=plan["pd_dp_protocol"] == "attention_dp2_gateway_v1")
+                                  for role in ("prefill", "decode")}}
+
+
+def attention_dp_gateway_profiles(task, *, allow_missing=False):
+    from .store import digest
+
+    plan = task["plan"]
+    if plan.get("pd_dp_protocol") != "attention_dp2_gateway_v1":
+        return {}
+    try:
+        material = attention_dp_material(plan)
+        scope = task["review"]["scope"]
+        if (task["plan_digest"] != digest(plan) or task["review"]["digest"] != digest(scope)
+                or scope["plan_digest"] != task["plan_digest"] or scope.get("auxiliary_transport") != "tcp"
+                or task.get("dp_review_material") != material or scope["dp_material_sha256"] != digest(material)
+                or scope["commands_digest"] != material["commands_sha256"]
+                or reviewed_device_partitions(task) != {r: {0: {0}, 1: {1}} for r in ("prefill", "decode")}):
+            return {}
+        rows = {r["role"]: r for r in scope["nodes"]}
+        profiles = {}
+        for node in plan["nodes"]:
+            role, row = node["role"], rows[node["role"]]
+            binding = row["pd_site_binding"]
+            profile = row.get("dp_gateway_profile_sha256")
+            if (row["server_id"] != node["server_id"] or row["platform"] != "musa" or binding["protocol"] != "pilot-pd-site-v1"
+                    or not re.fullmatch("[0-9a-f]{64}", binding["route_digest"]) or binding["control_uid"] == binding["observer_uid"]
+                    or any(type(binding[k]) is not int or binding[k] <= 0 for k in ("control_uid", "observer_uid"))
+                    or not (allow_missing and "dp_gateway_profile_sha256" not in row or
+                            isinstance(profile, str) and re.fullmatch("[0-9a-f]{64}", profile))):
+                return {}
+            if role == "prefill" and any(prefill_state_requirements(row["pd_state_manifest"], row, node["gpu_ids"]).values()):
+                return {}
+            profiles[role] = profile
+        if (rows["prefill"]["model_digest"] == rows["decode"]["model_digest"]
+                and rows["prefill"]["node_identity"] != rows["decode"]["node_identity"]
+                and (None in profiles.values() or len(set(profiles.values())) == 2)):
+            return profiles
+    except (KeyError, TypeError, ValueError):
+        pass
+    return {}
 
 
 def cross_dp_review(plan, plan_digest=None, inventories=()):
@@ -140,6 +181,7 @@ def cross_dp_review(plan, plan_digest=None, inventories=()):
     from .store import digest
 
     material = attention_dp_material(plan) if plan.get("pd_dp_protocol") else None
+    gateway = plan.get("pd_dp_protocol") == "attention_dp2_gateway_v1"
     roles = []
     for node in plan["nodes"]:
         matches = [r for r in inventories if isinstance(r, dict) and r.get("server_id") == node["server_id"]]
@@ -154,8 +196,8 @@ def cross_dp_review(plan, plan_digest=None, inventories=()):
     return {"cross_dp_review": {"dp_size": dp_size, "runtime_configured": bool(plan.get("pd_runtime") or plan.get("pd_dp_protocol")),
                                 **({"pd_dp_protocol": material["protocol"], "material_sha256": digest(material),
                                     "commands_sha256": material["commands_sha256"], "upstream_wheel_sha256": material["upstream_wheel_sha256"],
-                                    "required_relay_evidence": "两端须分别核对管理端口、原生 RPC 会话和数据监听套接字，再用同一条 SSH 转发流的身份关联两端网关进程、网络命名空间和连接。当前站点登记只绑定网络载体。"}
+                                    "required_relay_evidence": "按本次请求核对两端网关与模型进程、实际转发连接、写入地址范围和确认帧。" if gateway else "两端须分别核对管理端口、原生 RPC 会话和数据监听套接字，再用同一条 SSH 转发流的身份关联两端网关进程、网络命名空间和连接。当前站点登记只绑定网络载体。"}
                                    if material else {}),
-                                "builtin_site_scope": ATTENTION_DP_PENDING if plan.get("pd_dp_protocol") else CROSS_DP_SITE_SCOPE,
+                                "builtin_site_scope": ATTENTION_DP_GATEWAY_REQUIRED if gateway else ATTENTION_DP_PENDING if plan.get("pd_dp_protocol") else CROSS_DP_SITE_SCOPE,
                                 "required_source_evidence": "按角色核对本次进程实际加载的源码版本，覆盖 room 选组、rank 映射、缓冲区注册、数据传输与状态帧。",
                                 "roles": roles}}

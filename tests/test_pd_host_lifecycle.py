@@ -1257,20 +1257,9 @@ def test_last_pair_review_is_bound_to_the_draft_and_readable_without_contacting_
     assert len(runtime.calls) == before
 
 
-@pytest.mark.pilot_scenario("cross_node", workflow="attention_dp_draft")
-def test_dp2_fixed_owner_recipe_binds_original_sources_and_refuses_legacy_admission(host_site, tmp_path, capsys):
-    from pilot_infra.pd_attention_dp_sources import (
-        ATTENTION_DP_WHEEL,
-        attention_dp_candidate_sources,
-        attention_dp_sources,
-    )
-    from pilot_infra.pd_participants import ATTENTION_DP_PENDING
-    from pilot_infra.pd_site_collection import transfer_verification
-    from pilot_infra.pd_site_docker import freeze_recipe
-    from pilot_infra.store import digest
+def attention_dp_draft(data):
     from tests.test_pd_runtime_recipe import asymmetric_catalog
 
-    call, data, runtime, _ = host_site
     ids = ("node-0", "node-1")
     assets = data.infra.assets.read()
     servers = {sid: data.registry.get(sid) for sid in ids}
@@ -1282,6 +1271,23 @@ def test_dp2_fixed_owner_recipe_binds_original_sources_and_refuses_legacy_admiss
         servers[node["server_id"]]["policy"]["network_ports"] = list(node["ports"].values())
         image["environment"]["cli_diagnostics"]["sglang_server_help"]["available_flags"].extend(
             ["--dp-size", "--ep-size", "--pp-size", "--enable-dp-attention", "--dist-init-addr", "--disable-radix-cache"])
+    return raw
+
+
+@pytest.mark.pilot_scenario("cross_node", workflow="attention_dp_draft")
+def test_dp2_fixed_owner_recipe_binds_original_sources_and_refuses_legacy_admission(host_site, tmp_path, capsys):
+    from pilot_infra.pd_attention_dp_sources import (
+        ATTENTION_DP_WHEEL,
+        attention_dp_candidate_sources,
+        attention_dp_sources,
+    )
+    from pilot_infra.pd_participants import ATTENTION_DP_PENDING
+    from pilot_infra.pd_site_collection import transfer_verification
+    from pilot_infra.pd_site_docker import freeze_recipe
+    from pilot_infra.store import digest
+
+    call, data, runtime, _ = host_site
+    raw = attention_dp_draft(data)
     path = tmp_path / "plan.json"
     path.write_text(json.dumps(raw), encoding="utf-8")
     for action in ("preflight", "create"):
@@ -1398,26 +1404,20 @@ def dp2_collection_fixture():
     return task, http, receipts
 
 
-def test_dp2_host_binds_both_collections_to_original_review_and_preserves_transport_gap(tmp_path):
-    from pilot_infra.pd_site_adapter import PDSiteAdapter, SiteReceiptUnavailable
+def test_dp2_host_binds_archived_windows_to_their_review_and_preserves_transport_gap(tmp_path):
+    from pilot_infra.pd_evidence import ready_component_identity
+    from pilot_infra.pd_participants import ATTENTION_DP_PENDING
+    from pilot_infra.pd_site_adapter import PDSiteAdapter
     from pilot_infra.pd_site_collection import collection_digest, transfer_verification
 
     task, http, receipts = dp2_collection_fixture()
-    site = PDSiteAdapter(tmp_path)
-    calls = []
-    def exchange(_task, node, action, body):
-        calls.append((node["role"], action))
-        if action == "probe":
-            return http
-        if action == "collect" and node["role"] == "decode":
-            raise SiteReceiptUnavailable("response lost after sealing")
-        return receipts[node["role"]]
-    site._call = exchange
-    stored = []
-    result = site.verify_and_record(task, stored.append)
-    assert result["passed"] is False and result["status"] == "diagnostic_only"
-    assert calls == [("prefill", "probe"), ("decode", "collect"), ("decode", "read_collection"), ("prefill", "collect")]
-    raw = stored[-1]
+    with pytest.raises(ValueError, match=ATTENTION_DP_PENDING):
+        PDSiteAdapter(tmp_path).verify_and_record(task, lambda _: None)
+    prefill = task["plan"]["nodes"][0]
+    raw = {"request_id": task["acceptance_probe_id"], "run_id": task["run_id"], "review_digest": task["review"]["digest"],
+           "router_identity": ready_component_identity(task, prefill, "router"), "http": http,
+           **{role: {"status": "collected", "receipt": record} for role, record in receipts.items()}}
+    raw["transfer_verification"] = transfer_verification(task, raw)
     checked = raw["transfer_verification"]
     assert checked == {"status": "unconfirmed", "reason": "attention_dp_gateway_unconfirmed", "prefill_group": 1,
                        "decode_group": 0, "kv_bytes": 4, "aux_buffers": 1}
@@ -1446,7 +1446,7 @@ def test_dp2_host_binds_both_collections_to_original_review_and_preserves_transp
             changed["review_digest"] = "f"*64
         verdict = transfer_verification({**task, **({"evidence": {"site_collection_sha256": "a"*64}} if defect == "commitment" else {})}, changed)
         assert verdict["status"] == "unconfirmed" and "prefill_group" not in verdict, defect
-    assert not DistributedService.verified_evidence(original, {**result, "passed": True})
+    assert not DistributedService.verified_evidence(original, {"passed": True})
 
 
 def test_cross_dp_draft_reads_each_reviewed_role_without_granting_a_run(host_site, tmp_path, capsys):

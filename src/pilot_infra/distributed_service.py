@@ -51,8 +51,10 @@ from .pd_capacity import (
     shard_transfer_blocker,
 )
 from .pd_participants import (
+    ATTENTION_DP_GATEWAY_REQUIRED,
     ATTENTION_DP_PENDING,
     CROSS_DP_SITE_SCOPE,
+    attention_dp_gateway_profiles,
     attention_dp_material,
     cross_dp_review,
     reviewed_device_partitions,
@@ -569,7 +571,7 @@ class DistributedService:
         else:
             blockers = ["Ray 模型推理需要选用已登记的 CUDA Ray 站点。"]
         if plan.pd_parallel is not None:
-            blockers.append(ATTENTION_DP_PENDING if plan.pd_dp_protocol else "执行并行配方需要核验本次环境、角色分组及每个请求实际参与的设备。")
+            blockers.append(ATTENTION_DP_GATEWAY_REQUIRED if plan.pd_dp_protocol == "attention_dp2_gateway_v1" else ATTENTION_DP_PENDING if plan.pd_dp_protocol else "执行并行配方需要核验本次环境、角色分组及每个请求实际参与的设备。")
         raw = plan.model_dump()
         return {"plan": raw, "nodes": nodes, "issues": issues, **cross_dp_review(raw),
                 **({"kv_shard_layout": shards} if shards else {}),
@@ -793,7 +795,7 @@ class DistributedService:
                 raise ValueError("A historical PD inspection requires a PD plan")
             if formal and formal["run_id"] == request.run_id:
                 return {"task_id": request.task_id, "selected_run_id": request.run_id, "integrity": True,
-                        "mode": plan.mode, "formal_run": formal, "ready_for_execution": False, **options}
+                        "mode": plan.mode, "pd_transport": plan.pd_transport, "formal_run": formal, "ready_for_execution": False, **options}
             return {"task_id": request.task_id, "selected_run_id": request.run_id, "integrity": True,
                     "title": plan.title, "mode": plan.mode, "served_model_name": plan.served_model_name,
                     "ready_for_execution": False, **options, **self._archived_observations(request, task, plan)}
@@ -886,6 +888,8 @@ class DistributedService:
             cross_dp["cross_dp_review"]["builtin_site_scope"] = "跨 DP 双组草稿的冻结参数或上游源码摘要已变化，请重新建案"
         cross_dp_blocker = (cross_dp["cross_dp_review"]["builtin_site_scope"] if plan.pd_dp_protocol and cross_dp else
                             CROSS_DP_SITE_SCOPE if cross_dp and type(self.adapter) is PDSiteAdapter else None)
+        if plan.pd_dp_protocol == "attention_dp2_gateway_v1" and task.get("review") and attention_dp_gateway_profiles(task):
+            cross_dp_blocker = None
         ray_result = {}
         if plan.ray_site and self.verified_evidence(task, task.get("evidence")):
             records = task["evidence"]["ray"]["workers"]
@@ -1084,6 +1088,9 @@ class DistributedService:
                 facts = inspect(task["plan"], node, row)
                 if isinstance(facts, dict) and "rdma_model" in facts and task["plan"].get("pd_transport") == "rdma":
                     fields.add("rdma_model")
+                if (task["plan"].get("pd_dp_protocol") == "attention_dp2_gateway_v1" and isinstance(facts, dict)
+                        and "dp_gateway_profile_sha256" in facts and re.fullmatch("[0-9a-f]{64}", str(facts["dp_gateway_profile_sha256"]))):
+                    fields.add("dp_gateway_profile_sha256")
                 if (not isinstance(facts, dict) or set(facts) != fields
                         or not isinstance(facts["pd_site_binding"], dict) or not facts["pd_site_binding"]):
                     raise ValueError("站点独立观测缺少审阅所需的身份或清单")
@@ -1110,6 +1117,7 @@ class DistributedService:
 
     def review(self, task_id):
         from .pd_site_adapter import (
+            PDSiteAdapter,
             SiteAdmissionPending,
             UnsupportedSiteObservation,
             site_check_row,
@@ -1167,11 +1175,15 @@ class DistributedService:
         if task["plan"].get("pd_dp_protocol"):
             if task.get("dp_review_material") != attention_dp_material(task["plan"]):
                 raise ValueError("跨 DP 双组草稿的冻结参数或上游源码摘要已变化，请重新建案")
-            pending = ATTENTION_DP_PENDING
-            requirements = self.reviewed_pd_state_requirements({**task, "review": review})
+            candidate = {**task, "review": review}
+            pending = ATTENTION_DP_GATEWAY_REQUIRED if task["plan"]["pd_dp_protocol"] == "attention_dp2_gateway_v1" else ATTENTION_DP_PENDING
+            requirements = self.reviewed_pd_state_requirements(candidate)
             if requirements is not None and any(requirements.values()):
                 pending = "跨 DP 双组协议需要逐卡核验为纯 K/V 的 Prefill 状态清单"
-            return self._finish_review(task, {**checked, "ready_for_execution": False, "execution_blockers": [pending]})
+            if not isinstance(self.adapter, PDSiteAdapter) or not attention_dp_gateway_profiles(candidate):
+                if isinstance(self.adapter, PDSiteAdapter) and attention_dp_gateway_profiles(candidate, allow_missing=True):
+                    enrollment = self.adapter.site_enrollment(candidate, gateway_enrollment=True)
+                return self._finish_review(task, {**checked, "ready_for_execution": False, "execution_blockers": [pending]}, enrollment=enrollment)
         if any("pd_site_binding" in row for row in scope["nodes"]):
             candidate = {**task, "review": review}
             if (self.reviewed_pd_state_requirements(candidate) is None
@@ -1336,7 +1348,9 @@ class DistributedService:
 
         The site adapter obtains separate observations for each role.
         """
-        if not isinstance(evidence, dict) or evidence.get("passed") is not True or (task.get("plan") or {}).get("pd_dp_protocol"):
+        if not isinstance(evidence, dict) or evidence.get("passed") is not True:
+            return False
+        if (task.get("plan") or {}).get("pd_dp_protocol") and (task.get("execution_backend") != "pd_site_v1" or not attention_dp_gateway_profiles(task)):
             return False
         run_id = task.get("run_id")
         review = task.get("review")
@@ -1573,7 +1587,10 @@ class DistributedService:
             raise ValueError("执行器未提供原运行隔离与清理能力")
         task = self.get(task_id)
         if task["plan"].get("pd_dp_protocol"):
-            raise ValueError(ATTENTION_DP_PENDING)
+            from .pd_site_adapter import PDSiteAdapter
+
+            if not isinstance(self.adapter, PDSiteAdapter) or not attention_dp_gateway_profiles(task):
+                raise ValueError(ATTENTION_DP_PENDING)
         if task["plan"].get("pd_parallel") is not None and reviewed_device_partitions(task) is None:
             raise ValueError("PD并行配置缺少逐请求参与设备验收所需的两端实测分组清单")
         review = task.get("review") or {}
@@ -1662,6 +1679,11 @@ class DistributedService:
                 current["started_nodes"].append(node["server_id"])
                 self._save(current, expected="starting")
                 launched = self.adapter.launch(current, node)
+                if current["plan"].get("pd_dp_protocol") == "attention_dp2_gateway_v1":
+                    from .pd_gateway_host import checked_holder
+
+                    profile = attention_dp_gateway_profiles(current)[node["role"]]
+                    current.setdefault("dp_gateway_holders", {})[node["role"]] = checked_holder(launched, profile)
                 if current.get("execution_backend") == "pd_site_v1" and current_scope.get("rdma_models"):
                     if not isinstance(launched, dict):
                         raise ValueError("RDMA 受管容器与本次启动审批不匹配")
@@ -1676,6 +1698,7 @@ class DistributedService:
                     self._save(current, expected="starting")
                 if self.clock() >= current["deadline"]:
                     raise TimeoutError("分布式任务已到期")
+            finish_readiness = None
             if current.get("execution_backend") == "pd_site_v1":
                 failure_stage = "cold_readiness_failed"
                 def still_starting():
@@ -1692,7 +1715,17 @@ class DistributedService:
                     current["site_readiness_at"] = self.clock()
                     self._save(current, expected="starting")
 
-                self.adapter.wait_ready(current, still_starting, on_change=save_readiness)
+                if current["plan"].get("pd_dp_protocol") == "attention_dp2_gateway_v1":
+                    listeners = self.adapter.wait_ready(current, still_starting, on_change=save_readiness, gateway_listeners=True)
+                    current["dp_gateway_startup"] = {key: parts["engine"] for key, parts in listeners.items()}
+                    self._save(current, expected="starting")
+                    def finish_readiness(stopped):
+                        from .pd_gateway_host import gateway_route
+
+                        self.adapter.wait_ready(current, lambda: not stopped.is_set() and still_starting(), on_change=save_readiness)
+                        gateway_route(current, ready=True)
+                else:
+                    self.adapter.wait_ready(current, still_starting, on_change=save_readiness)
                 if not still_starting() or self.clock() >= current["deadline"]:
                     raise ValueError("原运行已中断或到期")
             failure_stage = "acceptance_failed"
@@ -1701,7 +1734,7 @@ class DistributedService:
                 def save_collection(observed):
                     current["site_collection"] = observed
                     self._save(current, expected="starting")
-                evidence = collect(current, save_collection)
+                evidence = collect(current, save_collection, finish_readiness=finish_readiness) if finish_readiness else collect(current, save_collection)
             else:
                 evidence = self.adapter.verify(current)
             if self.clock() >= current["deadline"]:

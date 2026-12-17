@@ -142,7 +142,7 @@ class DistributedPlan(Contract):
     pd_transport: Literal["rdma", "ssh_tcp"] = "rdma"
     pd_page_size: int = Field(default=1, strict=True)
     pd_aux_protocol: Literal["source_rank_v1"] | None = None
-    pd_dp_protocol: Literal["attention_dp2_tcp_v1"] | None = None
+    pd_dp_protocol: Literal["attention_dp2_tcp_v1", "attention_dp2_gateway_v1"] | None = None
     pd_memory_fraction: float | None = Field(default=None, strict=True, gt=0, lt=1, allow_inf_nan=False)
     pd_decode_radix_cache: bool = Field(default=False, strict=True)
     pd_online_serving: bool = Field(default=False, strict=True)
@@ -170,7 +170,7 @@ class DistributedPlan(Contract):
     @model_validator(mode="before")
     @classmethod
     def fixed_attention_dp_plan(cls, raw):
-        if not isinstance(raw, dict) or raw.get("pd_dp_protocol") != "attention_dp2_tcp_v1":
+        if not isinstance(raw, dict) or raw.get("pd_dp_protocol") not in ("attention_dp2_tcp_v1", "attention_dp2_gateway_v1"):
             return raw
         from .pd_participants import attention_dp_parallel
 

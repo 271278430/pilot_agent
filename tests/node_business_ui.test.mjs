@@ -3082,7 +3082,7 @@ test('two-group DP drafts display their review scope and cannot use a legacy res
  for(const language of ['en','zh']){
   const tr=key=>language==='en'?english[key]:key
   const servers=['a','b'].map(id=>({id,label:id,observation:{accelerator_platform:'musa'},connection:{transport:'ssh'}}))
-  let stale=false,task=null
+  let stale=false,task=null,completeGateway=false
   const ui=fixture((op,args)=>{
    if(op==='resource-catalog')return {ok:true,value:{servers,assets:{models:[],images:[]}}}
    if(op==='distributed-catalog')return {ok:true,value:task?[task]:[]}
@@ -3092,6 +3092,13 @@ test('two-group DP drafts display their review scope and cannot use a legacy res
    }
    if(op==='distributed-review'){
     const review={digest:'b'.repeat(64),scope:{plan_digest:task.plan_digest}}
+    if(completeGateway){
+     const cross_dp_review={roles:[],material_sha256:'d'.repeat(64),dp_size:2}
+     review.scope.dp_material_sha256=cross_dp_review.material_sha256
+     review.scope.nodes=task.plan.nodes.map((n,i)=>({role:n.role,server_id:n.server_id,dp_gateway_profile_sha256:String(i+1).repeat(64)}))
+     const site_checks=review.scope.nodes.map(n=>({...n,inventory:'verified',admission:'verified'}))
+     return {ok:true,value:{task:{...task,review},review_digest:review.digest,preflight:{site_checks,cross_dp_review,ready_for_review:true,ready_for_execution:true}}}
+    }
     return {ok:true,value:{task:{...task,review},review_digest:review.digest,preflight:{ready_for_review:true,ready_for_execution:true}}}
    }
    assert.equal(op,'distributed-preflight')
@@ -3120,6 +3127,18 @@ test('two-group DP drafts display their review scope and cannot use a legacy res
   gpu('decode','6')
   assert.equal(option(),undefined);assert.equal((await check()).pd_dp_protocol,undefined)
   gpu('decode','2,6');assert.equal(option().props.checked,false)
+  option().props.onChange({target:{checked:true}})
+  const picker=tree().find(n=>n.type==='select'&&n.props.value==='attention_dp2_tcp_v1')
+  assert.ok(text(picker).includes(tr('使用已登记的双端网关')))
+  picker.props.onChange({target:{value:'attention_dp2_gateway_v1'}})
+  stale=false
+  assert.equal((await check()).pd_dp_protocol,'attention_dp2_gateway_v1')
+  await tree().find(n=>n.type==='form').props.onSubmit({preventDefault(){}});await settle();ui.render();await settle()
+  await button('重新预检').props.onClick();await settle()
+  assert.equal(button('批准并启动此方案'),undefined)
+  completeGateway=true
+  await button('重新预检').props.onClick();await settle()
+  assert.ok(button('批准并启动此方案'))
  }
 })
 
@@ -4115,6 +4134,19 @@ test('formal request acceptance, per-rank transfers and node restoration remain 
    reload();ui.render();await settle()
    assert.ok(verdict().includes(label('本次模型请求待验收')))
    assert.ok(verdict().replace(/\s+/g,' ').includes(label('RDMA 实际写入范围与 Decode 注册的 KV 目标不符')+' · Decode · Rank 1'))
+   data.pd_dp_protocol='attention_dp2_gateway_v1'
+   data.pd_transport='ssh_tcp'
+   const groups={status:'verified',pd_dp_protocol:data.pd_dp_protocol,transport:'ssh_tcp',prefill_ranks:1,verified_ranks:1,
+     prefill_group:1,decode_group:0,kv_bytes:4096,aux_buffers:1}
+   run.transfer_verification=groups
+   reload();ui.render();await settle()
+   assert.ok(verdict().includes(label('本次模型请求已通过验收'))&&verdict().includes('Prefill DP 1 → Decode DP 0 · KV 4096 B'))
+   for(const invalid of [{decode_group:2},{pd_dp_protocol:undefined},{transport:'rdma'}]){
+     run.transfer_verification={...groups,...invalid}
+     reload();ui.render();await settle()
+     assert.ok(verdict().includes(label('本次模型请求待验收')))
+   }
+   delete data.pd_dp_protocol;delete data.pd_transport
    run.transfer_verification={status:'unconfirmed',reason:'unequal_head_slices_unconfirmed',prefill_slice_calls:[{rank:0,calls:2}],decode_committed_ranks:[0,1]}
    reload();ui.render();await settle()
    assert.ok(verdict().includes(label('进入头切片发送函数的 Prefill rank / 次数')+' 0 / 2'))

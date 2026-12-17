@@ -16,7 +16,12 @@ from .node_authority import require_operation
 from .node_source import node_source
 from .pd_capacity import head_slice_eligible
 from .pd_online_client import PDOnlineClient
-from .pd_participants import ATTENTION_DP_PENDING, CROSS_DP_SITE_SCOPE, prefill_state_requirements
+from .pd_participants import (
+    ATTENTION_DP_PENDING,
+    CROSS_DP_SITE_SCOPE,
+    attention_dp_gateway_profiles,
+    prefill_state_requirements,
+)
 from .pd_site_check import ssh_route_status
 from .pd_site_probe import CONCURRENT_PROTOCOL, ONLINE_PROTOCOLS, probe_body, verified_probe_reply
 from .pd_site_protocol import (
@@ -230,8 +235,8 @@ def _relay():
     inputs = json.load(sys.stdin)
     request = inputs["request"]
     role = inputs["endpoint"]
-    actions = {"control": {"admit", "lane_probe", "launch", "fence", "settle"},
-               "observer": {"inventory", "baseline", "readiness", "probe", "read_probe", "collect", "read_collection",
+    actions = {"control": {"admit", "lane_probe", "launch", "fence", "settle", "dp_gateway_prepare", "dp_gateway_exchange", "dp_gateway_close"},
+               "observer": {"inventory", "baseline", "readiness", "probe", "read_probe", "collect", "read_collection", "dp_gateway_observe",
                             "close_observation", "restoration", "serving_capability", "serving_identity", "serving_begin", "serving_read", "serving_cancel",
                             "serving_arm_transfer", "serving_collect_transfer", "serving_cancel_transfer"}}
     uid = inputs["uid"]
@@ -378,7 +383,7 @@ class PDSiteAdapter(PDOnlineClient):
         _check_inventory(result, scope, body)
         return {"pd_site_binding": binding, **result}
 
-    def _node_recipe(self, task, node, row):
+    def _node_recipe(self, task, node, row, *, gateway_enrollment=False):
         plan = task["plan"]
         recipe = review_material(plan, site=True)
         scope = task["review"]["scope"]
@@ -397,6 +402,14 @@ class PDSiteAdapter(PDOnlineClient):
             slice_recipe["head_slice_sources"] = dict(scope["head_slice_sources"][node["role"]])
             if "pd_aux_protocol" in scope:
                 slice_recipe["pd_aux_protocol"] = scope["pd_aux_protocol"]
+        if plan.get("pd_dp_protocol"):
+            profiles = attention_dp_gateway_profiles(task, allow_missing=gateway_enrollment)
+            if not profiles:
+                raise UnsupportedSiteObservation(ATTENTION_DP_PENDING)
+            frozen = task["dp_review_material"]
+            slice_recipe.update(upstream_sources=frozen["upstream_sources"][node["role"]], dp_capture_sources=frozen["candidate_sources"][node["role"]])
+            if not gateway_enrollment:
+                slice_recipe["dp_gateway_profile_sha256"] = profiles[node["role"]]
         roles = {"prefill", "router"} if node["role"] == "prefill" else {"decode"}
         material = {section: {k: v for k, v in values.items() if k in roles}
                     for section, values in recipe.items()}
@@ -409,9 +422,9 @@ class PDSiteAdapter(PDOnlineClient):
                 **({"image_python_path": row["image_python_path"]} if row.get("image_python_path") else {}),
                 **({"runtime_packages": row["runtime_packages"]} if "runtime_packages" in row else {})}
 
-    def site_enrollment(self, task):
+    def site_enrollment(self, task, *, gateway_enrollment=False):
         """Host side of each private admin profile. Local attestations are supplied on site."""
-        if task["plan"].get("pd_dp_protocol"):
+        if (gateway_enrollment or task["plan"].get("pd_dp_protocol")) and not attention_dp_gateway_profiles(task, allow_missing=gateway_enrollment):
             raise UnsupportedSiteObservation(ATTENTION_DP_PENDING)
         review = task["review"]
         rows = {row["server_id"]: row for row in review["scope"]["nodes"]}
@@ -420,7 +433,11 @@ class PDSiteAdapter(PDOnlineClient):
             row = rows[node["server_id"]]
             profiles.append({"schema": 1, "task_id": task["id"], "review_digest": review["digest"],
                              **self._scope(task["plan_digest"], node, row), "plan": task["plan"],
-                             "model_path": row["model_path"], "recipe": self._node_recipe(task, node, row)})
+                             "model_path": row["model_path"], "recipe": self._node_recipe(task, node, row, gateway_enrollment=gateway_enrollment)})
+        if gateway_enrollment:
+            purpose = {"purpose": "attention_dp_gateway_enrollment", "requires_site_approval": True, "model_launch_authorized": False}
+            return {"review_digest": review["digest"], **purpose, "nodes": [
+                {**p, **purpose, "dp_material_sha256": review["scope"]["dp_material_sha256"]} for p in profiles]}
         if "rdma_models" in review["scope"]:
             purpose = "rdma_model_deployment"
             return {"review_digest": review["digest"], "purpose": purpose, "requires_site_approval": True,
@@ -439,7 +456,7 @@ class PDSiteAdapter(PDOnlineClient):
         if len(rows) != 1:
             raise ValueError("PD 站点操作缺少唯一的节点审阅")
         row = rows[0]
-        cleanup = action in {"fence", "settle", "close_observation", "restoration", "serving_cancel", "serving_cancel_transfer"}
+        cleanup = action in {"fence", "settle", "close_observation", "dp_gateway_close", "restoration", "serving_cancel", "serving_cancel_transfer"}
         original = row.get("pd_site_binding") or {}
         rdma = "rdma_namespace_sha256" in original
         server, binding = self._binding(node, row, cleanup=cleanup, rdma=rdma and not cleanup)
@@ -485,7 +502,7 @@ class PDSiteAdapter(PDOnlineClient):
         nodes = {n["role"]: n for n in task["plan"]["nodes"]}
         unequal = len(nodes["prefill"]["gpu_ids"]) != len(nodes["decode"]["gpu_ids"])
         scope = task["review"]["scope"]
-        if (task["plan"].get("pd_parallel") or {}).get("dp_size", 1) != 1:
+        if (task["plan"].get("pd_parallel") or {}).get("dp_size", 1) != 1 and not attention_dp_gateway_profiles(task):
             raise UnsupportedSiteObservation(ATTENTION_DP_PENDING if task["plan"].get("pd_dp_protocol") else CROSS_DP_SITE_SCOPE)
         if (("pd_aux_protocol" in scope) != (task["plan"].get("pd_aux_protocol") is not None)
                 or scope.get("pd_aux_protocol") != task["plan"].get("pd_aux_protocol") or unequal and
@@ -523,7 +540,10 @@ class PDSiteAdapter(PDOnlineClient):
             reason = None
             try:
                 result = self._call(task, node, "admit", with_recipe=True)
-                if set(result) != ADMISSION or any(value is not True for value in result.values()):
+                admitted = {key: True for key in ADMISSION}
+                if task["plan"].get("pd_dp_protocol") == "attention_dp2_gateway_v1":
+                    admitted["dp_gateway_profile_sha256"] = attention_dp_gateway_profiles(task)[node["role"]]
+                if result != admitted or any(result[key] is not True for key in ADMISSION):
                     reason = "admission_unconfirmed"
             except AdmissionIssue as error:
                 reason = error.code
@@ -569,9 +589,15 @@ class PDSiteAdapter(PDOnlineClient):
             if (type(engine) is not dict or set(engine) != {"container_id", "runtime_sha256", "holder_profile_sha256"}
                     or not all(_sha(v) for v in engine.values()) or engine["holder_profile_sha256"] != model["holder_profile_sha256"]):
                 raise ValueError("RDMA 受管容器与本次启动审批不匹配")
+        if task["plan"].get("pd_dp_protocol") == "attention_dp2_gateway_v1":
+            from .pd_gateway_host import checked_holder
+
+            fields.add("dp_gateway_holder")
+            profile = attention_dp_gateway_profiles(task).get(node["role"])
+            checked_holder(result.get("dp_gateway_holder"), profile)
         if set(result) != fields or result["baseline_sha256"] != baseline or result["submitted"] is not True:
             raise ValueError("PD 站点未确认原运行提交")
-        return result.get("managed_engine")
+        return result.get("dp_gateway_holder") or result.get("managed_engine")
 
     def _readiness(self, task, node):
         components = self._call(task, node, "readiness")
@@ -586,7 +612,9 @@ class PDSiteAdapter(PDOnlineClient):
                 raise ValueError("PD 冷启动观测不属于原运行与节点")
             state = observation.get("state")
             fields = {"state", *identity}
-            if state == "ready":
+            loading_ranks = (state == "loading" and name == "engine" and task["plan"].get("pd_dp_protocol") == "attention_dp2_gateway_v1"
+                             and "dp_gateway_ranks" in observation)
+            if state == "ready" or loading_ranks:
                 fields.update({"container_id", "runtime_sha256", "image_digest"})
                 if (not _sha(observation.get("container_id")) or not _sha(observation.get("runtime_sha256"))
                         or observation.get("image_digest") != row["image_digest"]):
@@ -599,6 +627,11 @@ class PDSiteAdapter(PDOnlineClient):
                         if (not _sha(launch.get("runtime_sha256")) or observation.get("init_runtime_sha256") != launch["runtime_sha256"]
                                 or observation["container_id"] != launch.get("container_id")):
                             raise ValueError("RDMA 模型容器的进程代次与控制端启动回执不符")
+                    if task["plan"].get("pd_dp_protocol") == "attention_dp2_gateway_v1":
+                        from .pd_gateway_host import checked_ranks
+
+                        fields.add("dp_gateway_ranks")
+                        checked_ranks(node["role"], node["gpu_ids"], observation.get("dp_gateway_ranks"))
                     devices = observation.get("gpu_ids")
                     if (observation.get("model_digest") != row["model_digest"] or type(devices) is not list
                             or any(type(device) is not int for device in devices) or devices != node["gpu_ids"]):
@@ -613,7 +646,7 @@ class PDSiteAdapter(PDOnlineClient):
                 raise ValueError("PD 冷启动观测字段无效")
         return components
 
-    def wait_ready(self, task, still_starting, *, on_change=None):
+    def wait_ready(self, task, still_starting, *, on_change=None, gateway_listeners=False):
         """Poll both owned services without generating until one full round is ready."""
         deadline = task["deadline"]
         available = min(task["plan"]["duration_seconds"], deadline - self.clock())
@@ -642,7 +675,10 @@ class PDSiteAdapter(PDOnlineClient):
             if on_change is not None and snapshots != previous:
                 on_change(snapshots)
                 previous = snapshots
-            if all(item["state"] == "ready" for node in snapshots.values() for item in node.values()):
+            if gateway_listeners:
+                if all("dp_gateway_ranks" in parts["engine"] for parts in snapshots.values()):
+                    return snapshots
+            elif all(item["state"] == "ready" for parts in snapshots.values() for item in parts.values()):
                 return snapshots
             self.sleep(min(delay, left))
             delay = min(8, delay * 2)
@@ -650,7 +686,7 @@ class PDSiteAdapter(PDOnlineClient):
     def verify(self, task):
         return self.verify_and_record(task, lambda _receipt: None)
 
-    def verify_and_record(self, task, publish):
+    def verify_and_record(self, task, publish, *, finish_readiness=None):
         from .pd_evidence import PDEvidenceAccumulator, ready_component_identity
         from .pd_site_collection import (
             auxiliary_tcp_result,
@@ -664,9 +700,7 @@ class PDSiteAdapter(PDOnlineClient):
         nodes = {node["role"]: node for node in task["plan"]["nodes"]}
         probe_id = task["acceptance_probe_id"]
         protocol = task["plan"].get("pd_online_protocol")
-        engines = {role: ready_component_identity(task, node, "engine") for role, node in nodes.items()}
-        probe = probe_body(probe_id, task["plan"]["served_model_name"], nodes["prefill"]["ports"]["router"],
-                           ready_component_identity(task, nodes["prefill"], "router"), protocol=protocol)
+        engines = {}
         recovered = []
         def observe(role, action, body, read_action, read_body):
             try:
@@ -681,14 +715,34 @@ class PDSiteAdapter(PDOnlineClient):
                 recovered.append({"role": role, "action": action})
                 return receipt
 
-        http = observe("prefill", "probe", probe, "read_probe",
-                       {"request_id": probe_id, "router_identity": probe["router_identity"]})
+        saved = {"run_id": task["run_id"], "review_digest": task["review"]["digest"], "request_id": probe_id,
+                 "recovered_receipts": recovered}
+        def generate(stopped=None):
+            if finish_readiness:
+                finish_readiness(stopped)
+            engines.update({role: ready_component_identity(task, node, "engine") for role, node in nodes.items()})
+            router = ready_component_identity(task, nodes["prefill"], "router")
+            saved["router_identity"] = router
+            probe = probe_body(probe_id, task["plan"]["served_model_name"], nodes["prefill"]["ports"]["router"], router, protocol=protocol)
+            if stopped is not None and stopped.is_set():
+                raise SiteReceiptUnavailable("PD 网关已关闭，请核查本次运行")
+            return observe("prefill", "probe", probe, "read_probe", {"request_id": probe_id, "router_identity": probe["router_identity"]})
+        if task["plan"].get("pd_dp_protocol") == "attention_dp2_tcp_v1":
+            raise UnsupportedSiteObservation(ATTENTION_DP_PENDING)
+        if task["plan"].get("pd_dp_protocol") == "attention_dp2_gateway_v1":
+            from .pd_gateway_host import forward_probe
+
+            def seal(receipts):
+                saved["dp_gateway_receipts"] = receipts
+                publish(dict(saved))
+            http = forward_probe(self, task, generate, seal)
+        else:
+            http = generate()
         if not verified_probe_reply(http, task["plan"]["served_model_name"], probe_id, protocol):
             raise ValueError("PD 独立请求的输出未通过短答校验")
         evidence.add("http", http)
-        generations = {"router": probe["router_identity"]}
-        saved = {"run_id": task["run_id"], "review_digest": task["review"]["digest"], "request_id": probe_id,
-                 "http": http, "router_identity": probe["router_identity"], "recovered_receipts": recovered}
+        generations = {"router": saved["router_identity"]}
+        saved["http"] = http
         publish(dict(saved))
         diagnostic, destination, failures = None, None, []
         for role in ("decode", "prefill"):

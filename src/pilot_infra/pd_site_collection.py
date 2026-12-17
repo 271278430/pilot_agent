@@ -441,7 +441,7 @@ def _attention_dp_collection(task, collection):
     scope = review["scope"]
     material = task["dp_review_material"]
     stop = {"status": "unconfirmed", "reason": "attention_dp_collector_pending"}
-    if (task.get("execution_backend") != "pd_site_v1" or plan["pd_dp_protocol"] != "attention_dp2_tcp_v1"
+    if (task.get("execution_backend") != "pd_site_v1" or plan["pd_dp_protocol"] not in ("attention_dp2_tcp_v1", "attention_dp2_gateway_v1")
             or plan["pd_transport"] != "ssh_tcp" or scope.get("auxiliary_transport") != "tcp"
             or material != attention_dp_material(plan) or scope.get("dp_material_sha256") != digest(material)
             or scope["commands_digest"] != material["commands_sha256"] or plan.get("pd_online_serving")
@@ -469,6 +469,7 @@ def _attention_dp_collection(task, collection):
         identity = ready_component_identity(task, node, "engine")
         if (set(receipt) != {"engine_identity", "dp2_diagnostic"} or not row.get("pd_site_binding")
                 or receipt["engine_identity"] != identity or window["engine_identity"] != identity
+                or window["pd_dp_protocol"] != plan["pd_dp_protocol"]
                 or window["scope"] != expected or window["request_id"] != task["acceptance_probe_id"]
                 or [r["gpu_id"] for r in window["before"]["ranks"]] != node["gpu_ids"]):
             return {**stop, "reason": "request_mismatch", "role": role}
@@ -476,8 +477,15 @@ def _attention_dp_collection(task, collection):
     joined = compare_attention_dp_windows(windows["prefill"], windows["decode"])
     if joined["status"] != "matched":
         return {**stop, "reason": "request_mismatch"}
-    return {"status": "unconfirmed", "reason": "attention_dp_gateway_unconfirmed",
-            **{k: joined[k] for k in ("prefill_group", "decode_group", "kv_bytes", "aux_buffers")}}
+    summary = {k: joined[k] for k in ("prefill_group", "decode_group", "kv_bytes", "aux_buffers")}
+    if plan["pd_dp_protocol"] == "attention_dp2_gateway_v1" and joined["formal_acceptance"] is True:
+        from .pd_gateway_host import checked_gateway_receipts
+        from .pd_participants import attention_dp_gateway_profiles
+
+        if attention_dp_gateway_profiles(task) and checked_gateway_receipts(task, collection, windows):
+            return {"status": "verified", "transport": "ssh_tcp", "pd_dp_protocol": plan["pd_dp_protocol"],
+                    "verified_ranks": 1, "prefill_ranks": 1, **summary}
+    return {"status": "unconfirmed", "reason": "attention_dp_gateway_unconfirmed", **summary}
 
 
 def transfer_verification(task, collection, *, online_attempt=None):
@@ -680,4 +688,6 @@ def collection_digest(collection):
     fields = ("run_id", "review_digest", "request_id", "http", "router_identity", "prefill", "decode")
     if "managed_launch_sha256" in collection:
         fields += ("managed_launch_sha256",)
+    if "dp_gateway_receipts" in collection:
+        fields += ("dp_gateway_receipts",)
     return digest({key: collection[key] for key in fields})

@@ -1336,7 +1336,7 @@ window.__ModuleLoader__.load({
             crossDPDetails(data.cross_dp_review),
             !rayRun&&(data.formal_execution_blocker||!data.formal_run)&&h('p',{className:'infra-meta'},T(data.formal_execution_blocker??'正式跨机推理待验收')),
             rayRun,
-            data.mode==='sglang_pd'&&formalPDRun(data.formal_run,data.pd_decode_radix_cache,data.pd_transport,data.pd_aux_protocol),
+            data.mode==='sglang_pd'&&formalPDRun(data.formal_run,data.pd_decode_radix_cache,data.pd_transport,data.pd_aux_protocol,data.pd_dp_protocol),
             data.mode==='sglang_pd'&&h('label',null,T('导入试跑回执'),h('input',{type:'file',accept:'.json,application/json',disabled:importing,onChange:importReceipt})),
             data.mode==='sglang_pd'&&h('label',null,T('导入推理负载测量'),h('input',{type:'file',accept:'.json,application/json',disabled:importing,onChange:e=>importReceipt(e,true)})),
             importError&&h('p',{role:'alert'},domainDiagnostic(importError)),
@@ -2505,7 +2505,7 @@ window.__ModuleLoader__.load({
           h('summary',null,T('跨 DP 请求取证')+' · '+T('DP 数量')+' '+review.dp_size),
           h('p',null,T(review.runtime_configured?'已填写运行配方':'待补齐运行配方')),
           h('p',null,T(review.builtin_site_scope)),
-          review.pd_dp_protocol==='attention_dp2_tcp_v1'&&h('p',null,h('code',null,review.pd_dp_protocol),' · ',
+          review.pd_dp_protocol&&h('p',null,h('code',null,review.pd_dp_protocol),' · ',
             T('源码与启动配方摘要'),' ',h('code',null,review.material_sha256)),
           h('p',null,T(review.required_source_evidence)),
           review.required_relay_evidence&&h('p',null,T(review.required_relay_evidence)),
@@ -2551,14 +2551,16 @@ window.__ModuleLoader__.load({
         const invalid=()=>new Error(T('返回的节点登记配方与本次草稿不一致。请重新审阅。'))
         const qualification=enrollment?.purpose==='rdma_runtime_qualification'
         const modelDeployment=enrollment?.purpose==='rdma_model_deployment'
-        if(!enrollment||enrollment.purpose!==undefined&&!qualification&&!modelDeployment||
+        const gateway=enrollment?.purpose==='attention_dp_gateway_enrollment'
+        if(!enrollment||enrollment.purpose!==undefined&&!qualification&&!modelDeployment&&!gateway||
           (qualification||modelDeployment)&&(task.plan?.pd_transport!=='rdma'||enrollment.requires_site_approval!==true||enrollment.model_launch_authorized!==false)||
-          qualification&&enrollment.unconfirmed_server_id!==undefined||task.status!=='draft'||task.review!=null||value.review_digest!==null||
+          gateway&&(task.plan?.pd_dp_protocol!=='attention_dp2_gateway_v1'||enrollment.requires_site_approval!==true||enrollment.model_launch_authorized!==false)||
+          (gateway||qualification)&&enrollment.unconfirmed_server_id!==undefined||task.status!=='draft'||task.review!=null||value.review_digest!==null||
           preflight?.ready_for_review!==true||preflight.ready_for_execution!==false||
           typeof enrollment.review_digest!=='string'||!/^[0-9a-f]{64}$/.test(enrollment.review_digest)||
           typeof task.plan_digest!=='string'||!/^[0-9a-f]{64}$/.test(task.plan_digest)||
           !Array.isArray(enrollment.nodes)||enrollment.nodes.length!==2||!Array.isArray(task.plan?.nodes)||task.plan.nodes.length!==2||
-          !qualification&&!task.plan.nodes.some(node=>node.server_id===enrollment.unconfirmed_server_id))throw invalid()
+          !qualification&&!gateway&&!task.plan.nodes.some(node=>node.server_id===enrollment.unconfirmed_server_id))throw invalid()
         for(const role of ['prefill','decode']){
           const node=task.plan.nodes.find(node=>node.role===role),profile=enrollment.nodes.find(row=>row?.role===role)
           if(!node||!profile||profile.purpose!==enrollment.purpose||profile.schema!==1||profile.task_id!==task.id||profile.server_id!==node.server_id||
@@ -2566,7 +2568,9 @@ window.__ModuleLoader__.load({
             JSON.stringify(profile.plan)!==JSON.stringify(task.plan)||JSON.stringify(profile.recipe?.node)!==JSON.stringify(node)||
             typeof profile.model_path!=='string'||profile.recipe.model_path!==profile.model_path||
             !Array.isArray(profile.recipe.material?.commands?.[role]))throw invalid()
-          if(profile.recipe.pd_aux_protocol!==task.plan.pd_aux_protocol)throw invalid()
+          if(profile.recipe.pd_aux_protocol!==task.plan.pd_aux_protocol||profile.recipe.pd_dp_protocol!==task.plan.pd_dp_protocol)throw invalid()
+          if(gateway&&(profile.requires_site_approval!==true||profile.model_launch_authorized!==false||!evidenceSha(profile.dp_material_sha256)||
+            profile.dp_material_sha256!==value.preflight.cross_dp_review?.material_sha256||profile.recipe.dp_gateway_profile_sha256!==undefined))throw invalid()
           if(task.plan.pd_aux_protocol!==undefined){
             const sources=profile.recipe.head_slice_sources
             if(task.plan.pd_aux_protocol!=='source_rank_v1'||!sources||Object.keys(sources).length!==3||
@@ -2622,8 +2626,12 @@ window.__ModuleLoader__.load({
         managed_rdma_model_runtime:'两端受管 RDMA 模型的启动身份',auxiliary_buffers:'辅助缓冲区的实际收发',
         remote_write_range:'发送端实际写入范围',receiver_mr_generation:'Decode 接收内存的注册代次',
         state_write_target:'附加状态的写入目标',auxiliary_write_target:'辅助数据的写入目标'})
-      function verifiedTransfer(value,transport,auxProtocol){
+      function verifiedTransfer(value,transport,auxProtocol,dpProtocol){
         if(value?.status!=='verified'||!Number.isInteger(value.verified_ranks)||value.verified_ranks<1||value.verified_ranks>8)return false
+        if(dpProtocol!==undefined||value.pd_dp_protocol!==undefined)return dpProtocol==='attention_dp2_gateway_v1'&&value.pd_dp_protocol===dpProtocol&&
+          transport==='ssh_tcp'&&value.transport===transport&&auxProtocol===undefined&&value.prefill_ranks===1&&value.verified_ranks===1&&
+          [value.prefill_group,value.decode_group].every(group=>group===0||group===1)&&Number.isSafeInteger(value.kv_bytes)&&value.kv_bytes>0&&
+          Number.isInteger(value.aux_buffers)&&value.aux_buffers>0&&value.aux_buffers<=128
         if(auxProtocol!==undefined||value.pd_aux_protocol!==undefined||value.auxiliary_source_ranks_by_target!==undefined){
           const edges=value.completed_slices,groups=value.auxiliary_source_ranks_by_target
           if(auxProtocol!=='source_rank_v1'||value.pd_aux_protocol!==auxProtocol||transport!=='ssh_tcp'||
@@ -2707,8 +2715,8 @@ window.__ModuleLoader__.load({
         }
         return details.length?' · '+details.join(' · '):''
       }
-      function transferVerification(value,prefixEnabled,transport,auxProtocol){
-        const verified=verifiedTransfer(value,transport,auxProtocol)
+      function transferVerification(value,prefixEnabled,transport,auxProtocol,dpProtocol){
+        const verified=verifiedTransfer(value,transport,auxProtocol,dpProtocol)
         const reason=value?.status==='unconfirmed'&&Object.hasOwn(transferReasons,value.reason)&&transferReasons[value.reason]
         const role=value?.role==='prefill'?'Prefill':value?.role==='decode'?'Decode':null
         const completeSlices=verified&&value.transport!=='rdma'&&Array.isArray(value.completed_slices)
@@ -2720,6 +2728,7 @@ window.__ModuleLoader__.load({
           typeof e.content_matched==='boolean'&&typeof e.destination_matched==='boolean'&&(!e.content_matched||e.destination_matched))
         return h('p',null,T(verified?'逐 rank 传输已核验':'逐 rank 传输待核验'),
           reason&&' · '+reason,role&&' · '+role,
+          verified&&dpProtocol&&' · Prefill DP '+value.prefill_group+' → Decode DP '+value.decode_group+' · KV '+value.kv_bytes+' B',
           reason&&value.reason==='unequal_head_slices_unconfirmed'&&Array.isArray(value.prefill_slice_calls)&&value.prefill_slice_calls.length>0&&value.prefill_slice_calls.every(r=>r&&Number.isInteger(r.rank)&&r.rank>=0&&r.rank<8&&Number.isSafeInteger(r.calls)&&r.calls>0&&r.calls<=8192)&&' · '+
             T('进入头切片发送函数的 Prefill rank / 次数')+' '+value.prefill_slice_calls.map(r=>r.rank+' / '+r.calls).join(', '),
           reason&&value.reason==='unequal_head_slices_unconfirmed'&&Array.isArray(value.decode_committed_ranks)&&value.decode_committed_ranks.length>0&&value.decode_committed_ranks.every((n,i)=>n===i)&&' · '+T('本请求已提交的 Decode rank')+' '+value.decode_committed_ranks.join(', '),
@@ -2765,12 +2774,12 @@ window.__ModuleLoader__.load({
           plan.ray_online_serving===true&&' · '+T('Ray 请求协议')+' '+T(plan.ray_online_protocol==='ray-chat-sse-v1'?'聊天消息':'文本补全'),
           plan.ray_online_serving===true&&' · '+T('每个 Ray 运行最多登记 4096 次尝试，含撤回。用满后须排空并启动新运行。'))
       }
-      function formalPDRun(run,prefixEnabled,transport,auxProtocol){
+      function formalPDRun(run,prefixEnabled,transport,auxProtocol,dpProtocol){
         if(!run||!jobId(run.run_id))return null
-        const accepted=run.request_verified===true&&verifiedTransfer(run.transfer_verification,transport,auxProtocol)&&jobId(run.request_id)&&evidenceSha(run.evidence_sha256)
+        const accepted=run.request_verified===true&&verifiedTransfer(run.transfer_verification,transport,auxProtocol,dpProtocol)&&jobId(run.request_id)&&evidenceSha(run.evidence_sha256)
         return h('section',{'aria-label':T('正式请求验收')},h('h4',null,T('正式请求验收')),
           h('p',null,T(accepted?'本次模型请求已通过验收':'本次模型请求待验收'),' · ',T(accepted?'请求编号':'运行编号'),' ',h('code',null,accepted?run.request_id:run.run_id)),
-          transferVerification(run.transfer_verification,prefixEnabled,transport,auxProtocol),
+          transferVerification(run.transfer_verification,prefixEnabled,transport,auxProtocol,dpProtocol),
           run.restored_roles&&h('p',null,T('节点恢复记录'),' · Prefill '+T(run.restored_roles.prefill===true?'已确认':'未确认'),
             ' · Decode '+T(run.restored_roles.decode===true?'已确认':'未确认')))
       }
@@ -2805,7 +2814,7 @@ window.__ModuleLoader__.load({
           h('p',null,'HTTP 200 · ',sample.http.model,' · ',h('code',null,sample.request_id)),
           ...['prefill','decode'].map(role=>h('p',{key:role},(role==='prefill'?'Prefill':'Decode')+' · '+T(
             sample[role]?.status==='collected'?'已保存站点回执':sample[role]?'未确认':'等待观测'))),
-           transferVerification(sample.transfer_verification,task.plan.pd_decode_radix_cache,task.plan.pd_transport,task.plan.pd_aux_protocol),
+           transferVerification(sample.transfer_verification,task.plan.pd_decode_radix_cache,task.plan.pd_transport,task.plan.pd_aux_protocol,task.plan.pd_dp_protocol),
           aux&&h('p',null,T(matched?'辅助 TCP 缓冲区已逐项匹配':'辅助 TCP 缓冲区尚未确认'),
             matched&&(' · '+T('{ranks} 个 rank，{buffers} 个缓冲区，{bytes} 字节')
               .replace('{ranks}',aux.ranks).replace('{buffers}',aux.buffers).replace('{bytes}',aux.payload_bytes))),
@@ -2833,6 +2842,7 @@ window.__ModuleLoader__.load({
         const [decodePrefix,setDecodePrefix]=useState(false)
         const [rankedAux,setRankedAux]=useState(false)
         const [attentionDP,setAttentionDP]=useState(false),[dpPorts,setDPPorts]=useState({prefill:'31004',decode:'31004'})
+        const [dpProtocol,setDPProtocol]=useState('attention_dp2_tcp_v1')
         const [concurrentEvidence,setConcurrentEvidence]=useState(false)
         const [pageSize,setPageSize]=useState(1)
         const [onlinePD,setOnlinePD]=useState(false),[onlineLimits,setOnlineLimits]=useState({max_concurrency:'2',max_new_tokens:'32',duration_seconds:'1800'})
@@ -2856,6 +2866,7 @@ window.__ModuleLoader__.load({
         const canSelectDP=mode==='sglang_pd'&&pdTransport==='ssh_tcp'&&musaPair&&!recordParallel&&
           [left,right].every(row=>numberList(row.gpus).length===2)
         const selectedDP=canSelectDP&&attentionDP
+        useEffect(()=>{if(!selectedDP)setDPProtocol('attention_dp2_tcp_v1')},[selectedDP])
         useEffect(()=>{if(!canSelectDP)setAttentionDP(false)},[canSelectDP])
         const prefixSupported=!selectedDP&&mode==='sglang_pd'&&pdTransport==='ssh_tcp'&&!recordParallel&&numberList(left.gpus).length===numberList(right.gpus).length
         const p=numberList(left.gpus).length,d=numberList(right.gpus).length
@@ -2898,7 +2909,7 @@ window.__ModuleLoader__.load({
           let tuning={}
           if(mode==='vllm_ray'&&raySite)tuning={ray_site:raySite}
           else if(mode==='vllm_ray'&&rayLayout)tuning={ray_parallel:rayLayout}
-          else if(selectedDP)tuning={pd_dp_protocol:'attention_dp2_tcp_v1',max_concurrency:1,
+          else if(selectedDP)tuning={pd_dp_protocol:dpProtocol,max_concurrency:1,
             ...(memoryFraction!==''?{pd_memory_fraction:Number(memoryFraction)}:{})}
           else if(mode==='sglang_pd'&&recordParallel)tuning={pd_parallel:parallel}
           else if(mode==='sglang_pd'&&memoryFraction!=='')tuning={pd_memory_fraction:Number(memoryFraction)}
@@ -2961,7 +2972,11 @@ window.__ModuleLoader__.load({
               if(enrollment&&siteChecks&&(siteChecks.some(row=>row.inventory!=='verified')||
                 enrollment.unconfirmed_server_id&&!siteChecks.some(row=>row.server_id===enrollment.unconfirmed_server_id&&row.admission==='unconfirmed')))
                 throw new Error(T('返回的节点登记配方与本次草稿不一致。请重新审阅。'))
-              const canStart=!value.task.plan?.pd_dp_protocol&&value.task.status==='draft'&&value.preflight?.ready_for_execution===true&&
+              const protocol=draft.plan?.pd_dp_protocol,scope=value.task.review?.scope
+              const gatewayApproved=protocol==='attention_dp2_gateway_v1'&&siteChecks?.every(row=>row.inventory==='verified'&&row.admission==='verified')&&
+                evidenceSha(scope?.dp_material_sha256)&&scope.dp_material_sha256===value.preflight.cross_dp_review?.material_sha256&&
+                draft.plan.nodes.every(node=>scope.nodes?.some(row=>row.role===node.role&&row.server_id===node.server_id&&evidenceSha(row.dp_gateway_profile_sha256)))
+              const canStart=(!protocol||gatewayApproved)&&value.task.status==='draft'&&value.preflight?.ready_for_execution===true&&
                 value.preflight.ready_for_review===true&&typeof value.review_digest==='string'&&
                 /^[0-9a-f]{64}$/.test(value.review_digest)&&value.task.review?.digest===value.review_digest
               setResult({...value.preflight,plan:value.task.plan,siteChecks,enrollment,reviewedTask:canStart?value.task:null,
@@ -3007,7 +3022,8 @@ window.__ModuleLoader__.load({
             nodeForm(left,setLeft,mode==='sglang_pd'?'prefill':'head'),nodeForm(right,setRight,mode==='sglang_pd'?'decode':'worker'),
             canSelectDP&&h('label',{className:'infra-check'},h('input',{type:'checkbox',checked:selectedDP,disabled:busy,
               onChange:e=>{setAttentionDP(e.target.checked);setResult(null)}}),T('审阅双组 Attention DP 单请求配方')),
-            selectedDP&&h('p',{className:'infra-meta'},T('两端各用两张 MUSA 卡，每组一卡。按一个请求核对纯 KV；站点采集器核验前仅供审阅。')),
+            selectedDP&&h('label',null,T('双组请求验收方式'),h('select',{value:dpProtocol,disabled:busy,onChange:e=>{setDPProtocol(e.target.value);setResult(null)}},
+              h('option',{value:'attention_dp2_tcp_v1'},T('仅审阅诊断配方')),h('option',{value:'attention_dp2_gateway_v1'},T('使用已登记的双端网关')))),
             selectedDP&&['prefill','decode'].map(role=>h('label',{key:role},role+' · '+T('本机分布式初始化端口'),
               h('input',{type:'number',min:1024,max:65535,required:true,value:dpPorts[role],disabled:busy,
                 onChange:e=>{setDPPorts({...dpPorts,[role]:e.target.value});setResult(null)}}))),
@@ -3043,13 +3059,13 @@ window.__ModuleLoader__.load({
             crossDPDetails(result.cross_dp_review),
             siteReviewDetails(result.siteChecks),
             !result.approval&&result.plan?.pd_decode_radix_cache===true&&h('p',null,T('本方案启用 Decode 设备前缀缓存')),
-            result.plan?.pd_dp_protocol==='attention_dp2_tcp_v1'&&h('p',null,T('审阅双组 Attention DP 单请求配方')),
+            result.plan?.pd_dp_protocol&&h('p',null,T(result.plan.pd_dp_protocol==='attention_dp2_gateway_v1'?'使用已登记的双端网关':'仅审阅诊断配方')),
             result.plan?.pd_page_size>1&&h('p',null,T('每个 KV 页的 token 数')+' '+result.plan.pd_page_size),
             result.plan?.pd_aux_protocol==='source_rank_v1'&&h('p',null,T('按来源核对两个 Prefill rank 写入同一 Decode rank 的数据')),
             !result.approval&&onlineRunScope(result.plan),
-            result.enrollment&&h('section',{className:'infra-evidence'},h('h4',null,T(result.enrollment.purpose==='rdma_model_deployment'?'受管 RDMA 模型的节点登记配方':result.enrollment.purpose?'RDMA 资格实验配方':'待登记的站点配方')),
+            result.enrollment&&h('section',{className:'infra-evidence'},h('h4',null,T(result.enrollment.purpose==='attention_dp_gateway_enrollment'?'双端网关登记配方':result.enrollment.purpose==='rdma_model_deployment'?'受管 RDMA 模型的节点登记配方':result.enrollment.purpose?'RDMA 资格实验配方':'待登记的站点配方')),
               !result.siteChecks&&result.enrollment.unconfirmed_server_id&&h('p',null,T('首个未确认节点')+' · '+result.enrollment.unconfirmed_server_id),
-              h('p',null,T(result.enrollment.purpose==='rdma_model_deployment'?'请两端管理员分别审批配方中的 VF、模型镜像和传输库，登记完成后重新审阅启动。':result.enrollment.purpose?'该配方仅用于 RDMA 资格容器。站点管理员须另行批准所列 VF、镜像和库，完成后核对容器回收。':'将各自的配方交给对应节点的管理员，补齐现场字段后重新审阅。')),
+              h('p',null,T(result.enrollment.purpose==='attention_dp_gateway_enrollment'?'各端管理员登记固定网关后，请重新预检本草稿。':result.enrollment.purpose==='rdma_model_deployment'?'请两端管理员分别审批配方中的 VF、模型镜像和传输库，登记完成后重新审阅启动。':result.enrollment.purpose?'该配方仅用于 RDMA 资格容器。站点管理员须另行批准所列 VF、镜像和库，完成后核对容器回收。':'将各自的配方交给对应节点的管理员，补齐现场字段后重新审阅。')),
               h('code',null,'SHA256 '+result.enrollment.review_digest),
               ...result.enrollment.nodes.map(profile=>btn(T('下载节点登记配方')+' · '+profile.role+' · '+profile.server_id,
                 ()=>saveComparisonJSON(profile,'pilot-pd-'+profile.role+'-'+profile.task_id+'.json'),busy,false,{key:profile.role}))),
