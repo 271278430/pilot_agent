@@ -46,7 +46,7 @@ Linux 管理员可从同一固定运行包为站点已有的控制、观察与�
 3. **单节点 rank 与显存采样已通过离线验收。** 节点用 SGLang 的 TP rank、容器内进程身份及两次驻卡观测交叉核对物理卡。加载、预热、生成分别记录逐卡最大观测占用、采样窗口、成功与失败次数、最长采样间隙。Host 从原件复算，任务回执与同条件推荐共用结果。旧回执可继续查看阶段末剩余显存。模拟设备覆盖卡序不同、rank 对调、进程更换、缺测和摘要不符。[节点采集回归](../tests/test_remote_fleet_lifecycle.py) · [回执与推荐回归](../tests/test_capacity_calibration.py)
 4. **已接通校准后的部署试跑。** 在受支持的 SGLang 调度进程就绪时读取基础卷积与 SSM 张量的实际分配，按原进程绑定到 rank 和物理卡。加载与预热阶段复核同一份封存记录。各 rank、各阶段、目标批次及显存余量满足条件后，为该布局生成普通部署申请。Owner 单独批准试跑。隔离 Host 对单卡与 TP2 依次走完校准、重新审批、启动、质量检查、预热、计时、交付和回收。[校准至部署回归](../tests/test_deployment_advice.py)
 5. **已接通同负载选型和留档。** 从独立作业原件核对模型、镜像、物理设备、配额和请求协议，按计时请求的重叠区间核验客户端峰值并发。候选全部测完后按目标比较，持平或均未达到首 token 时限时保留实际结果。Owner 可把结论保存在本机，选择分享给指定任务会话，亦可撤销。读取时复核原始证据。35B、397B、设备级高水位、跨节点比较和持续并发的现场结论均须另行验收。[布局实测与归档](../tests/test_inference_metrics.py) · [跨任务结论](../src/pilot_infra/deployment_decision.py)
-6. **启动失败也要结算。** Windows 虚拟环境下核对实际 Worker 的 PID 与创建时间；原作业未确认时先恢复。校准容器在回收前保存与该代次绑定的退出码、OOM 状态及有界日志。对可观测的 cgroup v2 容器，节点在校准期间保留首次和最后一次采样。Host 核对容器代次后可复算 PID 限额拒绝和 OOM kill 的新增次数。没有覆盖失败时刻的采样时，只能定位到已观测的时间段。Host 私下保留原件，界面只展示核对后的诊断；原件变动不影响已单独确认的清理结果。已终态并撤权的校准任务可随临时资产一并退役。[容量与退役回归](../tests/test_capacity_calibration.py) · [节点生命周期](../tests/test_remote_fleet_lifecycle.py)
+6. **启动失败也要结算。** Windows 虚拟环境下核对实际 Worker 的 PID 与创建时间；原作业未确认时先恢复。校准容器在回收前保存与该代次绑定的退出码、OOM 状态及有界日志。对可观测的 cgroup v2 容器，节点在校准期间保留首次和最后一次采样。Host 核对容器代次后可复算 PID 限额拒绝和 OOM kill 的新增次数。没有覆盖失败时刻的采样时，只能定位到已观测的时间段。Host 私下保留原件，界面只展示核对后的诊断；原件变动不影响已单独确认的清理结果。已终态并撤权的校准任务可随临时资产一并退役。同一镜像以新名称重新登记时，Pilot 可将核验过的原加载器线程故障用于一次串行复测建议。原镜像内容、运行库、驱动、模型、GPU、启动代次、工作负载和配额均须匹配，复测使用新审批。[容量与退役回归](../tests/test_capacity_calibration.py) · [节点生命周期](../tests/test_remote_fleet_lifecycle.py)
 
 支持的 MUSA 校准按冻结版本核对原生分配器。每个调度进程在三个检查点读取同一物理卡的分配与预留计数，Host 用进程身份、设备驻留记录、检查点时间窗和密封原件复算。源码、版本、设备或计数不符时保留缺测。现有其他版本的镜像仍可校准状态池并读取整卡样本。[官方分配器源码](https://github.com/MooreThreads/torch_musa/blob/3a020f07263269f6925d615ad3e245c3e5cc0366/torch_musa/core/memory.py) · [校准回归](../tests/test_capacity_calibration.py)
 
@@ -117,7 +117,7 @@ Linux 管理员可从同一固定运行包为站点已有的控制、观察与�
 
 没有可提交方案时，第 30 项还可核对原精度单节点驻留的容量差额。Pilot 从完整模型清单求权重文件字节数，从最新整机观测求策略内物理显存，按指定卡数选择显存最大的卡计算上界。Web、CLI 和 Agent 可核对清单来源、节点、卡数及两项容量。Owner 还可根据同次完整整机观测，按每张卡的实际容量计算仅存放一份权重至少需要几张卡。如果整机仍放不下，则显示总容量缺口。该下限供审阅节点策略时参考，实际并行度取决于模型和引擎。KV、运行时、跨节点分片与卸载各需另算。
 
-第 04、05、06 项的跨 DP 实现限定在固定 SGLang 0.5.17、双端各两个单卡 Attention DP 组、BF16 纯 KV 和一次请求。Owner 可核对每个角色的源码、物理卡分组及启动参数。原生函数回放证实，两个 Decode 组都可能登记为本地 rank 0；选错 Prefill 时，Decode 仍可能提交输出。诊断配方分别观察真实传输、目标内容、提交和未选组。在独立核对 SSH 通道两端、运行中加载的配方和正式模型前，草稿保留在待审阅状态。[角色配方](../tests/test_pd_runtime_recipe.py) · [原函数回放](../tests/test_pd_official_dp_routing.py) · [站点观察](../tests/test_pd_attention_dp_runtime.py)
+第 04、05、06 项的跨 DP 实现限定在固定 SGLang 0.5.17、双端各两个单卡 Attention DP 组、BF16 纯 KV 和一次请求。Owner 可核对每个角色的源码、物理卡分组及启动参数。原生函数回放证实，两个 Decode 组都可能登记为本地 rank 0；选错 Prefill 时，Decode 仍可能提交输出。诊断配方分别核对原生传输调用、目标内容、提交和未选组。在支持 MTML 2.4.0 的节点，观察端将 PCI 地址与硬件 UUID 分别记录，逐卡对比请求前后两次归属。在独立核对 SSH 通道两端、运行中加载的配方和正式模型前，草稿保留在待审阅状态。[角色配方](../tests/test_pd_runtime_recipe.py) · [原函数回放](../tests/test_pd_official_dp_routing.py) · [站点观察](../tests/test_pd_attention_dp_runtime.py)
 
 第 07 项的 Prefill 上下文并行需另选引擎。SGLang 1.0.0 的非 DSA DeepSeek MLA 有实验性实现，上游列出的验证组合是 Hopper、FA3、单请求、DeepEP 和 EP=TP。该实现可从各 rank 的实际位置和 latent KV 的 all-gather 取证。Pilot 当前尚缺这套版本适配和对应硬件验收。[版本化发布文件](https://pypi.org/project/sglang/1.0.0/#files) · [模型约束](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/srt/arg_groups/model_overrides/deepseek_v2.py#L208) · [位置与通信](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/srt/layers/cp/zigzag.py#L499)
 

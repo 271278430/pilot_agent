@@ -34,7 +34,7 @@ Python 测试脚本：158；Node 测试脚本：24；辅助脚本：11。
 - [test_delivery_analysis.py](test_delivery_analysis.py)：2 个测试定义；Ensure the evidence report cannot hide failures or overstate certainty.
 - [test_delivery_engine_assets.py](test_delivery_engine_assets.py)：2 个测试定义；Model version evidence covers the tokenizer assets actually used by inference.
 - [test_delivery_terminal.py](test_delivery_terminal.py)：2 个测试定义
-- [test_deployment_advice.py](test_deployment_advice.py)：46 个测试定义；Exercise the normal fleet selection entry point and its hand-off to resource review.
+- [test_deployment_advice.py](test_deployment_advice.py)：47 个测试定义；Exercise the normal fleet selection entry point and its hand-off to resource review.
 - [test_deployment_knowledge.py](test_deployment_knowledge.py)：17 个测试定义
 - [test_deployment_scope.py](test_deployment_scope.py)：10 个测试定义；Release manifests must reject user/model/private paths before SSH access.
 - [test_directory_readmes.py](test_directory_readmes.py)：4 个测试定义；Directory inventories and Git exclusions must follow the published tree.
@@ -87,7 +87,7 @@ Python 测试脚本：158；Node 测试脚本：24；辅助脚本：11。
 - [test_operator_experiment.py](test_operator_experiment.py)：10 个测试定义
 - [test_parallel_layout.py](test_parallel_layout.py)：32 个测试定义
 - [test_pd_attention_dp_native.py](test_pd_attention_dp_native.py)：2 个测试定义
-- [test_pd_attention_dp_runtime.py](test_pd_attention_dp_runtime.py)：3 个测试定义
+- [test_pd_attention_dp_runtime.py](test_pd_attention_dp_runtime.py)：7 个测试定义
 - [test_pd_baseline_report.py](test_pd_baseline_report.py)：11 个测试定义；Authenticated single-node A/B reports, draft ownership, launch timing and weight continuity.
 - [test_pd_batch_comparison.py](test_pd_batch_comparison.py)：6 个测试定义
 - [test_pd_container.py](test_pd_container.py)：22 个测试定义；Exercise the real subprocess and HTTP boundary using CPU fixture packages in place of SGLang.
@@ -98,7 +98,7 @@ Python 测试脚本：158；Node 测试脚本：24；辅助脚本：11。
 - [test_pd_model_transport_ports.py](test_pd_model_transport_ports.py)：11 个测试定义
 - [test_pd_model_verification.py](test_pd_model_verification.py)：4 个测试定义；Owner weight verification reads the registered model once for a pair of runs.
 - [test_pd_node_submission.py](test_pd_node_submission.py)：9 个测试定义
-- [test_pd_official_dp_routing.py](test_pd_official_dp_routing.py)：2 个测试定义；Replay DP2 routing and Mooncake frames from the published SGLang 0.5.17 wheel.
+- [test_pd_official_dp_routing.py](test_pd_official_dp_routing.py)：3 个测试定义；Replay DP2 routing and Mooncake frames from the published SGLang 0.5.17 wheel.
 - [test_pd_owned_run.py](test_pd_owned_run.py)：13 个测试定义；Contract checks for pre-provisioned, trial-only container driving and resource settlement.
 - [test_pd_parallel_trace.py](test_pd_parallel_trace.py)：8 个测试定义
 - [test_pd_peer_data.py](test_pd_peer_data.py)：9 个测试定义
@@ -119,7 +119,7 @@ Python 测试脚本：158；Node 测试脚本：24；辅助脚本：11。
 - [test_pd_site_dp_sources.py](test_pd_site_dp_sources.py)：11 个测试定义
 - [test_pd_site_lane.py](test_pd_site_lane.py)：4 个测试定义；Bind the CPU echo to a reviewed task, two original carriers and both byte directions.
 - [test_pd_site_model_elf.py](test_pd_site_model_elf.py)：7 个测试定义
-- [test_pd_site_observer.py](test_pd_site_observer.py)：10 个测试定义；Exercise the observer RPC against local enrollments and its original capture.
+- [test_pd_site_observer.py](test_pd_site_observer.py)：11 个测试定义；Exercise the observer RPC against local enrollments and its original capture.
 - [test_pd_site_observer_store.py](test_pd_site_observer_store.py)：21 个测试定义；Local SQLite enrollment, real loopback HTTP and recovery of site observer evidence.
 - [test_pd_site_overlay.py](test_pd_site_overlay.py)：2 个测试定义；Run the same candidate source guard as the engine against real Python import resolution.
 - [test_pd_site_packages.py](test_pd_site_packages.py)：3 个测试定义；Freeze the per-node package source and budget, and exercise the site's offline cache.

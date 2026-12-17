@@ -175,6 +175,7 @@ FILES = {
     "pd_site_dp_sources.py": "核验站点已审批用途、角色清单与原中继，从容器导出固定源码供审阅。",
     "pd_attention_dp_sources.py": "保存双组 Attention DP 发行版本、原件和诊断配方的固定摘要。",
     "pd_attention_dp.py": "为两个角色生成请求路由、KV 读写与 Decode 提交的诊断补丁。",
+    "pd_site_mtml.py": "通过 MTML 2.4.0 核对 PCI 设备的硬件 UUID，供站点复核实际参与和空闲的卡。",
     "pd_attention_dp_native.py": "核验原生传输初始化、进程代次以及实际监听套接字。",
     "pd_attention_dp_runtime.py": "独立采集双组请求窗口，对照物理设备、监听端点、发送和提交。",
     "test_pd_attention_dp_runtime.py": "验证双组采集、空闲组归属以及进程或监听套接字发生变化时的拒绝。",
