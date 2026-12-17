@@ -269,16 +269,27 @@ class PDSiteObserver:
         fields = {"route_pid", "rank_pids", "engine_uid", "parallel", "loaded_sources"}
         if "dp_capture_sources" in frozen:
             from .fleet_worker import digest
-            from .pd_attention_dp_sources import attention_dp_candidate_sources
+            from .pd_attention_dp_sources import (
+                ATTENTION_DP_WHEEL,
+                attention_dp_candidate_sources,
+                attention_dp_sources,
+            )
             from .pd_participants import reviewed_node_partition
 
-            if (type(source) is not dict or set(source) != fields | {"rank_endpoints", "review_scope"}
+            if (type(source) is not dict or set(source) - {"rank_native"} != fields | {"rank_endpoints", "review_scope", "dp_review_material"}
                     or frozen.get("pd_dp_protocol") != "attention_dp2_tcp_v1" or source["loaded_sources"] != frozen["dp_capture_sources"]
                     or source["loaded_sources"] != attention_dp_candidate_sources(scope["role"])
                     or source["parallel"] != {"tp": 2, "dp": 2, "pp": 1} or any(type(v) is not int for v in source["parallel"].values())
                     or type(source["review_scope"]) is not dict or digest(source["review_scope"]) != scope["review_digest"]
                     or source["review_scope"].get("plan_digest") != scope["plan_digest"]):
                 raise ValueError("DP2 role, sources or approved worker generation differ")
+            material = source["dp_review_material"]
+            if (type(material) is not dict or digest(material) != source["review_scope"].get("dp_material_sha256")
+                    or material.get("plan_digest") != scope["plan_digest"] or material.get("protocol") != frozen["pd_dp_protocol"]
+                    or material.get("upstream_wheel_sha256") != ATTENTION_DP_WHEEL
+                    or material.get("upstream_sources") != {role: attention_dp_sources(role) for role in ("prefill", "decode")}
+                    or material.get("candidate_sources") != {role: attention_dp_candidate_sources(role) for role in ("prefill", "decode")}):
+                raise ValueError("DP2 diagnostic sources differ from the original Host review")
             rows = [r for r in source["review_scope"]["nodes"] if type(r) is dict and all(r.get(k) == scope[k]
                     for k in ("server_id", "role", "node_identity", "image_digest", "model_digest", "executor_epoch"))]
             node = {"server_id": scope["server_id"], "role": scope["role"], "gpu_ids": info["gpu_ids"]}
@@ -287,6 +298,7 @@ class PDSiteObserver:
             if scope["role"] == "prefill" and any(prefill_state_requirements(rows[0]["pd_state_manifest"], scope, info["gpu_ids"]).values()):
                 raise ValueError("DP2 capture requires a pure KV model")
             return {**{k: source[k] for k in fields | {"rank_endpoints"}}, "scope": scope, "gpu_ids": info["gpu_ids"],
+                    **({"rank_native": source["rank_native"]} if "rank_native" in source else {}),
                     "pd_dp_protocol": frozen["pd_dp_protocol"], "engine_watch": info["watch"], "engine_netns": info["netns"],
                     "engine_identity": info["identity"], "acceptance_probe_id": frozen["acceptance_probe_id"], "lease_deadline": frozen["lease_deadline"]}
         prefill = scope["role"] == "prefill"

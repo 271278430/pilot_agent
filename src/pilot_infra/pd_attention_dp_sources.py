@@ -4,6 +4,7 @@ ATTENTION_DP_WHEEL = "14f5aed92a0243e0bf5b1e0cc2617295bc21f56687feb2c01a7a8eb768
 
 ENGINE = "srt/distributed/device_communicators/mooncake_transfer_engine.py"
 ORIGINAL_ENGINE = "14b672668a09728ad09afbe826780657db40641d06a0e0c645c8a70fd5be3054"
+CANDIDATE_ENGINE = "39e7adae20a858a13197e8fc2be15cd2833bb91a611ec5b34fe34426dee3f62c"
 
 _COMMON = {
     ENGINE: ORIGINAL_ENGINE,
@@ -37,11 +38,12 @@ def attention_dp_sources(role):
 
 def attention_dp_candidate_sources(role):
     pins = attention_dp_sources(role)
+    pins[ENGINE] = CANDIDATE_ENGINE
     pins["srt/entrypoints/openai/serving_chat.py"] = "666429ac3e9bb5e93bbe71855adf11c28776cb39facf11095d5f33cb2dde3ac1"
     pins["srt/disaggregation/mooncake/conn.py"], pins[f"srt/disaggregation/{role}.py"] = {
-        "prefill": ("f88c6a6ce749527c5e89c5344389091cc2e839b432f20d4b7fd0bce7aea1c78c",
+        "prefill": ("53580848204a7c436ac5e57c35373b7fe3043f1531d30de43b5330292c5524ec",
                     "42aecc170351749a78dcfe824aa0d063502b0fcd216623ce9c2c1c723f36eb63"),
-        "decode": ("c66b0387335806dc8fa6486ecc274f856bad1b685d7b8ca83d3381375e498323",
+        "decode": ("c4e120dbe634cb681389323033ccc36425af540414307d0b7d9f8389f190069a",
                    "b5c44cedbb7c7dcbe337c2a07a3146a0401e90c73819d2a363a63037b0e36d11"),
     }[role]
     return pins

@@ -7,10 +7,18 @@ import time
 from pathlib import Path
 
 from .fleet_worker import calibration_process_memory
+from .pd_attention_dp_native import native_listener_identity, observed_native_listeners
 from .pd_attention_dp_sources import attention_dp_candidate_sources
 from .pd_site_capture import _SiteCapture, _write_once
 from .pd_site_content import valid_content
 from .pd_site_decode import verify_sender_watermarks
+from .pd_site_mtml import (
+    MTML_VERSION,
+    PCI_SBDF,
+    musa_pci_sbdf,
+    physical_device_uuids,
+    valid_device_uuid,
+)
 from .pd_site_runtime import _role_holds_socket, runtime_watch, validate_watch
 
 
@@ -63,17 +71,31 @@ def observe_attention_dp_processes(binding, endpoints):
     def sample():
         devices, memory = calibration_process_memory("musa")
         selected = [devices[gpu] for gpu in gpus]
+        addresses = {gpu: musa_pci_sbdf(identity) for gpu, identity in devices.items()}
+        if len(set(addresses.values())) != len(addresses):
+            raise ValueError("MUSA driver inventory has duplicate PCI devices")
+        uuids = physical_device_uuids([addresses[gpu] for gpu in gpus])
         if {pid for pid, allocations in memory.items() if allocations.keys() & set(selected)} != set(pids):
             raise ValueError("One GPU process per reviewed DP2 device is required")
         ranks = []
-        for rank, (pid, gpu, uid, endpoint) in enumerate(zip(pids, gpus, selected, endpoints, strict=True)):
-            if set(memory[pid]) != {uid}:
+        for rank, (pid, gpu, allocation, endpoint) in enumerate(zip(pids, gpus, selected, endpoints, strict=True)):
+            if set(memory[pid]) != {allocation}:
                 raise ValueError("Worker is not resident exclusively on its assigned physical device")
             inode = _listener(proc, pid, endpoint)
             if [p for p in watch["role_pids"] if _role_holds_socket(proc, [p], inode)] != [pid]:
                 raise ValueError("DP2 manager endpoint belongs to a different process")
-            ranks.append({"rank": rank, "gpu_id": gpu, "gpu_uuid": uid, "host_pid": pid,
-                          "endpoint": list(endpoint), "socket_inode": int(inode)})
+            row = {"rank": rank, "gpu_id": gpu, "pci_sbdf": addresses[gpu], "gpu_uuid": uuids[rank], "host_pid": pid,
+                   "endpoint": list(endpoint), "socket_inode": int(inode)}
+            if "rank_native" in binding:
+                native = binding["rank_native"]
+                if (type(native) is not list or len(native) != 2 or type(native[rank]) is not dict
+                        or set(native[rank]) != {"initialization", "native_lines"}
+                        or native[rank]["initialization"].get("gpu_id") != rank):
+                    raise ValueError("Incomplete per-process native engine enrollment")
+                row["native_listeners"] = observed_native_listeners(native[rank]["initialization"], binding["scope"]["role"], row,
+                                                                     native[rank]["native_lines"])
+                row["native_init"] = native[rank]["initialization"]
+            ranks.append(row)
         return ranks
 
     with runtime_watch(watch, binding["engine_netns"]) as generation:
@@ -83,7 +105,7 @@ def observe_attention_dp_processes(binding, endpoints):
         ranks = sample()
         if ranks != sample() or generation() != identity or time.time() >= binding["lease_deadline"]:
             raise ValueError("DP2 engine, physical device or listener changed during observation")
-    return {"engine_identity": identity, "ranks": ranks, "request_transport_verified": False}
+    return {"engine_identity": identity, "ranks": ranks, "mtml_version": MTML_VERSION, "request_transport_verified": False}
 
 
 class AttentionDPDiagnosticCapture(_SiteCapture):
@@ -126,36 +148,11 @@ class AttentionDPDiagnosticCapture(_SiteCapture):
                 after = observe_attention_dp_processes(self.frozen, self.frozen["rank_endpoints"])
                 if after != self.before or self.generation() != identity or time.time() >= until:
                     raise ValueError("DP2 rank generation, device or endpoint changed across the request")
-                packets = window["packets"]
-                verify_sender_watermarks(self.frozen, packets, window["watermarks"], allow_empty=True)
-                routes = [p["event"] for p in packets if p["pid"] == self.frozen["route_pid"]]
-                if (len(routes) != 1 or routes[0].get("kind") != "route" or routes[0].get("marker") != self.marker
-                        or routes[0].get("path") != "/v1/chat/completions" or type(routes[0].get("room")) is not int
-                        or not 0 < routes[0]["room"] < 2**64):
-                    raise ValueError("DP2 request lacks a unique forwarded marker and room")
-                ranks = after["ranks"]
-                groups = set()
-                kinds = ({"prefill_bound", "send_content", "kv_written", "aux_sent"} if self.role == "prefill" else
-                         {"metadata_sent", "receive_before", "aux_received", "decode_committed", "received_content"})
-                seen = set()
-                for packet in packets:
-                    if packet["pid"] == self.frozen["route_pid"]:
-                        continue
-                    rank = self.frozen["rank_pids"].index(packet["pid"])
-                    event = packet["event"]
-                    if (event.get("kind") not in kinds or event.get("room") != routes[0]["room"]
-                            or any(type(event.get(k)) is not int for k in ("group", "logical_gpu", "engine_rank", "attention_tp_rank", "room"))
-                            or (event["group"], event["logical_gpu"], event["engine_rank"], event["attention_tp_rank"]) !=
-                            (rank, rank, rank if self.role == "prefill" else 0, 0) or event.get("endpoint") != ranks[rank]["endpoint"]):
-                        raise ValueError("Request datagram does not belong to its enrolled DP2 device and listener")
-                    seen.add(event["kind"])
-                    groups.add(rank)
-                if len(groups) != 1 or seen != kinds:
+                pids = {p["pid"] for p in window["packets"] if p["pid"] != self.frozen["route_pid"]}
+                if len(pids) != 1 or not pids.issubset(self.frozen["rank_pids"]):
                     raise ValueError("Missing or competing attention DP2 request participants")
-                group, = groups
-                if routes[0].get("routed_group") is not None and (type(routes[0]["routed_group"]) is not int or routes[0]["routed_group"] != group):
-                    raise ValueError("DP2 dispatch differs from the forwarded group")
-                result = {**window, "pd_dp_protocol": "attention_dp2_tcp_v1", "before": self.before, "after": after,
+                group = self.frozen["rank_pids"].index(pids.pop())
+                result = {**window, "packets": list(window["packets"]), "pd_dp_protocol": "attention_dp2_tcp_v1", "before": self.before, "after": after,
                           "source_sha256": self.sources, "active_group": group, "formal_acceptance": False,
                           "route_pid": self.frozen["route_pid"], "engine_uid": self.frozen["engine_uid"]}
                 _role_events(result, self.role)
@@ -170,25 +167,41 @@ def _role_events(window, role):
         if not value:
             raise ValueError("Incomplete DP2 request evidence")
     require(window["scope"]["role"] == role and window["formal_acceptance"] is False
+            and type(window["request_id"]) is str and re.fullmatch("[0-9a-f]{32}", window["request_id"])
             and window["pd_dp_protocol"] == "attention_dp2_tcp_v1" and window["source_sha256"] == attention_dp_candidate_sources(role)
             and window["complete"] is True and window["before"] == window["after"]
-            and window["before"]["engine_identity"] == window["engine_identity"])
+            and window["before"]["engine_identity"] == window["engine_identity"] and window["before"]["mtml_version"] == MTML_VERSION
+            and window["before"]["request_transport_verified"] is False)
     packets = window["packets"]
     group = window["active_group"]
     require(type(group) is int and group in (0, 1) and type(packets) is list and 1 <= len(packets) <= 3 * 512)
-    rank = window["before"]["ranks"][group]
-    rank_pids = [r["host_pid"] for r in window["before"]["ranks"]]
-    require(len(rank_pids) == 2 and len({window["route_pid"], *rank_pids}) == 3
+    ranks = window["before"]["ranks"]
+    rank = ranks[group]
+    rank_pids = [r["host_pid"] for r in ranks]
+    require(len(ranks) == 2 and len({window["route_pid"], *rank_pids}) == 3
             and all(type(i) is int and i > 1 for i in [window["route_pid"], *rank_pids])
-            and type(window["engine_uid"]) is int and window["engine_uid"] > 0)
+            and type(window["engine_uid"]) is int and window["engine_uid"] > 0
+            and all(type(r["rank"]) is int and r["rank"] == i and type(r["gpu_id"]) is int and 0 <= r["gpu_id"] <= 127
+                    and type(r["pci_sbdf"]) is str and PCI_SBDF.fullmatch(r["pci_sbdf"]) and valid_device_uuid(r["gpu_uuid"])
+                    and type(r["socket_inode"]) is int and r["socket_inode"] > 0
+                    and type(r["endpoint"]) is list and len(r["endpoint"]) == 2 and str(ipaddress.IPv4Address(r["endpoint"][0])) == r["endpoint"][0]
+                    and type(r["endpoint"][1]) is int and 1 <= r["endpoint"][1] < 65536 for i, r in enumerate(ranks))
+            and all(ranks[0][k] != ranks[1][k] for k in ("gpu_uuid", "pci_sbdf", "gpu_id", "endpoint", "socket_inode")))
+    enrolled_native = "native_listeners" in rank
+    for row in ranks:
+        require(("native_listeners" in row) == ("native_init" in row) == enrolled_native)
+        if enrolled_native:
+            require(row["native_init"]["gpu_id"] == row["rank"]
+                    and row["native_listeners"] == native_listener_identity(row["native_init"], role, row))
     verify_sender_watermarks({"rank_pids": rank_pids, "route_pid": window["route_pid"], "engine_uid": window["engine_uid"]},
                              packets, window["watermarks"], allow_empty=True)
     events = [p["event"] for p in packets if p["pid"] == rank["host_pid"]]
     route, = [p["event"] for p in packets if p["pid"] == window["route_pid"]]
     require(route["kind"] == "route" and route["marker"] == window["request_id"] and route["path"] == "/v1/chat/completions"
             and type(route["room"]) is int and 0 < route["room"] < 2**64 and len(events) == len(packets) - 1
-            and all(e["group"] == group and e["logical_gpu"] == group and e["room"] == route["room"]
-                    and e["endpoint"] == rank["endpoint"] for e in events)
+            and all(all(type(e.get(k)) is int for k in ("group", "logical_gpu", "engine_rank", "attention_tp_rank", "room"))
+                    and (e["group"], e["logical_gpu"], e["engine_rank"], e["attention_tp_rank"], e["room"]) ==
+                    (group, group, group if role == "prefill" else 0, 0, route["room"]) and e["endpoint"] == rank["endpoint"] for e in events)
             and (route["routed_group"] is None or type(route["routed_group"]) is int and route["routed_group"] == group))
     by_kind = {e["kind"]: e for e in events}
     aux_kind = "aux_sent" if role == "prefill" else "aux_received"
@@ -221,6 +234,9 @@ def _role_events(window, role):
             and type(content["rid"]) is str and 0 < len(content["rid"].strip()) <= 128
             and type(transfer["session"]) is str and 0 < len(transfer["session"].strip()) <= 256
             and type(transfer["target_sha256"]) is str and re.fullmatch("[0-9a-f]{64}", transfer["target_sha256"]))
+    if enrolled_native:
+        require(transfer.get("native_init") == rank["native_init"] and rank["native_init"]["session_id"] == rank["native_listeners"]["session_id"]
+                and (role == "prefill" or transfer["session"] == rank["native_listeners"]["session_id"]))
     return route, content["content"], transfer, sorted((e["index"], e["aux"], e["bytes"], e["sha256"]) for e in aux)
 
 
@@ -231,6 +247,7 @@ def compare_attention_dp_windows(prefill, decode):
         if (a["marker"] != b["marker"] or a["room"] != b["room"] or prefill["request_id"] != decode["request_id"]
                 or any(prefill["scope"][k] != decode["scope"][k] for k in ("task_id", "run_id", "plan_digest", "review_digest"))
                 or any(prefill["scope"][k] == decode["scope"][k] for k in ("node_identity", "server_id"))
+                or {r["gpu_uuid"] for r in prefill["before"]["ranks"]} & {r["gpu_uuid"] for r in decode["before"]["ranks"]}
                 or any(route["prefill_group"] is not None and (type(route["prefill_group"]) is not int
                        or route["prefill_group"] != prefill["active_group"]) for route in (a, b))
                 or recv["prefill_group"] != prefill["active_group"] or send["peer"] != recv["endpoint"] or recv["peer"] != send["endpoint"]

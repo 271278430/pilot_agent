@@ -5,9 +5,8 @@ import inspect
 import textwrap
 
 from . import pd_model_transport_ports as ports
-from .pd_attention_dp_sources import ENGINE, ORIGINAL_ENGINE
+from .pd_attention_dp_sources import CANDIDATE_ENGINE, ENGINE, ORIGINAL_ENGINE
 
-CANDIDATE_ENGINE = "39e7adae20a858a13197e8fc2be15cd2833bb91a611ec5b34fe34426dee3f62c"
 _INIT = "        self.initialize(\n"
 _SESSION = "        ).to_host_port_str()\n"
 _BEFORE = """        self._pilot_dp2_native = None
@@ -69,7 +68,7 @@ def instrument_native_engine(original):
     return encoded
 
 
-def observed_native_listeners(facts, role, manager, native_lines, *, proc_root="/proc"):
+def native_listener_identity(facts, role, manager):
     fields = {"role", "gpu_id", "session_id", "initializer_tid", "pid", "start_ticks",
               "pid_ns", "net_ns", "rpc", "data_candidate"}
     if (role not in ports.ROLES or not isinstance(facts, dict) or set(facts) != fields or facts["role"] != role
@@ -77,9 +76,7 @@ def observed_native_listeners(facts, role, manager, native_lines, *, proc_root="
             or not ports._integer(manager.get("host_pid"), 2, 2**31-1)
             or not ports._integer(facts["initializer_tid"], 1, 2**31-1)
             or any(not ports._integer(facts[k], 1) for k in ports.PROCESS_KEYS)
-            or not all(ports._endpoint(facts[k], role) for k in ("rpc", "data_candidate"))
-            or type(native_lines) is not list or len(native_lines) > 8192
-            or any(type(line) is not str or len(line) > 4096 for line in native_lines)):
+            or not all(ports._endpoint(facts[k], role) for k in ("rpc", "data_candidate"))):
         raise ValueError("Incomplete native listener or manager identity")
     rpc, data = facts["rpc"], facts["data_candidate"]
     endpoint = manager.get("endpoint")
@@ -89,11 +86,18 @@ def observed_native_listeners(facts, role, manager, native_lines, *, proc_root="
             or len({rpc["port"], data["port"], endpoint[1]}) != 3
             or len({rpc["inode"], data["inode"], manager["socket_inode"]}) != 3):
         raise ValueError("Manager, RPC and native data sockets must have separate identities")
+    return {"session_id": facts["session_id"], "manager": {"address": endpoint[0], "port": endpoint[1], "inode": manager["socket_inode"]},
+            "rpc": rpc, "data": data}
+
+
+def observed_native_listeners(facts, role, manager, native_lines, *, proc_root="/proc"):
+    identities = native_listener_identity(facts, role, manager)
+    if (type(native_lines) is not list or len(native_lines) > 8192
+            or any(type(line) is not str or len(line) > 4096 for line in native_lines)):
+        raise ValueError("Incomplete native initialization log")
     current = ports.listen_snapshot(manager["host_pid"], proc_root)
-    observed_manager = [item for item in current["listeners"] if item["port"] == endpoint[1]
-                        and item["inode"] == manager["socket_inode"] and ports._endpoint(item, role)]
     if (any(current[k] != facts[k] for k in ports.PROCESS_KEYS)
-            or rpc not in current["listeners"] or data not in current["listeners"] or len(observed_manager) != 1):
+            or any(current["listeners"].count(identities[k]) != 1 for k in ("manager", "rpc", "data"))):
         raise ValueError("The current process no longer owns the reviewed transfer sockets")
-    ports.native_data_log(native_lines, {"tid": facts["initializer_tid"], "data": data})
-    return {"session_id": facts["session_id"], "manager": observed_manager[0], "rpc": rpc, "data": data}
+    ports.native_data_log(native_lines, {"tid": facts["initializer_tid"], "data": identities["data"]})
+    return identities

@@ -4,7 +4,8 @@ import hashlib
 import inspect
 from contextvars import ContextVar
 
-from .pd_attention_dp_sources import attention_dp_candidate_sources, attention_dp_sources
+from .pd_attention_dp_native import instrument_native_engine
+from .pd_attention_dp_sources import ENGINE, attention_dp_candidate_sources, attention_dp_sources
 from .pd_site_content import _pilot_pd_content
 from .pd_site_decode import _pilot_emit_site_decode, _pilot_site_pages
 
@@ -50,9 +51,10 @@ def _pilot_dp_event(manager, kind, facts):
                     manager.attn_cp_rank, manager.pp_size, manager.pp_rank, manager.system_dp_size)
         if any(type(n) is not int for n in geometry) or geometry != (1, 0, 2, 1, 0, 1, 0, 1):
             raise ValueError("Unrecognized DP2 manager layout")
+        native = getattr(getattr(manager, "engine", None), "_pilot_dp2_native", None) if kind in ("metadata_sent", "kv_written") else None
         _pilot_emit_site_decode(slot, {"kind": kind, "group": manager.attn_dp_rank, "logical_gpu": gpu,
             "engine_rank": manager.kv_args.engine_rank, "attention_tp_rank": manager.attn_tp_rank,
-            "endpoint": [manager.local_ip, manager.rank_port], **facts()})
+            "endpoint": [manager.local_ip, manager.rank_port], **({"native_init": native} if native is not None else {}), **facts()})
     except Exception:
         for target in ([slot] if slot else ["rank-0", "rank-1"]):
             _pilot_emit_site_decode(target, None)
@@ -282,7 +284,8 @@ def build_attention_dp_candidate(role, originals):
             _pilot_emit_site_decode("rank-" + str(self.tp_rank), None)''')
         shared += ", _pilot_emit_site_decode"
     content = _hook(_code(_pilot_pd_content), "kv_args.num_draft_entries == 0 and kv_args.pp_rank == 0", "kv_args.pp_rank == 0")
-    candidate = {CHAT: chat, CONNECTOR: conn + emitter + "\n\n" + common + "\n\n" + content + "\n\n" + _code(_pilot_dp_content),
+    candidate = {CHAT: chat, ENGINE: instrument_native_engine(originals[ENGINE].encode()).decode(),
+                 CONNECTOR: conn + emitter + "\n\n" + common + "\n\n" + content + "\n\n" + _code(_pilot_dp_content),
                  scheduler: queue + "\n\n" + shared + "\n"}
     expected = attention_dp_candidate_sources(role)
     if any(hashlib.sha256(source.encode()).hexdigest() != expected[name] for name, source in candidate.items()):

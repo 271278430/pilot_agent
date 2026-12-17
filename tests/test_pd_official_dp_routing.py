@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import struct
+import sys
 import threading
 import time
 import zipfile
@@ -156,7 +157,7 @@ def candidates(release, tmp_path_factory):
     with zipfile.ZipFile(archive) as bundle:
         manifest = json.loads(bundle.read("manifest.json"))
         assert manifest["pd_dp_protocol"] == "attention_dp2_tcp_v1" and manifest["formal_acceptance"] is False
-        assert set(bundle.namelist()) == {"manifest.json", *receipt["files"]} and len(receipt["files"]) == 6
+        assert set(bundle.namelist()) == {"manifest.json", *receipt["files"]} and len(receipt["files"]) == 8
         for name, pin in receipt["files"].items():
             data = bundle.read(name)
             assert hashlib.sha256(data).hexdigest() == pin["candidate_sha256"]
@@ -390,7 +391,7 @@ def test_distinct_groups_select_one_endpoint_and_local_success_rank_collides(boo
         assert all(slot == "rank-" + str(e["logical_gpu"]) for slot, e in observed if e)
 
 
-def decode_commit(ns, release, monkeypatch, receiver, buffers, room, rank):
+def decode_commit(ns, release, monkeypatch, receiver, buffers, room, rank, *, before=None):
     queue = ns.DecodeTransferQueue()
     def get_buf(index):
         output, origin = (ns.np.frombuffer(buf.raw, dtype=ns.np.uint8)[index:index+1] for buf in buffers[2:])
@@ -408,6 +409,67 @@ def decode_commit(ns, release, monkeypatch, receiver, buffers, room, rank):
     monkeypatch.setitem(release, "FINISH_ABORT", RuntimeError)
     monkeypatch.setitem(release, "prepare_abort", lambda req, *_args, **_kwargs: setattr(req, "finished_reason", RuntimeError()))
     monkeypatch.setitem(release, "_is_fake_transfer", lambda *_: False)
+    if before:
+        before(queue, dr)
     queue._commit_transfer_to_req(dr)
     assert dr.kv_receiver is None
     return list(req.output_ids)
+
+
+@pytest.mark.parametrize("change", ["copied", "stale_page", "unchanged_k", "changed_req"])
+def test_published_commit_measures_the_original_bf16_request_destination(release, candidates, monkeypatch, change):
+    from tests.test_pd_site_content import Buffer
+
+    observed = install_candidate(release, candidates, monkeypatch)
+    ns = SimpleNamespace(**release)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(is_tensor=lambda v: isinstance(v, Buffer),
+                                                              uint8=Buffer.dtype, strided=Buffer.layout))
+    group, room = 1, 39
+    buffers = [ctypes.create_string_buffer(12) for _ in range(4)]
+    buffers[2][9], buffers[3][9] = bytes([61]), bytes([room])
+    def pool(role, rank, pages, addr):
+        k, v = (Buffer((12, 1), addr+i*100, rank, dtype="torch.bfloat16", element_bytes=2) for i in (0, 1))
+        args = SimpleNamespace(gpu_id=rank, engine_rank=rank if role == "prefill" else 0, page_size=1, pp_rank=0,
+                               state_types=[], state_data_ptrs=[], state_data_lens=[], state_item_lens=[], state_layer_ids=[],
+                               kv_data_ptrs=[k.data_ptr(), v.data_ptr()], kv_item_lens=[2, 2], kv_data_lens=[24, 24], kv_layer_ids=[],
+                               aux_data_ptrs=[ctypes.addressof(b) for b in buffers[2:]])
+        manager = SimpleNamespace(kv_args=args, attn_dp_rank=rank, attn_dp_size=2, attn_tp_size=1, attn_tp_rank=0,
+                                  attn_cp_size=1, attn_cp_rank=0, pp_size=1, pp_rank=0, system_dp_size=1, local_ip="127.0.0.1", rank_port=45000+rank)
+        return SimpleNamespace(tp_rank=rank, kv_manager=manager, is_mla_backend=False, draft_token_to_kv_pool=None,
+                               token_to_kv_pool=SimpleNamespace(k_buffer=[k], v_buffer=[v], page_size=1),
+                               scheduler=SimpleNamespace(model_config=SimpleNamespace(num_hidden_layers=1), enable_hisparse=False, enable_decode_hicache=False,
+                                   ps=SimpleNamespace(gpu_id=rank, tp_rank=rank, attn_dp_rank=rank),
+                                   req_to_token_pool=SimpleNamespace(req_to_token=ns.np.array([pages], dtype=ns.np.int32))))
+    src_pages, dst_pages = (ns.np.array(p, dtype=ns.np.int32) for p in ([2, 7], [6, 4]))
+    src, dst = pool("prefill", 0, src_pages, 10000), pool("decode", group, dst_pages, 20000)
+    receiver = SimpleNamespace(bootstrap_room=room, session_id="native-session", prefill_dp_rank=0, kv_mgr=dst.kv_manager)
+    source_req = SimpleNamespace(rid="prefill-id", bootstrap_room=room, origin_input_ids=[23, 18], req_pool_idx=0)
+    for i, tensor in enumerate([*src.token_to_kv_pool.k_buffer, *src.token_to_kv_pool.v_buffer]):
+        for j, page in enumerate(src_pages):
+            tensor[int(page)].numpy()[:] = bytes([10+i, 20+j])
+    content, _ = release["_pilot_dp_content"](src, source_req, src_pages)
+    def handoff(queue, dr):
+        dr.req.origin_input_ids, dr.req.req_pool_idx = [23, 18], 0
+        dst.transfer_queue = queue
+        queue.scheduler = dst.scheduler
+        queue.scheduler.server_args = SimpleNamespace()
+        release["_pilot_dp_before"](dst, dr, dst_pages, [], 0)
+        for source, target in zip([*src.token_to_kv_pool.k_buffer, *src.token_to_kv_pool.v_buffer],
+                                  [*dst.token_to_kv_pool.k_buffer, *dst.token_to_kv_pool.v_buffer], strict=True):
+            if change == "unchanged_k" and source is src.token_to_kv_pool.k_buffer[0]:
+                continue
+            for a, b in zip(src_pages, dst_pages, strict=True):
+                target[int(b)].numpy()[:] = source[int(a)].numpy()
+        if change == "stale_page":
+            dst.scheduler.req_to_token_pool.req_to_token[0, 0] += 1
+        elif change == "changed_req":
+            dr.req.req_pool_idx = 1
+    assert decode_commit(ns, release, monkeypatch, receiver, buffers, room, group, before=handoff) == [61]
+    events = [e for _, e in observed if e]
+    assert len([e for e in events if e["kind"] == "decode_committed"]) == 1
+    received = [e for e in events if e["kind"] == "received_content"]
+    if change == "copied":
+        assert len(received) == 1 and received[0]["content"] == content["content"] and content["content"]["kv_bytes"] == 8
+        assert received[0]["pages_sha256"] != content["pages_sha256"]
+    else:
+        assert received == [] and ("rank-1", None) in observed

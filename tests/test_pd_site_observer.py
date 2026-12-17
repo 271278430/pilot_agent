@@ -14,7 +14,11 @@ from pathlib import Path
 import pytest
 
 from pilot_infra import pd_site_capture, pd_site_observer, pd_site_prefill
-from pilot_infra.pd_attention_dp_sources import attention_dp_candidate_sources
+from pilot_infra.pd_attention_dp_sources import (
+    ATTENTION_DP_WHEEL,
+    attention_dp_candidate_sources,
+    attention_dp_sources,
+)
 from pilot_infra.pd_site_observer import PDSiteObserver, observation_digest
 from tests import test_pd_site_prefill
 from tests.test_pd_site_decode import capture as capture
@@ -96,6 +100,43 @@ def test_inventory_returns_only_the_bound_local_inspection(site, role):
     path.unlink()
     with pytest.raises(FileNotFoundError):
         service.handle({**request, "body": {**request["body"], "result": row["result"]}})
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize("change", ["none", "plan", "candidate", "physical", "groups"])
+def test_dp2_readiness_binds_the_original_role_source_review_and_devices(site, role, change):
+    from pilot_infra.fleet_worker import digest
+
+    root, http, frozen, _, _ = site
+    scope = {**http["scope"], "role": role}
+    _, sample, _ = install_inventory(root, http, role)
+    row = {**scope, **sample["result"]}
+    for item in row.get("pd_state_manifest", {}).get("ranks", []):
+        item["required_types"] = []
+    material = {"protocol": "attention_dp2_tcp_v1", "plan_digest": scope["plan_digest"], "upstream_wheel_sha256": ATTENTION_DP_WHEEL,
+                "upstream_sources": {r: attention_dp_sources(r) for r in ("prefill", "decode")},
+                "candidate_sources": {r: attention_dp_candidate_sources(r) for r in ("prefill", "decode")}}
+    if change == "plan":
+        material["plan_digest"] = "0"*64
+    elif change == "candidate":
+        material["candidate_sources"][role]["srt/disaggregation/mooncake/conn.py"] = "0"*64
+    elif change == "groups":
+        groups = row["pd_device_partition"]["groups"]
+        groups[0]["logical_gpus"], groups[1]["logical_gpus"] = [1], [0]
+    review = {"plan_digest": scope["plan_digest"], "dp_material_sha256": digest(material), "nodes": [row]}
+    scope["review_digest"] = digest(review)
+    capture = {"route_pid": 510, "rank_pids": [511, 512], "engine_uid": 700,
+               "parallel": {"tp": 2, "dp": 2, "pp": 1}, "loaded_sources": attention_dp_candidate_sources(role),
+               "rank_endpoints": [["127.0.0.1", 30001], ["127.0.0.1", 30002]], "review_scope": review, "dp_review_material": material}
+    info = {"capture": capture, "gpu_ids": [5, 7] if change == "physical" else [7, 5], "watch": {"init_pid": 500, "role_pids": [510, 511, 512]},
+            "netns": [1, 2], "identity": {"container_id": "a"*64, "runtime_sha256": "b"*64}}
+    frozen.update(pd_dp_protocol=material["protocol"], dp_capture_sources=attention_dp_candidate_sources(role))
+    if change != "none":
+        with pytest.raises(ValueError):
+            observer(root)._engine_binding(scope, frozen, info)
+        return
+    bound = observer(root)._engine_binding(scope, frozen, info)
+    assert bound["gpu_ids"] == [7, 5] and bound["rank_endpoints"] == capture["rank_endpoints"] and bound["scope"] == scope
 
 
 @pytest.mark.parametrize("defect", [None, "state_sources", "wrong_transport", "different_inputs", "bad_package", "missing_pin", "foreign_state_sources"])
