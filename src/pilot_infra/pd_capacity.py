@@ -37,7 +37,7 @@ def role_capacity_inputs(plan, node):
     if plan.mode != "sglang_pd":
         return {"context_length": plan.context_length, "mem_fraction_static": plan.ray_memory_fraction,
                 "max_running_requests": plan.max_concurrency, "attention_tp_size": plan.ray_tensor_parallel_size}
-    parallel = plan.pd_parallel if plan.pd_runtime else None
+    parallel = plan.pd_parallel if plan.pd_runtime or plan.pd_dp_protocol else None
     prefill = node.role == "prefill"
     fraction = (parallel.prefill_memory_fraction if prefill else parallel.decode_memory_fraction) if parallel else (plan.pd_memory_fraction or 0.18)
     requests = (parallel.prefill_max_running_requests if prefill else parallel.decode_max_running_requests) if parallel else plan.max_concurrency
@@ -47,7 +47,7 @@ def role_capacity_inputs(plan, node):
 
 def sglang_attention_layout(plan, node, model, image):
     """Static head partition rules of the native SGLang 0.5.17 model classes."""
-    if plan.mode != "sglang_pd" or plan.pd_parallel and not plan.pd_runtime:
+    if plan.mode != "sglang_pd" or plan.pd_parallel and not (plan.pd_runtime or plan.pd_dp_protocol):
         return None
     return _attention_layout(model, image, len(node.gpu_ids), role_capacity_inputs(plan, node)["attention_tp_size"])
 
@@ -225,6 +225,20 @@ def pd_kv_shard_layout(plan, models, images):
     return layout
 
 
+def full_kv_geometry(model, context_length):
+    config = model["manifest"]["config"]
+    layers = config.get("num_hidden_layers")
+    quantization = config.get("quantization_config") or {}
+    return (model_requirements(model, context_length, 1)["known"]
+            and all(type(n) is int and 1 <= n <= 65536 for n in
+                    (layers, config.get("num_key_value_heads"), config.get("num_attention_heads")))
+            and ("layer_types" not in config or config["layer_types"] == ["full_attention"] * layers)
+            and (config.get("sliding_window") is None or config.get("use_sliding_window") is False)
+            and not any(config.get(k) for k in ("auto_map", "text_config", "kv_cache_scheme", "kv_cache_dtype",
+                                                 "attention_chunk_size", "num_nextn_predict_layers"))
+            and isinstance(quantization, dict) and not quantization.get("kv_cache_scheme"))
+
+
 def asset_kv_shard_layout(context_length, transport, roles, assets, *, aux_protocol=None):
     result = {"schema_version": 1, "basis": "static", "status": "unavailable"}
     configs, manifests, image_pins = [], set(), set()
@@ -242,15 +256,7 @@ def asset_kv_shard_layout(context_length, transport, roles, assets, *, aux_proto
         if layout["architecture"] not in {"LlamaForCausalLM", "Qwen2ForCausalLM", "Qwen3ForCausalLM", "Qwen3MoeForCausalLM"}:
             return {**result, "reason": "unsupported_cache_layout"}
         config = model["manifest"]["config"]
-        layers, heads = config.get("num_hidden_layers"), config.get("num_key_value_heads")
-        quantization = config.get("quantization_config") or {}
-        if (not model_requirements(model, context_length, 1)["known"]
-                or not all(type(n) is int and 1 <= n <= 65536 for n in (layers, heads, config.get("num_attention_heads")))
-                or "layer_types" in config and config["layer_types"] != ["full_attention"] * layers
-                or config.get("sliding_window") is not None and config.get("use_sliding_window") is not False
-                or any(config.get(k) for k in ("auto_map", "text_config", "kv_cache_scheme", "kv_cache_dtype",
-                                               "attention_chunk_size", "num_nextn_predict_layers"))
-                or not isinstance(quantization, dict) or quantization.get("kv_cache_scheme")):
+        if not full_kv_geometry(model, context_length):
             return {**result, "reason": "verify_full_kv_geometry"}
         if layout["issues"] or layout["attention_tp_size"] != width:
             return {**result, "reason": "incompatible_head_shards"}
@@ -338,7 +344,7 @@ def pd_capacity_advice(plan, node, model, observation, *, attention_layout=None,
     """Explain a single-request sizing estimate; no result grants admission."""
     if plan.mode != "sglang_pd":
         return None
-    if plan.pd_parallel and not plan.pd_runtime:
+    if plan.pd_parallel and not (plan.pd_runtime or plan.pd_dp_protocol):
         return {"basis": "planning_estimate", "next_checks": ["complete_runtime_recipe"]}
     if not model:
         return {"basis": "planning_estimate", "next_checks": ["verify_local_asset"]}
@@ -351,7 +357,7 @@ def pd_capacity_advice(plan, node, model, observation, *, attention_layout=None,
     requirements = model_requirements(model, plan.context_length, 1)
     geometry = requirements.get("attention_geometry")
     report = {"basis": "planning_estimate", **inputs, "tensor_ranks": len(node.gpu_ids),
-              "fraction_source": "structured_runtime" if plan.pd_runtime or plan.pd_memory_fraction is not None else "static_recipe_default",
+              "fraction_source": "structured_runtime" if plan.pd_runtime or plan.pd_dp_protocol or plan.pd_memory_fraction is not None else "static_recipe_default",
               "dp_groups": plan.pd_parallel.dp_size if plan.pd_parallel else 1,
               "ep_size": plan.pd_parallel.ep_size if plan.pd_parallel else 1}
     if attention_layout:

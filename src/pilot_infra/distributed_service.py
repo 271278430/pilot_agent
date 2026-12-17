@@ -42,6 +42,7 @@ from .pd_capacity import (
     UNEQUAL_TP_BLOCKER,
     UNEQUAL_TP_CROSSING,
     frozen_fractions,
+    full_kv_geometry,
     head_slice_eligible,
     pd_capacity_advice,
     pd_kv_shard_layout,
@@ -50,7 +51,9 @@ from .pd_capacity import (
     shard_transfer_blocker,
 )
 from .pd_participants import (
+    ATTENTION_DP_PENDING,
     CROSS_DP_SITE_SCOPE,
+    attention_dp_material,
     cross_dp_review,
     reviewed_device_partitions,
     reviewed_node_partition,
@@ -279,10 +282,10 @@ class DistributedService:
             if not head_slice_eligible(plan.model_dump(), shards):
                 issues.append(shard_transfer_blocker(shards))
         pd_commands = (render_commands(plan.model_dump()) if plan.mode == "sglang_pd"
-                       and (plan.pd_parallel is None or plan.pd_runtime is not None) else None)
+                       and (plan.pd_parallel is None or plan.pd_runtime or plan.pd_dp_protocol) else None)
         if pd_commands and head_slice_eligible(plan.model_dump(), shards):
             pd_commands = review_material(plan.model_dump(), commands=pd_commands, site=True)["commands"]
-        if plan.pd_parallel is not None and plan.pd_runtime is None:
+        if plan.pd_parallel is not None and not (plan.pd_runtime or plan.pd_dp_protocol):
             issues.append("PD并行配置仅记录部分需求；运行配方与逐请求参与设备验收尚未实现")
         for node in plan.nodes:
             report = {"server_id": node.server_id, "role": node.role, "issues": []}
@@ -320,7 +323,7 @@ class DistributedService:
                 }
                 if plan.mode != "sglang_pd":
                     mini_plan["serving"]["parallel"] = plan.ray_parallel.model_dump() if plan.ray_parallel else {"tensor_parallel_size": attention_tp}
-                if plan.pd_runtime is not None or plan.mode != "sglang_pd":
+                if plan.pd_runtime or plan.pd_dp_protocol or plan.mode != "sglang_pd":
                     report["capacity_inputs"] = sizing
                 try:
                     self.infra.resources.within_policy(server, mini_plan, limits, distributed_role=True)
@@ -404,6 +407,10 @@ class DistributedService:
                         problems.append(str(exc))
                 if plan.mode == "sglang_pd":
                     layout = sglang_attention_layout(plan, node, model, image)
+                    if plan.pd_dp_protocol and (not layout or layout["attention_tp_size"] != 1 or layout["issues"]
+                            or layout["architecture"] not in {"Qwen3ForCausalLM", "Qwen3MoeForCausalLM"}
+                            or image.get("platform") != "musa" or not full_kv_geometry(model, plan.context_length)):
+                        problems.append("跨 DP 双组协议需要 MUSA、SGLang 0.5.17 和经核验的原生 Qwen3 全注意力 KV 模型")
                     if layout:
                         attention_tp = sizing["attention_tp_size"] = layout["attention_tp_size"]
                         problems.extend(layout["issues"])
@@ -562,7 +569,7 @@ class DistributedService:
         else:
             blockers = ["Ray 模型推理需要选用已登记的 CUDA Ray 站点。"]
         if plan.pd_parallel is not None:
-            blockers.append("执行并行配方需要核验本次环境、角色分组及每个请求实际参与的设备。")
+            blockers.append(ATTENTION_DP_PENDING if plan.pd_dp_protocol else "执行并行配方需要核验本次环境、角色分组及每个请求实际参与的设备。")
         raw = plan.model_dump()
         return {"plan": raw, "nodes": nodes, "issues": issues, **cross_dp_review(raw),
                 **({"kv_shard_layout": shards} if shards else {}),
@@ -645,6 +652,8 @@ class DistributedService:
             task = {"id": uuid.uuid4().hex, "plan": plan, "plan_digest": digest(plan),
                     "server_ids": [n["server_id"] for n in plan["nodes"]], "status": "draft",
                     "restored": True, "created_at": self.clock()}
+            if topology.pd_dp_protocol:
+                task["dp_review_material"] = attention_dp_material(plan)
             if shards:
                 task.update(kv_shard_layout=shards, kv_shard_sha256=digest([task["plan_digest"], shards]))
             if adoption:
@@ -773,6 +782,8 @@ class DistributedService:
         options = {key: True for key in ("pd_decode_radix_cache", "pd_online_serving") if getattr(plan, key)}
         if plan.pd_page_size != 1:
             options["pd_page_size"] = plan.pd_page_size
+        if plan.pd_dp_protocol:
+            options["pd_dp_protocol"] = plan.pd_dp_protocol
         if plan.pd_aux_protocol:
             options["pd_aux_protocol"] = plan.pd_aux_protocol
         if plan.pd_online_protocol:
@@ -797,7 +808,7 @@ class DistributedService:
             shards = {**shards, "matches_saved_layout": matches, **({"saved_layout": saved} if valid_saved and not matches else {})}
         projected = {(a["server_id"], kind, a["id"]): a for kind, group in (("model", models), ("image", images)) for a in group}
         commands = (render_commands(task["plan"]) if plan.mode == "sglang_pd"
-                    and (plan.pd_parallel is None or plan.pd_runtime is not None) else {})
+                    and (plan.pd_parallel is None or plan.pd_runtime or plan.pd_dp_protocol) else {})
         nodes = []
         baseline_targets = []
         for node in plan.nodes:
@@ -871,7 +882,10 @@ class DistributedService:
                 if isinstance(saved, list) and len(saved) <= 2:
                     inventories = [r for r in saved if isinstance(r, dict) and r.get("server_id") in verified]
             cross_dp = cross_dp_review(task["plan"], task["plan_digest"], inventories)
-        cross_dp_blocker = CROSS_DP_SITE_SCOPE if cross_dp and type(self.adapter) is PDSiteAdapter else None
+        if plan.pd_dp_protocol and cross_dp and task.get("dp_review_material") != attention_dp_material(task["plan"]):
+            cross_dp["cross_dp_review"]["builtin_site_scope"] = "跨 DP 双组草稿的冻结参数或上游源码摘要已变化，请重新建案"
+        cross_dp_blocker = (cross_dp["cross_dp_review"]["builtin_site_scope"] if plan.pd_dp_protocol and cross_dp else
+                            CROSS_DP_SITE_SCOPE if cross_dp and type(self.adapter) is PDSiteAdapter else None)
         ray_result = {}
         if plan.ray_site and self.verified_evidence(task, task.get("evidence")):
             records = task["evidence"]["ray"]["workers"]
@@ -1034,6 +1048,7 @@ class DistributedService:
         site = task["plan"]["mode"] == "sglang_pd" and any("pd_site_binding" in n for n in checked["nodes"])
         models = reviewed_rdma_models(task["plan"], checked["nodes"]) if site else {}
         return {"plan_digest": task["plan_digest"], "nodes": checked["nodes"],
+                **({"dp_material_sha256": digest(attention_dp_material(task["plan"]))} if task["plan"].get("pd_dp_protocol") else {}),
                 "commands_digest": digest(current_review_material(task["plan"], site=site)),
                 **({"auxiliary_transport": "tcp"} if site else {}),
                 **({"rdma_models": models} if models else {}),
@@ -1149,6 +1164,14 @@ class DistributedService:
         if task["plan"].get("ray_site") and checked["ready_for_review"]:
             self.adapter.preflight({**task, "review": review}, checked)
             checked = {**checked, "ready_for_execution": True, "execution_blockers": []}
+        if task["plan"].get("pd_dp_protocol"):
+            if task.get("dp_review_material") != attention_dp_material(task["plan"]):
+                raise ValueError("跨 DP 双组草稿的冻结参数或上游源码摘要已变化，请重新建案")
+            pending = ATTENTION_DP_PENDING
+            requirements = self.reviewed_pd_state_requirements({**task, "review": review})
+            if requirements is not None and any(requirements.values()):
+                pending = "跨 DP 双组协议需要逐卡核验为纯 K/V 的 Prefill 状态清单"
+            return self._finish_review(task, {**checked, "ready_for_execution": False, "execution_blockers": [pending]})
         if any("pd_site_binding" in row for row in scope["nodes"]):
             candidate = {**task, "review": review}
             if (self.reviewed_pd_state_requirements(candidate) is None
@@ -1313,7 +1336,7 @@ class DistributedService:
 
         The site adapter obtains separate observations for each role.
         """
-        if not isinstance(evidence, dict) or evidence.get("passed") is not True:
+        if not isinstance(evidence, dict) or evidence.get("passed") is not True or (task.get("plan") or {}).get("pd_dp_protocol"):
             return False
         run_id = task.get("run_id")
         review = task.get("review")
@@ -1549,6 +1572,8 @@ class DistributedService:
         if not callable(getattr(self.adapter, "fence_and_stop", None)):
             raise ValueError("执行器未提供原运行隔离与清理能力")
         task = self.get(task_id)
+        if task["plan"].get("pd_dp_protocol"):
+            raise ValueError(ATTENTION_DP_PENDING)
         if task["plan"].get("pd_parallel") is not None and reviewed_device_partitions(task) is None:
             raise ValueError("PD并行配置缺少逐请求参与设备验收所需的两端实测分组清单")
         review = task.get("review") or {}

@@ -3,6 +3,15 @@
 import re
 
 CROSS_DP_SITE_SCOPE = "内置站点的逐请求采集器目前只支持单个 DP 组。单组配方仍需通过模型、设备和传输审阅。"
+ATTENTION_DP_PENDING = "跨 DP 双组配方等待两端逐请求采集器核验。需关联选组、物理端点、KV 和辅助槽写入、Decode 提交及未选组的完整记录。"
+
+
+def attention_dp_parallel(prefill_fraction=0.18, decode_fraction=0.18):
+    return {"dp_size": 2, "ep_size": 1, "dp_attention": True, "dp_lm_head": False, "moe_a2a_backend": "none",
+            "prefill_memory_fraction": prefill_fraction, "decode_memory_fraction": decode_fraction,
+            "prefill_max_running_requests": 2, "decode_max_running_requests": 2, "decode_nextn": False}
+
+
 CROSS_DP_REQUEST_EVIDENCE = {
     "prefill": (
         "把请求和 bootstrap room 对应到实际选中的 Prefill 组，核对显式组号、启用的 room 路由规则或按 room 查询的结果。",
@@ -93,7 +102,7 @@ def reviewed_device_partitions(task):
     try:
         plan = task["plan"]
         reviewed = task["review"]["scope"]["nodes"]
-        if plan.get("pd_runtime") is None or not isinstance(reviewed, list) or len(reviewed) != 2:
+        if not (plan.get("pd_runtime") or plan.get("pd_dp_protocol")) or not isinstance(reviewed, list) or len(reviewed) != 2:
             return None
         partitions = {}
         for node in plan["nodes"]:
@@ -107,20 +116,41 @@ def reviewed_device_partitions(task):
         return None
 
 
+def attention_dp_material(plan):
+    from .distributed_recipes import review_material
+    from .pd_attention_dp_sources import ATTENTION_DP_WHEEL, attention_dp_sources
+    from .store import digest
+
+    launch = review_material(plan, site=True)
+    return {"protocol": plan["pd_dp_protocol"], "plan_digest": digest(plan),
+            "launch": launch, "commands_sha256": digest(launch),
+            "upstream_wheel_sha256": ATTENTION_DP_WHEEL,
+            "upstream_sources": {role: attention_dp_sources(role) for role in ("prefill", "decode")}}
+
+
 def cross_dp_review(plan, plan_digest=None, inventories=()):
     dp_size = (plan.get("pd_parallel") or {}).get("dp_size", 1)
     if plan["mode"] != "sglang_pd" or dp_size <= 1:
         return {}
+    from .store import digest
+
+    material = attention_dp_material(plan) if plan.get("pd_dp_protocol") else None
     roles = []
     for node in plan["nodes"]:
         matches = [r for r in inventories if isinstance(r, dict) and r.get("server_id") == node["server_id"]]
         groups = (reviewed_node_partition(plan_digest, dp_size, node, matches[0])
-                  if plan.get("pd_runtime") and len(matches) == 1 else None)
-        roles.append({"role": node["role"], "server_id": node["server_id"], "configured_gpu_ids": node["gpu_ids"],
+                  if (plan.get("pd_runtime") or plan.get("pd_dp_protocol")) and len(matches) == 1 else None)
+        source = material["upstream_sources"][node["role"]] if material else {}
+        roles.append({**({"upstream_sources_sha256": digest(source), "upstream_files": len(source)} if source else {}),
+                      "role": node["role"], "server_id": node["server_id"], "configured_gpu_ids": node["gpu_ids"],
                       "reviewed_groups": [{"attention_dp_rank": rank, "gpu_ids": [node["gpu_ids"][i] for i in sorted(groups[rank])]}
                                           for rank in sorted(groups)] if groups else None,
                       "required_request_evidence": list(CROSS_DP_REQUEST_EVIDENCE[node["role"]])})
-    return {"cross_dp_review": {"dp_size": dp_size, "runtime_configured": plan.get("pd_runtime") is not None,
-                                "builtin_site_scope": CROSS_DP_SITE_SCOPE,
+    return {"cross_dp_review": {"dp_size": dp_size, "runtime_configured": bool(plan.get("pd_runtime") or plan.get("pd_dp_protocol")),
+                                **({"pd_dp_protocol": material["protocol"], "material_sha256": digest(material),
+                                    "commands_sha256": material["commands_sha256"], "upstream_wheel_sha256": material["upstream_wheel_sha256"],
+                                    "required_relay_evidence": "两端须分别核对管理端口、原生 RPC 会话和数据监听套接字，再用同一条 SSH 转发流的身份关联两端网关进程、网络命名空间和连接。当前站点登记只绑定网络载体。"}
+                                   if material else {}),
+                                "builtin_site_scope": ATTENTION_DP_PENDING if plan.get("pd_dp_protocol") else CROSS_DP_SITE_SCOPE,
                                 "required_source_evidence": "按角色核对本次进程实际加载的源码版本，覆盖 room 选组、rank 映射、缓冲区注册、数据传输与状态帧。",
                                 "roles": roles}}

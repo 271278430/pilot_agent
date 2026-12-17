@@ -43,6 +43,76 @@ def test_explicit_kv_page_size_is_frozen_for_both_head_sliced_roles_and_preserve
             DistributedPlan.model_validate({**raw, "nodes":nodes, "pd_page_size":4})
 
 
+def test_fixed_attention_dp_plan_requires_exact_topology_and_preserves_legacy_semantics():
+    from pilot_infra.pd_participants import attention_dp_parallel
+    from tests.test_distributed_planning import tcp_plan
+
+    legacy = tcp_plan()
+    old = DistributedPlan.model_validate(legacy).model_dump()
+    assert "pd_dp_protocol" not in old and DistributedPlan.model_validate({**legacy, "pd_dp_protocol": None}).model_dump() == old
+    raw = tcp_plan()
+    raw["pd_dp_protocol"] = "attention_dp2_tcp_v1"
+    for node, devices in zip(raw["nodes"], ([1, 3], [2, 6]), strict=True):
+        node["gpu_ids"] = devices
+        node["ports"]["dist_init"] = 31004
+    normalized = DistributedPlan.model_validate(raw).model_dump()
+    assert normalized["pd_parallel"] == attention_dp_parallel() and normalized["max_concurrency"] == 1
+    assert digest(DistributedPlan.model_validate(normalized).model_dump()) == digest(normalized)
+    recipe = review_material(raw, site=True)
+    for role in ("prefill", "decode"):
+        cmd = recipe["commands"][role]
+        assert [flag(cmd, k) for k in ("--tp-size", "--dp-size", "--ep-size", "--pp-size", "--page-size", "--dtype",
+                                         "--max-running-requests", "--dist-init-addr")] == [
+            "2", "2", "1", "1", "1", "bfloat16", "2", "127.0.0.1:31004"]
+        assert "--enable-dp-attention" in cmd and "--disable-radix-cache" in cmd
+        assert recipe["environment"][role]["SGLANG_MOONCAKE_SEND_AUX_TCP"] == "1"
+    tuned = {**raw, "pd_parallel": {**attention_dp_parallel(), "prefill_memory_fraction": .3, "decode_memory_fraction": .4}}
+    for plan, expected in ((tuned, [.3, .4]), ({**raw, "pd_memory_fraction": .35}, [.35, .35])):
+        commands = render_commands(plan)
+        assert [float(flag(commands[role], "--mem-fraction-static")) for role in ("prefill", "decode")] == expected
+    invalid = [{"max_concurrency": n} for n in (True, "1", 2)]
+    invalid += [{"pd_parallel": {**attention_dp_parallel(), key: value}} for key, value in
+                (("dp_size", 1), ("ep_size", 2), ("decode_nextn", True), ("dp_lm_head", True))]
+    invalid.extend([{"mode": "vllm_ray"}, {"pd_transport": "rdma"}, {"pd_page_size": 2},
+                    {"pd_aux_protocol": "source_rank_v1"}, {"pd_decode_radix_cache": True}, {"pd_online_serving": True},
+                    {"pd_runtime": runtime_plan()["pd_runtime"]}, {"pd_dp_protocol": "v2"}])
+    for change in invalid:
+        with pytest.raises(ValidationError):
+            DistributedPlan.model_validate({**raw, **change})
+    for gpus in ([1], [3, 1], [1, 2, 3, 4]):
+        with pytest.raises(ValidationError):
+            DistributedPlan.model_validate({**raw, "nodes": [{**raw["nodes"][0], "gpu_ids": gpus}, raw["nodes"][1]]})
+
+
+@pytest.mark.parametrize("defect", ["hybrid", "global_attention_tp", "version", "platform", "unknown_geometry", "missing_flag"])
+def test_fixed_attention_dp_checks_actual_registered_model_image_and_flags(ssh_plan_catalog, defect):
+    from tests.test_distributed_planning import tcp_plan
+
+    service, servers, _, models, images = ssh_plan_catalog
+    arch = "LlamaForCausalLM" if defect == "global_attention_tp" else "Qwen3ForCausalLM"
+    raw = tcp_plan(asymmetric_catalog(ssh_plan_catalog, [1, 3], [2, 6], architecture=arch))
+    raw["pd_dp_protocol"] = "attention_dp2_tcp_v1"
+    for node, model, image in zip(raw["nodes"], models, images, strict=True):
+        node["ports"]["dist_init"] = 31004
+        servers[node["server_id"]]["policy"]["network_ports"] = list(node["ports"].values())
+        flags = image["environment"]["cli_diagnostics"]["sglang_server_help"]["available_flags"]
+        flags.extend(["--dp-size", "--ep-size", "--pp-size", "--enable-dp-attention", "--disable-radix-cache", "--dist-init-addr"])
+        if defect == "missing_flag":
+            flags.remove("--enable-dp-attention")
+        elif defect == "hybrid":
+            model["manifest"]["config"]["layer_types"] = ["linear_attention"]
+        elif defect == "version":
+            image["environment"]["packages"]["sglang"] = "0.5.16"
+        elif defect == "platform":
+            image["platform"] = "cuda"
+        elif defect == "unknown_geometry":
+            model["manifest"]["config"].pop("num_key_value_heads")
+    check = service.preflight(raw)
+    assert not check["ready_for_review"] and not check["ready_for_execution"]
+    reason = "--enable-dp-attention" if defect == "missing_flag" else "跨 DP 双组协议"
+    assert all(any(reason in issue for issue in row["issues"]) for row in check["nodes"])
+
+
 def runtime_plan():
     plan = parallel_plan()
     for node in plan["nodes"]:

@@ -435,6 +435,8 @@ def transfer_verification(task, collection, *, online_attempt=None):
     missing = {"status": "unconfirmed", "reason": "observation_missing"}
     try:
         review, plan = task["review"], task["plan"]
+        if plan.get("pd_dp_protocol"):
+            return {**missing, "reason": "attention_dp_collector_pending"}
         if online_attempt is not None:
             from .pd_site_protocol import online_rank_capture
 

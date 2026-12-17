@@ -249,7 +249,7 @@ def test_old_auxiliary_recipe_can_be_settled_but_requires_a_new_review_to_launch
     assert set(f.docker.rows) == {f.docker.holder}
 
 
-@pytest.mark.parametrize("change", ["recipe", "epoch", "review", "model", "daemon", "busy", "locked", "relay", "expired", "absent", "qualification"])
+@pytest.mark.parametrize("change", ["recipe", "epoch", "review", "model", "daemon", "busy", "locked", "relay", "expired", "absent", "qualification", "dp_plan", "dp_recipe"])
 def test_original_approval_and_resources_required_before_create(tmp_path, monkeypatch, change):
     f = fixture(tmp_path, monkeypatch)
     if change == "recipe":
@@ -274,6 +274,10 @@ def test_original_approval_and_resources_required_before_create(tmp_path, monkey
         f.approved.unlink()
     elif change == "qualification":
         site.worker.atomic(f.approved, {**f.profile, "purpose": "rdma_runtime_qualification"})
+    elif change in {"dp_plan", "dp_recipe"}:
+        f.profile["plan" if change == "dp_plan" else "recipe"]["pd_dp_protocol"] = "attention_dp2_tcp_v1"
+        f.scope["plan_digest"] = f.profile["plan_digest"] = site.worker.digest(f.profile["plan"])
+        site.worker.atomic(f.approved, f.profile)
     with pytest.raises((ValueError, FileNotFoundError)):
         launch(f)
     assert not f.docker.started and set(f.docker.rows) == {f.docker.holder}

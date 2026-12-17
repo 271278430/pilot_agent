@@ -16,7 +16,7 @@ from .node_authority import require_operation
 from .node_source import node_source
 from .pd_capacity import head_slice_eligible
 from .pd_online_client import PDOnlineClient
-from .pd_participants import CROSS_DP_SITE_SCOPE, prefill_state_requirements
+from .pd_participants import ATTENTION_DP_PENDING, CROSS_DP_SITE_SCOPE, prefill_state_requirements
 from .pd_site_check import ssh_route_status
 from .pd_site_probe import CONCURRENT_PROTOCOL, ONLINE_PROTOCOLS, probe_body, verified_probe_reply
 from .pd_site_protocol import (
@@ -364,7 +364,8 @@ class PDSiteAdapter(PDOnlineClient):
                                        for peer in plan["nodes"]],
                 "model_path": row["model_path"], "served_model_name": plan["served_model_name"],
                 "transport": plan.get("pd_transport", "rdma"), "duration_seconds": plan["duration_seconds"],
-                "pd_parallel": plan.get("pd_parallel"), "pd_runtime": plan.get("pd_runtime")}
+                "pd_parallel": plan.get("pd_parallel"), "pd_runtime": plan.get("pd_runtime"),
+                **({"pd_dp_protocol": plan["pd_dp_protocol"]} if plan.get("pd_dp_protocol") else {})}
 
     def inspect_node(self, plan, node, report):
         from .pd_site_observer import _check_inventory
@@ -410,6 +411,8 @@ class PDSiteAdapter(PDOnlineClient):
 
     def site_enrollment(self, task):
         """Host side of each private admin profile. Local attestations are supplied on site."""
+        if task["plan"].get("pd_dp_protocol"):
+            raise UnsupportedSiteObservation(ATTENTION_DP_PENDING)
         review = task["review"]
         rows = {row["server_id"]: row for row in review["scope"]["nodes"]}
         profiles = []
@@ -483,7 +486,7 @@ class PDSiteAdapter(PDOnlineClient):
         unequal = len(nodes["prefill"]["gpu_ids"]) != len(nodes["decode"]["gpu_ids"])
         scope = task["review"]["scope"]
         if (task["plan"].get("pd_parallel") or {}).get("dp_size", 1) != 1:
-            raise UnsupportedSiteObservation(CROSS_DP_SITE_SCOPE)
+            raise UnsupportedSiteObservation(ATTENTION_DP_PENDING if task["plan"].get("pd_dp_protocol") else CROSS_DP_SITE_SCOPE)
         if (("pd_aux_protocol" in scope) != (task["plan"].get("pd_aux_protocol") is not None)
                 or scope.get("pd_aux_protocol") != task["plan"].get("pd_aux_protocol") or unequal and
                 (not head_slice_eligible(task["plan"], scope.get("kv_shard_layout"))

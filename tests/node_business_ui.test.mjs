@@ -3066,6 +3066,51 @@ test('new PD drafts suggest SSH/TCP only for a registered MUSA SSH pair',async()
  }
 })
 
+test('two-group DP drafts display their review scope and cannot use a legacy response or start approval',async()=>{
+ for(const language of ['en','zh']){
+  const tr=key=>language==='en'?english[key]:key
+  const servers=['a','b'].map(id=>({id,label:id,observation:{accelerator_platform:'musa'},connection:{transport:'ssh'}}))
+  let stale=false,task=null
+  const ui=fixture((op,args)=>{
+   if(op==='resource-catalog')return {ok:true,value:{servers,assets:{models:[],images:[]}}}
+   if(op==='distributed-catalog')return {ok:true,value:task?[task]:[]}
+   if(op==='distributed-create'){
+    task={id:'a'.repeat(32),status:'draft',plan_digest:'c'.repeat(64),plan:args}
+    return {ok:true,value:task}
+   }
+   if(op==='distributed-review'){
+    const review={digest:'b'.repeat(64),scope:{plan_digest:task.plan_digest}}
+    return {ok:true,value:{task:{...task,review},review_digest:review.digest,preflight:{ready_for_review:true,ready_for_execution:true}}}
+   }
+   assert.equal(op,'distributed-preflight')
+   return {ok:true,value:{plan:stale?{...args,pd_dp_protocol:undefined}:args,nodes:[],ready_for_review:true,ready_for_execution:false}}
+  },'DistributedWorkbench',{},language)
+  const tree=()=>nodes(ui.render()), control=(label,root=tree())=>nodes(root.find(n=>n.type==='label'&&text(n).trimStart().startsWith(tr(label)))).find(n=>n.type==='input')
+  const gpu=(role,value)=>control('GPU 编号（逗号分隔）',nodes(tree().find(n=>n.type==='fieldset'&&text(n.children[0])===role))).props.onChange({target:{value}})
+  const option=()=>control('审阅双组 Attention DP 单请求配方')
+  const button=key=>tree().find(n=>n.type==='button'&&text(n)===tr(key))
+  const check=async()=>{await button('静态预检').props.onClick();await settle();return ui.calls.at(-1).payload}
+  ui.render();await settle();ui.render();await settle()
+  gpu('prefill','1,3');gpu('decode','2,6')
+  assert.equal(option().props.checked,false)
+  option().props.onChange({target:{checked:true}})
+  assert.equal(control('启用 Decode 设备前缀缓存'),undefined)
+  assert.equal(control('验收通过后允许在线请求'),undefined)
+  const payload=await check()
+  assert.equal(payload.pd_dp_protocol,'attention_dp2_tcp_v1')
+  assert.equal(payload.max_concurrency,1)
+  assert.deepEqual(Array.from(payload.nodes,n=>n.ports.dist_init),[31004,31004])
+  stale=true;await check()
+  assert.ok(text(ui.render()).includes(tr('返回的准备状态与当前方案不一致。请重新读取。')))
+  await tree().find(n=>n.type==='form').props.onSubmit({preventDefault(){}});await settle();ui.render();await settle()
+  await button('重新预检').props.onClick();await settle()
+  assert.equal(button('批准并启动此方案'),undefined)
+  gpu('decode','6')
+  assert.equal(option(),undefined);assert.equal((await check()).pd_dp_protocol,undefined)
+  gpu('decode','2,6');assert.equal(option().props.checked,false)
+ }
+})
+
 test('manual TP4 to TP2 drafts bind the auxiliary protocol and clear it when the layout changes',async()=>{
  for(const language of ['en','zh']){
   const tr=key=>language==='en'?english[key]:key

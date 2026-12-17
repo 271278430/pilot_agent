@@ -1257,6 +1257,87 @@ def test_last_pair_review_is_bound_to_the_draft_and_readable_without_contacting_
     assert len(runtime.calls) == before
 
 
+def test_dp2_fixed_owner_recipe_binds_original_sources_and_refuses_legacy_admission(host_site, tmp_path, capsys):
+    from pilot_infra.pd_attention_dp_sources import ATTENTION_DP_WHEEL, attention_dp_sources
+    from pilot_infra.pd_participants import ATTENTION_DP_PENDING
+    from pilot_infra.pd_site_collection import transfer_verification
+    from pilot_infra.pd_site_docker import freeze_recipe
+    from pilot_infra.store import digest
+    from tests.test_pd_runtime_recipe import asymmetric_catalog
+
+    call, data, runtime, _ = host_site
+    ids = ("node-0", "node-1")
+    assets = data.infra.assets.read()
+    servers = {sid: data.registry.get(sid) for sid in ids}
+    observations = {sid: data.infra.resources.latest(sid) for sid in ids}
+    catalog = (data, servers, observations, assets["models"], assets["images"])
+    raw = plan(asymmetric_catalog(catalog, [1, 3], [2, 6], dtype="bfloat16"))
+    for node, image in zip(raw["nodes"], assets["images"], strict=True):
+        node["ports"]["dist_init"] = 31004
+        servers[node["server_id"]]["policy"]["network_ports"] = list(node["ports"].values())
+        image["environment"]["cli_diagnostics"]["sglang_server_help"]["available_flags"].extend(
+            ["--dp-size", "--ep-size", "--pp-size", "--enable-dp-attention", "--dist-init-addr", "--disable-radix-cache"])
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    for action in ("preflight", "create"):
+        business(["--root", str(tmp_path), "distributed", action, "--file", str(path), "--dp-protocol", "attention_dp2_tcp_v1"])
+        result = json.loads(capsys.readouterr().out)
+        if action == "preflight":
+            assert result["ready_for_review"], result["issues"]
+            assert not result["ready_for_execution"] and ATTENTION_DP_PENDING in result["execution_blockers"]
+            assert [row["capacity_inputs"]["attention_tp_size"] for row in result["nodes"]] == [1, 1]
+    task_id = result["id"]
+    protocol = result["plan"]["pd_dp_protocol"]
+    frozen = result["dp_review_material"]
+    assert frozen["commands_sha256"] == digest(frozen["launch"])
+    assert frozen["upstream_wheel_sha256"] == ATTENTION_DP_WHEEL and frozen["plan_digest"] == result["plan_digest"]
+    assert frozen["upstream_sources"] == {role: attention_dp_sources(role) for role in ("prefill", "decode")}
+    assert result["plan"]["max_concurrency"] == 1
+    def inventory(action, reply):
+        assert action == "inventory"
+        scope = reply["scope"]
+        node = next(n for n in raw["nodes"] if n["role"] == scope["role"])
+        reply["result"]["pd_device_partition"] = {
+            **{k: v for k, v in scope.items() if k != "server_id"}, "schema_version": 1, "inspection_complete": True,
+            "physical_gpu_ids": node["gpu_ids"], "groups": [{"attention_dp_rank": i, "logical_gpus": [1-i]} for i in range(2)]}
+        if scope["role"] == "prefill":
+            for row in reply["result"]["pd_state_manifest"]["ranks"]:
+                row["required_types"] = list(extra_state)
+    runtime.mutate = inventory
+    for extra_state in ([], ["mamba"]):
+        reviewed = call("review", task_id=task_id)
+        assert not reviewed["review_digest"] and "review" not in reviewed["task"] and "site_enrollment" not in reviewed
+        checked = reviewed["preflight"]
+        reason = "跨 DP 双组协议需要逐卡核验为纯 K/V 的 Prefill 状态清单" if extra_state else ATTENTION_DP_PENDING
+        assert not checked["ready_for_execution"] and reason in checked["execution_blockers"]
+        summary = checked["cross_dp_review"]
+        assert summary["pd_dp_protocol"] == protocol and summary["material_sha256"] == digest(frozen)
+        assert summary["commands_sha256"] == frozen["commands_sha256"]
+        assert [r["reviewed_groups"][0]["gpu_ids"] for r in summary["roles"]] == [[3], [6]]
+        assert summary == call("inspect", task_id=task_id)["cross_dp_review"]
+        assert all(request["body"]["pd_dp_protocol"] == protocol for _, action, request in runtime.calls if action == "inventory")
+        with pytest.raises(ValueError):
+            call("start", task_id=task_id, expected_digest=digest(frozen))
+    assert not lock_count(data) and all(action == "inventory" for _, action, _ in runtime.calls)
+    for role in ("prefill", "decode"):
+        exported = freeze_recipe(result["plan"], role, "/data/model")
+        assert exported["purpose"] == "attention_dp_source_review" and exported["model_launch_authorized"] is False
+        assert exported["plan"] == result["plan"]
+        assert exported["dp_material_sha256"] == digest(frozen)
+        assert exported["recipe"]["upstream_sources"] == attention_dp_sources(role)
+        assert exported["recipe"]["material"]["commands"][role] == frozen["launch"]["commands"][role]
+    wrong = {**result, "review": {"digest": "1"*64, "scope": {}}}
+    assert not DistributedService.verified_evidence(wrong, {"passed": True})
+    assert transfer_verification(wrong, {"transfer_verification": {"status": "verified"}})["status"] == "unconfirmed"
+    changed = data.get(task_id)
+    changed["dp_review_material"]["upstream_sources"]["decode"].clear()
+    with data.store.db() as db:
+        db.execute("UPDATE pd_tasks SET data=? WHERE id=?", (json.dumps(changed), task_id))
+    with pytest.raises(ValueError, match="源码摘要"):
+        call("review", task_id=task_id)
+    assert "review" not in data.get(task_id)
+
+
 def test_cross_dp_draft_reads_each_reviewed_role_without_granting_a_run(host_site, tmp_path, capsys):
     from pilot_infra.distributed_recipes import render_commands
     from pilot_infra.pd_participants import CROSS_DP_SITE_SCOPE

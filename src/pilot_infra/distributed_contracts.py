@@ -142,6 +142,7 @@ class DistributedPlan(Contract):
     pd_transport: Literal["rdma", "ssh_tcp"] = "rdma"
     pd_page_size: int = Field(default=1, strict=True)
     pd_aux_protocol: Literal["source_rank_v1"] | None = None
+    pd_dp_protocol: Literal["attention_dp2_tcp_v1"] | None = None
     pd_memory_fraction: float | None = Field(default=None, strict=True, gt=0, lt=1, allow_inf_nan=False)
     pd_decode_radix_cache: bool = Field(default=False, strict=True)
     pd_online_serving: bool = Field(default=False, strict=True)
@@ -166,10 +167,25 @@ class DistributedPlan(Contract):
     # These adapters intentionally support one worker per role and rank.
     # Multi-rank routing needs its own explicit protocol and validation.
 
+    @model_validator(mode="before")
+    @classmethod
+    def fixed_attention_dp_plan(cls, raw):
+        if not isinstance(raw, dict) or raw.get("pd_dp_protocol") != "attention_dp2_tcp_v1":
+            return raw
+        from .pd_participants import attention_dp_parallel
+
+        if type(raw.get("max_concurrency", 1)) is not int or raw.get("max_concurrency", 1) != 1:
+            raise ValueError("跨 DP 双组协议每次只验收一个请求")
+        parallel = raw.get("pd_parallel")
+        if parallel is None:
+            fraction = raw.get("pd_memory_fraction")
+            parallel = attention_dp_parallel() if fraction is None else attention_dp_parallel(fraction, fraction)
+        return {**raw, "max_concurrency": 1, "pd_parallel": parallel}
+
     @model_serializer(mode="wrap")
     def serialize(self, handler):
         fields = handler(self)
-        for key in ("ray_parallel", "ray_site", "ray_gpu_memory_utilization", "pd_online_protocol", "ray_online_protocol", "pd_aux_protocol"):
+        for key in ("ray_parallel", "ray_site", "ray_gpu_memory_utilization", "pd_online_protocol", "ray_online_protocol", "pd_aux_protocol", "pd_dp_protocol"):
             if fields.get(key) is None:
                 fields.pop(key, None)
         if not self.pd_decode_radix_cache:
@@ -196,6 +212,19 @@ class DistributedPlan(Contract):
 
     @model_validator(mode="after")
     def topology(self):
+        if self.pd_dp_protocol:
+            from .pd_participants import attention_dp_parallel
+
+            for node in self.nodes:
+                node.limits = ResourceLimits.model_validate(node.limits.model_dump())
+            fractions = (self.pd_parallel.prefill_memory_fraction, self.pd_parallel.decode_memory_fraction)
+            if (self.mode != "sglang_pd" or self.pd_transport != "ssh_tcp" or self.pd_page_size != 1
+                    or any(len(n.gpu_ids) != 2 or n.gpu_ids != sorted(n.gpu_ids) for n in self.nodes)
+                    or self.pd_parallel.model_dump() != attention_dp_parallel(*fractions) or self.pd_runtime is not None
+                    or self.pd_memory_fraction is not None and fractions != (self.pd_memory_fraction,) * 2
+                    or self.pd_decode_radix_cache or self.pd_online_serving
+                    or self.pd_aux_protocol or self.pd_online_protocol):
+                raise ValueError("跨 DP 双组协议需要两端各两张升序 GPU、SSH/TCP 和固定的纯 KV 单请求配方")
         if self.pd_aux_protocol is not None:
             from .pd_site_protocol import ranked_aux_contraction
 
@@ -241,7 +270,7 @@ class DistributedPlan(Contract):
             ranges = [ipaddress.ip_network(s) for s in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
             if len(set(ips)) != 2 or any(not any(ip in network for network in ranges) for ip in ips):
                 raise ValueError("Ray site addresses must be distinct private overlay addresses")
-        if self.pd_memory_fraction is not None and (self.mode != "sglang_pd" or self.pd_parallel is not None):
+        if self.pd_memory_fraction is not None and (self.mode != "sglang_pd" or self.pd_parallel is not None and not self.pd_dp_protocol):
             raise ValueError("A shared static memory fraction applies only to a TP-only PD plan")
         if self.pd_runtime is not None and self.pd_parallel is None:
             raise ValueError("PD运行参数需要明确并行配置")
@@ -280,7 +309,7 @@ class DistributedPlan(Contract):
             "worker": ray_ports,
         }
         for node in self.nodes:
-            expected_ports = ports[node.role] | ({"dist_init"} if self.pd_runtime is not None else set())
+            expected_ports = ports[node.role] | ({"dist_init"} if self.pd_runtime or self.pd_dp_protocol else set())
             if self.ray_parallel is not None:
                 expected_ports |= {f"worker_{n}" for n in range(5, len(node.gpu_ids) + 3)}
             if set(node.ports) != expected_ports:

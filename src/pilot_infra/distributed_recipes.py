@@ -33,7 +33,7 @@ def rdma_argument(node, runtime):
 
 def render_commands(raw):
     plan = DistributedPlan.model_validate(raw)
-    if plan.pd_parallel is not None and plan.pd_runtime is None:
+    if plan.pd_parallel is not None and not (plan.pd_runtime or plan.pd_dp_protocol):
         raise ValueError("PD并行配置仅记录需求，尚无经核验的执行配方")
     if plan.pd_runtime is not None:
         return render_parallel_commands(plan)
@@ -46,6 +46,11 @@ def render_commands(raw):
                      {"prefill": prefill.address, "decode": decode.address})
         commands = {}
         for node in (prefill, decode):
+            fraction, requests = plan.pd_memory_fraction or 0.18, plan.max_concurrency
+            if plan.pd_dp_protocol:
+                parallel = plan.pd_parallel
+                fraction = parallel.prefill_memory_fraction if node.role == "prefill" else parallel.decode_memory_fraction
+                requests = parallel.prefill_max_running_requests if node.role == "prefill" else parallel.decode_max_running_requests
             commands[node.role] = [
                 "python3", "-m", "sglang.launch_server", "--model-path", "/model",
                 "--served-model-name", model, "--host", addresses[node.role], "--port", str(node.ports["api"]),
@@ -54,9 +59,13 @@ def render_commands(raw):
                 "--tp-size", str(len(node.gpu_ids)), "--context-length", str(plan.context_length),
                 # Match the fraction admitted by the legacy static preflight;
                 # leaving it to the engine default could exceed that review.
-                "--mem-fraction-static", str(plan.pd_memory_fraction or 0.18),
-                "--max-running-requests", str(plan.max_concurrency), "--load-balance-method", "round_robin",
+                "--mem-fraction-static", str(fraction),
+                "--max-running-requests", str(requests), "--load-balance-method", "round_robin",
             ]
+            if plan.pd_dp_protocol:
+                commands[node.role] += ["--dp-size", "2", "--ep-size", "1", "--pp-size", "1", "--enable-dp-attention",
+                                        "--dist-init-addr", "127.0.0.1:" + str(node.ports["dist_init"]),
+                                        "--page-size", "1", "--dtype", "bfloat16", "--disable-radix-cache"]
             if plan.pd_transport == "rdma":
                 commands[node.role] += ["--disaggregation-ib-device", ",".join(node.rdma_devices) if node.rdma_devices else node.rdma_device]
             if node.role == "decode" and plan.pd_decode_radix_cache:

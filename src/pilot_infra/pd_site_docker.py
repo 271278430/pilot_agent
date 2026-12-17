@@ -183,7 +183,15 @@ def freeze_recipe(raw, role, model_path, *, image_python_path=None, runtime_pack
 
         validate_material(runtime_packages, runtime_packages["image_id"], node["limits"]["disk_gib"])
         recipe["runtime_packages"] = runtime_packages
-    return {"plan": plan, "plan_digest": worker.digest(plan), "recipe": recipe}
+    frozen = {"plan": plan, "plan_digest": worker.digest(plan), "recipe": recipe}
+    if plan.get("pd_dp_protocol"):
+        from .pd_participants import attention_dp_material
+
+        dp = attention_dp_material(plan)
+        recipe.update(pd_dp_protocol=plan["pd_dp_protocol"], upstream_sources=dp["upstream_sources"][role])
+        frozen.update(purpose="attention_dp_source_review", model_launch_authorized=False,
+                      dp_material_sha256=worker.digest(dp))
+    return frozen
 
 
 @contextmanager
@@ -650,6 +658,8 @@ class PDSiteDocker:
             raise AdmissionIssue("profile_missing") from None
         _verify_node(self.state, scope["node_identity"])
         plan, expected = profile["plan"], profile["recipe"]
+        if plan.get("pd_dp_protocol") or "pd_dp_protocol" in expected:
+            raise AdmissionIssue("image_sources")
         formal = "rdma_model" in expected
         if "runtime_packages" in expected:
             from .pd_site_packages import validate_material

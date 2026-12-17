@@ -2493,7 +2493,10 @@ window.__ModuleLoader__.load({
           h('summary',null,T('跨 DP 请求取证')+' · '+T('DP 数量')+' '+review.dp_size),
           h('p',null,T(review.runtime_configured?'已填写运行配方':'待补齐运行配方')),
           h('p',null,T(review.builtin_site_scope)),
+          review.pd_dp_protocol==='attention_dp2_tcp_v1'&&h('p',null,h('code',null,review.pd_dp_protocol),' · ',
+            T('源码与启动配方摘要'),' ',h('code',null,review.material_sha256)),
           h('p',null,T(review.required_source_evidence)),
+          review.required_relay_evidence&&h('p',null,T(review.required_relay_evidence)),
           ...review.roles.map(row=>h('section',{key:row.role},
             h('h4',null,(row.role==='prefill'?'Prefill':'Decode')+' · '+row.server_id),
             h('p',null,T('草稿所选 GPU')+' · '+row.configured_gpu_ids.join(', ')),
@@ -2568,6 +2571,7 @@ window.__ModuleLoader__.load({
         return enrollment
       }
       const transferReasons=localizedMap({
+        attention_dp_collector_pending:'等待跨 DP 双组逐请求采集器核验',
         observation_missing:'缺少本次请求的站点观察',capture_window_mismatch:'请求与站点记录的并发采集窗口不符',
         rdma_request_evidence_missing:'缺少此请求在两端的 RDMA 传输证据',
         rdma_sender_unconfirmed:'发送端的原生写入及完成事件尚未核实',rdma_sender_mismatch:'原生发送字节与本次 KV 或状态不一致',
@@ -2725,6 +2729,11 @@ window.__ModuleLoader__.load({
           verified&&Array.isArray(value.chunks_per_rank)&&' · '+T('各 rank 传输段数')+' '+value.chunks_per_rank.join(' / '),
           rdmaTransferProgress(value),prefixReceipt(value,prefixEnabled))
       }
+      function sameDPProtocol(submitted,saved){
+        if(submitted.pd_dp_protocol!==saved?.pd_dp_protocol)return false
+        return !submitted.pd_dp_protocol||sameFields(submitted,saved)&&saved.max_concurrency===1&&saved.pd_runtime==null&&
+          saved.pd_online_serving!==true&&saved.pd_decode_radix_cache!==true&&saved.pd_aux_protocol==null
+      }
       function sameOnlineProtocol(submitted,saved){
         if(submitted.pd_online_protocol==='pd-sse-v3')return saved?.pd_online_protocol==='pd-sse-v3'&&
           saved.pd_online_serving===true&&(saved.pd_decode_radix_cache===undefined||saved.pd_decode_radix_cache===false)&&
@@ -2810,6 +2819,7 @@ window.__ModuleLoader__.load({
         const [memoryFraction,setMemoryFraction]=useState('')
         const [decodePrefix,setDecodePrefix]=useState(false)
         const [rankedAux,setRankedAux]=useState(false)
+        const [attentionDP,setAttentionDP]=useState(false),[dpPorts,setDPPorts]=useState({prefill:'31004',decode:'31004'})
         const [concurrentEvidence,setConcurrentEvidence]=useState(false)
         const [pageSize,setPageSize]=useState(1)
         const [onlinePD,setOnlinePD]=useState(false),[onlineLimits,setOnlineLimits]=useState({max_concurrency:'2',max_new_tokens:'32',duration_seconds:'1800'})
@@ -2830,7 +2840,11 @@ window.__ModuleLoader__.load({
         const operationPending=useRef(false),cleanupPending=useRef(false),refreshPending=useRef(false),catalogRevision=useRef(0)
         const busy=working||settling
         const [recordParallel,setRecordParallel]=useState(false),[parallel,setParallel]=useState({dp_size:1,ep_size:1,dp_attention:false,dp_lm_head:false,moe_a2a_backend:'none',prefill_memory_fraction:0.18,decode_memory_fraction:0.18,prefill_max_running_requests:2,decode_max_running_requests:2,decode_nextn:false})
-        const prefixSupported=mode==='sglang_pd'&&pdTransport==='ssh_tcp'&&!recordParallel&&numberList(left.gpus).length===numberList(right.gpus).length
+        const canSelectDP=mode==='sglang_pd'&&pdTransport==='ssh_tcp'&&musaPair&&!recordParallel&&
+          [left,right].every(row=>numberList(row.gpus).length===2)
+        const selectedDP=canSelectDP&&attentionDP
+        useEffect(()=>{if(!canSelectDP)setAttentionDP(false)},[canSelectDP])
+        const prefixSupported=!selectedDP&&mode==='sglang_pd'&&pdTransport==='ssh_tcp'&&!recordParallel&&numberList(left.gpus).length===numberList(right.gpus).length
         const p=numberList(left.gpus).length,d=numberList(right.gpus).length
         const paged=mode==='sglang_pd'&&pdTransport==='ssh_tcp'&&!recordParallel&&p>0&&p<d&&d<=8&&d%p===0
         const canMerge=mode==='sglang_pd'&&musaPair&&pdTransport==='ssh_tcp'&&!recordParallel&&p===4&&d===2
@@ -2871,6 +2885,8 @@ window.__ModuleLoader__.load({
           let tuning={}
           if(mode==='vllm_ray'&&raySite)tuning={ray_site:raySite}
           else if(mode==='vllm_ray'&&rayLayout)tuning={ray_parallel:rayLayout}
+          else if(selectedDP)tuning={pd_dp_protocol:'attention_dp2_tcp_v1',max_concurrency:1,
+            ...(memoryFraction!==''?{pd_memory_fraction:Number(memoryFraction)}:{})}
           else if(mode==='sglang_pd'&&recordParallel)tuning={pd_parallel:parallel}
           else if(mode==='sglang_pd'&&memoryFraction!=='')tuning={pd_memory_fraction:Number(memoryFraction)}
           if(prefixSupported&&decodePrefix)tuning.pd_decode_radix_cache=true
@@ -2895,6 +2911,7 @@ window.__ModuleLoader__.load({
             tuning.ray_gpu_memory_utilization=fraction
           }
           const drafted=[build(left,mode==='sglang_pd'?'prefill':'head'),build(right,mode==='sglang_pd'?'decode':'worker')]
+          if(selectedDP)for(const node of drafted)node.ports.dist_init=Number(dpPorts[node.role])
           if(tuning.pd_online_serving||tuning.ray_online_serving)for(const node of drafted)node.limits={duration_seconds:tuning.duration_seconds}
           return {request_id:crypto.randomUUID(),title,mode,pd_transport:mode==='sglang_pd'?pdTransport:'rdma',served_model_name:modelName,nodes:drafted,...tuning}
         }
@@ -2909,7 +2926,7 @@ window.__ModuleLoader__.load({
           try{
             const value=await rpc('distributed-'+action,args)
             if(action==='preflight'){
-              if(value?.plan?.pd_aux_protocol!==args.pd_aux_protocol||!sameOnlineProtocol(args,value?.plan))throw new Error(T('返回的准备状态与当前方案不一致。请重新读取。'))
+              if(!sameDPProtocol(args,value?.plan)||value?.plan?.pd_aux_protocol!==args.pd_aux_protocol||!sameOnlineProtocol(args,value?.plan))throw new Error(T('返回的准备状态与当前方案不一致。请重新读取。'))
               if(selection===inspectionRevision.current)setResult({...value,approval:null,enrollment:null})
             }
             else if(action==='review'){
@@ -2917,12 +2934,13 @@ window.__ModuleLoader__.load({
               const draft=tasks.find(task=>task.id===args.task_id)
               if(value.task?.id!==args.task_id||!draft||draft.plan_digest&&draft.plan_digest!==value.task.plan_digest||
                 (draft.plan?.pd_page_size??1)!==(value.task.plan?.pd_page_size??1)||
+                draft.plan?.pd_dp_protocol!==value.task.plan?.pd_dp_protocol||
                 draft.plan?.pd_aux_protocol!==value.task.plan?.pd_aux_protocol||
                 draft.plan?.pd_online_protocol!==value.task.plan?.pd_online_protocol||
                 (draft.plan?.pd_decode_radix_cache===true)!==(value.task.plan?.pd_decode_radix_cache===true)||
                 (draft.plan?.pd_online_serving===true)!==(value.task.plan?.pd_online_serving===true)||
                 (draft.plan?.ray_online_serving===true)!==(value.task.plan?.ray_online_serving===true)||
-                (value.task.plan?.pd_aux_protocol||value.task.plan?.pd_decode_radix_cache===true||value.task.plan?.pd_online_serving===true||value.task.plan?.ray_online_serving===true)&&
+                (value.task.plan?.pd_dp_protocol||value.task.plan?.pd_aux_protocol||value.task.plan?.pd_decode_radix_cache===true||value.task.plan?.pd_online_serving===true||value.task.plan?.ray_online_serving===true)&&
                   (!evidenceSha(draft.plan_digest)||!sameFields(draft.plan,value.task.plan)||
                     value.task.review&&value.task.review.scope?.plan_digest!==value.task.plan_digest))
                 throw new Error(T('返回的准备状态与当前方案不一致。请重新读取。'))
@@ -2930,13 +2948,13 @@ window.__ModuleLoader__.load({
               if(enrollment&&siteChecks&&(siteChecks.some(row=>row.inventory!=='verified')||
                 enrollment.unconfirmed_server_id&&!siteChecks.some(row=>row.server_id===enrollment.unconfirmed_server_id&&row.admission==='unconfirmed')))
                 throw new Error(T('返回的节点登记配方与本次草稿不一致。请重新审阅。'))
-              const canStart=value.task.status==='draft'&&value.preflight?.ready_for_execution===true&&
+              const canStart=!value.task.plan?.pd_dp_protocol&&value.task.status==='draft'&&value.preflight?.ready_for_execution===true&&
                 value.preflight.ready_for_review===true&&typeof value.review_digest==='string'&&
                 /^[0-9a-f]{64}$/.test(value.review_digest)&&value.task.review?.digest===value.review_digest
               setResult({...value.preflight,plan:value.task.plan,siteChecks,enrollment,reviewedTask:canStart?value.task:null,
                 approval:canStart?{taskId:args.task_id,digest:value.review_digest,scope:value.task.review.scope}:null})
             }else if(action==='create'){
-              if(value?.plan?.pd_aux_protocol!==args.pd_aux_protocol||!sameOnlineProtocol(args,value?.plan))throw new Error(T('返回的准备状态与当前方案不一致。请重新读取。'))
+              if(!sameDPProtocol(args,value?.plan)||value?.plan?.pd_aux_protocol!==args.pd_aux_protocol||!sameOnlineProtocol(args,value?.plan))throw new Error(T('返回的准备状态与当前方案不一致。请重新读取。'))
               await refresh()
             }
           }catch(e){if(action!=='review'||selection===inspectionRevision.current)setError(e.message)}
@@ -2974,6 +2992,12 @@ window.__ModuleLoader__.load({
             mode==='sglang_pd'&&h('label',null,T('PD 传输方式'),h('select',{value:pdTransport,disabled:busy,onChange:e=>{setPdTransport(e.target.value);setResult(null)}},h('option',{value:''},T('请选择')),h('option',{value:'ssh_tcp'},T('SSH 中继 / Mooncake TCP')),h('option',{value:'rdma'},T('Mooncake RDMA（配方预检）')))),
             h('label',null,T('方案名称'),h('input',{value:title,disabled:busy,onChange:e=>{setResult(null);setTitle(e.target.value)}})),h('label',null,T('统一服务模型名'),h('input',{value:modelName,disabled:busy,onChange:e=>{setResult(null);setModelName(e.target.value)}})),
             nodeForm(left,setLeft,mode==='sglang_pd'?'prefill':'head'),nodeForm(right,setRight,mode==='sglang_pd'?'decode':'worker'),
+            canSelectDP&&h('label',{className:'infra-check'},h('input',{type:'checkbox',checked:selectedDP,disabled:busy,
+              onChange:e=>{setAttentionDP(e.target.checked);setResult(null)}}),T('审阅双组 Attention DP 单请求配方')),
+            selectedDP&&h('p',{className:'infra-meta'},T('两端各用两张 MUSA 卡，每组一卡。按一个请求核对纯 KV；站点采集器核验前仅供审阅。')),
+            selectedDP&&['prefill','decode'].map(role=>h('label',{key:role},role+' · '+T('本机分布式初始化端口'),
+              h('input',{type:'number',min:1024,max:65535,required:true,value:dpPorts[role],disabled:busy,
+                onChange:e=>{setDPPorts({...dpPorts,[role]:e.target.value});setResult(null)}}))),
             mode==='sglang_pd'&&!recordParallel&&h('label',null,T('静态显存比例（两端共用）'),h('input',{type:'number',
               min:'0.001',max:'0.999',step:'0.001',placeholder:'0.18',value:memoryFraction,disabled:busy,
               onChange:e=>{setMemoryFraction(e.target.value);setResult(null)}})),
@@ -3006,6 +3030,7 @@ window.__ModuleLoader__.load({
             crossDPDetails(result.cross_dp_review),
             siteReviewDetails(result.siteChecks),
             !result.approval&&result.plan?.pd_decode_radix_cache===true&&h('p',null,T('本方案启用 Decode 设备前缀缓存')),
+            result.plan?.pd_dp_protocol==='attention_dp2_tcp_v1'&&h('p',null,T('审阅双组 Attention DP 单请求配方')),
             result.plan?.pd_page_size>1&&h('p',null,T('每个 KV 页的 token 数')+' '+result.plan.pd_page_size),
             result.plan?.pd_aux_protocol==='source_rank_v1'&&h('p',null,T('按来源核对两个 Prefill rank 写入同一 Decode rank 的数据')),
             !result.approval&&onlineRunScope(result.plan),
@@ -3050,7 +3075,7 @@ window.__ModuleLoader__.load({
             btn(T('查看方案准备状态'),()=>inspectPlan(t.id),false,false,{'aria-pressed':inspected===t.id}),
             t.execution_backend&&distributedBackend(t.plan)===t.execution_backend&&jobId(t.run_id)&&
               h(DistributedOnlineOperations,{key:t.id+'-'+t.run_id,task:t,disabled:busy}),
-            t.plan.pd_parallel&&h('p',{className:'infra-meta'},T(t.plan.pd_runtime?'PD 并行分组':'已记录 PD 并行需求（不可执行）')+' · DP '+t.plan.pd_parallel.dp_size+' · EP '+t.plan.pd_parallel.ep_size+' · '+t.plan.pd_parallel.moe_a2a_backend),
+            t.plan.pd_parallel&&h('p',{className:'infra-meta'},T(t.plan.pd_runtime||t.plan.pd_dp_protocol?'PD 并行分组':'已记录 PD 并行需求（不可执行）')+' · DP '+t.plan.pd_parallel.dp_size+' · EP '+t.plan.pd_parallel.ep_size+' · '+t.plan.pd_parallel.moe_a2a_backend),
             t.error&&h('p',{className:'infra-error'},domainDiagnostic(t.error)),
             (t.execution_backend==='pd_site_v1'||t.site_readiness)&&h('section',{'aria-label':T('冷启动最近观测')},
               h('h4',null,T('冷启动最近观测')),
