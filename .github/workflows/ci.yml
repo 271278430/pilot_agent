@@ -33,7 +33,7 @@ jobs:
           14f5aed92a0243e0bf5b1e0cc2617295bc21f56687feb2c01a7a8eb768160340  dp.whl
           9bebe898e9bf356f50aae147f1b2c26759b853cdf2d9622aba8c9cfac05f068c  hicache.whl
           PINS
-          unzip -q hicache.whl sglang/srt/disaggregation/decode_hicache_mixin.py sglang/srt/managers/cache_controller.py sglang/srt/mem_cache/hiradix_cache.py sglang/srt/mem_cache/pool_host/mha.py -d hicache
+          unzip -q hicache.whl sglang/srt/disaggregation/decode_hicache_mixin.py sglang/srt/managers/schedule_policy.py sglang/srt/managers/cache_controller.py sglang/srt/mem_cache/hiradix_cache.py sglang/srt/mem_cache/pool_host/mha.py -d hicache
           echo "PILOT_TEST_SGLANG_0517_WHEEL=$PWD/dp.whl" >> "$GITHUB_ENV"
           echo "PILOT_TEST_SGLANG_HICACHE_ROOT=$PWD/hicache/sglang" >> "$GITHUB_ENV"
       - name: Build the isolated MCP test server

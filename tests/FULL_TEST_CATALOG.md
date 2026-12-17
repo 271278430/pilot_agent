@@ -92,7 +92,7 @@ Python 测试脚本：158；Node 测试脚本：24；辅助脚本：11。
 - [test_pd_batch_comparison.py](test_pd_batch_comparison.py)：6 个测试定义
 - [test_pd_container.py](test_pd_container.py)：22 个测试定义；Exercise the real subprocess and HTTP boundary using CPU fixture packages in place of SGLang.
 - [test_pd_engine_inventory.py](test_pd_engine_inventory.py)：4 个测试定义
-- [test_pd_hicache_source_replay.py](test_pd_hicache_source_replay.py)：1 个测试定义
+- [test_pd_hicache_source_replay.py](test_pd_hicache_source_replay.py)：3 个测试定义
 - [test_pd_host_lifecycle.py](test_pd_host_lifecycle.py)：37 个测试定义；Owner Host review, admission and restart with two simulated PD site endpoints.
 - [test_pd_model_rank_residency.py](test_pd_model_rank_residency.py)：6 个测试定义
 - [test_pd_model_transport_ports.py](test_pd_model_transport_ports.py)：11 个测试定义

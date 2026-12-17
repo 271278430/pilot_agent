@@ -179,6 +179,18 @@ def run(parser, argv):
             parser.error(public_error(exc))
         print(json.dumps(receipt, ensure_ascii=False, indent=2))
         return
+    if (args.category, args.action) == ("distributed", "export-hicache-diagnostic"):
+        options = {key for key, value in vars(args).items() if value is not None} - {"root", "category", "action"}
+        if options != {"source_root", "output"}:
+            parser.error("distributed export-hicache-diagnostic requires --source-root SGLANG_DIR --output NEW.zip")
+        from pilot_infra.pd_hicache_export import export_diagnostic
+
+        try:
+            receipt = export_diagnostic(args.source_root, args.output)
+        except (ValueError, OSError) as exc:
+            parser.error(public_error(exc))
+        print(json.dumps(receipt, ensure_ascii=False, indent=2))
+        return
     if (args.category, args.action) == ("distributed", "export-site-candidates"):
         if args.source_root is None or args.output is None or any(v is not None for v in (
                 args.file, args.task_id, args.server_id, args.review_digest, args.run_id, args.phase, args.baseline_id)):
@@ -192,7 +204,7 @@ def run(parser, argv):
         print(json.dumps(receipt, ensure_ascii=False, indent=2))
         return
     if args.source_root is not None:
-        parser.error("--source-root applies to distributed export-site-candidates")
+        parser.error("--source-root applies to distributed export-site-candidates or export-hicache-diagnostic")
     if args.server_id is not None and not advice and (args.category, args.action) != ("distributed", "site-check"):
         parser.error("--server-id applies to distributed site-check, recommend or readiness")
     if (args.category, args.action) == ("distributed", "site-check"):
@@ -395,7 +407,7 @@ def run(parser, argv):
                          "start --task-id ID --review-digest DIGEST, inspect --task-id ID [--run-id ID], probe|rehearsal-status --task-id ID, record-trial|record-workload --file RECEIPT, "
                          "workload-result|rehearsal-material|rehearsal-layout|rehearsal-settle|rehearsal-cleanup|rehearsal-cleanup-plan --task-id ID --file JSON, "
                          "verify-transfer-fixture --file RECEIPT, export-state-batch --output FILE.zip, export-site-runtime --output NEW.pyz, "
-                         "export-site-candidates --source-root SGLANG_DIR --output NEW.zip, verify-batch-material --task-id ID --run-id ID, "
+                         "export-site-candidates or export-hicache-diagnostic --source-root SGLANG_DIR --output NEW.zip, verify-batch-material --task-id ID --run-id ID, "
                          "export-source-reference --task-id ID --run-id ID --role ROLE --output DIRECTORY [--source-view staged_engine|image_inputs], "
                          "baseline-settings|paired-settings|attach-transfer-material|attach-batch-material|attach-workload-timing|attach-baseline-weights|verify-baseline-weights --task-id ID --file JSON, "
                          "or attach-workload --task-id ID --run-id RUN --phase warm|cold --file BATCH [--baseline-id ID]")

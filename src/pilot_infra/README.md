@@ -77,6 +77,8 @@
 | [pd_engine_inventory.py](pd_engine_inventory.py) | 从已授权的角色容器只读采集完整引擎文件清单，前后核查同一容器代次与文件身份。 |
 | [pd_evidence.py](pd_evidence.py) | Bounded assembly of PD observations; this module does not capture or authenticate them. |
 | [pd_fixture_channel.py](pd_fixture_channel.py) | 通过受管通道依次调度两个传输探针，由现场适配器核对容器设备和已批准的监听端口。 |
+| [pd_hicache_capture.py](pd_hicache_capture.py) | 从 Decode 原始派发、完成事件和请求页表读取有界的逐层 K/V 复制证据。 |
+| [pd_hicache_export.py](pd_hicache_export.py) | 校验五份 Decode 源码并导出单请求主存缓存诊断包。 |
 | [pd_lanes.py](pd_lanes.py) | Classify reviewed relay ports onto separate experimental SSH channels. |
 | [pd_model_peer_admission.py](pd_model_peer_admission.py) | 依据两个节点的最新容器与传输端口观测，核准已审阅模型的数据连接。 |
 | [pd_model_rank_residency.py](pd_model_rank_residency.py) | 根据各 rank 的实际显存占用确定主要物理 GPU，并保存节点与 Owner 时钟之间的观测区间。 |

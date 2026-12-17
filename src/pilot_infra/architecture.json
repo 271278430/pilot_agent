@@ -244,6 +244,8 @@
         "src/pilot_infra/pd_batch_comparison.py",
         "src/pilot_infra/pd_engine_inventory.py",
         "src/pilot_infra/pd_source_reference.py",
+        "src/pilot_infra/pd_hicache_capture.py",
+        "src/pilot_infra/pd_hicache_export.py",
         "src/pilot_infra/pd_site_dp_sources.py",
         "src/pilot_infra/pd_attention_dp_sources.py",
         "src/pilot_infra/pd_attention_dp.py",

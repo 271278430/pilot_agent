@@ -264,6 +264,18 @@ python3 -I -S -B "$SITE_RUNTIME" qualify-sources --state-dir "$CONTROL_STATE" --
 
 站点复算原清单的树摘要与节点回执摘要，从对应角色、镜像的清单中提取五个固定文件的大小、执行位和 SHA-256。文件须为单链接普通文件，每份不超过 1 MiB，合计不超过 1,500,000 字节。站点在读取前后复核原审批、中继容器的进程代次、节点启动代次和完整参考清单。指定本地目录内的 ZIP 包含五份原文与来源记录，同一目的的已有文件会保留。该回执用于源码审阅，`formal_acceptance` 为 `false`。跨组生成和主存缓存加载需各自的运行证据。[Owner 归档导出](../src/pilot_infra/pd_source_reference.py) · [站点资格命令](../src/pilot_infra/pd_site_dp_sources.py)
 
+### 单请求 Decode 主存缓存诊断
+
+Owner 把已取得的五份文件按 SGLang 包内路径放入同一目录，从本地导出诊断包。命令核对每份原文的 SHA-256，并在清单中区分已审阅的 Decode 发布源码与公开的 0.5.16 wheel。两者的调度策略文件不同。
+
+```powershell
+.\.venv\Scripts\pilot-harness.exe business --root . distributed export-hicache-diagnostic --source-root $sglangPackage --output .local\decode-hicache-diagnostic.zip
+```
+
+在隔离的 Decode 诊断副本中，把 ZIP 的 `sglang/` 文件覆盖到已核对的同版包，再启动新的引擎进程。设置 `PILOT_HICACHE_REQUEST_SHA256` 为目标引擎请求 `rid` 的 UTF-8 字节的 SHA-256，设置 `PILOT_HICACHE_REPORT` 为已有私有目录中的新 `.json` 绝对路径。多进程可在文件名包含字面量 `{pid}`。匹配请求到达时，采集器核对五份已加载模块的路径与文件摘要。输出独占发布，保留已有回执。
+
+诊断适用于单请求、单次分配的 MHA、`direct`、`layer_first`、每页一 token 且未启用 draft 的路径。上限为 64 个前缀 token、128 层及 8 MiB 的源 K/V 内容。回执记录实际传输调用的排序页对、逐层 K/V 的源摘要和目标前后摘要、完成事件及已提交的请求页表。读取目标设备会同步这次测量。内容不符、事件未完成或消费槽被复用会得到 `incomplete`。重新匹配时已驻卡和没有消费者分别记录为 `resident_on_rematch`、`no_consumer`。CPU 复制记录为 `cpu_copy_replay`。设备复制观察使用 `device_copy_observed`，进程异常退出可能来不及输出。现场服务验收仍需原任务的独立观察、真实设备与恢复回执。[采集实现](../src/pilot_infra/pd_hicache_capture.py) · [冻结源码回放](../tests/test_pd_hicache_source_replay.py)
+
 ## 一次跨机试跑留下什么
 
 | 对象 | 绑定依据 | 实验结束时 |

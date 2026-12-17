@@ -184,6 +184,8 @@ FILES = {
     "test_pd_source_reference.py": "验证角色清单导出、只读事务及并发更新时的快照一致性。",
     "test_pd_official_dp_routing.py": "用公开 SGLang 源码回放双组路由、端点登记与接收确认。",
     "test_pd_hicache_source_replay.py": "回放 Decode 主存前缀恢复，区分实际复制、设备完成与单纯就绪。",
+    "pd_hicache_export.py": "校验五份 Decode 源码并导出单请求主存缓存诊断包。",
+    "pd_hicache_capture.py": "从 Decode 原始派发、完成事件和请求页表读取有界的逐层 K/V 复制证据。",
     "pd_site_candidates.py": "分别导出站点服务运行包与固定 SGLang 源码的角色观测候选，提供文件和包的 SHA-256。",
     "pd_site_bundle.py": "核对候选归档、清单与固定源码，按摘要原子安装，并复核容器使用的只读文件。",
     "pd_site_packages.py": "冻结镜像的离线依赖来源和预算，从原审批恢复缓存并验证任务的只读挂载。",
