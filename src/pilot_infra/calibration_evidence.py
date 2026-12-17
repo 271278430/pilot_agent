@@ -166,6 +166,13 @@ def failure_log_summary(archive, binding, sha256, *, legacy=False):
                     events[key + "." + field] = after - before
             if events:
                 summary["cgroup_events"] = {"sample_count": checked["sample_count"], **events}
+            first, last = checked["first"], checked["latest"]
+            if all(point["counters"]["pids.events.local"] is None for point in (first, last)):
+                before, after = ((point["counters"]["pids.events"] or {}).get("max") for point in (first, last))
+                if before is not None and after is not None and before <= after:
+                    summary["pid_limit_window"] = {"counter": "pids.events.max", "first": before, "last": after,
+                                                   "first_at": first["observed_at"], "last_at": last["observed_at"],
+                                                   "sample_count": checked["sample_count"]}
     return {**summary, "failure_layer": layer}
 
 
@@ -220,10 +227,12 @@ def verify_calibration_outcome(store, db, task_id, state):
             path = store.path(task_id, f"jobs/{job['id']}/calibration-failure.json")
             archive = read_failure_archive(path)
             checked = failure_log_summary(archive, binding, summary["sha256"])
-            if checked == summary:
+            def matches(observed):
+                return {k: v for k, v in observed.items() if k != "pid_limit_window" or k in summary} == summary
+            if matches(checked):
                 return checked
             if (checked["failure_layer"] in {"weight_loader_thread_creation", "musa_linker_resource_unavailable"}
-                    and failure_log_summary(archive, binding, summary["sha256"], legacy=True) == summary):
+                    and matches(failure_log_summary(archive, binding, summary["sha256"], legacy=True))):
                 return checked
         except (KeyError, TypeError, ValueError, OSError, RecursionError):
             pass

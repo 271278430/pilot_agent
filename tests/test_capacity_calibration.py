@@ -419,15 +419,17 @@ def test_calibration_failure_archive_is_private_bound_and_independent_of_cleanup
             archive.update(exit_code=247, stderr=log_tail(WEIGHT_LOADER_STDERR))
         if mode == "musa_linker":
             archive.update(exit_code=247, stdout=log_tail(LINKER_OUTPUT))
+        if mode in {"musa_linker", "weight_loader"}:
             container = archive["container_id"]
+            pid_source = "pids.events" if mode == "weight_loader" else "pids.events.local"
             archive["cgroup_window"] = {
                 "binding": {"container_id": container, "started_at": archive["started_at"], "path": "/docker/" + container,
                             "init_pid": 2, "init_start_ticks": 3, "device": 4, "inode": 5},
                 "labels": {"pilot.node.root": digest(binding["scope"]["root"]), "pilot.infra.task": tid,
                            "pilot.infra.launch": binding["operation_id"], "pilot.infra.candidate": binding["candidate_digest"]},
                 "boot_id": binding["scope"]["boot_id"], "sample_count": 3,
-                "first": {"observed_at": 10, "counters": {"pids.events.local": {"max": 2}, "memory.events.local": {"oom_kill": 0}}},
-                "latest": {"observed_at": 15, "counters": {"pids.events.local": {"max": 4}, "memory.events.local": {"oom_kill": 0}}},
+                "first": {"observed_at": 10, "counters": {pid_source: {"max": 2}, "memory.events.local": {"oom_kill": 0}}},
+                "latest": {"observed_at": 15, "counters": {pid_source: {"max": 4}, "memory.events.local": {"oom_kill": 0}}},
             }
         if mode == "unknown_recovery":
             archive.update(container_state="dead", exit_code=137, oom_killed=True)
@@ -505,6 +507,7 @@ def test_calibration_failure_archive_is_private_bound_and_independent_of_cleanup
             material = json.loads(original.read_bytes())
             material["failure_log"]["failure_layer"] = old_layer
             material["failure_log"].pop("next_check", None)
+            material["failure_log"].pop("pid_limit_window", None)
             original.write_text(json.dumps(material), encoding="utf-8")
             expected["evidence_sha256"] = hashlib.sha256(original.read_bytes()).hexdigest()
             archived = json.dumps(material["failure_log"])
@@ -520,6 +523,13 @@ def test_calibration_failure_archive_is_private_bound_and_independent_of_cleanup
                 assert summary["next_check"] == "inspect_linker_threads_and_cgroup_events"
                 assert summary["cgroup_events"] == {"sample_count": 3, "pids.events.local.max": 2, "memory.events.local.oom_kill": 0}
                 assert not {"start", "resume", "recover"}.intersection(view["actions"])
+                assert "pid_limit_window" not in summary
+            else:
+                assert summary["pid_limit_window"] == {"counter": "pids.events.max", "first": 2, "last": 4,
+                                                       "first_at": 10, "last_at": 15, "sample_count": 3}
+                assert "pids.events.local.max" not in summary["cgroup_events"]
+                event = next(e for e in view["events"] if e["kind"] == "job_settled")
+                assert event["data"]["result"]["failure_log"]["pid_limit_window"] == summary["pid_limit_window"]
             assert service.store.get(tid)["state"]["outcome"]["failure_log"] == material["failure_log"]
             assert hashlib.sha256(original.read_bytes()).hexdigest() == expected["evidence_sha256"]
             assert proof() == (expected if mode == "weight_loader" else None)

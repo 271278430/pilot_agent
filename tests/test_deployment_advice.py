@@ -451,6 +451,45 @@ def test_fresh_fleet_without_executors_needs_preparation_while_other_node_is_sta
         assert db.execute("SELECT COUNT(*) FROM locks").fetchone()[0] == 0
 
 
+@pytest.mark.parametrize("change", ["historical", "one_card", "fits", "stale", "wrong_digest", "missing_card", "unknown_processes"])
+def test_unprepared_node_compares_archived_weight_files_with_the_largest_policy_cards(fleet, change):
+    service, servers, observations, models, _ = fleet
+    from tests.test_pd_runtime_recipe import asymmetric_catalog
+
+    asymmetric_catalog(fleet, [0, 1], [0, 1], weight_bytes=30 * 1024**3)
+    obs = observations["node-0"]
+    for gpu, gib in zip(obs["gpus"], [8, 16], strict=True):
+        gpu["total_mib"] = gib * 1024
+    obs["gpus"].append({**obs["gpus"][0], "index": 2, "uuid": "outside-policy", "total_mib": 100 * 1024})
+    if change == "stale":
+        obs["received_at"] = service.clock() - 601
+    elif change == "fits":
+        obs["gpus"][0]["total_mib"] = 20 * 1024
+    elif change == "missing_card":
+        servers["node-0"]["policy"]["approvable_gpu_ids"].append(3)
+    elif change == "unknown_processes":
+        obs["gpu_processes_known"] = False
+    obs["digest"] = digest({k: v for k, v in obs.items() if k != "digest"}) if change != "wrong_digest" else "1"*64
+    def absent(_):
+        raise ValueError("Executor unavailable")
+    service.assets.executor = absent
+    original = service.assets.rows
+    service.assets.rows = lambda table: [{**m, "status": "registered", "prepared": None} for m in original(table)]
+    service.assets.historical_model_manifest = lambda asset, _: (None, {"manifest": next(m["manifest"] for m in models if m["id"] == asset["asset_id"])})
+    query = {"model_asset": "model-0", "server_ids": ["node-0"], **({"single_node_gpu_count": 1} if change == "one_card" else {})}
+    view = service.readiness(query)
+    advice = view["deployment_advice"]
+    assert advice["preferred"] is None and not view["ready_for_execution"]
+    assert "prepare_executor" in advice["blocking_checks"] and view["nodes"][0]["idle_authorized_gpu_ids"] is None
+    if change in {"historical", "one_card"}:
+        amount, count = (16, 1) if change == "one_card" else (24, 2)
+        assert advice["checkpoint_capacity"] == {"model_manifest_sha256": view["model_manifest_digest"], "nodes": [{
+            "server_id": "node-0", "gpu_count": count, "nominal_bytes": amount * 1024**3, "weight_bytes": 30 * 1024**3,
+            "observation_sha256": obs["digest"], "manifest_basis": "historical"}]}
+    else:
+        assert "checkpoint_capacity" not in advice
+
+
 @pytest.mark.parametrize(("change", "action"), [("worker_version", "prepare_executor"), ("fingerprint", "verify_node"), ("platform", "verify_node")])
 def test_changed_executor_does_not_admit_fresh_cards_or_repeat_observation(fleet, monkeypatch, change, action):
     service, _, observations, _, _ = fleet
@@ -859,6 +898,17 @@ def test_thread_failure_requires_an_independent_sequential_calibration_and_retai
     assert retry["limits"] == base["limits"] and retry["recommendation_evidence"]["executor_binding_sha256"] != base["recommendation_evidence"]["executor_binding_sha256"]
     assert "calibration_failure" not in advice(session_id="unrelated")["calibration"]["targets"][0]["proposal_template"]["recommendation_evidence"]
     assert advice(session_id="failed-weights")["calibration"]["targets"][0]["proposal_template"] == retry
+    with domain.store.db() as db:
+        grant = json.loads(db.execute("SELECT data FROM resource_grants WHERE task_id=?", (failed["id"],)).fetchone()[0])
+        ended = grant["expires_at"] + 3600
+        db.execute("UPDATE operations SET data=json_set(data,'$.ended_epoch',?) WHERE id=?", (ended, job))
+    assert advice(owner=True)["calibration"]["targets"][0]["proposal_template"] == retry
+    with domain.store.db() as db:
+        started = json.loads(db.execute("SELECT data FROM operations WHERE id=?", (job,)).fetchone()[0])["started_epoch"]
+        db.execute("UPDATE operations SET data=json_set(data,'$.started_epoch',?) WHERE id=?", (ended, job))
+    assert "calibration_failure" not in advice(owner=True)["calibration"]["targets"][0]["proposal_template"]["recommendation_evidence"]
+    with domain.store.db() as db:
+        db.execute("UPDATE operations SET data=json_set(data,'$.started_epoch',?) WHERE id=?", (started, job))
     different_load = domain.readiness({**query, "context_length": 1024}, owner=True)["deployment_advice"]["calibration"]["targets"]
     assert all("calibration_failure" not in target.get("proposal_template", {}).get("recommendation_evidence", {}) for target in different_load)
     for key in ("job_id", "failure_log_sha256", "evidence_sha256"):

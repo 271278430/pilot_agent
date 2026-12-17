@@ -2156,6 +2156,13 @@ window.__ModuleLoader__.load({
             h('p',null,T('现有证据不足以选择部署方案。')),
           advice.blocking_checks.length>0&&h('div',null,h('strong',null,T('仍需核验')),h('ul',null,
             ...advice.blocking_checks.map(key=>h('li',{key},label(key))))),
+          evidenceSha(modelDigest)&&advice.checkpoint_capacity?.model_manifest_sha256===modelDigest&&
+            Array.isArray(advice.checkpoint_capacity.nodes)&&advice.checkpoint_capacity.nodes.filter(n=>n&&scope.has(n.server_id)&&
+              evidenceSha(n.observation_sha256)&&['historical','current'].includes(n.manifest_basis)&&Number.isSafeInteger(n.gpu_count)&&n.gpu_count>0&&
+              Number.isSafeInteger(n.nominal_bytes)&&n.nominal_bytes>0&&Number.isSafeInteger(n.weight_bytes)&&n.weight_bytes>n.nominal_bytes)
+              .map(n=>h('p',{key:'checkpoint-'+n.server_id},n.server_id+' · '+T(n.manifest_basis==='historical'?'历史清单权重文件':'当前清单权重文件')+
+                ' '+(n.weight_bytes/1024**3).toFixed(2)+' GiB · '+T('策略内物理显存')+' '+(n.nominal_bytes/1024**3).toFixed(2)+
+                ' GiB ('+n.gpu_count+' GPU) · '+T('按一份原精度权重整卡驻留估算，KV 和运行时另计。'))),
           advice.ray_preparation?.length>0&&h('p',null,deploymentTopologies.vllm_ray+' · '+advice.ray_preparation.map(label).join(' / ')),
           advice.ray_scan_truncated===true&&h('p',{className:'infra-meta'},T('仅比较了最近匹配的 Ray 草稿。选择目标节点可缩小查询范围。')),
           h('p',null,T('下一项优化实验')+' · '+deploymentExperiments[advice.next_experiment]),
@@ -4894,6 +4901,12 @@ window.__ModuleLoader__.load({
           ['status','sha256','failure_layer','exit_code','oom_killed','container_state'].every(k=>failure[k]===receipt?.failure_log?.[k])
         const events=checkedFailure&&failure.cgroup_events
         const eventWindow=events&&Number.isSafeInteger(events.sample_count)&&events.sample_count>=2&&sameFields(events,receipt.failure_log.cgroup_events)
+        const pidWindow=checkedFailure&&failure.pid_limit_window
+        const pidMeasured=pidWindow?.counter==='pids.events.max'&&sameFields(pidWindow,receipt.failure_log.pid_limit_window)&&
+          sameFields(receipt.failure_log.pid_limit_window,pidWindow)&&
+          [pidWindow.first,pidWindow.last,pidWindow.sample_count].every(Number.isSafeInteger)&&pidWindow.first>=0&&
+          pidWindow.last>=pidWindow.first&&pidWindow.sample_count>=2&&Number.isFinite(pidWindow.first_at)&&
+          Number.isFinite(pidWindow.last_at)&&pidWindow.first_at>0&&pidWindow.last_at>pidWindow.first_at
         const measured=recorded&&outcome.passed===true&&event?.status==='completed'&&event.evidence===path&&receipt?.passed===true&&receipt.cleanup_confirmed===true&&
           receipt.capacity_verified===false&&receipt.task_id===task.id&&candidate&&candidate.digest===receipt.candidate_digest&&
           receipt.model_manifest_sha256===candidate.model_manifest_digest&&receipt.image_digest===candidate.image_digest&&
@@ -4924,6 +4937,9 @@ window.__ModuleLoader__.load({
           eventWindow&&h('p',null,T('同一容器采样期间的新增事件')+' · '+T('采样次数')+' '+events.sample_count,
             ...['pids.events.local.max','memory.events.local.oom_kill'].filter(k=>Number.isSafeInteger(events[k])&&events[k]>=0)
               .map(k=>' · '+k+' '+events[k])),
+          pidMeasured&&h('p',null,T('PID 限额计数')+' · pids.events.max '+pidWindow.first+' → '+pidWindow.last+
+            ' · '+T('采样次数')+' '+pidWindow.sample_count+' · '+T('覆盖时长')+' '+measurementNumber(pidWindow.last_at-pidWindow.first_at)+' s',
+            h('small',null,' · '+T('此计数来自容器的 cgroup，无法定位触发限额的线程。'))),
           failure&&!checkedFailure&&h('p',null,T('本次失败的诊断原件未能核实。')),
           measured&&h('div',null,h('p',null,T('固定负载测量已完成，部署容量仍待核验。')),
             calibrationMeasurementsView(receipt.observations,outcome.missing_measurements,plan.gpu_ids)),

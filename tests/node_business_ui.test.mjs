@@ -1543,6 +1543,20 @@ test('hybrid capacity explains the weight files and conventional KV estimate for
   tree().find(n=>n.type==='input'&&n.props.list).props.onChange({target:{value:'weights'}})
   const compare=()=>tree().find(n=>n.type==='button'&&text(n)===tr('比较当前条件')).props.onClick()
   await compare()
+  const size={server_id:server.id,gpu_count:2,nominal_bytes:32*1024**3,weight_bytes:68*1024**3,
+    observation_sha256:'b'.repeat(64),manifest_basis:'historical'}
+  advice.checkpoint_capacity={model_manifest_sha256:digest,nodes:[size]}
+  await compare()
+  assert.ok(text(ui.render()).includes(tr('历史清单权重文件')+' 68.00 GiB'))
+  assert.ok(text(ui.render()).includes(tr('策略内物理显存')+' 32.00 GiB (2 GPU)'))
+  for(const other of [{...size,server_id:'outside'},{...size,nominal_bytes:size.weight_bytes},{...size,observation_sha256:''}]){
+   advice.checkpoint_capacity.nodes=[other]
+   await compare()
+   assert.ok(!text(ui.render()).includes(tr('历史清单权重文件')))
+  }
+  advice.checkpoint_capacity={model_manifest_sha256:'d'.repeat(64),nodes:[size]}
+  await compare()
+  assert.ok(!text(ui.render()).includes(tr('历史清单权重文件')))
   const visible=text(panel())
   assert.equal(panel().type,'details');assert.ok(!panel().props.open)
   for(const value of [tr('权重分片文件总大小'),'68.00 GiB',tr('完整注意力层')+' 10',tr('线性注意力层')+' 30',
@@ -1988,6 +2002,16 @@ test('a settled calibration failure shows its verified cause or missing evidence
   const ui=fixture(()=>{},'CalibrationTask',{view,sessionId:'root',assets:{ready:true},evidence:p=>inspected.push(p)},language)
   const render=()=>{const tree=ui.render();assert.ok(!JSON.stringify(tree).includes(raw)&&!JSON.stringify(tree).includes(encoded));return tree}
   const captured=render();assert.ok(text(captured).includes(cause)&&text(captured).includes(exit+' 247')&&!text(captured).includes(missing))
+  const window={counter:'pids.events.max',first:0,last:1,first_at:20,last_at:35,sample_count:12}
+  failure.pid_limit_window=window
+  assert.ok(!text(render()).includes('pids.events.max'))
+  receipt.failure_log.pid_limit_window={...window}
+  assert.ok(text(render()).includes('pids.events.max 0 → 1')&&text(render()).includes('15 s'))
+  assert.ok(text(render()).includes(language==='en'?'Observed duration':'覆盖时长'))
+  receipt.failure_log.pid_limit_window.last=2
+  assert.ok(!text(render()).includes('pids.events.max'))
+  delete failure.pid_limit_window
+  delete receipt.failure_log.pid_limit_window
   nodes(captured).find(n=>n.type==='button'&&text(n)===(language==='zh'?'查看原始结果':english['查看原始结果'])).props.onClick()
   assert.deepEqual(inspected,[path])
   for(const change of [{status:'unavailable'},{sha256:'c'.repeat(64)},{failure_layer:'container_oom'},{exit_code:137},

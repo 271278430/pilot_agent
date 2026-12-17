@@ -388,9 +388,19 @@ def weight_loading_retry(service, db, target, observation, executor, image, owne
             continue
         if row["status"] != "failed":
             return
-        original, _, observed = approved_environment(db, row["task_id"], old, data["ended_epoch"])
+        ended = data.get("ended_epoch")
+        started = data.get("started_epoch", ended)
+        submitted = data.get("submitted_epoch", started)
+        if any(type(v) not in (float, int) for v in (submitted, started, ended)) or not 0 < submitted <= started <= ended:
+            return
+        try:
+            original, _, observed = approved_environment(db, row["task_id"], old, started)
+        except Incomparable:
+            return
         state = json.loads(row["state"])
         original_evidence = source["recommendation_evidence"]
+        if not data.get("calibration_binding"):
+            return
         candidate = state["candidates"][0]
         scope = data["calibration_binding"]["scope"]
         if (calibration_devices(observed, ids) != devices or original["image"].get("engine") != "sglang"

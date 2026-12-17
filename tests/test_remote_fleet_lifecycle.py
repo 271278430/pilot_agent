@@ -1938,6 +1938,15 @@ def test_calibration_failure_preserves_only_bound_container_event_deltas(tmp_pat
     summary = failure_log_summary(archive, binding, worker.digest(archive))
     assert summary["failure_layer"] == "compilation"
     assert summary.get("cgroup_events") == (None if defect else {"pids.events.local.max": 3, "sample_count": 2})
+    assert "pid_limit_window" not in summary
+    for sample, value in (("first", 3), ("latest", 2 if defect == "reset" else 4)):
+        counters = archive["cgroup_window"][sample]["counters"]
+        counters["pids.events.local"] = None
+        counters["pids.events"] = {"max": value}
+    sampled = failure_log_summary(archive, binding, worker.digest(archive))
+    assert ("pid_limit_window" in sampled) is (defect is None)
+    if not defect:
+        assert (sampled["pid_limit_window"]["first"], sampled["pid_limit_window"]["last"]) == (3, 4)
 
 
 @pytest.mark.parametrize("status", ["completed", "failed"])

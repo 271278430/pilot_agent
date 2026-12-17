@@ -34,6 +34,7 @@ from .resource_assessment import (
     check_capacity,
     gpu_occupancy_known,
     hybrid_capacity,
+    manifest_weight_bytes,
     model_requirements,
     rank_static_mib,
     suggested_host_limits,
@@ -57,6 +58,27 @@ def _model_evidence(assets, server, asset):
 
 def _available(observed, required):
     return type(observed) in (int, float) and math.isfinite(observed) and observed >= required
+
+
+def _checkpoint_shortfall(server, observation, row, weight_bytes, count):
+    if (not weight_bytes or not observation or not row["model_assets"] or "verify_node" in row["next_checks"]
+            or not server["enabled"] or server["policy"]["mode"] != "review"
+            or not {"inference", "containers"} <= allowed_operations(server["policy"])
+            or observation.get("digest") != digest({k: v for k, v in observation.items() if k != "digest"})):
+        return
+    ids = set(server["policy"]["approvable_gpu_ids"])
+    if not ids or not gpu_occupancy_known(observation):
+        return
+    devices = [g for g in observation["gpus"] if g["index"] in ids]
+    if (len(devices) != len(ids) or any(g.get("platform") != observation.get("accelerator_platform")
+            or not _available(g.get("total_mib"), 1) or g["total_mib"] > 2**32 for g in devices)):
+        return
+    selected = sorted(devices, key=lambda g: (-g["total_mib"], g["index"]))[:count]
+    capacity = sum(math.ceil(g["total_mib"] * 1024**2) for g in selected)
+    if weight_bytes > capacity:
+        return {"server_id": server["id"], "gpu_count": len(selected), "nominal_bytes": capacity,
+                "weight_bytes": weight_bytes, "observation_sha256": observation["digest"],
+                "manifest_basis": "current" if any(m["basis"] == "current" for m in row["model_assets"]) else "historical"}
 
 
 def _node_inventory(service, server, executor, model_assets, images, signature, locks):
@@ -690,6 +712,15 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
                 target["trial_blocker"] = gap
                 blocked.add(gap)
     advice = advice_result(request, options, blocked, exploratory, hybrid_capacity=capacity, calibration=measurement_plan)
+    weights = manifest_weight_bytes(signature["manifest"])
+    if weights and not advice["preferred"]:
+        shortfalls = []
+        for node, row in inventory.items():
+            observed = observations[node] or fresh_observation(service.infra.resources, registered[node])
+            if gap := _checkpoint_shortfall(registered[node], observed, row, weights, request.single_node_gpu_count):
+                shortfalls.append(gap)
+        if shortfalls:
+            advice["checkpoint_capacity"] = {"model_manifest_sha256": model_digest, "nodes": shortfalls}
     if prefill_context_checks:
         advice["prefill_context_checks"] = prefill_context_checks
     if ray_scan_truncated:
