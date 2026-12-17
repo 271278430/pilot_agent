@@ -23,7 +23,8 @@ from urllib.parse import parse_qsl, urlparse
 import httpx
 import pytest
 
-WHEEL = "14f5aed92a0243e0bf5b1e0cc2617295bc21f56687feb2c01a7a8eb768160340"
+from pilot_infra.pd_attention_dp_sources import ATTENTION_DP_WHEEL, attention_dp_sources
+
 MEMBERS = {
     "utils/network": {"NetworkAddress": None, "_is_ipv6": None, "_wrap": None},
     "disaggregation/base/conn": {"KVPoll": None, "KVTransferMetric": None},
@@ -52,8 +53,11 @@ def release():
     if not location:
         pytest.skip("Set PILOT_TEST_SGLANG_0517_WHEEL to the public SGLang 0.5.17 CPython 3.10 x86_64 wheel")
     with Path(location).open("rb") as stream:
-        assert hashlib.file_digest(stream, "sha256").hexdigest() == WHEEL
+        assert hashlib.file_digest(stream, "sha256").hexdigest() == ATTENTION_DP_WHEEL
         with zipfile.ZipFile(stream) as wheel:
+            for role in ("prefill", "decode"):
+                for path, expected in attention_dp_sources(role).items():
+                    assert hashlib.sha256(wheel.read("sglang/" + path)).hexdigest() == expected
             sections = {member: ast.parse(wheel.read("sglang/srt/" + member + ".py")) for member in MEMBERS}
     env = {"__name__": __name__, "logger": logging.getLogger(__name__), "dataclass": dataclasses.dataclass, "dataclasses": dataclasses,
            "sock_send": list.append, "ipaddress": ipaddress, "ctypes": ctypes, "struct": struct, "threading": threading, "time": time}
