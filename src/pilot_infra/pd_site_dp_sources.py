@@ -15,7 +15,9 @@ from pathlib import Path, PurePosixPath
 from . import fleet_worker as worker
 from . import pd_site_docker as site
 from .pd_site_candidates import _checked_directory, _publish_archive
+from .pd_site_decode import CHAT, DECODE
 from .pd_site_overlay import _package_path
+from .pd_site_prefill import CONNECTOR, SCHEDULER
 
 SOURCE_SETS = {
     "cross_dp": ("srt/disaggregation/common/conn.py", "srt/layers/dp_attention.py",
@@ -26,6 +28,7 @@ SOURCE_SETS = {
                            "srt/disaggregation/common/utils.py", "srt/disaggregation/mooncake/conn.py", "srt/disaggregation/utils.py"),
 }
 MAX_INVENTORY = 8 * 1024**2
+REBUILT_INPUTS = frozenset((CHAT, SCHEDULER, DECODE, CONNECTOR))
 
 
 def source_paths(purpose, role):
@@ -68,7 +71,10 @@ def _inventory(state, profile, scope, grant, purpose):
     value = json.loads(raw)
     keys = {"schema", "source", "role", "image_digest", "task_id", "run_id", "server_id", "container_id",
             "evidence_sha256", "tree_sha256", "snapshot_sha256", "count", "files"}
-    if (type(value) is not dict or set(value) != keys or value["schema"] != 1 or value["source"] != "pd_batch_proof"
+    schema = value.get("schema") if type(value) is dict else None
+    if schema == 2:
+        keys.add("image_inputs")
+    if (type(schema) is not int or schema not in (1, 2) or set(value) != keys or value["source"] != "pd_batch_proof"
             or value["role"] != scope["role"] or value["image_digest"] != scope["image_digest"]
             or any(not site._match(value[k], site.HEX64) for k in ("container_id", "evidence_sha256", "tree_sha256", "snapshot_sha256"))
             or any(not site._match(value[k], site.HEX32) for k in ("task_id", "run_id"))
@@ -77,6 +83,10 @@ def _inventory(state, profile, scope, grant, purpose):
         raise ValueError("Reference inventory origin, role, image or count differs")
     rows = value["files"]
     selected = source_paths(purpose, scope["role"])
+    inputs = value.get("image_inputs", {})
+    if schema == 2 and (type(inputs) is not dict or set(inputs) != REBUILT_INPUTS):
+        raise ValueError("Expected exactly the four rebuilt engine inputs")
+    checked_inputs = set()
     pins = {}
     last = ""
     total = 0
@@ -91,11 +101,20 @@ def _inventory(state, profile, scope, grant, purpose):
             raise ValueError("Invalid or duplicate source inventory entry")
         last = name
         total += size
+        if name in inputs:
+            item = inputs[name]
+            if (type(item) is not dict or set(item) != {"bytes", "sha256", "staged_bytes", "staged_sha256"}
+                    or type(item["bytes"]) is not int or not 0 < item["bytes"] <= 2_000_000
+                    or not site._match(item["sha256"], site.HEX64) or type(item["staged_bytes"]) is not int
+                    or (item["staged_bytes"], item["staged_sha256"]) != (size, sha)):
+                raise ValueError("Rebuilt source differs from the approved staged inventory")
+            checked_inputs.add(name)
+            size, sha, mode = item["bytes"], item["sha256"], None
         if name in selected:
             pins[name] = (size, sha, mode)
     from .pd_engine_inventory import engine_inventory_bytes
 
-    if (total > 128 * 1024**2 or worker.digest(rows) != value["tree_sha256"]
+    if (checked_inputs != inputs.keys() or total > 128 * 1024**2 or worker.digest(rows) != value["tree_sha256"]
             or hashlib.sha256(engine_inventory_bytes(rows)).hexdigest() != value["snapshot_sha256"]
             or pins.keys() != selected or any(not 0 < row[0] <= 1_048_576 for row in pins.values())
             or sum(row[0] for row in pins.values()) > 1_500_000):
@@ -118,7 +137,7 @@ def _read_sources(package, pins):
             path = package / name
             info = path.lstat()
             if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or path.resolve(strict=True) != path
-                    or info.st_size != size or bool(info.st_mode & 0o111) != executable):
+                    or info.st_size != size or (executable is not None and bool(info.st_mode & 0o111) != executable)):
                 raise ValueError("Source entry differs from its reference inventory")
             identities[path] = (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns)
         return identities
@@ -141,7 +160,8 @@ def _read_sources(package, pins):
         files[name] = base64.b64encode(raw).decode("ascii")
     if snapshot() != before:
         raise ValueError("Package entries changed during collection")
-    return {"package_identity": list(before[package]), "files": files}
+    return {"package_identity": list(before[package]), "files": files,
+            "executable": {name: bool(before[package / name][2] & 0o111) for name in pins}}
 
 
 def _grant(profile, scope, purpose):
@@ -210,11 +230,15 @@ def _collect(docker, holder, package, pins):
     raw = docker(["container", "exec", "--user", "65534:65534", holder, "python3", "-I", "-S", "-B", "-c",
                   source, package, json.dumps(pins)])
     result = json.loads(raw)
-    if (type(result) is not dict or set(result) != {"package_identity", "files"} or
+    if (type(result) is not dict or set(result) not in ({"package_identity", "files"}, {"package_identity", "files", "executable"}) or
             type(result["files"]) is not dict or set(result["files"]) != set(pins)
             or type(result["package_identity"]) is not list or len(result["package_identity"]) != 2
             or any(type(i) is not int or i < 0 for i in result["package_identity"]) or result["package_identity"][1] == 0):
         raise ValueError("Invalid source collection")
+    modes = result.get("executable", {name: pin[2] for name, pin in pins.items()})
+    if (type(modes) is not dict or modes.keys() != pins.keys() or any(type(modes[name]) is not bool or
+            pin[2] is not None and modes[name] != pin[2] for name, pin in pins.items())):
+        raise ValueError("Missing or inconsistent source file modes")
     files = {}
     for name, (size, expected, _) in pins.items():
         encoded = result["files"][name]
@@ -224,7 +248,7 @@ def _collect(docker, holder, package, pins):
         if len(data) != size or hashlib.sha256(data).hexdigest() != expected:
             raise ValueError("Source digest differs from the reference inventory")
         files[name] = data
-    return result["package_identity"], files
+    return result["package_identity"], files, modes
 
 
 def export(backend, task_id, purpose):
@@ -237,7 +261,7 @@ def export(backend, task_id, purpose):
     deadline = time.time() + 60
     generation = _generation(backend, profile, scope, deadline)
     reference, pins = _inventory(backend.state, profile, scope, grant, purpose)
-    package_id, files = _collect(backend.docker, generation["container_id"], grant["package"], pins)
+    package_id, files, modes = _collect(backend.docker, generation["container_id"], grant["package"], pins)
     if (_generation(backend, profile, scope, deadline) != generation or time.time() >= deadline
             or _grant(profile, scope, purpose) != (grant, target) or not os.path.samestat(original_output, target.lstat())
             or _inventory(backend.state, profile, scope, grant, purpose) != (reference, pins)):
@@ -245,7 +269,7 @@ def export(backend, task_id, purpose):
     manifest = {"schema": 1, "purpose": purpose, "formal_acceptance": False, "scope": scope,
                 "holder": generation, "package": grant["package"], "package_identity": package_id,
                 "reference_sha256": grant["reference_sha256"], "reference": reference,
-                "files": {path: {"bytes": size, "sha256": sha, "executable": mode} for path, (size, sha, mode) in pins.items()}}
+                "files": {path: {"bytes": size, "sha256": sha, "executable": modes[path]} for path, (size, sha, _) in pins.items()}}
     files["manifest.json"] = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode("ascii")
     archive = _publish_archive(target / name, files, compressed=True)
     return {"purpose": purpose, "output": str(target / name), "archive_sha256": archive,

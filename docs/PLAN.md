@@ -107,6 +107,10 @@ Linux 管理员可从同一固定运行包为站点已有的控制、观察与�
 
 ### 固定权重下的优化范围
 
+第 05、07 项的站点源码审阅支持原镜像与已加载采集补丁的引擎。Owner 可从同一次已封存运行重建四份补丁输入和对应的运行时文件，为原镜像导出独立清单。站点按角色、用途和管理员批准的清单摘要读回原件并记录实际文件模式。默认清单继续核对运行时文件。[角色清单与复核](../tests/test_pd_source_reference.py) · [站点取材与权限](../tests/test_pd_site_dp_sources.py)
+
+一次 35B 双卡试跑因连线中断而待恢复。连接恢复后，Pilot 沿用原作业取回退出码 247 和权重加载器创建线程失败的记录，未取得生成样本。原容器已清理，两张卡的任务锁释放。按实验前清单复核容器、镜像、资产、策略、GPU 占用、任务目录和执行器，七项一致。两台八卡节点均已重新取得观测，当前每端可审批两张卡，均缺正式 PD 控制和观察服务。
+
 第 07 项的 Prefill 上下文并行需另选引擎。SGLang 1.0.0 的非 DSA DeepSeek MLA 有实验性实现，上游列出的验证组合是 Hopper、FA3、单请求、DeepEP 和 EP=TP。该实现可从各 rank 的实际位置和 latent KV 的 all-gather 取证。Pilot 当前尚缺这套版本适配和对应硬件验收。[版本化发布文件](https://pypi.org/project/sglang/1.0.0/#files) · [模型约束](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/srt/arg_groups/model_overrides/deepseek_v2.py#L208) · [位置与通信](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/srt/layers/cp/zigzag.py#L499)
 
 | 知识方向 | 对应的工程能力 | 适用范围与待验内容 |

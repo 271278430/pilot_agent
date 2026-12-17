@@ -241,6 +241,8 @@ Owner 从原工作区选择已经封存完整引擎包清单的一次运行和�
 pilot-harness business --root "$OWNER_ROOT" distributed export-source-reference --task-id "$MEASURED_TASK" --run-id "$MEASURED_RUN" --role "$ROLE" --output "$OWNER_EXPORTS"
 ```
 
+归档清单记录模型进程运行时的引擎。若站点要从原镜像读取采集补丁生效前的源码，在上述命令末尾加 `--source-view image_inputs`。Owner 会在同一只读事务中重建历史补丁，逐一核对聊天入口、Prefill、Decode 和 Mooncake 连接器的输入与运行时摘要，再导出新清单。管理员需登记新回执的摘要。采集器只对五个获批文件中可重建的输入使用原件摘要，记录读取时的实际执行位。其他文件继续按完整运行时清单核对。
+
 管理员核对 Owner 回执的 `reference_sha256`，将同名 JSON 原样复制至 `$CONTROL_STATE/source-inventories/$REFERENCE_SHA256.json`。该目录与清单可由管理员或此任务已登记的独立观察账户持有，控制账户需要穿越目录和读取清单的权限。目录与文件均须禁止组和其他账户写入。在当前任务原有的 `docker-approved/$TASK_ID.json` 内添加以下字段。用镜像内实际包路径、控制账户拥有的 `0700` 输出目录和已复核的回执摘要替换示例值。
 
 ```json

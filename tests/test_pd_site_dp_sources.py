@@ -216,6 +216,94 @@ def test_image_reader_rejects_aliased_or_changed_source(tmp_path, fault):
         sources._read_sources(package, pins)
 
 
+def image_fixture(tmp_path, monkeypatch, role="decode"):
+    f = checked_fixture(tmp_path, monkeypatch, "cross_dp_transport", role)
+    rows = {row["path"]: row for row in f.reference["files"]}
+    inputs = {}
+    for name in sources.REBUILT_INPUTS:
+        raw = f.contents.get(name, b"original")
+        staged = raw + b"patched"
+        info = {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest(),
+                "staged_bytes": len(staged), "staged_sha256": hashlib.sha256(staged).hexdigest()}
+        actual_mode = f.pins.get(name, (0, "", False))[2]
+        rows[name] = {"path": name, "bytes": info["staged_bytes"], "sha256": info["staged_sha256"], "executable": not actual_mode}
+        inputs[name] = info
+        if name in f.pins:
+            f.pins[name] = (info["bytes"], info["sha256"], None)
+    rows = sorted(rows.values(), key=lambda row: row["path"])
+    f.reference.update(schema=2, image_inputs=inputs, files=rows, count=len(rows), tree_sha256=sources.worker.digest(rows),
+                       snapshot_sha256=hashlib.sha256(engine_inventory_bytes(rows)).hexdigest())
+    return f
+
+
+def approve_reference(f):
+    f.profile["source_qualification"]["reference_sha256"] = f.register_reference(f.reference)
+    sources.worker.atomic(f.approved, f.profile)
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_holder_exports_raw_image_sources_and_observed_modes(tmp_path, monkeypatch, role):
+    f = image_fixture(tmp_path, monkeypatch, role)
+    approve_reference(f)
+    with zipfile.ZipFile(sources.export(f.backend, f.task, f.purpose)["output"]) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        assert manifest["reference"]["image_inputs"] == f.reference["image_inputs"]
+        for name, entry in manifest["files"].items():
+            assert archive.read(name) == f.contents[name]
+            assert entry["sha256"] == hashlib.sha256(f.contents[name]).hexdigest()
+            assert entry["executable"] == bool((f.package / name).stat().st_mode & 0o111)
+
+
+@pytest.mark.parametrize("fault", ["staged_sha", "staged_bytes", "extra", "missing", "boolean_size", "role", "legacy_with_inputs"])
+def test_unbound_image_references_fail_before_collection(tmp_path, monkeypatch, fault):
+    f = image_fixture(tmp_path, monkeypatch)
+    inputs = f.reference["image_inputs"]
+    item = inputs[sources.CHAT]
+    if fault == "staged_sha":
+        item["staged_sha256"] = "0" * 64
+    elif fault == "staged_bytes":
+        item["staged_bytes"] += 1
+    elif fault == "extra":
+        inputs["other.py"] = item.copy()
+    elif fault == "missing":
+        inputs.pop(sources.CHAT)
+    elif fault == "boolean_size":
+        item["bytes"] = True
+    elif fault == "role":
+        f.reference["role"] = "prefill"
+    else:
+        f.reference["schema"] = 1
+    approve_reference(f)
+    with pytest.raises(ValueError):
+        sources.export(f.backend, f.task, f.purpose)
+    assert ["container", "exec"] not in f.operations and not list(f.target.iterdir())
+
+
+@pytest.mark.parametrize("fault", ["legacy", "raw_length", "raw_content", "unchanged_source", "missing_mode", "mode_type"])
+def test_holder_requires_the_approved_view_and_actual_image_bytes(tmp_path, monkeypatch, fault):
+    f = image_fixture(tmp_path, monkeypatch)
+    if fault == "legacy":
+        del f.reference["image_inputs"]
+        f.reference["schema"] = 1
+        f.pins.update({r["path"]: (r["bytes"], r["sha256"], r["executable"]) for r in f.reference["files"] if r["path"] in f.pins})
+    elif fault in {"missing_mode", "mode_type"}:
+        def change(result):
+            if fault == "missing_mode":
+                result.pop("executable")
+            else:
+                result["executable"][sources.DECODE] = 1
+            return result
+        f.after_read = change
+    else:
+        name = next(n for n in f.pins if n not in sources.REBUILT_INPUTS) if fault == "unchanged_source" else sources.DECODE
+        size = f.pins[name][0]
+        (f.package / name).write_bytes(b"x" * (size + int(fault == "raw_length")))
+    approve_reference(f)
+    with pytest.raises((subprocess.CalledProcessError, ValueError)):
+        sources.export(f.backend, f.task, f.purpose)
+    assert ["container", "exec"] in f.operations and not list(f.target.iterdir())
+
+
 @pytest.mark.skipif(os.name != "posix", reason="site output directory ownership and modes require POSIX")
 def test_output_requires_direct_private_control_account_directory(tmp_path):
     target = tmp_path / "out"

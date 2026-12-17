@@ -471,7 +471,7 @@ Pilot 回答项目使用与推理工程问题，包括资源、模型、镜像�
 3. 在服务器详情或 PD 草稿的节点下点「检查 PD 站点服务」，查看本次 SSH 身份、站点 UID 登记及控制端和观察端套接字的核验结果。
 4. Linux 站点管理员可用导出的运行包执行 service-config，为已有账户生成 systemd 配置。两项服务启动后，由中继账户运行 service-handoff 核对套接字身份，再将两个实测 UID 交给 Owner 登记。
 5. 管理员可运行 distributed export-site-runtime --output site.pyz 导出 Linux 站点程序，在节点用不同账户启动 control 和 observer。重新预检会返回尚待登记的配方；两端确认后才能批准启动。
-6. 需要审阅跨 DP 或 Decode 主存缓存源码时，Owner 用 distributed export-source-reference 从原运行导出该角色的完整清单。由站点管理员按角色登记清单摘要、读取目的和本地输出目录。控制账户用 qualify-sources 分别取回获批的路由、传输协议或主存缓存源码，每种用途五个文件。
+6. 用 distributed export-source-reference 导出原运行的角色清单。要读取原镜像中的文件，可加 --source-view image_inputs，复核四份补丁输入并取得新清单。站点管理员按角色登记清单摘要、用途和输出目录，控制账户用 qualify-sources 读取该用途的五份路由、传输或主存缓存源码。
 7. 查看测试结果与执行器状态；不再使用时停用资源。
 8. 在持久执行器中填写Pilot专属绝对目录并启用核验；停用保留原操作和清理通道，迁移执行根前先结算自有任务。
 9. 在节点执行器点击检查目录与能力；按真实数据盘推荐pilot-data专属目录，再启用核验。Windows本机作为主控，Linux执行器在SSH服务器准备。

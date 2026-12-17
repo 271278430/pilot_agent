@@ -151,7 +151,7 @@ def _content(db, key):
     return value
 
 
-def verify_batch_material(service, task_id, run_id):
+def verify_batch_material(service, task_id, run_id, *, include_image_inputs=False):
     """Deep local verification. Rebuild the connector and rehash every retained inventory row."""
     if not all(isinstance(v, str) and re.fullmatch("[a-f0-9]{32}", v) for v in (task_id, run_id)):
         raise ValueError("Expected the reviewed task and run IDs")
@@ -185,7 +185,11 @@ def verify_batch_material(service, task_id, run_id):
             if actual != recorded:
                 raise ValueError("Archived file inventory differs from the role's complete node witness")
             engines[role] = actual
+        image_inputs = {name: {"bytes": len(original.encode()), "sha256": derived["original_sha256"][name],
+                               "staged_bytes": derived["staged_bytes"][name], "staged_sha256": derived["staged_sha256"][name]}
+                        for name, original in originals.items()} if include_image_inputs else {}
         return {"verified": True, "task_id": task_id, "run_id": run_id, "width": derived["width"],
+                **({"image_inputs": image_inputs} if include_image_inputs else {}),
                 "source_files": len(originals), "transfer_source_sha256": recipe["transfer_source_sha256"],
                 "evidence_sha256": row[1], "engines": engines, "formal_acceptance": False}
 
