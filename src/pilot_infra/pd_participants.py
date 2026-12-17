@@ -118,7 +118,11 @@ def reviewed_device_partitions(task):
 
 def attention_dp_material(plan):
     from .distributed_recipes import review_material
-    from .pd_attention_dp_sources import ATTENTION_DP_WHEEL, attention_dp_candidate_sources, attention_dp_sources
+    from .pd_attention_dp_sources import (
+        ATTENTION_DP_WHEEL,
+        attention_dp_candidate_sources,
+        attention_dp_sources,
+    )
     from .store import digest
 
     launch = review_material(plan, site=True)
