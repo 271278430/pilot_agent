@@ -9,7 +9,7 @@
 下方 Python 数字是静态定义数量，参数化后的实际用例数以 pytest 结果为准。
 自动化测试中的模拟和条件跳过不等于真实模型、GPU 或远端业务验收。
 
-Python 测试脚本：159；Node 测试脚本：24；辅助脚本：11。
+Python 测试脚本：164；Node 测试脚本：24；辅助脚本：11。
 
 ## Python 功能与业务回归
 
@@ -92,8 +92,9 @@ Python 测试脚本：159；Node 测试脚本：24；辅助脚本：11。
 - [test_pd_batch_comparison.py](test_pd_batch_comparison.py)：6 个测试定义
 - [test_pd_container.py](test_pd_container.py)：22 个测试定义；Exercise the real subprocess and HTTP boundary using CPU fixture packages in place of SGLang.
 - [test_pd_engine_inventory.py](test_pd_engine_inventory.py)：4 个测试定义
+- [test_pd_gateway_host.py](test_pd_gateway_host.py)：4 个测试定义
 - [test_pd_hicache_source_replay.py](test_pd_hicache_source_replay.py)：3 个测试定义
-- [test_pd_host_lifecycle.py](test_pd_host_lifecycle.py)：37 个测试定义；Owner Host review, admission and restart with two simulated PD site endpoints.
+- [test_pd_host_lifecycle.py](test_pd_host_lifecycle.py)：38 个测试定义；Owner Host review, admission and restart with two simulated PD site endpoints.
 - [test_pd_model_rank_residency.py](test_pd_model_rank_residency.py)：6 个测试定义
 - [test_pd_model_transport_ports.py](test_pd_model_transport_ports.py)：11 个测试定义
 - [test_pd_model_verification.py](test_pd_model_verification.py)：4 个测试定义；Owner weight verification reads the registered model once for a pair of runs.
@@ -113,11 +114,15 @@ Python 测试脚本：159；Node 测试脚本：24；辅助脚本：11。
 - [test_pd_site_candidates.py](test_pd_site_candidates.py)：13 个测试定义；Check the Owner's offline export, including the exact archived SGLang originals when present.
 - [test_pd_site_check.py](test_pd_site_check.py)：5 个测试定义；Owner PD site diagnostics, fixed filesystem checks, peer identity and redacted responses.
 - [test_pd_site_content.py](test_pd_site_content.py)：4 个测试定义；Exercise the request buffer hooks on distinct byte-addressable source and destination pools.
-- [test_pd_site_control.py](test_pd_site_control.py)：15 个测试定义；Durable node control, partial submissions, expiry and the real Host wire contract.
+- [test_pd_site_control.py](test_pd_site_control.py)：16 个测试定义；Durable node control, partial submissions, expiry and the real Host wire contract.
 - [test_pd_site_decode.py](test_pd_site_decode.py)：16 个测试定义；CPU coverage for the dedicated Decode capture and host process-generation binding.
 - [test_pd_site_docker.py](test_pd_site_docker.py)：27 个测试定义；Exercise the PD Docker lifecycle against daemon-shaped responses without taking a GPU.
 - [test_pd_site_dp_sources.py](test_pd_site_dp_sources.py)：11 个测试定义
+- [test_pd_site_gateway.py](test_pd_site_gateway.py)：2 个测试定义
 - [test_pd_site_gateway_enrollment.py](test_pd_site_gateway_enrollment.py)：6 个测试定义；Verify fixed DP gateway enrollment, role source installation and engine startup guards.
+- [test_pd_site_gateway_linux.py](test_pd_site_gateway_linux.py)：1 个测试定义
+- [test_pd_site_gateway_receipt.py](test_pd_site_gateway_receipt.py)：1 个测试定义
+- [test_pd_site_gateway_ssh.py](test_pd_site_gateway_ssh.py)：1 个测试定义
 - [test_pd_site_lane.py](test_pd_site_lane.py)：4 个测试定义；Bind the CPU echo to a reviewed task, two original carriers and both byte directions.
 - [test_pd_site_model_elf.py](test_pd_site_model_elf.py)：7 个测试定义
 - [test_pd_site_observer.py](test_pd_site_observer.py)：11 个测试定义；Exercise the observer RPC against local enrollments and its original capture.

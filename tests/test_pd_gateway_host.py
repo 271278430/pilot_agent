@@ -1,6 +1,7 @@
 import copy
 import threading
 import time
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -49,6 +50,52 @@ def enrolled_route():
         task["dp_gateway_startup"][row["server_id"]] = {**engine, "state": "loading"}
     task["deadline"] = time.time()+5
     return task
+
+
+def test_frame_pump_reuses_only_each_original_ssh_chain_and_closes_it_on_disconnect(tmp_path, monkeypatch):
+    from pilot_infra.fleet_transport import FleetTransport
+
+    fleet = FleetTransport(tmp_path)
+    task = enrolled_route()
+    opened, closed = [], []
+    @contextmanager
+    def connect(server):
+        connection = len(opened)
+        opened.append(server["id"])
+        try:
+            yield connection
+        finally:
+            closed.append(connection)
+    failed = set()
+    def exchange(transport, server, command, payload, timeout, *, file_observer):
+        assert file_observer and timeout == 15
+        if payload["request"]["body"].get("sequence") == 3 and transport not in failed:
+            failed.add(transport)
+            raise ConnectionResetError()
+        return transport
+    monkeypatch.setattr(fleet.transport, "connect", connect)
+    monkeypatch.setattr(fleet, "_remote_exchange", exchange)
+    def frame(role, sequence=0, action="dp_gateway_exchange", **changes):
+        server_id = next(n["server_id"] for n in task["plan"]["nodes"] if n["role"] == role)
+        server = {"id": server_id, "connection": {"transport": "ssh", "target": {"host": role + ".invalid"}}}
+        scope = {"role": role, "server_id": server_id, "task_id": task["id"], "run_id": task["run_id"],
+                 "plan_digest": task["plan_digest"], "review_digest": task["review"]["digest"], **changes}
+        payload = {"endpoint": "control", "uid": 801, "request": {"action": action, "scope": scope,
+                   "body": {"request_id": task["acceptance_probe_id"], "sequence": sequence}}}
+        return fleet.observe_files(server, ["python3"], payload, 15)
+
+    with fleet.pd_frame_connections(task):
+        for i in range(3):
+            assert frame("prefill", i) == 0 and frame("decode", i) == 1
+        with pytest.raises(ValueError, match="original task"):
+            frame("prefill", run_id="0"*32)
+        with pytest.raises(ConnectionResetError):
+            frame("prefill", 3)
+        assert closed == [0]
+        assert frame("prefill", 4) == 2 and frame("decode", 4) == 1
+        assert frame("prefill", action="admit") == 3 and 3 in closed
+    assert sorted(closed) == list(range(4))
+    assert frame("decode") == 4 and closed[-1] == 4
 
 
 @pytest.mark.parametrize("defect", ["none", "lost_reply", "stale_sequence", "foreign_open", "prepare_partial", "observer_down", "close_unconfirmed"])

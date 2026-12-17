@@ -77,6 +77,7 @@
 | [pd_engine_inventory.py](pd_engine_inventory.py) | 从已授权的角色容器只读采集完整引擎文件清单，前后核查同一容器代次与文件身份。 |
 | [pd_evidence.py](pd_evidence.py) | Bounded assembly of PD observations; this module does not capture or authenticate them. |
 | [pd_fixture_channel.py](pd_fixture_channel.py) | 通过受管通道依次调度两个传输探针，由现场适配器核对容器设备和已批准的监听端口。 |
+| [pd_gateway_host.py](pd_gateway_host.py) | 按原任务双端登记转发一次 PD 请求，并核验各端控制与独立观察的回执。 |
 | [pd_hicache_capture.py](pd_hicache_capture.py) | 从 Decode 原始派发、完成事件和请求页表读取有界的逐层 K/V 复制证据。 |
 | [pd_hicache_export.py](pd_hicache_export.py) | 校验五份 Decode 源码并导出单请求主存缓存诊断包。 |
 | [pd_lanes.py](pd_lanes.py) | Classify reviewed relay ports onto separate experimental SSH channels. |
@@ -113,7 +114,12 @@
 | [pd_site_decode.py](pd_site_decode.py) | 生成固定 SGLang 的 Decode 观察候选，核对请求目标写入、实际提交与进程身份。 |
 | [pd_site_docker.py](pd_site_docker.py) | 按本站冻结的模型、MUSA 设备和专属中继创建隔离容器，核验容器归属并回收该运行。 |
 | [pd_site_dp_sources.py](pd_site_dp_sources.py) | 核验站点已审批用途、角色清单与原中继，从容器导出固定源码供审阅。 |
+| [pd_site_gateway.py](pd_site_gateway.py) | 逐笔记录网关连接的传输字节、目标写入和对端确认。 |
+| [pd_site_gateway_control.py](pd_site_gateway_control.py) | 在原任务的网络载体内启动网关，按序转发，封存与回收连接。 |
 | [pd_site_gateway_enrollment.py](pd_site_gateway_enrollment.py) | 登记双组固定网关的本地代理，按进程代次、网络命名空间与监听套接字核对角色审批。 |
+| [pd_site_gateway_guest.py](pd_site_gateway_guest.py) | 在已登记的容器内转发已审阅的模型连接，并与独立观察账户通信。 |
+| [pd_site_gateway_observer.py](pd_site_gateway_observer.py) | 以独立站点身份核验实际进程、连接和传输内容，保存网关回执。 |
+| [pd_site_gateway_receipt.py](pd_site_gateway_receipt.py) | 复算两个站点的实际连接、写入范围和请求观测是否对应。 |
 | [pd_site_lane.py](pd_site_lane.py) | 在原中继容器内收发固定 CPU 探测包，核对进程、端口、阶段顺序和原报文摘要。 |
 | [pd_site_lane_host.py](pd_site_lane_host.py) | 由 Owner 通过两条已登记 SSH 连接转发探测包，核对两端字节摘要并归档结果。 |
 | [pd_site_model_elf.py](pd_site_model_elf.py) | 从原模型进程的文件映射核对 RDMA 传输库、进程代次和登记摘要。 |

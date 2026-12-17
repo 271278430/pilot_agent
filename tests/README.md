@@ -118,6 +118,7 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_pd_batch_comparison.py](test_pd_batch_comparison.py) | 验证批宽归因需要完整引擎树和真实冻结条件，覆盖文件漂移、缺失回执与抽样不符。 |
 | [test_pd_container.py](test_pd_container.py) | 验证pd 容器相关行为与边界。 |
 | [test_pd_engine_inventory.py](test_pd_engine_inventory.py) | 验证节点独立采集器的清单编码，并覆盖文件替换、代次变化、别名与预算限制。 |
+| [test_pd_gateway_host.py](test_pd_gateway_host.py) | 覆盖两端网关登记、审批、原请求验收、断线和恢复。 |
 | [test_pd_hicache_source_replay.py](test_pd_hicache_source_replay.py) | 回放 Decode 主存前缀恢复，区分实际复制、设备完成与单纯就绪。 |
 | [test_pd_host_lifecycle.py](test_pd_host_lifecycle.py) | 从 Owner 入口验证双端审阅、一次性批准、原任务恢复和证据查询。 |
 | [test_pd_model_rank_residency.py](test_pd_model_rank_residency.py) | 验证多卡显存矩阵、设备归属、时钟区间和证据不足时的拒绝。 |
@@ -143,7 +144,11 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_pd_site_decode.py](test_pd_site_decode.py) | 验证 Decode 事件的内核发送者、进程代次、设备映射、提交与中止状态。 |
 | [test_pd_site_docker.py](test_pd_site_docker.py) | 验证冻结配方与设备、Docker 容器身份、实际沙箱限制和原运行的故障回收。 |
 | [test_pd_site_dp_sources.py](test_pd_site_dp_sources.py) | 验证跨组路由、传输协议与主存缓存的独立读取授权、容器代次和有界导出。 |
+| [test_pd_site_gateway.py](test_pd_site_gateway.py) | 核对网关进程拥有的实际 TCP 连接和写入帧。 |
 | [test_pd_site_gateway_enrollment.py](test_pd_site_gateway_enrollment.py) | 核对双组原件、只读挂载和启动守卫，覆盖固定代理登记、变更以及过期回执。 |
+| [test_pd_site_gateway_linux.py](test_pd_site_gateway_linux.py) | 在 Linux 上核对网关观察账户、进程代次和本机套接字。 |
+| [test_pd_site_gateway_receipt.py](test_pd_site_gateway_receipt.py) | 检验双端流、原生目标范围与独立观察的正反例。 |
+| [test_pd_site_gateway_ssh.py](test_pd_site_gateway_ssh.py) | 通过两个实际 SSH 会话验证网关转发、回执和中断回收。 |
 | [test_pd_site_lane.py](test_pd_site_lane.py) | 验证双端 CPU 收发摘要、原 Prefill 会话和确认阶段，拦截外来报文和被替换的收据。 |
 | [test_pd_site_model_elf.py](test_pd_site_model_elf.py) | 验证正式模型的 RDMA 传输库取证、代次匹配和缺证据时的结果。 |
 | [test_pd_site_observer.py](test_pd_site_observer.py) | 验证独立观测的范围、时效、运行代次、一次性探针、逐 rank 捕获和恢复状态。 |

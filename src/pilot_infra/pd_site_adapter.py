@@ -5,6 +5,7 @@ import math
 import re
 import time
 import uuid
+from contextlib import nullcontext
 from functools import cache
 from pathlib import Path
 
@@ -735,7 +736,9 @@ class PDSiteAdapter(PDOnlineClient):
             def seal(receipts):
                 saved["dp_gateway_receipts"] = receipts
                 publish(dict(saved))
-            http = forward_probe(self, task, generate, seal)
+            frames = getattr(self.transport, "pd_frame_connections", None)
+            with frames(task) if frames else nullcontext():
+                http = forward_probe(self, task, generate, seal)
         else:
             http = generate()
         if not verified_probe_reply(http, task["plan"]["served_model_name"], probe_id, protocol):

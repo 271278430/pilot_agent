@@ -9,6 +9,7 @@ import shlex
 import subprocess
 import time
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from threading import Timer
 
@@ -74,6 +75,7 @@ class FleetTransport:
         self.root = Path(root)
         self.transport = ResourceTransport(root)
         self.bounded_submit = bounded_submit
+        self._frame_connection = ContextVar("pilot_pd_frame_connection", default=None)
 
     def exchange(self, server, command, payload=None, timeout=60):
         if server["connection"]["transport"] == "local":
@@ -148,8 +150,47 @@ class FleetTransport:
                 remaining = 0
                 transport = None
 
+    @contextmanager
+    def pd_frame_connections(self, task):
+        pins = {node["server_id"]: node["role"] for node in task["plan"]["nodes"]}
+        scope = {"task_id": task["id"], "run_id": task["run_id"], "review_digest": task["review"]["digest"],
+                 "plan_digest": task["plan_digest"]}
+        routes, sessions = {}, {}
+        with ExitStack() as cleanup:
+            def exchange(server, command, payload, timeout):
+                request = payload["request"]
+                node = server["id"]
+                identity = request["scope"]
+                if (node not in pins or identity.get("role") != pins[node] or identity.get("server_id") != node
+                        or any(identity.get(k) != v for k, v in scope.items()) or payload["endpoint"] != "control"
+                        or request["body"].get("request_id") != task["acceptance_probe_id"]):
+                    raise ValueError("PD frames must belong to the original task, node and request")
+                route = hashlib.sha256(json.dumps([server["connection"], payload["uid"]], sort_keys=True).encode()).digest()
+                if routes.setdefault(node, route) != route:
+                    raise ValueError("The registered PD frame route changed")
+                if node not in sessions:
+                    stack = cleanup.enter_context(ExitStack())
+                    transport = stack.enter_context(self.transport.connect(server))
+                    sessions[node] = stack, transport
+                stack, transport = sessions[node]
+                try:
+                    return self._remote_exchange(transport, server, command, payload, timeout, file_observer=True)
+                except Exception:
+                    del sessions[node]
+                    stack.close()
+                    raise
+
+            token = self._frame_connection.set(exchange)
+            try:
+                yield
+            finally:
+                self._frame_connection.reset(token)
+
     def observe_files(self, server, command, payload, timeout):
         """Run a fixed file observer as the registered SSH user, without resolving Docker credentials."""
+        exchange = self._frame_connection.get()
+        if exchange is not None and (payload.get("request") or {}).get("action") == "dp_gateway_exchange":
+            return exchange(server, command, payload, timeout)
         with self.transport.connect(server) as transport:
             return self._remote_exchange(transport, server, command, payload, timeout, file_observer=True)
 
