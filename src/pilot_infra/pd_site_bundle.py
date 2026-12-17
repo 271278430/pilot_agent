@@ -19,7 +19,7 @@ from . import pd_site_prefill as prefill
 
 MAX_SOURCE = 2_000_000
 MAX_MANIFEST = 65_536
-MAX_ARCHIVE = 6 * MAX_SOURCE + MAX_MANIFEST + 65_536
+MAX_ARCHIVE = 8 * MAX_SOURCE + MAX_MANIFEST + 65_536
 
 
 def selected_sources(role, *, aux_protocol=None):
@@ -81,38 +81,68 @@ def _pins(*, aux_protocol=None):
             for role in ("prefill", "decode") for name, (original, candidate) in selected_sources(role, aux_protocol=aux_protocol).items()}
 
 
+def _archive_pins(manifest):
+    if not isinstance(manifest, dict):
+        raise ValueError("Expected a role candidate manifest")
+    if "pd_dp_protocol" not in manifest:
+        return _pins()
+    if manifest["pd_dp_protocol"] != "attention_dp2_gateway_v1" or "pd_aux_protocol" in manifest:
+        raise ValueError("This DP candidate protocol has no approved site installation")
+    from .pd_attention_dp_sources import (
+        ATTENTION_DP_WHEEL,
+        attention_dp_candidate_sources,
+        attention_dp_sources,
+    )
+
+    originals = {role: attention_dp_sources(role) for role in ("prefill", "decode")}
+    if manifest.get("original_wheel_sha256") != ATTENTION_DP_WHEEL or manifest.get("required_originals") != originals:
+        raise ValueError("DP gateway candidates require the complete reviewed wheel source set")
+    return {role + "/" + name: {"role": role, "source_sha256": source[name], "candidate_sha256": pin}
+            for role, source in originals.items() for name, pin in attention_dp_candidate_sources(role, gateway=True).items()
+            if pin != source[name]}
+
+
 def checked_archive(path, archive_sha256):
     _checksum(archive_sha256)
     data = _read_file(Path(path), MAX_ARCHIVE)
     if _sha(data) != archive_sha256:
         raise ValueError("Candidate archive SHA-256 differs from its export")
-    pins = _pins()
     with zipfile.ZipFile(io.BytesIO(data)) as source:
         entries = source.infolist()
-        if len(entries) != len(pins) + 1 or {i.filename for i in entries} != {*pins, "manifest.json"}:
-            raise ValueError("Candidate archive members differ from the reviewed role paths")
-        content = {}
+        if len(entries) > 9 or sum(i.filename == "manifest.json" for i in entries) != 1:
+            raise ValueError("Candidate archive requires exactly one bounded manifest")
         for item in entries:
             limit = MAX_MANIFEST if item.filename == "manifest.json" else MAX_SOURCE
             if (item.orig_filename != item.filename or not 0 < item.file_size <= limit or item.flag_bits & 1
                     or item.compress_type != zipfile.ZIP_STORED or item.compress_size != item.file_size
                     or not stat.S_ISREG(item.external_attr >> 16)):
                 raise ValueError("Invalid candidate archive member")
-            content[item.filename] = source.read(item)
+        raw = source.read("manifest.json")
+        pins = _archive_pins(json.loads(raw, object_pairs_hook=_unique))
+        if len(entries) != len(pins) + 1 or {i.filename for i in entries} != {*pins, "manifest.json"}:
+            raise ValueError("Candidate archive members differ from the reviewed role paths")
+        content = {name: source.read(name) for name in pins}
+        content["manifest.json"] = raw
     _verify_bytes(content, pins, archive_sha256)
     return content
 
 
 def _verify_bytes(content, pins, archive_sha256):
     manifest = json.loads(content["manifest.json"], object_pairs_hook=_unique)
-    fields = {"schema", "artifact", "formal_acceptance", "files", "decode_aux_required_originals", "observation_scope"}
+    fields = {"schema", "artifact", "formal_acceptance", "files", "observation_scope"}
+    if "pd_dp_protocol" in manifest:
+        fields.update(("pd_dp_protocol", "original_wheel_sha256", "required_originals"))
+    else:
+        fields.add("decode_aux_required_originals")
+        if manifest.get("decode_aux_required_originals") != {aux.CODEC: aux.ORIGINAL_CODEC}:
+            raise ValueError("Decode auxiliary codec differs from the reviewed source")
     ranked = type(manifest) is dict and "pd_aux_protocol" in manifest
     if ranked:
         if manifest["pd_aux_protocol"] != "source_rank_v1":
             raise ValueError("Unknown PD auxiliary frame protocol")
         fields.add("pd_aux_protocol")
         pins = _pins(aux_protocol=manifest["pd_aux_protocol"])
-    elif type(manifest) is dict and isinstance(files := manifest.get("files"), dict) and files != pins:
+    elif "pd_dp_protocol" not in manifest and isinstance(files := manifest.get("files"), dict) and files != pins:
         for source in (*prefill.SLICE_VERSIONS, prefill.PREFILL_CANDIDATE):
             previous = {**pins, **{"prefill/" + name: {**pins["prefill/" + name], "candidate_sha256": pin} for name, pin in source.items()}}
             if source not in prefill.PAGED_SOURCES:
@@ -126,7 +156,7 @@ def _verify_bytes(content, pins, archive_sha256):
     if (not isinstance(manifest, dict) or set(manifest) != fields
             or type(manifest["schema"]) is not int or manifest["schema"] != 1
             or manifest["artifact"] != "sglang_pd_site_candidates" or manifest["formal_acceptance"] is not False
-            or manifest["files"] != pins or manifest["decode_aux_required_originals"] != {aux.CODEC: aux.ORIGINAL_CODEC}
+            or manifest["files"] != pins
             or not isinstance(manifest["observation_scope"], dict) or set(manifest["observation_scope"]) != {"prefill", "decode"}
             or any(not isinstance(v, str) or not v for v in manifest["observation_scope"].values())):
         raise ValueError("Candidate manifest does not match the installed site runtime")
@@ -188,7 +218,11 @@ def _store(state, create=False):
 
 
 def _installed(folder, archive_sha256):
-    pins = _pins()
+    _trusted(folder.lstat(), directory=True)
+    manifest = folder / "manifest.json"
+    _trusted(manifest.lstat(), directory=False)
+    raw = _read_file(manifest, MAX_MANIFEST)
+    pins = _archive_pins(json.loads(raw, object_pairs_hook=_unique))
     names = {*pins, "manifest.json"}
     directories = {folder}
     for name in names:
@@ -199,20 +233,23 @@ def _installed(folder, archive_sha256):
             Path(n).name for n in names if (folder / n).parent == directory}
         if {p.name for p in directory.iterdir()} != expected:
             raise ValueError("Installed candidate store contains missing or unexpected entries")
-    content = {}
+    content = {"manifest.json": raw}
     for name in names:
         path = folder / name
         _trusted(path.lstat(), directory=False)
-        content[name] = _read_file(path, MAX_MANIFEST if name == "manifest.json" else MAX_SOURCE)
+        if name != "manifest.json":
+            content[name] = _read_file(path, MAX_SOURCE)
     return _verify_bytes(content, pins, archive_sha256)
 
 
 def verified_sources(state, archive_sha256, role, *, with_pins=False):
-    names = selected_sources(role)
+    if role not in {"prefill", "decode"}:
+        raise ValueError("Unsupported site candidate role")
     _checksum(archive_sha256)
     with _store(state) as (anchor, _):
         pins = _installed(anchor / archive_sha256, archive_sha256)
     folder = Path(state) / "docker-candidates" / archive_sha256 / role
+    names = [name.split("/", 1)[1] for name in pins if name.startswith(role + "/")]
     paths = {name: folder / name for name in names}
     return (paths, {name: pins[role + "/" + name]["candidate_sha256"] for name in names}) if with_pins else paths
 

@@ -219,7 +219,7 @@ def main(argv=None):
         from .pd_site_dp_sources import main as source_main
 
         return source_main(argv[1:])
-    if argv[:1] in (["attest-node"], ["fingerprint-model"], ["prepare-relay"], ["retire-relay"], ["check-candidates"]):
+    if argv[:1] in (["attest-node"], ["fingerprint-model"], ["prepare-relay"], ["retire-relay"], ["check-candidates"], ["check-fixed-gateway"]):
         from .pd_site_docker import main as docker_main
 
         return docker_main(argv, owner=False)
@@ -242,7 +242,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
         "Site administration commands: service-config, service-layout, init-service-store, service-handoff, "
         "attest-node, fingerprint-model, install-candidates, check-candidates, qualify-sources, "
-        "prepare-packages, prepare-relay, retire-relay, check-rdma-holder, check-rdma-model, qualify-rdma-runtime, restore-rdma-runtime, observer-store. "
+        "prepare-packages, prepare-relay, retire-relay, check-fixed-gateway, check-rdma-holder, check-rdma-model, qualify-rdma-runtime, restore-rdma-runtime, observer-store. "
         "Use COMMAND --help for the required local inputs."
     ))
     parser.add_argument("--role", required=True, choices=["control", "observer"])

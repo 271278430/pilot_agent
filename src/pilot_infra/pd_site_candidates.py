@@ -64,7 +64,7 @@ def export_site_candidates(source_root, output, *, aux_protocol=None, dp_protoco
         raise FileExistsError("Candidate ZIP output already exists")
 
     if dp_protocol is not None:
-        if dp_protocol != "attention_dp2_tcp_v1" or aux_protocol is not None:
+        if dp_protocol not in {"attention_dp2_tcp_v1", "attention_dp2_gateway_v1"} or aux_protocol is not None:
             raise ValueError("Unsupported combination of PD capture protocols")
         from .pd_attention_dp import build_attention_dp_candidate
         from .pd_attention_dp_sources import ATTENTION_DP_WHEEL, attention_dp_sources
@@ -72,7 +72,8 @@ def export_site_candidates(source_root, output, *, aux_protocol=None, dp_protoco
         required = {role: attention_dp_sources(role) for role in ("prefill", "decode")}
         pins = {**required["prefill"], **required["decode"]}
         originals = {name: _original(root, name, pin) for name, pin in pins.items()}
-        candidates = {role: build_attention_dp_candidate(role, {k: originals[k] for k in hashes})
+        candidates = {role: build_attention_dp_candidate(role, {k: originals[k] for k in hashes},
+                                                         gateway=dp_protocol == "attention_dp2_gateway_v1")
                       for role, hashes in required.items()}
         return _archive_candidates(target, candidates, pins, {"pd_dp_protocol": dp_protocol,
             "original_wheel_sha256": ATTENTION_DP_WHEEL, "required_originals": required,
@@ -149,6 +150,7 @@ def export_site_runtime(output):
                "pd_participants", "pd_site_aux", "pd_site_bundle", "pd_site_overlay", "pd_site_packages", "pd_site_dp_sources", "pd_engine_inventory",
                "pd_attention_dp_sources", "pd_attention_dp_runtime", "pd_attention_dp_native", "pd_model_transport_ports", "pd_site_mtml",
                "pd_site_gateway", "pd_site_gateway_control", "pd_site_gateway_guest", "pd_site_gateway_observer", "pd_site_gateway_receipt", "pd_transfer_probe",
+               "pd_site_gateway_enrollment",
                "pd_site_lane", "pd_lanes", "pd_relay", "pd_site_rdma_holder", "pd_site_rdma_runtime", "pd_rdma_events", "pd_rdma_targets",
                "pd_site_model_elf", "pd_site_rdma_model", "rdma_topology", "fleet_worker")
     package = Path(__file__).resolve().parent

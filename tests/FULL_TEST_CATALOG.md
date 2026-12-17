@@ -9,7 +9,7 @@
 下方 Python 数字是静态定义数量，参数化后的实际用例数以 pytest 结果为准。
 自动化测试中的模拟和条件跳过不等于真实模型、GPU 或远端业务验收。
 
-Python 测试脚本：158；Node 测试脚本：24；辅助脚本：11。
+Python 测试脚本：159；Node 测试脚本：24；辅助脚本：11。
 
 ## Python 功能与业务回归
 
@@ -98,7 +98,7 @@ Python 测试脚本：158；Node 测试脚本：24；辅助脚本：11。
 - [test_pd_model_transport_ports.py](test_pd_model_transport_ports.py)：11 个测试定义
 - [test_pd_model_verification.py](test_pd_model_verification.py)：4 个测试定义；Owner weight verification reads the registered model once for a pair of runs.
 - [test_pd_node_submission.py](test_pd_node_submission.py)：9 个测试定义
-- [test_pd_official_dp_routing.py](test_pd_official_dp_routing.py)：3 个测试定义；Replay DP2 routing and Mooncake frames from the published SGLang 0.5.17 wheel.
+- [test_pd_official_dp_routing.py](test_pd_official_dp_routing.py)：4 个测试定义；Replay DP2 routing and Mooncake frames from the published SGLang 0.5.17 wheel.
 - [test_pd_owned_run.py](test_pd_owned_run.py)：13 个测试定义；Contract checks for pre-provisioned, trial-only container driving and resource settlement.
 - [test_pd_parallel_trace.py](test_pd_parallel_trace.py)：8 个测试定义
 - [test_pd_peer_data.py](test_pd_peer_data.py)：9 个测试定义
@@ -117,6 +117,7 @@ Python 测试脚本：158；Node 测试脚本：24；辅助脚本：11。
 - [test_pd_site_decode.py](test_pd_site_decode.py)：16 个测试定义；CPU coverage for the dedicated Decode capture and host process-generation binding.
 - [test_pd_site_docker.py](test_pd_site_docker.py)：27 个测试定义；Exercise the PD Docker lifecycle against daemon-shaped responses without taking a GPU.
 - [test_pd_site_dp_sources.py](test_pd_site_dp_sources.py)：11 个测试定义
+- [test_pd_site_gateway_enrollment.py](test_pd_site_gateway_enrollment.py)：6 个测试定义；Verify fixed DP gateway enrollment, role source installation and engine startup guards.
 - [test_pd_site_lane.py](test_pd_site_lane.py)：4 个测试定义；Bind the CPU echo to a reviewed task, two original carriers and both byte directions.
 - [test_pd_site_model_elf.py](test_pd_site_model_elf.py)：7 个测试定义
 - [test_pd_site_observer.py](test_pd_site_observer.py)：11 个测试定义；Exercise the observer RPC against local enrollments and its original capture.

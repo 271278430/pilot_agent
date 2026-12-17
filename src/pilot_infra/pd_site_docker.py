@@ -142,12 +142,15 @@ def _verify_node(state, expected):
         raise ValueError("Original physical node identity differs")
 
 
-def freeze_recipe(raw, role, model_path, *, image_python_path=None, runtime_packages=None, rdma_model=None):
+def freeze_recipe(raw, role, model_path, *, image_python_path=None, runtime_packages=None, rdma_model=None, dp_gateway_profile_sha256=None):
     """Owner-side export. The enrolled Linux service does not import Host dependencies."""
     from .distributed_contracts import DistributedPlan
     from .distributed_recipes import review_material
+    from .pd_site_gateway_enrollment import ENROLLMENT, PROTOCOL
 
     plan = DistributedPlan.model_validate(raw).model_dump()
+    if dp_gateway_profile_sha256 is not None and (plan.get("pd_dp_protocol") != PROTOCOL or not _match(dp_gateway_profile_sha256, HEX64)):
+        raise ValueError("A role gateway profile digest applies only to its reviewed DP gateway protocol")
     _local_path(model_path)
     if rdma_model is not None:
         if not rdma_model_layout(plan) or runtime_packages is not None:
@@ -190,8 +193,12 @@ def freeze_recipe(raw, role, model_path, *, image_python_path=None, runtime_pack
         dp = attention_dp_material(plan)
         recipe.update(pd_dp_protocol=plan["pd_dp_protocol"], upstream_sources=dp["upstream_sources"][role],
                       dp_capture_sources=dp["candidate_sources"][role])
-        frozen.update(purpose="attention_dp_source_review", model_launch_authorized=False,
-                      dp_material_sha256=worker.digest(dp))
+        frozen["dp_material_sha256"] = worker.digest(dp)
+        if plan["pd_dp_protocol"] == PROTOCOL and dp_gateway_profile_sha256 is not None:
+            recipe["dp_gateway_profile_sha256"] = dp_gateway_profile_sha256
+        else:
+            frozen.update(purpose=ENROLLMENT if plan["pd_dp_protocol"] == PROTOCOL else "attention_dp_source_review",
+                          model_launch_authorized=False)
     return frozen
 
 
@@ -451,6 +458,17 @@ def _relay_output(record):
             "relay_command_digest": worker.digest(RELAY_WAIT)}
 
 
+def _relay_scope_matches(record, scope, recipe):
+    from .pd_site_gateway_enrollment import PROTOCOL
+
+    if any(record.get(k) != v for k, v in scope.items() if k not in {"run_id", "review_digest"}):
+        return False
+    if "gateway_enrollment_recipe_sha256" in record and "dp_gateway_profile_sha256" in recipe:
+        provisional = {k: v for k, v in recipe.items() if k != "dp_gateway_profile_sha256"}
+        return recipe.get("pd_dp_protocol") == PROTOCOL and record["gateway_enrollment_recipe_sha256"] == worker.digest(provisional)
+    return record.get("review_digest") == scope["review_digest"]
+
+
 def _relay_argv(record):
     args = ["container", "create", "--name", _relay_name(record), "--pull", "never", "--rm", "--read-only",
             "--runtime", "runc", "--network", "none", "--ipc", "private", "--cap-drop", "ALL",
@@ -504,7 +522,7 @@ class PDSiteDocker:
     def probe_lane(self, scope, body, until):
         return self.lane.run(scope, body, until)
 
-    def _admin_scope(self, task_id):
+    def _admin_scope(self, task_id, *, allow_gateway_enrollment=False):
         if not _match(task_id, HEX32):
             raise ValueError("Invalid PD task identity")
         approved = self.state / "docker-approved"
@@ -516,14 +534,14 @@ class PDSiteDocker:
                 or not _match(scope["executor_epoch"], HEX32) or not _match(scope["review_digest"], HEX64)
                 or not _match(scope["model_digest"], HEX64) or not _match(scope["server_id"], r"[A-Za-z0-9_-]{1,64}")):
             raise ValueError("Invalid local PD enrollment")
-        self._approval(scope, profile["recipe"])
+        self._approval(scope, profile["recipe"], allow_gateway_enrollment=allow_gateway_enrollment)
         return profile, scope
 
     def check_candidates(self, task_id):
         from . import pd_site_overlay
         from .pd_site_packages import verified_cache
 
-        profile, scope = self._admin_scope(task_id)
+        profile, scope = self._admin_scope(task_id, allow_gateway_enrollment=True)
         if "candidates" not in profile:
             raise ValueError("No candidate archive registered for this task")
         with _node_lock(_local_path(profile["executor_root"]), scope["executor_epoch"]):
@@ -567,13 +585,15 @@ class PDSiteDocker:
         """Locally create one immutable CPU-only namespace carrier for the reviewed task."""
         path = self._relay_path(task_id)
         with _relay_lock(path.with_suffix(".lock")), ExitStack() as locks:
-            profile, scope = self._admin_scope(task_id)
+            profile, scope = self._admin_scope(task_id, allow_gateway_enrollment=True)
             if profile["recipe"]["transport"] != "ssh_tcp":
                 raise ValueError("A relay is only available for the reviewed SSH/TCP recipe")
             locks.enter_context(_node_lock(_local_path(profile["executor_root"]), scope["executor_epoch"]))
             self._daemon(profile["daemon_id"])
             record = _read(path) if path.exists() else None
             if record is None:
+                from .pd_site_gateway_enrollment import ENROLLMENT
+
                 now = time.time()
                 if not _lease_window(deadline, now + profile["recipe"]["duration_seconds"], now + 86400):
                     raise ValueError("Relay lease must cover the reviewed task duration and end within one day")
@@ -585,6 +605,8 @@ class PDSiteDocker:
                 record = {**scope, "daemon": profile["daemon_id"], "root": str(_local_path(profile["executor_root"])),
                           "id": None, "claim": secrets.token_hex(16),
                           "deadline": deadline, "phase": "creating"}
+                if profile.get("purpose") == ENROLLMENT:
+                    record["gateway_enrollment_recipe_sha256"] = worker.digest(profile["recipe"])
                 if self.docker(["container", "ls", "-aq", "--no-trunc", "--filter", "name=^/" + _relay_name(record) + "$"]):
                     raise ValueError("Relay container name is already occupied")
                 worker.atomic(path, record)
@@ -593,7 +615,7 @@ class PDSiteDocker:
                     raise ValueError("Unconfirmed relay creation")
                 record.update(id=ident, phase="created")
                 worker.atomic(path, record)
-            elif (any(record.get(k) != v for k, v in scope.items()) or record["daemon"] != profile["daemon_id"]
+            elif (not _relay_scope_matches(record, scope, profile["recipe"]) or record["daemon"] != profile["daemon_id"]
                     or deadline != record["deadline"] or record["phase"] in {"retiring", "retired"}
                     or time.time() >= deadline):
                 raise ValueError("Original relay claim is different, retired or expired")
@@ -649,7 +671,9 @@ class PDSiteDocker:
             worker.atomic(path, record)
             return {"retired": True}
 
-    def _approval(self, scope, recipe):
+    def _approval(self, scope, recipe, *, allow_gateway_enrollment=False):
+        from .pd_site_gateway_enrollment import ENROLLMENT, PROTOCOL, validate_recipe
+
         if not _match(scope.get("task_id"), HEX32):
             raise ValueError("Invalid PD task identity")
         directory = self.state / "docker-approved"
@@ -660,8 +684,12 @@ class PDSiteDocker:
             raise AdmissionIssue("profile_missing") from None
         _verify_node(self.state, scope["node_identity"])
         plan, expected = profile["plan"], profile["recipe"]
-        if plan.get("pd_dp_protocol") or "pd_dp_protocol" in expected:
-            raise AdmissionIssue("image_sources")
+        enrollment = allow_gateway_enrollment and profile.get("purpose") == ENROLLMENT
+        dp_fields = {"pd_dp_protocol", "dp_gateway_profile_sha256", "upstream_sources", "dp_capture_sources"}
+        if plan.get("pd_dp_protocol") or dp_fields.intersection(expected) or "dp_fixed_gateway" in profile or enrollment:
+            if plan.get("pd_dp_protocol") != PROTOCOL:
+                raise AdmissionIssue("image_sources")
+            validate_recipe(scope, profile, enrollment)
         formal = "rdma_model" in expected
         if "runtime_packages" in expected:
             from .pd_site_packages import validate_material
@@ -680,8 +708,9 @@ class PDSiteDocker:
                     or expected.get("head_slice_sources") != head_slice_sources(scope["role"], aux_protocol=plan.get("pd_aux_protocol"))
                     or "candidates" not in profile or profile.get("capture") is None):
                 raise AdmissionIssue("image_sources", "Unequal TP requires enrolled role candidates and the observer channel")
+        purpose = ENROLLMENT if enrollment else "rdma_model_deployment" if formal else "model_deployment"
         if (profile.get("schema") != 1 or formal != ("rdma_model" in profile)
-                or profile.get("purpose", "model_deployment") != ("rdma_model_deployment" if formal else "model_deployment")
+                or profile.get("purpose", "model_deployment") != purpose
                 or scope["role"] not in {"prefill", "decode"}
                 or plan["mode"] != "sglang_pd" or plan["pd_transport"] != ("rdma" if formal else "ssh_tcp")
                 or worker.digest(plan) != scope["plan_digest"] or not _same(expected, recipe)
@@ -748,7 +777,9 @@ class PDSiteDocker:
                 raise ValueError("The RDMA model task already owns an SSH/TCP carrier")
             original = _read(carrier)
             if (original["phase"] != "running" or original["id"] != profile["relay_container_id"]
-                    or any(original.get(k) != v for k, v in scope.items() if k != "run_id")):
+                    or "gateway_enrollment_recipe_sha256" in original and
+                    (original["daemon"] != profile["daemon_id"] or original["root"] != str(_local_path(profile["executor_root"])))
+                    or not _relay_scope_matches(original, scope, profile["recipe"])):
                 raise ValueError("The task's original relay is not available for a new launch")
         vf = None
         baseline = None
@@ -760,7 +791,11 @@ class PDSiteDocker:
                         "namespace": [vf["namespace"]["device"], vf["namespace"]["inode"]],
                         "verbs": {v["name"]: v["major_minor"] for v in vf["verbs"].values()}}
         else:
-            _holder(self.docker, profile, scope, lease)
+            holder = _holder(self.docker, profile, scope, lease)
+            if "dp_gateway_profile_sha256" in profile["recipe"]:
+                from .pd_site_gateway_enrollment import check_live
+
+                check_live(self, scope, profile, holder)
         image = _inspect(self.docker, "image", profile["image_digest"])
         if image.get("Os") != "linux" or not isinstance(image.get("Config"), dict) or image["Config"].get("Volumes"):
             raise ValueError("Reviewed Linux image must not create implicit Docker volumes")
@@ -1059,12 +1094,15 @@ def main(argv=None, *, owner=True):
     parser = argparse.ArgumentParser(description="Prepare local enrollment for a PD Docker site")
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("attest-node")
-    for action in ("prepare-relay", "retire-relay", "check-candidates"):
+    for action in ("prepare-relay", "retire-relay", "check-candidates", "check-fixed-gateway"):
         operation = sub.add_parser(action)
         operation.add_argument("--state-dir", type=Path, required=True)
         operation.add_argument("--task-id", required=True)
         if action == "prepare-relay":
             operation.add_argument("--deadline", type=int, required=True, help="Absolute Unix expiry time")
+        if action == "check-fixed-gateway":
+            operation.add_argument("--pid", type=int, required=True, help="Host PID of the reviewed fixed peer proxy")
+            operation.add_argument("--cmdline-sha256", required=True, help="SHA-256 of its complete Linux cmdline bytes")
     fingerprint = sub.add_parser("fingerprint-model")
     fingerprint.add_argument("--model-path", required=True)
     fingerprint.add_argument("--max-bytes", required=True, type=int)
@@ -1076,6 +1114,7 @@ def main(argv=None, *, owner=True):
         freeze.add_argument("--image-python-path", help="Fixed image directories from the verified stack")
         freeze.add_argument("--runtime-packages", type=Path, help="Reviewed offline package selection JSON for this image")
         freeze.add_argument("--rdma-model", type=Path, help="Reviewed holder, native library and SGLang package JSON")
+        freeze.add_argument("--dp-gateway-profile-sha256", help="Site registration for the fixed gateway on this role")
     params = parser.parse_args(argv)
     if params.action == "attest-node":
         result = attest_node()
@@ -1085,13 +1124,18 @@ def main(argv=None, *, owner=True):
         result = PDSiteDocker(params.state_dir).retire_relay(params.task_id)
     elif params.action == "check-candidates":
         result = PDSiteDocker(params.state_dir).check_candidates(params.task_id)
+    elif params.action == "check-fixed-gateway":
+        from .pd_site_gateway_enrollment import enrollment
+
+        result = enrollment(PDSiteDocker(params.state_dir), params.task_id, params.pid, params.cmdline_sha256, time.time() + 15)
     elif params.action == "fingerprint-model":
         result = fingerprint_model(params.model_path, params.max_bytes)
     else:
         material = json.loads(params.runtime_packages.read_text(encoding="utf-8")) if params.runtime_packages else None
         rdma_model = json.loads(params.rdma_model.read_text(encoding="utf-8")) if params.rdma_model else None
         result = freeze_recipe(json.loads(params.plan.read_text(encoding="utf-8")), params.role, params.model_path,
-                               image_python_path=params.image_python_path, runtime_packages=material, rdma_model=rdma_model)
+                               image_python_path=params.image_python_path, runtime_packages=material, rdma_model=rdma_model,
+                               dp_gateway_profile_sha256=params.dp_gateway_profile_sha256)
     print(json.dumps(result, allow_nan=False))
 
 

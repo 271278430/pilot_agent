@@ -294,6 +294,7 @@
         "src/pilot_infra/pd_site_candidates.py",
         "src/pilot_infra/pd_site_bundle.py",
         "src/pilot_infra/pd_site_overlay.py",
+        "src/pilot_infra/pd_site_gateway_enrollment.py",
         "src/pilot_infra/pd_site_lane.py",
         "src/pilot_infra/pd_site_lane_host.py",
         "src/pilot_infra/pd_site_aux.py",

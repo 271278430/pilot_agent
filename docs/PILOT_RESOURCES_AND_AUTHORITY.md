@@ -205,6 +205,8 @@ Prefill 的 HTTP 探针要求观察进程已位于原路由的网络命名空间
 
 使用 TP4→TP2 来源编号配方时，给导出命令追加 `--aux-protocol source_rank_v1`。两端使用同一份新包，在草稿中选择按来源核验，并各自完成站点登记。旧配方继续使用原包。
 
+双组 Attention DP 的固定网关配方使用 SGLang 0.5.17 的已登记源码，导出时追加 `--dp-protocol attention_dp2_gateway_v1`。两端各核对角色所需的 17 份原件，每端只读挂载其中 4 个修改件。归档内包含两个角色共 8 个修改件、两份完整角色原件清单以及固定上游 wheel 的 SHA-256。`attention_dp2_tcp_v1` 导出供诊断回放，节点只接受带正式网关协议和对应摘要的安装包。[双组角色安装回归](../tests/test_pd_site_gateway_enrollment.py)
+
 ZIP 的 `manifest.json` 列出每个角色的原件、候选摘要和观测范围。Prefill 候选记录 Mooncake 直传 KV、末块各状态和辅助批次的字节与同步返回码。Mamba 路径另查张量数量、长度及层映射。CPU 回放中，两个登记张量只发送一个时，传输函数仍可能返回成功，诊断会标记覆盖不足。TCP 辅助路径在发送调用返回后记录每个缓冲区的长度和摘要。Decode 的基础候选记录引擎请求与输出提交，具备固定 Mooncake 接收器及编解码器的候选还记录目标缓冲区写入。两者均须由现场观察端核对载入的源码和设备映射，完整模型验收还需取得每个必需 KV 层和状态的交付证据。[候选导出](../src/pilot_infra/pd_site_candidates.py) · [Prefill 诊断](../src/pilot_infra/pd_site_prefill.py) · [Decode 接收端](../src/pilot_infra/pd_site_aux.py)
 
 ### 在节点安装观测候选
@@ -221,7 +223,7 @@ python3 -I -S -B "$SITE_RUNTIME" prepare-packages --state-dir "$CONTROL_STATE" -
 python3 -I -S -B "$SITE_RUNTIME" install-candidates --state-dir "$CONTROL_STATE" --archive "$CANDIDATE_ZIP" --sha256 "$ARCHIVE_SHA256"
 ```
 
-安装器核对清单、两个角色的六个候选、上游源码固定摘要，以及 Decode 辅助缓冲区编解码器的原件摘要要求。完整版本原子发布到 `$CONTROL_STATE/docker-candidates/$ARCHIVE_SHA256`。文件归 root 所有，模式为 `0444`。重复安装会复核已发布文件，中途退出后以同一摘要重试即可。控制账户读取原目录时只需能穿越上级目录。[节点安装器](../src/pilot_infra/pd_site_bundle.py)
+等宽单组与头切片归档的安装器核对清单、两个角色的六个候选、上游源码固定摘要，以及 Decode 辅助缓冲区编解码器的原件摘要要求。完整版本原子发布到 `$CONTROL_STATE/docker-candidates/$ARCHIVE_SHA256`。文件归 root 所有，模式为 `0444`。重复安装会复核已发布文件，中途退出后以同一摘要重试即可。控制账户读取原目录时只需能穿越上级目录。[节点安装器](../src/pilot_infra/pd_site_bundle.py)
 
 在对应的本地任务配方中填写 `"candidates": {"archive_sha256": "已核验摘要"}`。启动本站任务的 CPU 中继并登记返回的完整容器 ID 后，使用控制账户执行镜像核对。
 
@@ -229,7 +231,15 @@ python3 -I -S -B "$SITE_RUNTIME" install-candidates --state-dir "$CONTROL_STATE"
 python3 -I -S -B "$SITE_RUNTIME" check-candidates --state-dir "$CONTROL_STATE" --task-id "$TASK_ID"
 ```
 
-`compatible` 和逐文件结果表明固定镜像中，实际解释器是否能按已审阅的搜索路径定位到原件，以及字节摘要是否一致。镜像需要自定义 Python 搜索目录时，Owner 从已核验兼容栈冻结 `recipe.image_python_path`。运行时只向对应引擎只读挂载本站角色的三个候选。解码端还核对原编解码器。进程启动时再次核对导入目标和源码摘要，并隔离镜像中的旧字节码。正式模型请求需由独立观察端记录运行证据。[镜像检查](../src/pilot_infra/pd_site_overlay.py) · [解释器回归](../tests/test_pd_site_overlay.py)
+`compatible` 和逐文件结果表明固定镜像中，实际解释器是否能按已审阅的搜索路径定位到原件，以及字节摘要是否一致。镜像需要自定义 Python 搜索目录时，Owner 从已核验兼容栈冻结 `recipe.image_python_path`。等宽单组与头切片配方只向对应引擎只读挂载本站角色的三个候选。解码端还核对原编解码器。进程启动时再次核对导入目标和源码摘要，并隔离镜像中的旧字节码。正式模型请求需由独立观察端记录运行证据。[镜像检查](../src/pilot_infra/pd_site_overlay.py) · [解释器回归](../tests/test_pd_site_overlay.py)
+
+双组固定网关首次登记时，Owner 导出该节点的 `attention_dp_gateway_enrollment` 配方。管理员核对模型和镜像、候选归档和独立采集通道，再按原任务准备 CPU 中继并填入三个 `relay_*` 字段。站点在该中继中准备已审阅的固定代理。Prefill 中继需监听 `127.0.0.3` 的 Decode API 端口，Decode 中继需监听 `127.0.0.2` 的 Prefill bootstrap 端口。以下命令需要代理在宿主机上的 PID，以及事先核对的完整 Linux 命令行字节的 SHA-256（含各参数末尾的 NUL）。执行账户须能读取宿主机上该中继和代理的进程命名空间与文件描述符。
+
+```sh
+python3 -I -S -B "$SITE_RUNTIME" check-fixed-gateway --state-dir "$CONTROL_STATE" --task-id "$TASK_ID" --pid "$PROXY_HOST_PID" --cmdline-sha256 "$REVIEWED_CMDLINE_SHA256"
+```
+
+管理员将回执中的 `dp_fixed_gateway` 填入本站受保护的节点审批，并将 `dp_gateway_profile_sha256` 交回 Owner 审阅。两端分别冻结各自的摘要再批准正式配方。控制端在准入和启动时复核原代理、命名空间和监听套接字。该回执只登记本机监听，跨节点交付另由独立观察端核对同一请求的收发记录。[站点登记](../src/pilot_infra/pd_site_gateway_enrollment.py)
 
 2026-12-08 的双站点 CPU 实验中，登记的两个镜像分别匹配 Prefill 的 3 份原件、Decode 的 4 份原件。两台节点上的另一份缓存镜像均因原件摘要不同被拒绝。两端从原停用容器按固定清单各恢复 123 项离线依赖，在无 GPU 的隔离容器中只读加载依赖和各自的 3 份候选。Prefill 端成功导入路由器。两端导入目标模型类时均报告缺少 `einops`，在双核、4 GiB 配额下，引擎入口导入均超过 65 秒。实验结束后逐台核对了原容器状态、镜像、网络和卷，任务临时目录已回收。
 

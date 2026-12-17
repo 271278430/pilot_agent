@@ -46,6 +46,11 @@ jobs:
           COPY server.py /opt/server.py
           DOCKERFILE
           echo "PILOT_TEST_MCP_IMAGE=$(cat "$fixture/image-id")" >> "$GITHUB_ENV"
+      - name: Verify installed DP role sources and fixed gateway listeners in isolated Docker containers
+        run: |
+          sudo -n env PILOT_TEST_SGLANG_0517_WHEEL="$PILOT_TEST_SGLANG_0517_WHEEL" PILOT_TEST_MCP_IMAGE="$PILOT_TEST_MCP_IMAGE" \
+            "$PWD/.venv/bin/python" -B -m pytest -q --noconftest -p no:cacheprovider \
+            tests/test_pd_site_gateway_enrollment.py::test_linux_role_installation_mounts_and_live_proxy
       - run: .venv/bin/python scripts/full_project_check.py --require-scenarios --report-dir reports/ci-full-project-check
       - uses: actions/upload-artifact@v4
         if: always()

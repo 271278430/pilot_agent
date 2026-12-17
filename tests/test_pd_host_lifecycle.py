@@ -1053,7 +1053,7 @@ def test_owner_can_enroll_exact_profiles_before_admission_and_ready_reviews_expi
     assert call("stop", task_id=task_id)["restored"] and lock_count(data) == 0
 
 
-@pytest.mark.parametrize("reason", ["gpu_unavailable", "image_sources", "sensitive local path"])
+@pytest.mark.parametrize("reason", ["gpu_unavailable", "image_sources", "dp_gateway", "sensitive local path"])
 def test_site_admission_returns_only_known_reasons_to_the_owner(host_site, reason):
     call, data, runtime, _ = host_site
     task_id = call("create", **plan())["id"]

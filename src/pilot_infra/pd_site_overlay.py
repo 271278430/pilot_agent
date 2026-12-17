@@ -71,13 +71,20 @@ def _package_path(value):
     return path
 
 
-def inspect_originals(docker, holder, role, image_python_path=None):
+def inspect_originals(docker, holder, role, image_python_path=None, *, dp_protocol=None):
     from .fleet_worker import validate_image_python_path
     from .pd_site_bundle import selected_sources
 
-    pins = {name: values[0] for name, values in selected_sources(role).items()}
-    if role == "decode":
-        pins[aux.CODEC] = aux.ORIGINAL_CODEC
+    if dp_protocol is not None:
+        from .pd_attention_dp_sources import attention_dp_sources
+
+        if dp_protocol != "attention_dp2_gateway_v1":
+            raise ValueError("Unsupported DP gateway role overlay")
+        pins = attention_dp_sources(role)
+    else:
+        pins = {name: values[0] for name, values in selected_sources(role).items()}
+        if role == "decode":
+            pins[aux.CODEC] = aux.ORIGINAL_CODEC
     args = ["container", "exec", "--user", "65534:65534", "--env", "HOME=/tmp", "--env", "PYTHONPYCACHEPREFIX=" + CACHE_PREFIX]
     if validate_image_python_path(image_python_path):
         args += ["--env", "PYTHONPATH=" + image_python_path]
@@ -104,14 +111,33 @@ def inspect_originals(docker, holder, role, image_python_path=None):
 
 
 def prepare(docker, state, scope, profile):
-    from .pd_site_bundle import verified_sources
+    from .pd_site_bundle import selected_sources, verified_sources
 
     if profile["relay_image_digest"] != scope["image_digest"]:
         raise ValueError("Candidate inspection requires the same pinned engine and carrier image")
     role = scope["role"]
     archive = profile["candidates"]["archive_sha256"]
     sources, candidates = verified_sources(state, archive, role, with_pins=True)
-    package, files = inspect_originals(docker, profile["relay_container_id"], role, profile["recipe"].get("image_python_path"))
+    recipe = profile["recipe"]
+    protocol = recipe.get("pd_dp_protocol")
+    if protocol is not None:
+        from .pd_attention_dp_sources import attention_dp_candidate_sources, attention_dp_sources
+
+        if protocol != "attention_dp2_gateway_v1":
+            raise ValueError("DP diagnostic material cannot authorize a gateway mount")
+        originals = attention_dp_sources(role)
+        effective = attention_dp_candidate_sources(role, gateway=True)
+        if (recipe.get("upstream_sources") != originals or recipe.get("dp_capture_sources") != effective
+                or candidates != {name: pin for name, pin in effective.items() if pin != originals[name]}):
+            raise ValueError("Installed DP overlay differs from the reviewed gateway role")
+        package, files = inspect_originals(docker, profile["relay_container_id"], role, recipe.get("image_python_path"), dp_protocol=protocol)
+    else:
+        if set(candidates) != set(selected_sources(role)):
+            raise ValueError("The installed archive is incompatible with the approved role protocol")
+        package, files = inspect_originals(docker, profile["relay_container_id"], role, recipe.get("image_python_path"))
+        effective = dict(candidates)
+        if role == "decode":
+            effective[aux.CODEC] = aux.ORIGINAL_CODEC
     compatible = all(f["status"] == "matched" for f in files.values())
     report = {"archive_sha256": archive, "compatible": compatible, "files": files, "formal_acceptance": False,
               "status": "matched" if compatible else "package_missing" if package is None else "incompatible_sources"}
@@ -125,9 +151,7 @@ def prepare(docker, state, scope, profile):
         if not source.startswith("/") or any(char in source for char in ",\r\n\0"):
             raise ValueError("Invalid installed candidate mount source")
         mounts.append(f"type=bind,src={source},dst={package / name},readonly,bind-recursive=disabled")
-    if role == "decode":
-        candidates[aux.CODEC] = aux.ORIGINAL_CODEC
-    return report, {"mounts": mounts, "package": str(package), "pins": candidates}
+    return report, {"mounts": mounts, "package": str(package), "pins": effective}
 
 
 def guard(overlay, argv):

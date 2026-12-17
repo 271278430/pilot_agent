@@ -113,6 +113,7 @@
 | [pd_site_decode.py](pd_site_decode.py) | 生成固定 SGLang 的 Decode 观察候选，核对请求目标写入、实际提交与进程身份。 |
 | [pd_site_docker.py](pd_site_docker.py) | 按本站冻结的模型、MUSA 设备和专属中继创建隔离容器，核验容器归属并回收该运行。 |
 | [pd_site_dp_sources.py](pd_site_dp_sources.py) | 核验站点已审批用途、角色清单与原中继，从容器导出固定源码供审阅。 |
+| [pd_site_gateway_enrollment.py](pd_site_gateway_enrollment.py) | 登记双组固定网关的本地代理，按进程代次、网络命名空间与监听套接字核对角色审批。 |
 | [pd_site_lane.py](pd_site_lane.py) | 在原中继容器内收发固定 CPU 探测包，核对进程、端口、阶段顺序和原报文摘要。 |
 | [pd_site_lane_host.py](pd_site_lane_host.py) | 由 Owner 通过两条已登记 SSH 连接转发探测包，核对两端字节摘要并归档结果。 |
 | [pd_site_model_elf.py](pd_site_model_elf.py) | 从原模型进程的文件映射核对 RDMA 传输库、进程代次和登记摘要。 |

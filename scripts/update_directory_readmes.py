@@ -191,6 +191,8 @@ FILES = {
     "pd_site_bundle.py": "核对候选归档、清单与固定源码，按摘要原子安装，并复核容器使用的只读文件。",
     "pd_site_packages.py": "冻结镜像的离线依赖来源和预算，从原审批恢复缓存并验证任务的只读挂载。",
     "pd_site_overlay.py": "在冻结镜像中定位和核验各角色的上游原件，确定只读候选文件的挂载位置。",
+    "pd_site_gateway_enrollment.py": "登记双组固定网关的本地代理，按进程代次、网络命名空间与监听套接字核对角色审批。",
+    "test_pd_site_gateway_enrollment.py": "核对双组原件、只读挂载和启动守卫，覆盖固定代理登记、变更以及过期回执。",
     "pd_site_collection.py": "按同一请求、角色、rank 和缓冲区逐项匹配发送与实际写入，分别保存已采集和待核实的结果。",
     "test_pd_site_server.py": "验证站点连接的 UID、帧与期限，覆盖重连、占用和套接字被替换。",
     "test_pd_site_control.py": "验证并发、未知提交、进程退出、租约到期及原控制回执的恢复。",

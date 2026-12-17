@@ -15,6 +15,7 @@ ADMISSION_ISSUES = {
     "gpu_unavailable": "本站获准的 GPU 当前被占用、已预留或缺少可用显存。",
     "model_changed": "本站模型目录与已登记的文件清单不一致。",
     "image_sources": "本站镜像内的 SGLang 源码与观测候选不匹配。",
+    "dp_gateway": "请复核本站固定网关的角色配方、监听进程和当前套接字，再重新审阅。",
     "runtime_packages": "本站尚未核验通过本次配方的离线依赖。",
 }
 
