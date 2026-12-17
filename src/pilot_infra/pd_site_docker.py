@@ -51,15 +51,15 @@ def _private(path, *, directory=False):
     return info
 
 
-def _read(path, *, root_owned=False):
+def _read(path, *, root_owned=False, limit=1_048_576):
     original = _private(path)
     descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
     with os.fdopen(descriptor, "rb") as stream:
         info = os.fstat(stream.fileno())
         if (not os.path.samestat(original, info) or (root_owned and info.st_uid != 0)):
             raise ValueError("Untrusted PD Docker record owner or file identity")
-        data = stream.read(1_048_577)
-    if len(data) > 1_048_576:
+        data = stream.read(limit+1)
+    if len(data) > limit:
         raise ValueError("PD Docker record exceeds its size limit")
     def unique(pairs):
         value = dict(pairs)
@@ -841,9 +841,14 @@ class PDSiteDocker:
                 raise ValueError("Changed model gateway preparation")
             gate.check()
             return {"request_id": body["request_id"], "route_sha256": gate.route, "gateway": gate.gateway}
-        if action == "dp_gateway_close" and "dp_gateway_closed" in record:
-            closed = record["dp_gateway_closed"]
-            if body != {k: closed[k] for k in ("request_id", "route_sha256")}:
+        archive = path.with_suffix(".gateway.json")
+        if action == "dp_gateway_close" and archive.exists():
+            closed = _read(archive, limit=2*1024**2)
+            claim = record["dp_gateway_claim"]
+            if (body != {k: claim[k] for k in ("request_id", "route_sha256")}
+                    or body != {k: closed[k] for k in ("request_id", "route_sha256")} or closed["closed"] is not True
+                    or closed["gateway_receipt"]["scope"] != scope or closed["gateway_receipt"]["gateway"] != record["dp_gateway_process"]
+                    or "dp_gateway_closed" in record and record["dp_gateway_closed"] != worker.digest(closed)):
                 raise ValueError("Foreign sealed gateway request")
             return closed
         if gate is None:
@@ -853,7 +858,10 @@ class PDSiteDocker:
         if action != "dp_gateway_close":
             raise ValueError("Unsupported model gateway operation")
         closed = gate.close(body)
-        record["dp_gateway_closed"] = closed
+        if len(json.dumps(closed).encode()) > 2*1024**2:
+            raise ValueError("Sealed model gateway receipt exceeded its wire budget")
+        worker.atomic(archive, closed, private=True)
+        record["dp_gateway_closed"] = worker.digest(closed)
         worker.atomic(path, record)
         self.dp_gateways.pop(run, None)
         return closed

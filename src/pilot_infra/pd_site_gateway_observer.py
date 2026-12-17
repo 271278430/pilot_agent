@@ -23,6 +23,8 @@ from .pd_site_gateway_control import (
 )
 from .pd_site_runtime import runtime_watch
 
+GATEWAY_UID = 65534
+
 
 class GatewayObservation:
     def __init__(self, capture, body):
@@ -62,7 +64,7 @@ class GatewayObservation:
             self.socket.settimeout(3)
             self.socket.connect(str(Path("/proc")/str(pid)/"root/dev/shm"/("pilot-gw-"+capture.marker)))
             actual, uid, _ = struct.unpack("3i", self.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
-            if (actual, uid) != (pid, 65534):
+            if (actual, uid) != (pid, GATEWAY_UID):
                 raise ValueError("Gateway Unix peer differs from the original holder process")
             self.socket.settimeout(max(0.1, capture.lease-time.time()))
             self.stream = self.resources.enter_context(self.socket.makefile("rb"))
