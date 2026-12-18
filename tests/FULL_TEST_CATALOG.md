@@ -9,7 +9,7 @@
 下方 Python 数字是静态定义数量，参数化后的实际用例数以 pytest 结果为准。
 自动化测试中的模拟和条件跳过不等于真实模型、GPU 或远端业务验收。
 
-Python 测试脚本：165；Node 测试脚本：24；辅助脚本：11。
+Python 测试脚本：166；Node 测试脚本：24；辅助脚本：11。
 
 ## Python 功能与业务回归
 
@@ -164,6 +164,7 @@ Python 测试脚本：165；Node 测试脚本：24；辅助脚本：11。
 - [test_resource_pid_headroom.py](test_resource_pid_headroom.py)：6 个测试定义
 - [test_resource_probe_stream.py](test_resource_probe_stream.py)：1 个测试定义；A remote exit status is not a promise that stdout has reached EOF.
 - [test_retrieval.py](test_retrieval.py)：4 个测试定义
+- [test_reviewed_baseline.py](test_reviewed_baseline.py)：9 个测试定义
 - [test_runtime_python.py](test_runtime_python.py)：2 个测试定义
 - [test_serving_comparison.py](test_serving_comparison.py)：23 个测试定义
 - [test_serving_control.py](test_serving_control.py)：22 个测试定义

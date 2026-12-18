@@ -53,11 +53,12 @@ export function apply(ctx) {
     if(agent){const routing=ctx.pilotWorkspace.routing?.(agent);if(routing)view.request_routing=routing}
     const state=view.task?.state
     const optimization=state?.phase==='optimization'||Boolean(state?.owner_optimization_id)
-    if (optimization||view.actions?.includes('test-current-service')) {
+    const reviewedActions=['test-current-service','launch-reviewed-baseline']
+    if (optimization||view.actions?.some(action=>reviewedActions.includes(action))) {
       const root=agent??(await ctx.sessionController.resolveAgent(SessionId(id))).agent
       const allowed=await canTestCurrentService(root,signal)
       if (optimization) view.owner_optimization_ready=Boolean(allowed)
-      if (!allowed&&view.actions?.includes('test-current-service')) view.actions=view.actions.filter(action=>action!=='test-current-service')
+      if (!allowed&&view.actions) view.actions=view.actions.filter(action=>!reviewedActions.includes(action))
     }
     if (view.task && agent && ctx.sandboxPolicy.resolve({session:agent.session}).mode === 'read-only') {
       view.actions = view.actions.filter(a => !['start','resume'].includes(a))
@@ -172,6 +173,16 @@ export function apply(ctx) {
         } catch(error) { return {...value,notification_error:String(error.message).slice(0,500)} }
       }
       return value
+    }
+    if (endpoint === 'launch-reviewed-baseline') {
+      if (!id || typeof id!=='string' || typeof args.request_id!=='string' || !/^[a-zA-Z0-9_-]{8,100}$/.test(args.request_id)
+          || !Number.isSafeInteger(args.expected_revision) || args.expected_revision<1 || Object.keys(args).length!==2)
+        throw new Error('启动基线只接受当前会话、请求编号和任务版本。')
+      return ctx.pilotHostSettings.withResourceOperation(async()=>{
+        if (!await canTestCurrentService(await resolveAgent(id),signal))
+          throw new Error('启动已审批基线需要空闲的根会话与专家，并启用审阅执行。')
+        return bridge(endpoint,id,args,signal)
+      })
     }
     if (endpoint === 'test-current-service') {
       if (typeof id !== 'string' || !id || typeof args.candidate_id !== 'string' || !args.candidate_id || typeof args.launch_job_id !== 'string' || !args.launch_job_id || Object.keys(args).length !== 2)

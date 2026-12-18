@@ -13,7 +13,7 @@ import uuid
 from pathlib import Path
 
 from repopilot.environment import process_running
-from repopilot.storage import atomic_json, now
+from repopilot.storage import atomic_json, atomic_temp_path, now, replace_with_retry
 
 from . import benchmark
 from .contracts import (
@@ -243,6 +243,12 @@ class InfraService:
             result += ["stop_service"]
         if not executable:
             return [a for a in result if a not in {"start", "resume"}]
+        if task["plan"].get("authorization_id") and task["plan"]["kind"] == "deploy_verify":
+            from .reviewed_baseline import available
+
+            with self.store.db() as db:
+                if available(self, db, task):
+                    result.append("launch-reviewed-baseline")
         if can_test is None:
             can_test = bool(self.available_test_launch(task))
         if can_test:
@@ -414,14 +420,18 @@ class InfraService:
     def workspace(self, task):
         path = self.store.path(task["id"], "workspace")
         path.mkdir(parents=True, exist_ok=True)
-        adapter = path / "adapter.py"
+        adapter = self.store.path(task["id"], "workspace/adapter.py")
         if task["plan"]["kind"] != "capacity_calibration" and not adapter.exists():
-            adapter.write_bytes(DEFAULT_ADAPTER.encode("utf-8"))
+            try:
+                with adapter.open("xb") as stream:
+                    stream.write(DEFAULT_ADAPTER.encode("utf-8"))
+            except FileExistsError:
+                pass
         return path
 
     def model_view(self, task, role="infra-lead"):
         view = self.view(task, verify_service=False)
-        view["actions"] = [action for action in view["actions"] if action != "test-current-service"]
+        view["actions"] = [action for action in view["actions"] if action not in {"test-current-service", "launch-reviewed-baseline"}]
         view.pop("service_launch_job_id", None)
         task = view["task"]
         state, plan = task["state"], task["plan"]
@@ -661,6 +671,8 @@ class InfraService:
             ).fetchone()
             if old:
                 original = json.loads(old[0])
+                if action == "recover" and original.get("baseline_job_id"):
+                    payload["baseline_job_id"] = original["baseline_job_id"]
                 if legacy_takeover and original.get("action") == action:
                     payload["expected_revision"] = original["expected_revision"]
                 if original != payload:
@@ -671,6 +683,10 @@ class InfraService:
             # Reserve control before any external side effect. Unsettled controls
             # remain auditable and may only reconcile, never blindly replay.
             if not previous:
+                if action == "recover" and task["state"].get("active_job"):
+                    current_job = self.store.operation(task["state"]["active_job"])
+                    if current_job["data"].get("owner_baseline_request_id"):
+                        payload["baseline_job_id"] = current_job["id"]
                 if takeover:
                     status = task["state"]["status"]
                     if (not task["plan"].get("engine_source_profile") or self.owner(task)["id"] != task_id
@@ -744,6 +760,13 @@ class InfraService:
             with self.store.calibration_recovery(task_id, job_id) as job:
                 if job:
                     recover_calibration(self, task, job)
+            return self.view(self.store.get(task_id))
+        if action == "recover" and payload.get("baseline_job_id"):
+            from .reviewed_baseline import recover
+
+            with self.store.recovery_claim(task_id, payload["baseline_job_id"], "launch") as job:
+                if job:
+                    recover(self, self.store.get(task_id), job)
             return self.view(self.store.get(task_id))
         if previous:
             return self.view(task)
@@ -839,6 +862,75 @@ class InfraService:
         self.store.sync(task)
         return self.view(task)
 
+    def candidate_identity(self, owner, serving, source, model, image):
+        from .container_runtime import admit_backend, runtime_digest
+
+        admit_backend(image, serving.get("attention_backend"))
+        if serving.get("speculative_algorithm"):
+            from .fleet_worker import scheduler_args
+
+            scheduler_args(serving, image.get("engine"), image)
+        return {
+            "serving": serving,
+            "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
+            "model_asset": owner["plan"]["model_asset"],
+            "image_asset": owner["plan"]["image_asset"],
+            "model_manifest_digest": model["manifest_digest"],
+            "image_digest": image["digest"],
+            **({"runtime_packages_sha256": image["environment"]["runtime_packages_sha256"]}
+               if (image.get("environment") or {}).get("runtime_packages_sha256") else {}),
+            "runtime_digest": runtime_digest(image),
+        }
+
+    def edit_adapter(self, session_id, role, request):
+        from .routing import decision
+
+        content = request.content.encode("utf-8")
+        after = hashlib.sha256(content).hexdigest()
+        with self.store.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            task = self.task(session_id)
+            owner = self.owner(task)
+            if task["plan"]["kind"] in {"test", "compare"}:
+                raise ValueError("Read-only experiment task")
+            if any(t["state"].get("active_job") or t["state"].get("execution_mode") in {"manual", "owner_baseline"}
+                   for t in (task, owner)):
+                raise ValueError("Wait for the active operation or return control to the agent before editing")
+            self.running(task)
+            self.resources.check_task(owner, "source_write")
+            experts = decision(task, self.store.events(task["id"]))["experts"]
+            if role == "repo-expert" and role not in experts:
+                raise ValueError("This expert is not admitted by the current task strategy")
+            if role != "repo-expert" and "repo-expert" in experts:
+                raise ValueError("Observed adapter failure admits Repo expert repair; consult repo_specialist before freezing the candidate")
+            path = self.workspace(owner) / "adapter.py"
+            original = path.read_bytes()
+            if hashlib.sha256(original).hexdigest() != request.expected_sha256:
+                raise ValueError("Source version conflict")
+            temporary = atomic_temp_path(path)
+            try:
+                with temporary.open("xb") as stream:
+                    stream.write(content)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                db.execute("INSERT INTO events(task_id,kind,data,created) VALUES(?,?,?,?)",
+                           (task["id"], "source_edit", json.dumps({"before":request.expected_sha256, "after":after}), now()))
+                replace_with_retry(temporary, path)
+                try:
+                    db.commit()
+                except Exception:
+                    temporary.write_bytes(original)
+                    replace_with_retry(temporary, path)
+                    raise
+            finally:
+                temporary.unlink(missing_ok=True)
+        return {"path": "adapter.py", "sha256": after, "content": request.content}
+
+    def write_candidate(self, task_id, candidate, source):
+        directory = "candidates/" + candidate["id"]
+        atomic_json(self.store.path(task_id, directory + "/candidate.json"), candidate)
+        self.store.path(task_id, directory + "/adapter.py").write_bytes(source.encode())
+
     def candidate(self, task, args):
         task = self.store.get(task["id"])
         self.running(task)
@@ -854,24 +946,7 @@ class InfraService:
             raise ValueError("Unknown parent candidate")
         source = (self.workspace(owner) / "adapter.py").read_text(encoding="utf-8")
         _, model, image = self.assets.validate(owner["plan"])
-        from .container_runtime import admit_backend, runtime_digest
-
-        admit_backend(image, request.serving.attention_backend)
-        if request.serving.speculative_algorithm:
-            from .fleet_worker import scheduler_args
-
-            scheduler_args(request.serving.model_dump(), image.get("engine"), image)
-        identity = {
-            "serving": request.serving.model_dump(),
-            "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
-            "model_asset": owner["plan"]["model_asset"],
-            "image_asset": owner["plan"]["image_asset"],
-            "model_manifest_digest": model["manifest_digest"],
-            "image_digest": image["digest"],
-            **({"runtime_packages_sha256": image["environment"]["runtime_packages_sha256"]}
-               if (image.get("environment") or {}).get("runtime_packages_sha256") else {}),
-            "runtime_digest": runtime_digest(image),
-        }
+        identity = self.candidate_identity(owner, request.serving.model_dump(), source, model, image)
         engine_source = None
         if owner["plan"].get("engine_source_profile"):
             from .engine_source import EngineSource
@@ -901,8 +976,7 @@ class InfraService:
                 snapshot = engine_source.freeze(owner, candidate["id"])
                 if snapshot != identity["engine_source"]:
                     raise ValueError("Engine source changed during candidate freeze")
-            atomic_json(self.store.path(owner["id"], f"candidates/{candidate['id']}/candidate.json"), candidate)
-            self.store.path(owner["id"], f"candidates/{candidate['id']}/adapter.py").write_bytes(source.encode())
+            self.write_candidate(owner["id"], candidate, source)
             candidates.append(candidate)
             if request.parent_id:
                 states[task["id"]]["repairs"] += 1
@@ -1155,7 +1229,7 @@ class InfraService:
             task = self.task(session_id)
             if args.get("task_id") != task["id"]:
                 raise ValueError("Experiment belongs to another task")
-            if name != "optimization_inspect" and task["state"].get("execution_mode") == "manual":
+            if name != "optimization_inspect" and task["state"].get("execution_mode") in {"manual", "owner_baseline"}:
                 raise ValueError("Task is under manual control")
             result = OptimizationService(self).dispatch(name.removeprefix("optimization_"), args, session_id=session_id)
             if name == "optimization_advance" and result["status"].endswith("_pending"):
@@ -1240,7 +1314,7 @@ class InfraService:
         task = self.task(session_id)
         if task["plan"]["kind"] == "capacity_calibration" and name not in {"status", "strategy", "evidence"}:
             raise ValueError("Capacity calibration uses its approved fixed Job")
-        if task["state"].get("execution_mode") == "manual" and name in {
+        if task["state"].get("execution_mode") in {"manual", "owner_baseline"} and name in {
             "source_write",
             "candidate",
             "engine_source_prepare",
@@ -1273,40 +1347,15 @@ class InfraService:
         if name == "evidence":
             return self.evidence(task, args, summary=True)
         if name == "source_read":
-            source = (self.workspace(self.owner(task)) / "adapter.py").read_text(encoding="utf-8")
+            source = (self.workspace(self.owner(task)) / "adapter.py").read_bytes()
             return {
                 "path": "adapter.py",
-                "sha256": hashlib.sha256(source.encode()).hexdigest(),
-                "content": source,
+                "sha256": hashlib.sha256(source).hexdigest(),
+                "content": source.decode("utf-8"),
             }
-        self.running(task)
         if name == "source_write":
-            self.resources.check_task(self.owner(task), "source_write")
-            if task["plan"]["kind"] in {"test", "compare"}:
-                raise ValueError("Read-only experiment task")
-            decision = self.strategy(task)
-            if (
-                decision["mode"] == "multi"
-                and "repo-expert" in decision["experts"]
-                and role != "repo-expert"
-            ):
-                raise ValueError(
-                    "Observed adapter failure admits Repo expert repair; consult repo_specialist before freezing the candidate"
-                )
-            request = AdapterEdit.model_validate(args)
-            path = self.workspace(self.owner(task)) / "adapter.py"
-            if hashlib.sha256(path.read_bytes()).hexdigest() != request.expected_sha256:
-                raise ValueError("Source version conflict")
-            path.write_bytes(request.content.encode("utf-8"))
-            self.store.event(
-                task["id"],
-                "source_edit",
-                {
-                    "before": request.expected_sha256,
-                    "after": hashlib.sha256(path.read_bytes()).hexdigest(),
-                },
-            )
-            return self.call_tool("source_read", session_id, role, {})
+            return self.edit_adapter(session_id, role, AdapterEdit.model_validate(args))
+        self.running(task)
         if name == "candidate":
             return self.compact_candidate(self.candidate(task, args))
         if name in {"launch", "test", "adapter_check"}:
@@ -2138,6 +2187,12 @@ class InfraService:
                 + json.dumps(facts, ensure_ascii=False)
             }
         task = self.task(session_id)
+        if endpoint == "launch-reviewed-baseline":
+            from .reviewed_baseline import launch
+
+            if role != "owner" or task["state"].get("session_id") != session_id:
+                raise ValueError("启动已审批基线需要该任务的根会话所有者。")
+            return launch(self, task, Control.model_validate(args))
         if endpoint == "test-current-service":
             if role != "owner" or task["state"].get("session_id") != session_id:
                 raise ValueError("Testing the current service requires its authenticated root Owner")
@@ -2202,7 +2257,7 @@ class InfraService:
                         unreported = True
                         break
                 if ((expected is None or row["revision"] == expected) and state["status"] == "running"
-                        and state.get("execution_mode") != "manual" and not state.get("active_job")
+                        and state.get("execution_mode") not in {"manual", "owner_baseline"} and not state.get("active_job")
                         and not unreported):
                     state.update(status="paused", error=IDLE_PAUSE_REASON)
                     db.execute("UPDATE tasks SET state=? WHERE id=?", (json.dumps(state), task["id"]))

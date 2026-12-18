@@ -239,7 +239,7 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
         c for c in owner["state"]["candidates"] if c["id"] == job["data"]["candidate_id"]
     )
     engine = None
-    if worker_pid and job["action"] == "calibrate":
+    if worker_pid and (job["action"] == "calibrate" or job["data"].get("owner_baseline_request_id")):
         store.start_operation(operation_id, worker_pid=worker_pid)
     else:
         store.start_operation(operation_id)
@@ -285,6 +285,7 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
                 "_resource_limits": service.resources.execution_limits(owner, grant),
                 **({"_bind_calibration": bind_calibration} if job["action"] == "calibrate" else {}),
                 "_operation_id": operation_id,
+                "_baseline_executor_binding": owner["state"].get("baseline_executor_binding"),
                 "_execution_deadline_epoch": task["state"].get("deadline_epoch"),
             },
             candidate,

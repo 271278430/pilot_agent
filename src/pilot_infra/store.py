@@ -465,6 +465,10 @@ class InfraStore:
             failure = {"dispatch_state": "not_started", "dispatch_stage": stage, "error": "Worker failed to start"}
             data.update(failure, ended_epoch=time.time())
             db.execute("UPDATE operations SET status='failed',data=? WHERE id=?", (json.dumps(data), operation_id))
+            if data.get("owner_baseline_request_id"):
+                db.execute("UPDATE tasks SET state=json_set(state,'$.status','paused','$.phase','review','$.error',?) "
+                           "WHERE id=? AND json_extract(state,'$.active_job')=? AND json_extract(state,'$.status')='running'",
+                           (failure["error"], task_id, operation_id))
             db.execute("UPDATE tasks SET state=json_set(state,'$.active_job',null) "
                        "WHERE id IN (?,?) AND json_extract(state,'$.active_job')=?", (owner_id, task_id, operation_id))
             if row["action"] == "calibrate":
@@ -528,11 +532,14 @@ class InfraStore:
             )
         return self.operation(operation_id)
 
-    @contextmanager
     def calibration_recovery(self, task_id, operation_id):
+        return self.recovery_claim(task_id, operation_id, "calibrate")
+
+    @contextmanager
+    def recovery_claim(self, task_id, operation_id, action):
         job = self.operation(operation_id)
-        if job["task_id"] != task_id or job["action"] != "calibrate":
-            raise ValueError("Recovery requires the original calibration Job")
+        if job["task_id"] != task_id or job["action"] != action:
+            raise ValueError("Recovery requires the original Job")
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT status,data FROM operations WHERE id=?", (operation_id,)).fetchone()
@@ -541,15 +548,15 @@ class InfraStore:
             if pending:
                 if (data.get("pid") and process_running(data["pid"], data.get("worker_start_id"))
                         or data.get("recovery_pid") and process_running(data["recovery_pid"], data.get("recovery_start_id"))):
-                    raise ValueError("Original calibration Worker or recovery is still running")
+                    raise ValueError("Original Worker or recovery is still running")
                 pid = os.getpid()
                 start_id = process_start_id(pid)
                 if not start_id and (os.name == "nt" or sys.platform.startswith("linux")):
-                    raise ValueError("Cannot bind the calibration recovery process identity")
+                    raise ValueError("Cannot bind the recovery process identity")
                 db.execute("UPDATE operations SET data=json_set(data,'$.recovery_pid',?,'$.recovery_start_id',?) WHERE id=?",
                            (pid, start_id, operation_id))
             elif row["status"] not in {"completed", "failed", "cancelled"}:
-                raise ValueError("Calibration Job is still active")
+                raise ValueError("Original Job is still active")
         try:
             yield self.operation(operation_id) if pending else None
         finally:
@@ -567,10 +574,12 @@ class InfraStore:
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             operation = db.execute("SELECT * FROM operations WHERE id=?", (operation_id,)).fetchone()
-            expected = "unknown" if recovering and action == "calibrate" else "running"
+            expected = "unknown" if recovering else "running"
             if not operation or operation["task_id"] != owner_id or operation["status"] != expected:
                 raise ValueError("Original Job is not running under the expected owner")
             data = json.loads(operation["data"])
+            if recovering and action != "calibrate" and not (action == "launch" and data.get("owner_baseline_request_id")):
+                raise ValueError("Recovery requires a reviewed original Job")
             if (data.get("consumer_task_id") != task_id or operation["action"] != action
                     or data.get("candidate_id") != candidate_id):
                 raise ValueError("Original Job scope changed before settlement")
@@ -581,8 +590,14 @@ class InfraStore:
                 if not row:
                     raise ValueError("Job task disappeared before settlement")
                 state = json.loads(row["state"])
-                if data.get("owner_launch_job_id"):
+                if data.get("owner_launch_job_id") or data.get("owner_baseline_request_id"):
                     state["notified_jobs"] = sorted({*(state.get("notified_jobs") or []), operation_id})
+                if data.get("owner_baseline_request_id") and state.get("active_job") == operation_id:
+                    if recovering:
+                        state["service_candidate"] = None
+                    if state["status"] == "running" or status == "unknown":
+                        state.update(status="paused", phase="recover" if status == "unknown" else "review",
+                                     error=result.get("error"))
                 if action == "calibrate":
                     if owner_id != task_id or state.get("active_job") != operation_id:
                         raise ValueError("Calibration ownership changed before settlement")

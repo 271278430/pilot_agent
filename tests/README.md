@@ -190,6 +190,7 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_resource_pid_headroom.py](test_resource_pid_headroom.py) | 复核 PID 余量、内核计数、父组变化和观测不完整时的处理。 |
 | [test_resource_probe_stream.py](test_resource_probe_stream.py) | 验证资源 探测 流式输出相关行为与边界。 |
 | [test_retrieval.py](test_retrieval.py) | 验证检索相关行为与边界。 |
+| [test_reviewed_baseline.py](test_reviewed_baseline.py) | 验证已审批普通部署的所有者启动、幂等、权限、回收和独立验收。 |
 | [test_runtime_python.py](test_runtime_python.py) | 验证运行时 Python相关行为与边界。 |
 | [test_serving_comparison.py](test_serving_comparison.py) | 核对两种或三种服务的同负载对照、范围变化、失败与断线回读。 |
 | [test_serving_control.py](test_serving_control.py) | 验证serving 控制相关行为与边界。 |

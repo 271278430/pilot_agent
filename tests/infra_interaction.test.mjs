@@ -120,6 +120,38 @@ test('current service checks admit only an idle reviewed Owner root and the exac
   assert.equal(prompts,1)
 })
 
+test('the original reviewed root launches a fixed baseline without prompting a model',async()=>{
+  const root={id:'root',ctx:{},status:'idle',session:{header:{}}},child={id:'child',status:'idle'}
+  let permission='review',mode='workspace-write',preset='infra-lead',launches=0
+  const endpoint='launch-reviewed-baseline',args={request_id:'baseline-request',expected_revision:2}
+  const rpc=rpcFixture(async(op,id,role,payload)=>{
+    if(op==='infra-asset-monitor')return []
+    if(op==='infra-view')return {task:{state:{status:'draft'}},actions:[endpoint]}
+    assert.equal(op,'infra-'+endpoint);assert.equal(id,'root');assert.equal(role,'owner')
+    assert.deepEqual({...payload},args);launches++;return {job_id:'original'}
+  },{sessionController:{resolveAgent:async()=>({agent:root})},agents:{get:id=>id==='child'?child:root},
+    pilotHostSettings:{withResourceOperation:run=>run()},
+    subagents:{listChildren:async()=>[child]},agentPresets:{composedPreset:()=>preset},
+    permissionPresets:{current:()=>permission},sandboxPolicy:{resolve:()=>({mode})}})
+  for(const change of [{gpu_ids:[7]},{candidate_id:'c1'},{expected_revision:'2'},{request_id:'x'}])
+    assert.equal((await rpc(endpoint,'root',{...args,...change})).ok,false)
+  assert.equal((await rpc(endpoint,'root',args,'agent')).ok,false)
+  for(const [set,reset] of [
+    [()=>{permission='observe'},()=>{permission='review'}],[()=>{mode='read-only'},()=>{mode='workspace-write'}],
+    [()=>{preset='repo-expert'},()=>{preset='infra-lead'}],[()=>{root.session.header.parentSession='other'},()=>{delete root.session.header.parentSession}],
+    [()=>{root.status='running'},()=>{root.status='idle'}],[()=>{child.status='running'},()=>{child.status='idle'}],
+  ]){
+    set()
+    assert.equal((await rpc(endpoint,'root',args)).ok,false)
+    assert.equal((await rpc('view','root')).value.actions.includes(endpoint),false)
+    reset()
+  }
+  assert.equal(launches,0)
+  assert.equal((await rpc('view','root')).value.actions.includes(endpoint),true)
+  assert.equal((await rpc(endpoint,'root',args)).value.job_id,'original')
+  assert.equal(launches,1)
+})
+
 test('service and optimization controls enforce the actual task Sessions and preserve request concurrency',async()=>{
   const ids=['one','two'],tasks=['a'.repeat(32),'b'.repeat(32)]
   const agents=Object.fromEntries(ids.map(id=>[id,{id,ctx:{},status:'idle',session:{header:{}}}]))
@@ -1365,6 +1397,28 @@ test('paused deployment tests submit the current candidate and launch from the t
     view.service_launch_job_id=launch;view.actions=[];view.task.state.active_job='verified-job'
     assert.equal(button(),undefined)
     assert.match(text(panel.render()),locale==='zh'?/对话已暂停，可在本任务中查看当前作业/:/The conversation is paused/)
+  }
+})
+
+test('the bilingual baseline button submits only the selected session and task revision',async()=>{
+  const action='launch-reviewed-baseline'
+  for(const [locale,label] of [['zh','启动已审批基线'],['en','Launch approved baseline']]){
+    const view={task:{...task,revision:4,plan:{...task.plan,kind:'deploy_verify',gpu_ids:[0],serving:{context_length:512},workload:{input_lengths:[16],concurrency:[1]}},
+      state:{status:'draft',experiments:[],hypotheses:[],strategy:{mode:'single'},strategy_history:[]}},
+      actions:[action],candidates:[],events:[],budget:{used_tokens:0}}
+    const ui=receiptFixture({selected:'original-root',locale:{getSnapshot:()=>({active:locale})},handler:async(method,payload)=>{
+      if(method==='catalog')return {assets:{ready:true},tasks:[view]}
+      if(method==='view')return view
+      assert.equal(method,action)
+      assert.deepEqual({...payload},{session_id:'original-root',request_id:'baseline-'+view.task.id+'-4',expected_revision:4})
+      return {job_id:'original'}
+    }})
+    const body=ui.mount(ui.main());await settleUi()
+    const panel=ui.mount(nodes(body.render()).find(n=>n.type?.name==='Task'))
+    const button=()=>nodes(panel.render()).find(n=>n.type==='button'&&text(n)===label)
+    await button().props.onClick()
+    assert.deepEqual(ui.requests.map(r=>r.method).filter(m=>!['catalog','view'].includes(m)),[action])
+    view.actions=[];assert.equal(button(),undefined)
   }
 })
 
