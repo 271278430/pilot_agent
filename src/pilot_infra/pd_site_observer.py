@@ -173,15 +173,33 @@ class PDSiteObserver:
             raise ValueError("PD site measurement is stale or belongs to another scope")
         return sample
 
-    def _inventory(self, scope, body):
+    def _inventory_sample(self, scope):
         _inventory_scope(scope)
         name = scope["plan_digest"] + "-" + scope["role"] + ".json"
-        sample = self._sample(self.root / "inventory" / name, scope)
+        return self._sample(self.root / "inventory" / name, scope)
+
+    def _inventory(self, scope, body):
+        sample = self._inventory_sample(scope)
         if sample.get("inputs_sha256") != observation_digest(body):
             raise ValueError("PD inventory inputs changed")
         result = sample.get("result")
         _check_inventory(result, scope, body)
         return result
+
+    def _gateway_visibility(self, scope, body):
+        from .pd_site_gateway_enrollment import verify_visibility
+
+        if type(scope) is not dict or "run_id" in scope or set(body) != {"dp_gateway_profile_sha256"} or not _sha(body["dp_gateway_profile_sha256"]):
+            raise ValueError("Gateway preflight accepts only the reviewed profile digest")
+        _site_scope({**scope, "run_id": "0" * 32})
+        sample = self._inventory_sample({k: v for k, v in scope.items() if k not in {"review_digest", "task_id"}})
+        pin = body["dp_gateway_profile_sha256"]
+        if type(sample.get("result")) is not dict or sample["result"].get("dp_gateway_profile_sha256") != pin:
+            raise ValueError("The independent inventory does not contain this gateway digest")
+        verify_visibility(scope, sample.get("gateway_visibility"), pin)
+        if self.store.clock() >= sample["valid_until"]:
+            raise ValueError("Local gateway inventory expired during the visibility check")
+        return {**body, "visible": True}
 
     def _record(self, scope):
         record = self.store.record(scope)
@@ -643,6 +661,8 @@ class PDSiteObserver:
         action, scope, body = request["action"], request["scope"], request["body"]
         if action == "inventory":
             return self._inventory(scope, body)
+        if action == "dp_gateway_visibility":
+            return self._gateway_visibility(scope, body)
         if action == "serving_capability" and type(scope) is dict and "run_id" not in scope:
             _site_scope({**scope, "run_id": "0" * 32})
             if not body:

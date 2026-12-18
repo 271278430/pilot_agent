@@ -1216,7 +1216,7 @@ class DistributedService:
             except SiteAdmissionPending as pending:
                 # The control profile pins this very digest. Let the Owner take the
                 # material to each site without installing a startable review.
-                if any(row.get("issue_code") == "online_protocol" for row in pending.checks):
+                if any(row.get("issue_code") in {"online_protocol", "gateway_visibility"} for row in pending.checks):
                     supported = False
                 else:
                     enrollment = {**self.adapter.site_enrollment(candidate), "unconfirmed_server_id": pending.server_id}

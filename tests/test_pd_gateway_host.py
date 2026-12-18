@@ -204,6 +204,8 @@ def test_owner_enrolls_starts_and_settles_one_two_group_request(tmp_path, monkey
     task_id = draft["id"]
     windows = dict(zip(("prefill", "decode"), prepared_windows(), strict=True))
     enrolled = set()
+    visible = {"prefill": True, "decode": False}
+    capture_uid = {"prefill": 102, "decode": 102}
     gateways = {role: w["gateway_receipt"]["gateway"] for role, w in windows.items()}
     holders = {role: {k: g[k] for k in HOLDER_FIELDS} for role, g in gateways.items()}
     nodes = {node["role"]: node for node in draft["plan"]["nodes"]}
@@ -231,6 +233,7 @@ def test_owner_enrolls_starts_and_settles_one_two_group_request(tmp_path, monkey
             elif action == "admit":
                 assert body["dp_gateway_profile_sha256"] == holders[role]["profile_sha256"]
                 result["dp_gateway_profile_sha256"] = body["dp_gateway_profile_sha256"]
+                result["gateway_observer_uid"] = capture_uid[role]
             elif action == "baseline":
                 marker = body["acceptance_probe_id"]
                 window.update(scope=scope, request_id=marker)
@@ -243,11 +246,14 @@ def test_owner_enrolls_starts_and_settles_one_two_group_request(tmp_path, monkey
                 if not watching:
                     engine["state"] = "loading"
             return reply
-        assert arguments["endpoint"] == ("observer" if action in ("dp_gateway_observe", "probe", "collect") else "control")
+        assert arguments["endpoint"] == ("observer" if action in ("dp_gateway_observe", "dp_gateway_visibility", "probe", "collect") else "control")
         site.calls.append((server["id"], action, copy.deepcopy(request)))
         marker = window["request_id"]
         ack = {"request_id": marker, "route_sha256": body.get("route_sha256")}
-        if action == "dp_gateway_prepare":
+        if action == "dp_gateway_visibility":
+            assert body == {"dp_gateway_profile_sha256": holders[role]["profile_sha256"]} and "run_id" not in scope
+            result = {**body, "visible": visible[role]}
+        elif action == "dp_gateway_prepare":
             route, _ = route_binding(scope, body)
             result = {**ack, "route_sha256": route, "gateway": gateways[role]}
         elif action == "dp_gateway_observe":
@@ -281,8 +287,22 @@ def test_owner_enrolls_starts_and_settles_one_two_group_request(tmp_path, monkey
                    and "dp_gateway_profile_sha256" not in p["recipe"] for p in bundle["nodes"])
         assert not lock_count(data)
     enrolled.add("decode")
+    for visibility in (False, 1, True):
+        visible["decode"] = visibility
+        capture_uid["decode"] = 200 if visibility is True else 102
+        rejected = call("review", task_id=task_id)
+        assert rejected["review_digest"] is None and "site_enrollment" not in rejected
+        checks = {r["role"]: r for r in rejected["preflight"]["site_checks"]}
+        assert checks["decode"]["issue_code"] == "gateway_visibility" and checks["prefill"]["admission"] == "verified"
+        assert not lock_count(data) and not any(action in {"baseline", "launch"} for _, action, _ in site.calls)
+    capture_uid["decode"] = 102
     reviewed = call("review", task_id=task_id)
     assert reviewed["preflight"]["ready_for_execution"], reviewed["preflight"]["execution_blockers"]
+    visible["prefill"] = False
+    with pytest.raises(ValueError, match="独立观察账户"):
+        call("start", task_id=task_id, expected_digest=reviewed["review_digest"])
+    assert not lock_count(data) and not short_answers
+    visible["prefill"] = True
     started = call("start", task_id=task_id, expected_digest=reviewed["review_digest"])
     assert started["status"] == ("failed" if missing_receipt else "running"), started.get("error")
     assert short_answers == [started["acceptance_probe_id"]]

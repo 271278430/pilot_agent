@@ -50,6 +50,7 @@ SITE_REVIEW_ISSUES = {
     "registration_missing": "请登记该节点的 PD 控制与独立观察服务身份。",
     "registration_invalid": "本站 PD 执行器配置无效，请核对本机站点登记。",
     "inventory_unconfirmed": "请检查该节点的独立观察服务和当前草稿的模型、设备清单。",
+    "gateway_visibility": "请用本站登记的独立观察账户核验固定网关进程、监听套接字和采集目录的访问权限。",
     "online_protocol": "节点观察服务尚未确认支持受租约约束的在线 PD 请求，请更新站点组件后重新审阅。",
     "admission_unconfirmed": "请核对该节点的控制服务、任务配方、设备与租约后重新审阅。",
 }
@@ -237,7 +238,7 @@ def _relay():
     request = inputs["request"]
     role = inputs["endpoint"]
     actions = {"control": {"admit", "lane_probe", "launch", "fence", "settle", "dp_gateway_prepare", "dp_gateway_exchange", "dp_gateway_close"},
-               "observer": {"inventory", "baseline", "readiness", "probe", "read_probe", "collect", "read_collection", "dp_gateway_observe",
+               "observer": {"inventory", "baseline", "readiness", "probe", "read_probe", "collect", "read_collection", "dp_gateway_observe", "dp_gateway_visibility",
                             "close_observation", "restoration", "serving_capability", "serving_identity", "serving_begin", "serving_read", "serving_cancel",
                             "serving_arm_transfer", "serving_collect_transfer", "serving_cancel_transfer"}}
     uid = inputs["uid"]
@@ -476,7 +477,7 @@ class PDSiteAdapter(PDOnlineClient):
             if task.get("status") != "draft" or task.get("run_id") or plan.get("pd_transport") != "ssh_tcp" or with_recipe:
                 raise ValueError("CPU 通道探测需要尚未启动的 SSH/TCP PD 草稿")
             _, _, lease = validate_step(identity, body or {}, self.clock())
-        elif action not in {"admit", "serving_capability"}:
+        elif action not in {"admit", "serving_capability", "dp_gateway_visibility"}:
             if not re.fullmatch(r"[a-f0-9]{32}", str(task.get("run_id", ""))):
                 raise ValueError("缺少正式 PD 运行身份")
             identity["run_id"] = task["run_id"]
@@ -525,6 +526,7 @@ class PDSiteAdapter(PDOnlineClient):
         if any(types - {"mamba"} for types in requirements.values()):
             raise UnsupportedSiteObservation("当前 PD 逐请求采集器支持直接 K/V 和 Mamba。此模型还需要额外状态采集适配。")
         planned_nodes = task["plan"]["nodes"]
+        gateway_profiles = attention_dp_gateway_profiles(task) if task["plan"].get("pd_dp_protocol") == "attention_dp2_gateway_v1" else {}
         if task["plan"].get("pd_online_serving"):
             checks = []
             for node in planned_nodes:
@@ -539,13 +541,25 @@ class PDSiteAdapter(PDOnlineClient):
         checks = []
         for node in planned_nodes:
             reason = None
+            if gateway_profiles:
+                body = {"dp_gateway_profile_sha256": gateway_profiles[node["role"]]}
+                try:
+                    visibility = self._call(task, node, "dp_gateway_visibility", body)
+                except (ValueError, TimeoutError):
+                    visibility = None
+                if visibility != {**body, "visible": True} or visibility["visible"] is not True:
+                    checks.append(site_check_row(node, "verified", "unconfirmed", "gateway_visibility"))
+                    continue
             try:
                 result = self._call(task, node, "admit", with_recipe=True)
                 admitted = {key: True for key in ADMISSION}
-                if task["plan"].get("pd_dp_protocol") == "attention_dp2_gateway_v1":
-                    admitted["dp_gateway_profile_sha256"] = attention_dp_gateway_profiles(task)[node["role"]]
+                if gateway_profiles:
+                    row = next(r for r in checked["nodes"] if r["role"] == node["role"])
+                    admitted.update(dp_gateway_profile_sha256=gateway_profiles[node["role"]], gateway_observer_uid=row["pd_site_binding"]["observer_uid"])
                 if result != admitted or any(result[key] is not True for key in ADMISSION):
                     reason = "admission_unconfirmed"
+                if gateway_profiles and (type(result.get("gateway_observer_uid")) is not int or result["gateway_observer_uid"] != admitted["gateway_observer_uid"]):
+                    reason = "gateway_visibility"
             except AdmissionIssue as error:
                 reason = error.code
             except (ValueError, TimeoutError):

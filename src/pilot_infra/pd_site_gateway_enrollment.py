@@ -1,6 +1,7 @@
 """Bind the fixed peer-facing API or bootstrap proxy to its enrolled Linux carrier."""
 
 import hashlib
+import os
 import re
 from pathlib import Path
 
@@ -73,29 +74,77 @@ def fixed_listener(role, peers):
     return ROLES[peer], value
 
 
-def observe(backend, scope, profile, holder, pid, command_sha256):
-    from .pd_site_docker import _inspect
-
+def _observe_proxy(init, holder, pid, command_sha256, expected, *, check_shm=False):
     if (type(pid) is not int or not 1 <= pid < 2**31 or not isinstance(command_sha256, str)
-            or not re.fullmatch("[0-9a-f]{64}", command_sha256) or holder != profile["relay_container_id"]):
+            or not re.fullmatch("[0-9a-f]{64}", command_sha256) or type(init) is not int or not 1 <= init < 2**31):
         raise ValueError("Expected the enrolled carrier, original host PID and reviewed proxy command SHA-256")
-    init = _inspect(backend.docker, "container", holder)["State"]["Pid"]
     ns = (Path("/proc") / str(init) / "ns/net").stat()
     netns = [ns.st_dev, ns.st_ino]
-    expected = fixed_listener(scope["role"], profile["recipe"]["peers"])
-    command = Path("/proc") / str(pid) / "cmdline"
+    process = Path("/proc") / str(pid)
+    command = process / "cmdline"
     with runtime_watch({"init_pid": init, "role_pids": [pid]}, netns) as current:
         identity = current()
         if identity["container_id"] != holder or hashlib.sha256(_read(command, 131072)).hexdigest() != command_sha256:
             raise ValueError("Fixed peer listener process differs from its reviewed carrier or command")
         snapshot = listen_snapshot(pid)
         listeners = snapshot["listeners"]
+        if check_shm:
+            _check_tap_directory(process, Path("/proc") / str(init))
         if (len(listeners) != 1 or (listeners[0]["address"], listeners[0]["port"]) != expected
                 or snapshot["net_ns"] != netns[1] or current() != identity
                 or hashlib.sha256(_read(command, 131072)).hexdigest() != command_sha256):
             raise ValueError("The approved fixed peer listener is absent, shared or changed")
     return {"host_pid": pid, "cmdline_sha256": command_sha256, "runtime_sha256": identity["runtime_sha256"],
             "netns": netns, "listener": listeners[0]}
+
+
+def _check_tap_directory(proxy, init):
+    from .pd_site_gateway_observer import GATEWAY_UID
+
+    for process in (proxy, init):
+        status = _read(process / "status", 65536)
+        uids = re.findall(rb"^Uid:[ \t]+(\d+)[ \t]+(\d+)[ \t]+(\d+)[ \t]+(\d+)$", status, re.M)
+        if len(uids) == 1 and all(int(uid) == GATEWAY_UID for uid in uids[0]):
+            descriptor = os.open(process / "root/dev/shm", os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.stat(".", dir_fd=descriptor)
+            finally:
+                os.close(descriptor)
+            return
+    raise ValueError("Neither the fixed proxy nor the relay init provides a process under the gateway UID")
+
+
+def observe(backend, scope, profile, holder, pid, command_sha256):
+    from .pd_site_docker import _inspect
+
+    if holder != profile["relay_container_id"]:
+        raise ValueError("Expected the enrolled relay container")
+    init = _inspect(backend.docker, "container", holder)["State"]["Pid"]
+    expected = fixed_listener(scope["role"], profile["recipe"]["peers"])
+    return _observe_proxy(init, holder, pid, command_sha256, expected)
+
+
+def verify_visibility(scope, material, pin):
+    from .pd_site_gateway_control import gateway_profile_sha256
+    from .pd_site_gateway_observer import GATEWAY_UID
+
+    if (type(material) is not dict or set(material) != {"holder_init_pid", "observer_uid", "dp_fixed_gateway",
+            "relay_container_id", "relay_image_digest", "relay_command_digest"} or not hasattr(os, "O_PATH")
+            or type(material["observer_uid"]) is not int or material["observer_uid"] in (0, GATEWAY_UID)
+            or material["observer_uid"] != os.geteuid() or gateway_profile_sha256(scope, material) != pin):
+        raise ValueError("Gateway visibility requires the original local enrollment and its independent observer UID")
+    registered = material["dp_fixed_gateway"]
+    entry = registered.get("listener") if type(registered) is dict else None
+    peer = "decode" if scope["role"] == "prefill" else "prefill"
+    if type(entry) is not dict or type(entry.get("port")) is not int or not 1024 <= entry["port"] <= 65535:
+        raise ValueError("Invalid enrolled gateway listener")
+    expected = ROLES[peer], entry["port"]
+    if not valid_observation(registered, expected):
+        raise ValueError("Invalid enrolled fixed proxy observation")
+    actual = _observe_proxy(material["holder_init_pid"], material["relay_container_id"], registered["host_pid"],
+                            registered["cmdline_sha256"], expected, check_shm=True)
+    if actual != registered:
+        raise ValueError("Independent observer found a different fixed gateway generation or listener")
 
 
 def check_live(backend, scope, profile, holder):
@@ -111,7 +160,7 @@ def check_live(backend, scope, profile, holder):
 
 
 def enrollment(backend, task_id, pid, command_sha256, deadline):
-    from .pd_site_docker import _holder, _local_path, _node_lock
+    from .pd_site_docker import _holder, _inspect, _local_path, _node_lock
     from .pd_site_gateway_control import gateway_profile_sha256
 
     profile, scope = backend._admin_scope(task_id, allow_gateway_enrollment=True)
@@ -122,7 +171,10 @@ def enrollment(backend, task_id, pid, command_sha256, deadline):
     with _node_lock(_local_path(profile["executor_root"]), scope["executor_epoch"]):
         backend._daemon(profile["daemon_id"])
         holder = _holder(backend.docker, profile, scope, deadline)
-        observed = observe(backend, scope, profile, holder, pid, command_sha256)
-        digest = gateway_profile_sha256(scope, {**profile, "dp_fixed_gateway": observed})
+        init = _inspect(backend.docker, "container", holder)["State"]["Pid"]
+        observed = _observe_proxy(init, holder, pid, command_sha256, fixed_listener(scope["role"], profile["recipe"]["peers"]))
+        visibility = {k: profile[k] for k in ("relay_container_id", "relay_image_digest", "relay_command_digest")}
+        visibility.update(holder_init_pid=init, observer_uid=profile["capture"]["observer_uid"], dp_fixed_gateway=observed)
+        digest = gateway_profile_sha256(scope, visibility)
     return {"dp_fixed_gateway": observed, "dp_gateway_profile_sha256": digest,
-            "evidence_scope": "local_peer_listener", "model_launch_authorized": False}
+            "gateway_visibility": visibility, "evidence_scope": "local_peer_listener", "model_launch_authorized": False}

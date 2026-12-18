@@ -198,6 +198,33 @@ def test_readonly_role_mounts_and_real_interpreter_check_all_role_sources(export
     assert failed.returncode and "differ from the reviewed role" in failed.stderr
 
 
+@pytest.mark.parametrize("case", ["proxy", "init", "different_uid", "denied"])
+def test_observer_traverses_only_the_original_gateway_uid_directory(tmp_path, monkeypatch, case):
+    processes = [tmp_path / name for name in ("proxy", "init")]
+    for i, process in enumerate(processes):
+        process.mkdir()
+        uid = 65534 if case != "different_uid" and (i == 1 or case != "init") else 301
+        (process / "status").write_bytes(b"Uid:\t" + b"\t".join([str(uid).encode()] * 4) + b"\n")
+    opened, closed = [], []
+    def open_directory(path, flags):
+        assert flags == 7
+        opened.append(path)
+        return 19
+    def traverse(name, *, dir_fd):
+        assert name == "." and dir_fd == 19
+        if case == "denied":
+            raise PermissionError("directory search denied")
+    monkeypatch.setattr(gateway, "os", SimpleNamespace(O_PATH=1, O_DIRECTORY=2, O_NOFOLLOW=4, open=open_directory,
+                                                        stat=traverse, close=closed.append))
+    if case in {"denied", "different_uid"}:
+        with pytest.raises(PermissionError if case == "denied" else ValueError):
+            gateway._check_tap_directory(*processes)
+    else:
+        gateway._check_tap_directory(*processes)
+    assert opened == ([] if case == "different_uid" else [processes[int(case == "init")] / "root/dev/shm"])
+    assert closed == ([] if case == "different_uid" else [19])
+
+
 @pytest.mark.skipif(sys.platform != "linux" or getattr(os, "geteuid", lambda: 1)() != 0,
                     reason="Requires the Linux administrator to install root-owned files and attribute isolated Docker sockets")
 def test_linux_role_installation_mounts_and_live_proxy(exports, tmp_path):
@@ -265,6 +292,23 @@ def test_linux_role_installation_mounts_and_live_proxy(exports, tmp_path):
             assert observed["host_pid"] == pid and observed["listener"]["address"] == address and observed["listener"]["inode"] > 0
             profile["dp_fixed_gateway"] = observed
             gateway.check_live(backend, scope, profile, holder)
+            init = docker._inspect(docker._docker, "container", holder)["State"]["Pid"]
+            for uid in (0, 40001):
+                child = os.fork()
+                if not child:
+                    try:
+                        if uid:
+                            os.setgroups([])
+                            os.setgid(uid)
+                            os.setuid(uid)
+                        actual = gateway._observe_proxy(init, holder, pid, cmd_sha, (address, port), check_shm=True)
+                        code = 0 if not uid and actual == observed else 1
+                    except (PermissionError, FileNotFoundError):
+                        code = 0 if uid else 2
+                    except BaseException:
+                        code = 3
+                    os._exit(code)
+                assert os.waitpid(child, 0) == (child, 0)
             for field in ("netns", "cmdline_sha256", "runtime_sha256", "listener", "host_pid"):
                 changed = copy.deepcopy(observed)
                 if field == "netns":
@@ -307,11 +351,19 @@ def test_formal_site_needs_a_fresh_matching_registration_on_the_reviewed_role(tm
         return copy.deepcopy(observed)
 
     monkeypatch.setattr(gateway, "observe", observe)
+    f.docker.rows[f.docker.holder]["State"]["Pid"] = 71
+    def proxy(init, holder, pid, command, expected):
+        assert init == 71 and holder == f.docker.holder and expected == (addr, port)
+        assert (pid, command) == (72, "3" * 64)
+        return copy.deepcopy(observed)
+    monkeypatch.setattr(gateway, "_observe_proxy", proxy)
     enrollment = gateway.enrollment(f.backend, f.scope["task_id"], 72, "3" * 64, f.deadline)
     assert enrollment["model_launch_authorized"] is False and enrollment["dp_fixed_gateway"] == observed
     pin = enrollment["dp_gateway_profile_sha256"]
     registered = {**f.profile, "dp_fixed_gateway": observed}
     assert pin == gateway_profile_sha256(f.scope, registered)
+    assert enrollment["gateway_visibility"] == {**{k: f.profile[k] for k in ("relay_container_id", "relay_command_digest", "relay_image_digest")},
+                                                "dp_fixed_gateway": observed, "holder_init_pid": 71, "observer_uid": 5001}
     final = docker.freeze_recipe(raw, role, "/srv/model", dp_gateway_profile_sha256=pin)
     assert final["recipe"] == {**draft["recipe"], "dp_gateway_profile_sha256": pin}
     registered.update(final, purpose="model_deployment", model_launch_authorized=True)

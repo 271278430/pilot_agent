@@ -119,13 +119,13 @@ Python 测试脚本：165；Node 测试脚本：24；辅助脚本：11。
 - [test_pd_site_docker.py](test_pd_site_docker.py)：27 个测试定义；Exercise the PD Docker lifecycle against daemon-shaped responses without taking a GPU.
 - [test_pd_site_dp_sources.py](test_pd_site_dp_sources.py)：11 个测试定义
 - [test_pd_site_gateway.py](test_pd_site_gateway.py)：2 个测试定义
-- [test_pd_site_gateway_enrollment.py](test_pd_site_gateway_enrollment.py)：6 个测试定义；Verify fixed DP gateway enrollment, role source installation and engine startup guards.
+- [test_pd_site_gateway_enrollment.py](test_pd_site_gateway_enrollment.py)：7 个测试定义；Verify fixed DP gateway enrollment, role source installation and engine startup guards.
 - [test_pd_site_gateway_linux.py](test_pd_site_gateway_linux.py)：1 个测试定义
 - [test_pd_site_gateway_receipt.py](test_pd_site_gateway_receipt.py)：1 个测试定义
 - [test_pd_site_gateway_ssh.py](test_pd_site_gateway_ssh.py)：1 个测试定义
 - [test_pd_site_lane.py](test_pd_site_lane.py)：4 个测试定义；Bind the CPU echo to a reviewed task, two original carriers and both byte directions.
 - [test_pd_site_model_elf.py](test_pd_site_model_elf.py)：7 个测试定义
-- [test_pd_site_observer.py](test_pd_site_observer.py)：11 个测试定义；Exercise the observer RPC against local enrollments and its original capture.
+- [test_pd_site_observer.py](test_pd_site_observer.py)：12 个测试定义；Exercise the observer RPC against local enrollments and its original capture.
 - [test_pd_site_observer_store.py](test_pd_site_observer_store.py)：21 个测试定义；Local SQLite enrollment, real loopback HTTP and recovery of site observer evidence.
 - [test_pd_site_overlay.py](test_pd_site_overlay.py)：2 个测试定义；Run the same candidate source guard as the engine against real Python import resolution.
 - [test_pd_site_packages.py](test_pd_site_packages.py)：3 个测试定义；Freeze the per-node package source and budget, and exercise the site's offline cache.

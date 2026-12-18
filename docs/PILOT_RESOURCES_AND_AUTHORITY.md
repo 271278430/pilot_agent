@@ -239,7 +239,9 @@ python3 -I -S -B "$SITE_RUNTIME" check-candidates --state-dir "$CONTROL_STATE" -
 python3 -I -S -B "$SITE_RUNTIME" check-fixed-gateway --state-dir "$CONTROL_STATE" --task-id "$TASK_ID" --pid "$PROXY_HOST_PID" --cmdline-sha256 "$REVIEWED_CMDLINE_SHA256"
 ```
 
-管理员将回执中的 `dp_fixed_gateway` 填入本站受保护的节点审批，并将 `dp_gateway_profile_sha256` 交回 Owner 审阅。两端分别冻结各自的摘要再批准正式配方。控制端在准入和启动时复核原代理、命名空间和监听套接字。该回执只登记本机监听，跨节点交付另由独立观察端核对同一请求的收发记录。[站点登记](../src/pilot_infra/pd_site_gateway_enrollment.py)
+管理员将回执中的 `dp_fixed_gateway` 填入本站受保护的节点审批。独立观察端在自己的 `inventory/PLAN_DIGEST-ROLE.json` 中登记顶层字段 `gateway_visibility`，内容取自同站点回执的同名对象，并把 `dp_gateway_profile_sha256` 填入该清单的 `result`。Owner 只需审阅各端的摘要。升级站点组件后，旧清单可重新执行上述只读命令补录。
+
+正式配方在审阅和启动时分别复查两端。独立观察账户与控制配方中的观察 UID 须一致。观察服务以自己的身份读取原中继和固定代理的进程代次、代理命令行、网络命名空间和监听套接字。它从这两个进程中找到以网关 UID 65534 运行的进程，核验能够穿越其 `/proc/PID/root/dev/shm`。进程被换掉或站点策略阻止读取，界面会指出受影响的节点，任务保留为草稿。模型启动后，观察端仍须核验新进程、实际采集套接字和同一请求的跨节点收发记录。[站点登记](../src/pilot_infra/pd_site_gateway_enrollment.py) · [独立观察](../src/pilot_infra/pd_site_gateway_observer.py)
 
 2026-12-08 的双站点 CPU 实验中，登记的两个镜像分别匹配 Prefill 的 3 份原件、Decode 的 4 份原件。两台节点上的另一份缓存镜像均因原件摘要不同被拒绝。两端从原停用容器按固定清单各恢复 123 项离线依赖，在无 GPU 的隔离容器中只读加载依赖和各自的 3 份候选。Prefill 端成功导入路由器。两端导入目标模型类时均报告缺少 `einops`，在双核、4 GiB 配额下，引擎入口导入均超过 65 秒。实验结束后逐台核对了原容器状态、镜像、网络和卷，任务临时目录已回收。
 

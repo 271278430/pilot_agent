@@ -839,6 +839,7 @@ class PDSiteDocker:
             from .pd_site_gateway_control import gateway_profile_sha256
 
             result["dp_gateway_profile_sha256"] = gateway_profile_sha256(scope, profile)
+            result["gateway_observer_uid"] = profile["capture"]["observer_uid"]
         return result
 
     def gateway_operation(self, action, scope, body):

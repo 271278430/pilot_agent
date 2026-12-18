@@ -1332,7 +1332,7 @@
       "entry": "推理任务 → 多节点链路 → 跨机 PD / Ray 方案",
       "steps": [
         "可让Pilot主控只读检查登记节点、设备观测、模型容量与镜像命令检查；未知或过期的占用不会被当成空闲。",
-        "询问某份 PD 草稿为何无法启动时，Agent 可按需检查两端站点的服务身份。Owner 可用 distributed export-site-candidates 从对应版本的本地 SGLang 源码导出 Prefill 和 Decode 候选。使用 TP4→TP2 来源编号配方时追加 --aux-protocol source_rank_v1，核对 ZIP 内协议与两端源码摘要。Prefill 诊断将直传 KV、末块各额外状态与辅助发送分开记录，便于追查引擎报告成功但个别状态传输失败的请求。双组固定网关配方使用 --dp-protocol attention_dp2_gateway_v1 导出候选，每端核对 17 份原件并只读挂载 4 份角色修改件。站点完成 check-fixed-gateway 后，Owner 分别核对两端的网关摘要，再提交正式配方审阅。",
+        "询问某份 PD 草稿为何无法启动时，Agent 可按需检查两端站点的服务身份。Owner 可用 distributed export-site-candidates 从对应版本的本地 SGLang 源码导出 Prefill 和 Decode 候选。使用 TP4→TP2 来源编号配方时追加 --aux-protocol source_rank_v1，核对 ZIP 内协议与两端源码摘要。Prefill 诊断将直传 KV、末块各额外状态与辅助发送分开记录，便于追查引擎报告成功但个别状态传输失败的请求。双组固定网关配方使用 --dp-protocol attention_dp2_gateway_v1 导出候选，每端核对 17 份原件并只读挂载 4 份角色修改件。本站将 check-fixed-gateway 回执中的 gateway_visibility 放入独立观察清单。审阅和启动都会以登记的观察账户重新核验进程、监听套接字和采集目录，页面会指出需要修复访问权限的节点。",
         "在「新建拓扑草稿」填写每个角色的节点、IPv4、设备、模型和镜像。登记的 MUSA 节点可选 SSH/TCP。单 VF、等宽 TP 可选择 RDMA，先核对两端观察清单和站点授权。纯 KV 与 KV 加 Mamba 各用审阅过的采集配方。",
         "按角色填写固定端口，点击静态预检查看资产、权限、容量、节点身份和时效问题；保存只创建草稿。",
         "运行受管 Ray 时，选择 vLLM + Ray 并勾选「使用站点隔离网络运行双节点 CUDA TP2」。Head 和 Worker 各选一张已登记 UUID 的空闲 CUDA 卡，使用清单相同的模型和经 vllm_parallel 核验的原生 vLLM 0.10.2 镜像。另填站点 overlay 网络 ID 以及该网段内两个不同的容器私有 IPv4。",

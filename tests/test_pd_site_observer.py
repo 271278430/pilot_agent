@@ -10,6 +10,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -100,6 +101,63 @@ def test_inventory_returns_only_the_bound_local_inspection(site, role):
     path.unlink()
     with pytest.raises(FileNotFoundError):
         service.handle({**request, "body": {**request["body"], "result": row["result"]}})
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize("defect", ["valid", "missing", "expired", "rebooted", "foreign_task", "old_pin", "supplied_pid", "run_scope",
+                                    "wrong_uid", "root_uid", "gateway_uid", "other_holder", "replaced_proxy", "permission_denied"])
+def test_gateway_visibility_uses_only_live_local_enrollment_before_resource_claim(site, monkeypatch, role, defect):
+    from pilot_infra import pd_site_gateway_enrollment as gateway
+    from pilot_infra.pd_site_gateway_control import gateway_profile_sha256
+
+    root, http, _, _, _ = site
+    _, sample, path = install_inventory(root, http, role)
+    scope = {k: v for k, v in http["scope"].items() if k != "run_id"}
+    scope["role"] = role
+    address = "127.0.0.3" if role == "prefill" else "127.0.0.2"
+    registered = {"host_pid": 72, "cmdline_sha256": "1" * 64, "runtime_sha256": "2" * 64, "netns": [4, 55],
+                  "listener": {"address": address, "port": 31009, "inode": 92}}
+    material = {"dp_fixed_gateway": registered, "holder_init_pid": 71, "observer_uid": 2003, "relay_container_id": "4" * 64,
+                "relay_image_digest": scope["image_digest"], "relay_command_digest": "5" * 64}
+    pin = gateway_profile_sha256(scope, material)
+    sample.update(gateway_visibility=material)
+    sample["result"]["dp_gateway_profile_sha256"] = pin
+    request = {**http, "scope": scope, "action": "dp_gateway_visibility", "body": {"dp_gateway_profile_sha256": pin}}
+    service = observer(root)
+    current, local = copy.deepcopy(request), copy.deepcopy(sample)
+    uid = {"wrong_uid": 2004, "root_uid": 0, "gateway_uid": 65534}.get(defect, 2003)
+    monkeypatch.setattr(gateway, "os", SimpleNamespace(O_PATH=0, geteuid=lambda: uid))
+    if defect in {"root_uid", "gateway_uid"}:
+        local["gateway_visibility"]["observer_uid"] = uid
+    if defect == "missing":
+        del local["gateway_visibility"]
+    elif defect == "expired":
+        local["valid_until"] = time.time() - 1
+    elif defect == "rebooted":
+        local["boot_id"] = "old"
+    elif defect == "foreign_task":
+        current["scope"]["task_id"] = "0" * 32
+    elif defect == "old_pin":
+        local["result"]["dp_gateway_profile_sha256"] = "9" * 64
+    elif defect == "supplied_pid":
+        current["body"]["pid"] = 11
+    elif defect == "run_scope":
+        current["scope"]["run_id"] = "3" * 32
+    elif defect == "other_holder":
+        local["gateway_visibility"]["relay_container_id"] = "6" * 64
+    def observe(init, holder, pid, command, expected, *, check_shm):
+        assert defect in {"valid", "replaced_proxy", "permission_denied"}
+        assert (init, holder, pid, command, expected, check_shm) == (71, "4" * 64, 72, "1" * 64, (address, 31009), True)
+        if defect == "permission_denied":
+            raise PermissionError("procfs denied")
+        return {**registered, "runtime_sha256": "3" * 64} if defect == "replaced_proxy" else registered
+    monkeypatch.setattr(gateway, "_observe_proxy", observe)
+    publish(path, local)
+    if defect == "valid":
+        assert service.handle(current) == {"dp_gateway_profile_sha256": pin, "visible": True}
+    else:
+        with pytest.raises((ValueError, PermissionError)):
+            service.handle(current)
 
 
 @pytest.mark.parametrize("role", ["prefill", "decode"])
