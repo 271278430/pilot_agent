@@ -134,6 +134,74 @@ def test_one_node_is_a_complete_baseline_without_network_permission_or_pd_image(
     assert advice["knowledge"]["performance"] == []
 
 
+def test_single_node_host_limits_follow_current_policy_and_observations_without_clipping(fleet):
+    domain, servers, observations, _, _ = fleet
+    selected = {"cpu_cores": 6, "memory_gib": 24.5, "disk_gib": 8.5, "duration_seconds": 3000}
+    query = {"server_ids": ["node-0"], "model_asset": "model-0", "single_node_gpu_count": 1}
+    before = copy.deepcopy(servers["node-0"]["policy"])
+    advice = domain.readiness({**query, "single_node_host_limits": selected})["deployment_advice"]
+    assert advice["single_node_host_limits"] == selected
+    template = advice["preferred"]["proposal_template"]
+    assert template["limits"] == template["recommendation_evidence"]["single_node_host_limits"] == selected
+    assert template["plan"]["deadline_seconds"] == selected["duration_seconds"]
+    assert not domain.list() and servers["node-0"]["policy"] == before
+    assert domain.readiness(query)["deployment_advice"]["preferred"]["proposal_template"]["limits"]["memory_gib"] == 16
+    for key, value in [("cpu_cores", 9), ("memory_gib", 40), ("disk_gib", 20), ("duration_seconds", 3700)]:
+        answer = domain.readiness({**query, "single_node_host_limits": {**selected, key: value}})["deployment_advice"]
+        assert answer["preferred"] is None and "verify_host_limits" in answer["blocking_checks"]
+    observations["node-0"]["memory"]["available_bytes"] = 28 * 1024**3
+    answer = domain.readiness({**query, "single_node_host_limits": selected})["deployment_advice"]
+    assert answer["preferred"] is None and "verify_host_limits" in answer["blocking_checks"]
+    for bad in ({"cpu_cores": True}, {"pid_limit": 640}, {"memory_gib": "24.5"}):
+        with pytest.raises(ValidationError):
+            DistributedReadiness.model_validate({**query, "single_node_host_limits": {**selected, **bad}})
+    with pytest.raises(ValidationError):
+        DistributedReadiness(model_asset="model-0", single_node_host_limits=selected)
+
+
+def test_cli_single_node_host_limits_are_explicit_and_use_the_domain_query(tmp_path, monkeypatch, capsys):
+    from pilot_host.business_cli import main
+    from pilot_infra.service import InfraService
+
+    monkeypatch.setattr(InfraService, "dispatch", lambda _, name, session, role, query: DistributedReadiness.model_validate(query).model_dump(exclude_none=True))
+    base = ["--root", str(tmp_path), "distributed", "recommend", "--model-asset", "weights", "--single-node-gpu-count", "8"]
+    with pytest.raises(SystemExit):
+        main([*base, "--host-cpu-cores", "16"])
+    main([*base, "--host-cpu-cores", "16", "--host-memory-gib", "128", "--host-disk-gib", "7.5", "--host-duration-seconds", "3600"])
+    query = json.loads(capsys.readouterr().out)
+    assert query["single_node_gpu_count"] == 8
+    assert query["single_node_host_limits"] == {"cpu_cores": 16, "memory_gib": 128, "disk_gib": 7.5, "duration_seconds": 3600}
+
+
+def test_selected_calibration_host_limits_require_a_new_approval_and_can_be_revoked(reviewable_calibration):
+    domain, _, observation, _, _, resources = reviewable_calibration
+    selected = {"cpu_cores": 6, "memory_gib": 24, "disk_gib": 8.5, "duration_seconds": 3000}
+    template = calibration_template(domain, single_node_gpu_count=1, single_node_host_limits=selected)
+    assert template["limits"] == selected
+    request = {"request_id": "selected-host-grant", **template}
+    with pytest.raises(ValueError, match="主机配额"):
+        resources.propose({**request, "limits": {**selected, "cpu_cores": 5}}, "selected-host")
+    value = resources.propose(request, "selected-host")
+    assert resources.propose(request, "selected-host") == value
+    target = {"proposal_id": value["id"], "expected_digest": value["digest"]}
+    with pytest.raises(ValueError, match="未获"):
+        resources.activate(target, owner=True)
+    observation["memory"]["available_bytes"] = 25 * 1024**3
+    resources.observe({"server_id": "node-0"})
+    with pytest.raises(ValueError, match="主机配额"):
+        resources.decide({**target, "decision": "allowed-once"}, owner=True)
+    observation["memory"]["available_bytes"] = 64 * 1024**3
+    resources.observe({"server_id": "node-0"})
+    refreshed = calibration_template(domain, single_node_gpu_count=1, single_node_host_limits=selected)
+    approved = resources.propose({"request_id": "refreshed-host-grant", **refreshed}, "host-refreshed")
+    target = {"proposal_id": approved["id"], "expected_digest": approved["digest"]}
+    resources.decide({**target, "decision": "allowed-once"}, owner=True)
+    task = resources.activate(target, owner=True)["task"]
+    resources.revoke({"grant_id": task["plan"]["authorization_id"]})
+    with pytest.raises(ValueError, match="撤销"):
+        resources.check_task(task, "start")
+
+
 def test_single_node_template_can_be_approved_below_the_old_pid_default(fleet):
     service, servers, _, _, _ = fleet
     server = servers["node-0"]

@@ -28,6 +28,8 @@ from .resource_assessment import (
     check_gpu_occupancy,
     check_host_capacity,
     hybrid_capacity,
+    suggested_host_limits,
+    workspace_disk,
 )
 from .resource_contracts import (
     PROPOSAL_SCOPE_FIELDS,
@@ -38,6 +40,7 @@ from .resource_contracts import (
     ResourceObservationRequest,
     ResourceProposal,
     RevokeGrant,
+    SingleNodeHostLimits,
     check_cpu_affinity,
     deployment_memory_limit,
 )
@@ -284,7 +287,7 @@ class ResourceService:
         if not 0 <= age <= 600:
             raise ValueError("整机观测已过期，需重新观测和制定方案")
 
-    def within_policy(self, server, plan, limits, observation=None, *, distributed_role=False, pid_comparison=False):
+    def within_policy(self, server, plan, limits, observation=None, *, distributed_role=False, pid_comparison=False, requested_host=None):
         from .node_authority import require_operation
 
         require_operation(server, "inference")
@@ -315,10 +318,19 @@ class ResourceService:
         ):
             if limits[limit] > policy[maximum]:
                 raise ValueError("申请配额超过所有者上限：" + limit)
+        root = self.root
         if server["connection"]["transport"] != "local":
             from .asset_service import AssetService
 
-            AssetService(self.root).executor(server["id"])
+            executor = AssetService(self.root).executor(server["id"])
+            if requested_host:
+                root = executor["root"]
+        if requested_host:
+            current = observation if observation is not None else self.latest(server["id"])
+            selected = SingleNodeHostLimits.model_validate(requested_host)
+            disk = workspace_disk(current.get("disks") or [], root)
+            if not suggested_host_limits(policy, current.get("cpu") or {}, current.get("memory") or {}, disk, selected):
+                raise ValueError("所选主机配额超出当前可用资源或节点上限")
 
     def snapshot_assets(self, plan):
         assets = self.assets.read()
@@ -464,6 +476,8 @@ class ResourceService:
         model = {**assets["model"], "basis": "current", "revision": assets["model"]["fleet_asset_revision"]}
         request = DistributedReadiness(model_asset=model["id"], context_length=plan["serving"]["context_length"],
                                       concurrency=plan["workload"]["concurrency"][0],
+                                      single_node_gpu_count=len(plan["gpu_ids"]) if evidence.get("single_node_host_limits") else None,
+                                      single_node_host_limits=evidence.get("single_node_host_limits"),
                                       input_tokens=evidence.get("input_tokens"), output_tokens=evidence.get("output_tokens"))
         row = {"next_checks": [], "model_assets": [model], "idle_authorized_gpu_ids": available}
         _, _, targets = single_node_candidates(request, server, row, observation, executor,
@@ -550,7 +564,8 @@ class ResourceService:
         pid_comparison = bool((evidence or {}).get("pid_limit_failure"))
         if pid_comparison and owner is not True:
             raise ValueError("一次性 PID 配额对照需要 Owner 明确提交")
-        self.within_policy(server, plan, limits, observation, pid_comparison=pid_comparison)
+        self.within_policy(server, plan, limits, observation, pid_comparison=pid_comparison,
+                           requested_host=(evidence or {}).get("single_node_host_limits"))
         frozen = self.snapshot_assets(plan)
         if evidence:
             current = {"model_manifest_sha256": frozen["model"].get("manifest_digest"),
@@ -683,7 +698,8 @@ class ResourceService:
         current = self.latest(server["id"])
         self.fresh(server, current)
         self.within_policy(server, value["plan"], value["limits"], current,
-                           pid_comparison=bool((value.get("recommendation_evidence") or {}).get("pid_limit_failure")))
+                           pid_comparison=bool((value.get("recommendation_evidence") or {}).get("pid_limit_failure")),
+                           requested_host=(value.get("recommendation_evidence") or {}).get("single_node_host_limits"))
         if self.snapshot_assets(value["plan"]) != value["assets"]:
             raise ValueError("模型或引擎登记已变化，需重新制定方案")
         if calibration or trial:

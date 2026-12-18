@@ -90,6 +90,8 @@ def _observation(service, db, option, model, image, observation, executor, owner
         if not all(isinstance(k, str) and re.fullmatch("[0-9a-f]{32}", k) for k in (task_id, job_id)):
             return None
         approved, limits, previous = approved_environment(db, task_id, historical, data.get("started_epoch") or data["submitted_epoch"])
+        if template["recommendation_evidence"].get("single_node_host_limits") and limits["duration_seconds"] != template["limits"]["duration_seconds"]:
+            continue
         original = approved["image"]
         if (approved["model"]["id"] != plan["model_asset"] or original["id"] != image["id"]
                 or approved["model"]["manifest_digest"] != manifest or original["digest"] != image["digest"]
@@ -282,7 +284,8 @@ def _calibration_result(service, db, target, observation, executor, owner, sessi
         old, proposal, data = (json.loads(row[k]) for k in ("plan", "proposal", "data"))
         if (old["serving"] != plan["serving"] or old["workload"] != plan["workload"]
                 or proposal["limits"] != template.limits.model_dump()
-                or any(proposal["recommendation_evidence"].get(k) != v for k, v in evidence.items() if k != "observation_digest")):
+                or any(proposal["recommendation_evidence"].get(k) != v for k, v in evidence.items()
+                       if k not in {"observation_digest", "single_node_host_limits"})):
             continue
         task_id, job_id = row["task_id"], row["id"]
         if any(not re.fullmatch("[0-9a-f]{32}", s) for s in (task_id, job_id)):

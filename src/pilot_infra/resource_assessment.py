@@ -9,7 +9,7 @@ from itertools import accumulate
 from pathlib import Path
 
 from .fleet_worker import PCP_MAX_SEQS, layout_observer_available, pcp_cuda_device, uses_mla_pcp
-from .resource_contracts import deployment_memory_limit
+from .resource_contracts import ResourceLimits, deployment_memory_limit
 from .stack_catalog import supported_devices
 from .store import digest
 
@@ -63,7 +63,7 @@ def calibration_devices(observation, gpu_ids):
 
 def calibration_conditions(plan, limits, evidence, observation):
     return digest({"serving": plan["serving"], "workload": plan["workload"], "limits": limits,
-                   "assets_and_executor": {k: v for k, v in evidence.items() if k != "observation_digest"},
+                   "assets_and_executor": {k: v for k, v in evidence.items() if k not in {"observation_digest", "single_node_host_limits"}},
                    "devices": calibration_devices(observation, plan["gpu_ids"])})
 
 
@@ -338,7 +338,7 @@ def model_requirements(model, context, concurrency, *, pipeline=False):
     }
 
 
-def suggested_host_limits(policy, cpu, memory, disk):
+def suggested_host_limits(policy, cpu, memory, disk, requested=None):
     """Reserve experiment quotas within both the current sample and the owner's bounds."""
     cores = cpu.get("affinity_cores")
     available = memory.get("available_bytes")
@@ -348,11 +348,15 @@ def suggested_host_limits(policy, cpu, memory, disk):
     ):
         return None
     limits = {
-        "cpu_cores": min(4, policy["max_cpu_cores"], cores),
-        "memory_gib": min(16, policy["max_memory_gib"], available / GIB * 0.8),
-        "disk_gib": min(5, policy["max_disk_gib"], space / GIB * 0.8),
-        "duration_seconds": min(2400, policy["max_duration_seconds"]),
+        "cpu_cores": min(policy["max_cpu_cores"], cores),
+        "memory_gib": min(policy["max_memory_gib"], available / GIB * 0.8),
+        "disk_gib": min(policy["max_disk_gib"], space / GIB * 0.8),
+        "duration_seconds": policy["max_duration_seconds"],
     }
+    if requested:
+        selected = requested.model_dump()
+        return selected if all(value <= limits[key] for key, value in selected.items()) else None
+    limits = {key: min(default, limits[key]) for key, default in ResourceLimits().model_dump().items()}
     if limits["memory_gib"] < 0.5 or limits["disk_gib"] < 0.1 or limits["duration_seconds"] < 120:
         return None
     return limits

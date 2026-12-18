@@ -75,6 +75,7 @@ def advice_result(request, candidates=(), checks=(), exploratory=(), *, hybrid_c
         "concurrency": request.concurrency or 1, "preferred": preferred, "alternatives": alternatives,
         **({"comparison_engine": request.comparison_engine} if request.comparison_engine else {}),
         **({"single_node_gpu_count": request.single_node_gpu_count} if request.single_node_gpu_count else {}),
+        **({"single_node_host_limits": request.single_node_host_limits.model_dump()} if request.single_node_host_limits else {}),
         "alternatives_total": len(others), "status": "baseline_available" if preferred else "needs_evidence",
         "blocking_checks": [] if preferred else sorted(set(checks)),
         "next_experiment": experiment,
@@ -417,7 +418,7 @@ def single_node_candidates(request, server, row, observation, executor, matches,
         return [], {requirements.get("check") or ("measure_state_pool" if requirements.get("attention_geometry") else "inspect_cache_layout")}, []
     root = local_root if server["connection"]["transport"] == "local" else executor["root"]
     limits = suggested_host_limits(policy, observation.get("cpu") or {}, observation.get("memory") or {},
-                                   workspace_disk(observation.get("disks") or [], root))
+                                   workspace_disk(observation.get("disks") or [], root), request.single_node_host_limits)
     if not limits:
         return [], {"verify_host_limits"}, []
     if policy.get("max_pid_limit") is not None and policy["max_pid_limit"] < 512:
@@ -522,6 +523,11 @@ def single_node_candidates(request, server, row, observation, executor, matches,
                 "proposal_template": {"plan": plan, "limits": limits, "reason": reason,
                                       "recommendation_evidence": evidence},
             })
+    if request.single_node_host_limits:
+        selected = request.single_node_host_limits.model_dump()
+        for item in [*results, *calibrations]:
+            if template := item.get("proposal_template"):
+                template["recommendation_evidence"]["single_node_host_limits"] = selected
     groups = {}
     for option in results:
         if option.get("rank_capture_available"):

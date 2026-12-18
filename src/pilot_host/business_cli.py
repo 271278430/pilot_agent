@@ -32,6 +32,10 @@ def run(parser, argv):
     parser.add_argument("--objective", choices=["resource_efficiency", "latency", "throughput"])
     parser.add_argument("--comparison-engine", choices=["sglang", "vllm"], help="Compare measured placements using this engine")
     parser.add_argument("--single-node-gpu-count", type=int, choices=range(1, 9), help="Compare single-node layouts with exactly this many GPUs")
+    parser.add_argument("--host-cpu-cores", type=int)
+    parser.add_argument("--host-memory-gib", type=float)
+    parser.add_argument("--host-disk-gib", type=float)
+    parser.add_argument("--host-duration-seconds", type=int)
     parser.add_argument("--calibration-pid-limit", type=int, choices=[640], help="Review a one-task PID comparison after a verified MUSA linker failure")
     parser.add_argument("--ttft-slo-ms", type=float, help="First-token latency target for measuring SLO-qualified requests per second")
     parser.add_argument("--pd-transport", choices=["rdma", "ssh_tcp"], help="Filter the PD candidates by transport")
@@ -135,6 +139,11 @@ def run(parser, argv):
         ("input_tokens", args.input_tokens), ("output_tokens", args.output_tokens),
         ("objective", args.objective), ("comparison_engine", args.comparison_engine), ("single_node_gpu_count", args.single_node_gpu_count),
         ("calibration_pid_limit", args.calibration_pid_limit), ("pd_transport", args.pd_transport), ("ttft_slo_ms", args.ttft_slo_ms)) if value is not None}
+    host_limits = {key: getattr(args, "host_" + key) for key in ("cpu_cores", "memory_gib", "disk_gib", "duration_seconds")}
+    if any(value is not None for value in host_limits.values()):
+        if any(value is None for value in host_limits.values()) or args.single_node_gpu_count is None:
+            parser.error("Select a single-node GPU count and provide all four host limits")
+        filters["single_node_host_limits"] = host_limits
     if filters and not advice:
         parser.error("Deployment advice filters apply to distributed recommend or readiness")
     if advice:

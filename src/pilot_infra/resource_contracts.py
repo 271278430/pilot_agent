@@ -143,6 +143,13 @@ class ResourceLimits(Contract):
     duration_seconds: int = Field(default=2400, ge=120, le=14400)
 
 
+class SingleNodeHostLimits(Contract):
+    cpu_cores: int = Field(strict=True, ge=1, le=256)
+    memory_gib: float = Field(strict=True, ge=0.5, le=4096)
+    disk_gib: float = Field(strict=True, ge=0.1, le=100000)
+    duration_seconds: int = Field(strict=True, ge=120, le=14400)
+
+
 class DeploymentResourceLimits(ResourceLimits):
     pid_limit: PidLimit | None = None
     cpu_ids: list[Annotated[int, Field(strict=True, ge=0, le=8191)]] | None = Field(
@@ -204,6 +211,7 @@ class RecommendationEvidence(Contract):
     model_manifest_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     image_digest: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
     observation_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    single_node_host_limits: SingleNodeHostLimits | None = None
     input_tokens: int | None = Field(default=None, strict=True, ge=16, le=16384)
     output_tokens: int | None = Field(default=None, strict=True, ge=8, le=512)
     model_revision: int | None = Field(default=None, strict=True, ge=1)
@@ -226,6 +234,10 @@ class ResourceProposal(Contract):
         if self.plan.kind not in {"deploy_verify", "capacity_calibration"} or self.plan.authorization_id:
             raise ValueError("Resource review creates a new deployment, never imports a grant")
         evidence = self.recommendation_evidence
+        if evidence and evidence.single_node_host_limits:
+            chosen = evidence.single_node_host_limits.model_dump()
+            if any(getattr(self.limits, name) != value for name, value in chosen.items()):
+                raise ValueError("主机配额与本次单机部署申请不符")
         if evidence and (evidence.input_tokens is not None or evidence.output_tokens is not None):
             if self.plan.workload.input_lengths != [evidence.input_tokens] or self.plan.workload.max_new_tokens != evidence.output_tokens:
                 raise ValueError("推荐依据中的输入长度和输出上限与已选负载不一致")

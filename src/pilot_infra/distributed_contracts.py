@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 from pydantic import Field, model_serializer, model_validator
 
 from .contracts import Contract, ParallelLayout, target_tokens
-from .resource_contracts import ResourceLimits
+from .resource_contracts import ResourceLimits, SingleNodeHostLimits
 
 Port = Annotated[int, Field(strict=True, ge=1024, le=65535)]
 Device = Annotated[int, Field(strict=True, ge=0, le=127)]
@@ -383,6 +383,7 @@ class DistributedReadiness(Contract):
     model_asset: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,80}$")
     comparison_engine: Literal["sglang", "vllm"] | None = None
     single_node_gpu_count: int | None = Field(default=None, strict=True, ge=1, le=8)
+    single_node_host_limits: SingleNodeHostLimits | None = None
     calibration_pid_limit: Literal[640] | None = None
     pd_transport: Literal["rdma", "ssh_tcp"] | None = None
     context_length: int | None = Field(default=None, strict=True, ge=512, le=262144)
@@ -410,6 +411,8 @@ class DistributedReadiness(Contract):
             raise ValueError("筛选部署方案需指定模型资产 ID")
         if self.single_node_gpu_count is not None and self.pd_transport is not None:
             raise ValueError("单节点卡数和跨节点 PD 传输不能同时筛选")
+        if self.single_node_host_limits and not self.single_node_gpu_count:
+            raise ValueError("指定主机配额时需同时选择单机 GPU 数")
         target_tokens(self.effective_context, self.comparison_engine or "vllm", self.input_tokens, self.output_tokens)
         if len(set(self.server_ids)) != len(self.server_ids):
             raise ValueError("选择的服务器不能重复")

@@ -2336,6 +2336,9 @@ window.__ModuleLoader__.load({
         const [objective,setObjective]=useState('resource_efficiency'),[selected,setSelected]=useState([])
         const [comparisonEngine,setComparisonEngine]=useState('')
         const [gpuCount,setGpuCount]=useState('')
+        const [hostLimits,setHostLimits]=useState(null)
+        const hostFields=[['cpu_cores','CPU 核数',1,256,1],['memory_gib','内存 GiB',0.5,4096,'any'],
+          ['disk_gib','工作区磁盘 GiB',0.1,100000,'any'],['duration_seconds','授权时限 秒',120,14400,1]]
         const ticket=useRef(0),pending=useRef(false),requests=useRef(new Map()),currentServers=useRef(servers)
         currentServers.current=servers
         const [,refreshRequests]=useState(0)
@@ -2346,6 +2349,9 @@ window.__ModuleLoader__.load({
         const validModel=/^[a-zA-Z0-9_-]{1,80}$/.test(model),validContext=validLimit(contextLength,512,262144),validConcurrency=validLimit(concurrency,1,8)
         const validInput=validLimit(inputTokens,16,16384),validOutput=validLimit(outputTokens,8,512)
         const validCount=validLimit(gpuCount,1,8)
+        const selectedHost=gpuCount&&hostLimits?Object.fromEntries(hostFields.map(([key])=>[key,Number(hostLimits[key])])):null
+        const validHost=!selectedHost||hostFields.every(([key,,min,max,step])=>hostLimits[key]!==''&&
+          Number.isFinite(selectedHost[key])&&selectedHost[key]>=min&&selectedHost[key]<=max&&(step!==1||Number.isInteger(selectedHost[key])))
         const minimumTokens=Number(inputTokens||16)+Number(outputTokens||48)
         const fitsContext=!contextLength||minimumTokens<=Number(contextLength)
         const fitsEngine=!contextLength||comparisonEngine!=='sglang'||minimumTokens+2<=Number(contextLength)
@@ -2354,6 +2360,7 @@ window.__ModuleLoader__.load({
         const issue=model&&!validModel?T('模型资产 ID 仅支持 1–80 个字母、数字、下划线或连字符。'):
           !validContext?T('上下文须为 512 到 262144 之间的整数。'):!validConcurrency?T('并发须为 1 到 8 之间的整数。'):
           !validCount?T('单机 GPU 数须为 1 到 8 之间的整数。'):
+          !validHost?T('请核对单机主机配额的数值和单位。'):
           !validInput?T('每请求输入须为 16 到 16384 个 token。'):!validOutput?T('每请求输出上限须为 8 到 512 个 token。'):
           !fitsContext?T('输入与输出之和超过目标上下文，请调整负载或上下文。'):
           !fitsEngine?T('SGLang 还需要预留 2 个上下文 token。'):
@@ -2376,6 +2383,7 @@ window.__ModuleLoader__.load({
           try{
             const query={model_asset:model,server_ids:selected,objective,...(transport?{pd_transport:transport}:{}),
               ...(gpuCount?{single_node_gpu_count:Number(gpuCount)}:{}),
+              ...(selectedHost?{single_node_host_limits:selectedHost}:{}),
               ...(comparisonEngine?{comparison_engine:comparisonEngine}:{}),
               ...(contextLength?{context_length:Number(contextLength)}:{}),...(concurrency?{concurrency:Number(concurrency)}:{}),
               ...(inputTokens?{input_tokens:Number(inputTokens)}:{}),...(outputTokens?{output_tokens:Number(outputTokens)}:{}),
@@ -2390,6 +2398,9 @@ window.__ModuleLoader__.load({
             if(current!==ticket.current)return
             const advice=value?.deployment_advice
             const count=query.single_node_gpu_count,report=advice?.layout_comparison
+            const matchesHost=value=>sameFields(selectedHost,value??null)&&sameFields(value??null,selectedHost)
+            const matchesHostTemplate=template=>!template||matchesHost(template.recommendation_evidence?.single_node_host_limits)&&
+              (!selectedHost||sameFields(selectedHost,template.limits))
             const sameCount=rows=>rows==null||Array.isArray(rows)&&rows.every(row=>Array.isArray(row?.gpu_ids)&&row.gpu_ids.length===count)
             const acceptable=row=>row&&Object.hasOwn(deploymentTopologies,row.topology)&&['reviewed_draft','capacity_estimate','calibrated_trial'].includes(row.basis)&&typeof row.engine==='string'&&
               Number.isInteger(row.total_gpus)&&row.total_gpus>0&&Array.isArray(row.nodes)&&row.nodes.length>0&&
@@ -2411,7 +2422,9 @@ window.__ModuleLoader__.load({
             const pair=value?.asset_proposal
             if(pair&&(pair.tensor_ranks_by_role!==undefined||pair.adoption_sha256!==undefined)&&!validPairWidths(pair))
               throw new Error(T('部署建议与本次筛选条件不一致，请重新比较。'))
-            if((advice?.single_node_gpu_count??null)!==(count??null)||
+            if(!matchesHost(advice?.single_node_host_limits)||report&&!matchesHost(report.single_node_host_limits)||
+              [advice?.preferred,...(advice?.alternatives??[]),...(advice?.calibration?.targets??[])].some(row=>!matchesHostTemplate(row?.proposal_template))||
+              (advice?.single_node_gpu_count??null)!==(count??null)||
               report&&((report.single_node_gpu_count??null)!==(count??null)||count!=null&&(!sameCount(report.results)||report.winner&&!sameCount([report.winner])))||
               count!=null&&(pair||value?.candidates?.length||!sameCount(advice?.calibration?.targets)||!sameCount(value?.prior_single_node_baselines)))
               throw new Error(T('部署建议与本次筛选条件不一致，请重新比较。'))
@@ -2513,7 +2526,11 @@ window.__ModuleLoader__.load({
               h('label',null,T('目标并发（可选）'),h('input',{type:'number',min:1,max:8,step:1,placeholder:'1–8',value:concurrency,
                 'aria-invalid':!validConcurrency,onChange:e=>change(setConcurrency,e.target.value)})),
               h('label',null,T('单机 GPU 数（可选）'),h('input',{type:'number',min:1,max:8,step:1,value:gpuCount,
-                'aria-label':T('单机 GPU 数（可选）'),'aria-invalid':!validCount,onChange:e=>{change(setGpuCount,e.target.value);if(e.target.value)setTransport('')}})),
+                'aria-label':T('单机 GPU 数（可选）'),'aria-invalid':!validCount,onChange:e=>{change(setGpuCount,e.target.value);if(e.target.value)setTransport('');else setHostLimits(null)}})),
+              gpuCount&&validCount&&h('fieldset',null,h('label',null,h('input',{type:'checkbox',checked:!!hostLimits,'aria-label':T('指定本次单机主机配额'),
+                onChange:e=>change(setHostLimits,e.target.checked?{cpu_cores:'4',memory_gib:'16',disk_gib:'5',duration_seconds:'2400'}:null)}),T('指定本次单机主机配额')),
+                hostLimits&&hostFields.map(([key,label,min,max,step])=>h('label',{key},T(label),h('input',{type:'number',min,max,step,
+                  'aria-label':T(label),value:hostLimits[key],onChange:e=>change(setHostLimits,{...hostLimits,[key]:e.target.value})})))),
               h('label',null,T('每请求输入 token（可选）'),h('input',{type:'number',min:16,max:16384,step:1,value:inputTokens,
                 'aria-invalid':!validInput||!fitsContext||!fitsEngine,onChange:e=>change(setInputTokens,e.target.value)})),
               h('label',null,T('每请求输出上限（可选）'),h('input',{type:'number',min:8,max:512,step:1,value:outputTokens,
@@ -2522,7 +2539,7 @@ window.__ModuleLoader__.load({
                 'aria-invalid':!validTtft,onChange:e=>change(setTtftSlo,e.target.value)})),
               h('label',null,T('实测比较使用的引擎'),h('select',{'aria-label':T('实测比较使用的引擎'),value:comparisonEngine,onChange:e=>change(setComparisonEngine,e.target.value)},
                 h('option',{value:''},T('全部引擎')),h('option',{value:'sglang'},'SGLang'),h('option',{value:'vllm'},'vLLM'))),
-              h('label',null,T('PD 传输方式'),h('select',{'aria-label':T('PD 传输方式'),value:transport,onChange:e=>{change(setTransport,e.target.value);if(e.target.value)setGpuCount('')}},h('option',{value:''},T('全部传输方式')),h('option',{value:'rdma'},'RDMA'),h('option',{value:'ssh_tcp'},'SSH/TCP'))))),
+              h('label',null,T('PD 传输方式'),h('select',{'aria-label':T('PD 传输方式'),value:transport,onChange:e=>{change(setTransport,e.target.value);if(e.target.value){setGpuCount('');setHostLimits(null)}}},h('option',{value:''},T('全部传输方式')),h('option',{value:'rdma'},'RDMA'),h('option',{value:'ssh_tcp'},'SSH/TCP'))))),
           issue&&h('p',{role:'alert'},issue),
           btn(T('比较当前条件'),()=>recommend(),busy||!valid,true,{'aria-busy':busy}),error&&h('p',{role:'alert'},domainDiagnostic(error)),
           result&&h('div',null,

@@ -5431,6 +5431,10 @@
   "原运行身份待核对": "Original run identity unconfirmed",
   "未核实候选算子的 GPU 执行": "Candidate GPU execution unverified",
   "单机 GPU 数": "GPUs per single-node deployment",
+  "指定本次单机主机配额": "Request host limits for this single-node run",
+  "CPU 核数": "CPU cores",
+  "工作区磁盘 GiB": "Workspace disk (GiB)",
+  "请核对单机主机配额的数值和单位。": "Check the values and units for the single-node host limits.",
   "单机 GPU 数（可选）": "GPUs per single-node deployment (optional)",
   "单机 GPU 数须为 1 到 8 之间的整数。": "Enter a whole number from 1 to 8 for GPUs per single-node deployment."
 }
