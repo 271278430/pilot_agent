@@ -148,6 +148,15 @@ def remote_failure(action):
     return engine, request, row
 
 
+@pytest.mark.parametrize("reply", [None, [], "unavailable", {}, {"receipt": None}, {"receipt": []}])
+def test_missing_node_exit_receipt_is_unavailable(reply):
+    engine, _, row = remote_failure("launch")
+    engine.call = Mock(return_value=reply)
+    assert engine.service_exit(row["operation_id"]) is None
+    engine.call.assert_called_once_with("service_exit", {"task_id": engine.task["id"], "launch_operation": row["operation_id"],
+                                                        "candidate_digest": engine.candidate["digest"]})
+
+
 @pytest.mark.parametrize("action", ["launch", "rollback", "stop"])
 def test_original_node_log_is_bound_to_host_action_and_has_a_text_tail_limit(action):
     engine, _, row = remote_failure("launch" if action == "rollback" else action)

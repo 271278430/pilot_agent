@@ -1572,7 +1572,10 @@ def test_calibrated_trial_fences_changed_resources_protocol_and_evidence(reviewa
             refused = worker.run(domain.root, job)
         finally:
             observation["gpu_processes"] = []
-        assert not refused["passed"] and service.store.operation(job)["status"] == "failed"
+        settled = service.store.operation(job)
+        assert not refused["passed"] and settled["status"] == "failed" and settled["data"]["service_exit"] == "unavailable"
+        assert "已有业务占用" in refused["error"] and refused["failure_layer"] == "runtime"
+        assert service.store.get(task["id"])["state"]["active_job"] is None
         assert not set(calls) & {"submit", "cancel", "probe"}
     resources.revoke({"grant_id": grant["id"]})
     with pytest.raises(ValueError, match="撤销"):

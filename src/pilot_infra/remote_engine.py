@@ -493,7 +493,8 @@ class RemoteEngine(SGLangEngine):
 
     def service_exit(self, launch):
         request = {"task_id": self.task["id"], "launch_operation": launch, "candidate_digest": self.candidate["digest"]}
-        receipt = self.call("service_exit", request).get("receipt")
+        response = self.call("service_exit", request)
+        receipt = response.get("receipt") if isinstance(response, dict) else None
         if (isinstance(receipt, dict) and receipt.get("machine_identity") == self.executor["machine_identity"]
                 and receipt.get("boot_id") == (getattr(self, "_launch_request", None) or self.executor["probe"]).get("boot_id")):
             return receipt
