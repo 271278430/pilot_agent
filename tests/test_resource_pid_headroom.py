@@ -349,3 +349,44 @@ def test_fixed_program_and_transport_hold_target_in_stdin(tree, tmp_path, monkey
     captured.clear()
     transport.observe({"connection": {"transport": "ssh"}}, pid_target={"cgroup_path": ";" * 10000})
     assert captured["data"] == b"{}"
+
+
+def test_explicit_docker_parent_freezes_actual_tree_and_rechecks_at_start(tree, monkeypatch):
+    from pilot_infra import fleet_worker as node
+    from pilot_infra.resource_contracts import Authority
+
+    parent = "/system.slice/docker.slice"
+    def sample(target):
+        return sample_pid_headroom(target, proc=tree.proc, cgroups=tree.cgroups, machine_id_file=tree.machine)
+    current = sample({"docker_parent": parent})
+    identity = tree.target["machine_identity"]
+    binding = node.deployment_pid_binding(current, 740, identity)
+    assert binding and binding["docker_parent"] == parent
+    assert node.deployment_pid_binding(current, 751, identity) is None
+    assert node.deployment_pid_binding(current, 740, "a" * 64) is None
+    assert node.docker_parent_path("lab-worker.slice") == "/lab.slice/lab-worker.slice"
+    assert node.docker_parent_path("system.slice") == "/system.slice"
+    for bad in ["../../unknown", "/docker/../lab", "/mount//test", "system.slice/", "root --arg"]:
+        with pytest.raises(ValueError):
+            Authority(deployment_pid_parent=bad)
+    req = {"limits": {"pid_limit": 740}, "pid_limit_grant_id": "a" * 32, "boot_id": binding["boot_id"],
+           "machine_identity": identity, "deployment_pid_binding": binding}
+    obj = {"State": {"Status": "created"}, "HostConfig": {"CgroupParent": parent, "PidsLimit": 740}}
+    monkeypatch.setattr(node, "sample_pid_headroom", sample)
+    monkeypatch.setattr(node, "docker", lambda args: SimpleNamespace(stdout="cgroupfs"))
+    node.check_launch_pid_parent(req, obj)
+    for changed in [{"CgroupParent": "/another"}, {"PidsLimit": 741}]:
+        with pytest.raises(ValueError):
+            node.check_launch_pid_parent(req, {**obj, "HostConfig": {**obj["HostConfig"], **changed}})
+    write(tree.parent.parent / "pids.current", 420)
+    with pytest.raises(ValueError, match="headroom"):
+        node.check_launch_pid_parent(req, obj)
+    write(tree.parent.parent / "pids.current", 400)
+    tree.parent.rename(tree.parent.with_name("retired"))
+    for member, value in (("cgroup.subtree_control", "pids"), ("pids.max", 1024), ("pids.current", 120)):
+        write(tree.parent / member, value)
+    with pytest.raises(ValueError, match="identity"):
+        node.check_launch_pid_parent(req, obj)
+    monkeypatch.setattr(node, "docker", lambda args: SimpleNamespace(stdout="systemd"))
+    with pytest.raises(ValueError, match="Created container"):
+        node.check_launch_pid_parent(req, obj)

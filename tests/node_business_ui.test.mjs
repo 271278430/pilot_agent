@@ -1708,9 +1708,16 @@ test('single-node GPU count filters an eight-GPU server and rejects mismatched r
   await compare();assert.ok(control('部署建议')&&button('提交校准申请'))
   returned.calibration.targets[0].proposal_template={...chosen,limits:{...host,memory_gib:16}}
   await compare();assert.ok(!control('部署建议'))
+  const pid=k=>set(control('本次单机 PID 配额（可选）'),k)
+  pid('1025');assert.ok(button('比较当前条件').props.disabled)
+  pid('740');await compare();assert.ok(!control('部署建议'));assert.equal(ui.calls.at(-1).payload.single_node_pid_limit,740)
+  const selectedPid={...chosen,limits:{...host,pid_limit:740},recommendation_evidence:{...chosen.recommendation_evidence,single_node_pid_limit:740,pid_parent_sha256:'a'.repeat(64)}}
+  returned={...returned,single_node_pid_limit:740,calibration:{...advice.calibration,targets:[{...target,proposal_template:selectedPid}]}}
+  await compare();assert.ok(control('部署建议')&&button('提交校准申请'))
+  selectedPid.limits.pid_limit=741;await compare();assert.ok(!control('部署建议'))
   set(transport(),'ssh_tcp');assert.equal(width().props.value,'')
   returned=advice;await compare();assert.equal(ui.calls.at(-1).payload.pd_transport,'ssh_tcp')
-  assert.equal(ui.calls.at(-1).payload.single_node_gpu_count,undefined);assert.equal(ui.calls.at(-1).payload.single_node_host_limits,undefined)
+  assert.equal(ui.calls.at(-1).payload.single_node_gpu_count,undefined);assert.equal(ui.calls.at(-1).payload.single_node_host_limits,undefined);assert.equal(ui.calls.at(-1).payload.single_node_pid_limit,undefined)
  }
 })
 test('calibrated trials submit separate reviews and layout decisions stay tied to the selected workload and jobs',async()=>{

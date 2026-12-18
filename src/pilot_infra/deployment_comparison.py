@@ -77,7 +77,15 @@ def approved_environment(db, task_id, plan, observed):
             and proposal["observation_digest"] == observation["digest"] == digest({k: v for k, v in observation.items() if k != "digest"})
             and proposal["decided_at"] <= observed < grant["expires_at"]
             and (not grant["revoked"] or observed <= grant["revoked_at"]), "approval_mismatch")
-    pid_source = (proposal.get("recommendation_evidence") or {}).get("pid_limit_failure")
+    evidence = proposal.get("recommendation_evidence") or {}
+    if evidence.get("pid_parent_sha256") or "deployment_pid_binding" in grant:
+        from .fleet_worker import deployment_pid_binding
+
+        parent = deployment_pid_binding(observation.get("pid_headroom"), grant["limits"].get("pid_limit"),
+                                        observation["identity"]["machine_fingerprint"])
+        require(parent and grant["deployment_pid_binding"] == parent and digest(parent) == evidence.get("pid_parent_sha256")
+                and evidence["single_node_pid_limit"] == grant["limits"]["pid_limit"], "approval_mismatch")
+    pid_source = evidence.get("pid_limit_failure")
     if pid_source or grant.get("pid_limit_failure_sha256"):
         require(pid_source and grant.get("pid_limit_failure_sha256") == digest(pid_source) and proposal.get("decision_source") == "owner-web"
                 and grant.get("pid_limit_failure_task_id") == pid_source["task_id"]
@@ -357,6 +365,12 @@ def load_run(service, db, summary, *, max_bytes=None, optimization=None, operato
         summary["effective_settings"] = result.get("runtime_settings", {})
     require(assets["image"]["platform"] == observation["accelerator_platform"], "device_mismatch")
     conditions = frozen_conditions(assets, limits, plan, candidate, result, placement=placement)
+    if limits.get("pid_limit") is not None or "pid_parent_sha256" in identity:
+        row = db.execute("SELECT json_extract(data,'$.deployment_pid_binding') FROM resource_grants WHERE id=?", (plan["authorization_id"],)).fetchone()
+        expected = digest(json.loads(row[0])) if row and row[0] else None
+        require(identity.get("pid_parent_sha256") == expected, "approval_mismatch")
+        if expected:
+            conditions["pid_parent_sha256"] = expected
     if placement:
         config = assets["model"]["manifest"]["config"]
         conditions["comparison"] = {"origin": result.get("measurement_origin"), "engine": assets["image"]["engine"],
@@ -434,6 +448,8 @@ def layout_difference(first_run, second_run, *, compare_recipes=False):
     for key, reason in (("node", "node_mismatch"), ("gpu_type", "device_mismatch"), ("assets", "asset_mismatch"), ("runtime", "runtime_mismatch")):
         if a[key] != b[key]:
             return reason
+    if a.get("pid_parent_sha256") != b.get("pid_parent_sha256"):
+        return "configuration_mismatch"
     a_settings, b_settings = a["settings"], b["settings"]
     budget_a, budget_b = (s[0].get("prefill_token_budget") for s in (a_settings, b_settings))
     budget_changed = budget_a != budget_b
@@ -469,6 +485,8 @@ def placement_difference(first_run, second_run):
     if a["metrics_protocol"] != b["metrics_protocol"]:
         return "metrics_protocol_mismatch"
     same_node = a["node"][0] == b["node"][0]
+    if same_node and a.get("pid_parent_sha256") != b.get("pid_parent_sha256"):
+        return "configuration_mismatch"
     if not same_node and (a["node"][1] == b["node"][1] or set(left.values()) & set(right.values())):
         return "device_mismatch"
     ca, cb = a["comparison"], b["comparison"]

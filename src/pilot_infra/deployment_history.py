@@ -92,6 +92,12 @@ def _observation(service, db, option, model, image, observation, executor, owner
         approved, limits, previous = approved_environment(db, task_id, historical, data.get("started_epoch") or data["submitted_epoch"])
         if (template.get("recommendation_evidence") or {}).get("single_node_host_limits") and limits["duration_seconds"] != template["limits"]["duration_seconds"]:
             continue
+        if expected_pid := (template.get("recommendation_evidence") or {}).get("pid_parent_sha256"):
+            from .fleet_worker import deployment_pid_binding
+
+            parent = deployment_pid_binding(previous.get("pid_headroom"), limits.get("pid_limit"), machine)
+            if not parent or digest(parent) != expected_pid:
+                continue
         original = approved["image"]
         if (approved["model"]["id"] != plan["model_asset"] or original["id"] != image["id"]
                 or approved["model"]["manifest_digest"] != manifest or original["digest"] != image["digest"]
@@ -135,6 +141,7 @@ def _observation(service, db, option, model, image, observation, executor, owner
             if live.get("cuda_driver_binding_sha256") != cuda_driver_binding(cuda.get("mode", "nvidia"), cuda.get("driver_mounts", [])):
                 continue
         if (live.get("passed") is not True or live.get("gpu_ids") != gpu_ids or live.get("config_digest") != candidate["digest"]
+                or live.get("pid_parent_sha256") != (template.get("recommendation_evidence") or {}).get("pid_parent_sha256")
                 or live.get("image") != image["digest"] or not pid_limit_matches(live, limits.get("pid_limit"))):
             return None
         try:
@@ -285,7 +292,7 @@ def _calibration_result(service, db, target, observation, executor, owner, sessi
         if (old["serving"] != plan["serving"] or old["workload"] != plan["workload"]
                 or proposal["limits"] != template.limits.model_dump()
                 or any(proposal["recommendation_evidence"].get(k) != v for k, v in evidence.items()
-                       if k not in {"observation_digest", "single_node_host_limits"})):
+                       if k not in {"observation_digest", "single_node_host_limits", "single_node_pid_limit"})):
             continue
         task_id, job_id = row["task_id"], row["id"]
         if any(not re.fullmatch("[0-9a-f]{32}", s) for s in (task_id, job_id)):
@@ -532,7 +539,7 @@ def apply_calibration_history(service, db, target, observation, executor, model,
 
     result = _calibration_result(service, db, target, observation, executor, owner, session_id)
     try:
-        if not result:
+        if not result and not target["proposal_template"]["recommendation_evidence"].get("single_node_pid_limit"):
             retry = weight_loading_retry(service, db, target, observation, executor, model, image, owner, session_id, pid_limit, comparison_task_id)
             if retry:
                 target["proposal_template"] = retry

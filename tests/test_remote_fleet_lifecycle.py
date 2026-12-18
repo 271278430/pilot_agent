@@ -216,6 +216,9 @@ def test_launch_bounds_each_rank_blas_threads_to_the_cpu_allocation(tmp_path, mo
         request["limits"]["cpu_ids"] = [0, 1, 32, 33]
         request["limits"]["pid_limit"] = 640
         request["pid_limit_grant_id"] = uuid.uuid4().hex
+        request["machine_identity"], request["boot_id"] = "e" * 64, "00000000-0000-4000-8000-000000000001"
+        request["deployment_pid_binding"] = {"docker_parent": "system.slice", "machine_identity": request["machine_identity"],
+                                             "boot_id": request["boot_id"], "cgroup_device": 8, "ancestor_inodes": [3, 1]}
         monkeypatch.setattr(worker.os, "sched_getaffinity", lambda _: set(range(64)), raising=False)
     if calibration:
         request.update(action="calibrate", workload={"input_tokens": 128, "concurrency": 1, "output_tokens": 8})
@@ -260,8 +263,8 @@ def test_launch_bounds_each_rank_blas_threads_to_the_cpu_allocation(tmp_path, mo
     monkeypatch.setattr(worker, "model_manifest", manifest)
     monkeypatch.setattr(worker, "inspect", lambda _name: None)
     monkeypatch.setattr(worker, "network_info", lambda _name: None)
-    monkeypatch.setattr(worker, "identity", lambda: "machine")
-    monkeypatch.setattr(worker, "boot", lambda: "boot")
+    monkeypatch.setattr(worker, "identity", lambda: request.get("machine_identity", "machine"))
+    monkeypatch.setattr(worker, "boot", lambda: request.get("boot_id", "boot"))
     monkeypatch.setattr(worker, "atomic", capture)
     monkeypatch.setattr(worker.subprocess, "Popen", lambda *_a, **_kw: SimpleNamespace(pid=42))
     read_text = Path.read_text
@@ -302,6 +305,11 @@ def test_launch_bounds_each_rank_blas_threads_to_the_cpu_allocation(tmp_path, mo
         assert records[0]["page_size"] == 1 and args[args.index("--page-size") + 1] == "1"
     assert records[0].get("cpu_ids") == request["limits"].get("cpu_ids")
     assert records[0].get("pid_limit") == request["limits"].get("pid_limit")
+    assert records[0].get("deployment_pid_binding") == request.get("deployment_pid_binding")
+    if jobs is not None:
+        assert effects[-1][effects[-1].index("--cgroup-parent") + 1] == "system.slice"
+    else:
+        assert "--cgroup-parent" not in effects[-1]
     assert effects[-1][effects[-1].index("--pids-limit") + 1] == ("640" if jobs is not None else "512")
 
 
@@ -321,6 +329,9 @@ def test_compensating_stop_uses_distinct_stable_id_and_original_deadline(monkeyp
         "worker_sha256": hashlib.sha256(Path(worker.__file__).read_bytes()).hexdigest()
     }}
     engine.limits = lambda: {} if pids is None else {"pid_limit": pids}
+    if pids is not None:
+        engine.task["_deployment_pid_binding"] = {"docker_parent": "system.slice", "ancestor_inodes": [123, 1],
+                                                   "cgroup_device": 9, "boot_id": "boot", "machine_identity": "fixture"}
     engine.task["plan"]["authorization_id"] = uuid.uuid4().hex
     jobs, submits = {}, []
 
@@ -349,6 +360,8 @@ def test_compensating_stop_uses_distinct_stable_id_and_original_deadline(monkeyp
     launch = submits[0]["request"]
     assert launch.get("pid_limit_grant_id") == (engine.task["plan"]["authorization_id"] if pids is not None else None)
     assert launch["limits"].get("pid_limit") == pids and "pid_limit_grant_id" not in submits[1]["request"]
+    assert launch.get("deployment_pid_binding") == engine.task.get("_deployment_pid_binding")
+    assert "deployment_pid_binding" not in submits[1]["request"]
 
 
 def test_stop_binds_cleanup_to_the_observed_launch_and_checks_worker(monkeypatch):
@@ -2060,6 +2073,21 @@ def test_pid_budget_reads_the_bound_container_leaf_and_rechecks_its_identity(tmp
     assert identity["passed"] is (defect is None)
     assert identity["checks"]["pid_limit"] is (defect is None)
     assert identity["effective_pid_limit"] == (None if defect else 640)
+
+
+def test_started_container_must_resolve_to_approved_parent_on_host(startup_node):
+    node = startup_node
+    node.obj["HostConfig"].update(CgroupParent="system.slice", PidsLimit=740)
+    (node.leaf / "pids.max").write_text("740")
+    binding = {"docker_parent": "system.slice", "cgroup_device": node.leaf.stat().st_dev,
+               "ancestor_inodes": [node.leaf.parent.stat().st_ino, node.cgroups.stat().st_ino]}
+    def effective(proof):
+        return worker.container_pid_limit(node.obj, lambda: copy.deepcopy(node.obj), binding=proof,
+                                          proc=node.process.parent, cgroups=node.cgroups)
+    assert effective(binding) == 740
+    assert effective({**binding, "ancestor_inodes": list(reversed(binding["ancestor_inodes"]))}) is None
+    assert effective({**binding, "docker_parent": "user.slice"}) is None
+    assert effective({**binding, "cgroup_device": binding["cgroup_device"] + 1}) is None
 
 
 def test_legacy_node_pid_limit_requires_only_the_original_docker_check(tmp_path, startup_node, monkeypatch):

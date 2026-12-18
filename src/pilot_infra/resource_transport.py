@@ -216,7 +216,12 @@ class ResourceTransport:
                     channel.exec_command("python3 -c " + shlex.quote(probe_program()))
                 else:
                     try:
-                        pid_ancestor_paths(pid_target)
+                        if isinstance(pid_target, dict) and set(pid_target) == {"docker_parent"}:
+                            from .fleet_worker import docker_parent_path
+
+                            docker_parent_path(pid_target["docker_parent"])
+                        else:
+                            pid_ancestor_paths(pid_target)
                     except ValueError:
                         pid_target = {}
                     channel.exec_command("python3 -c " + shlex.quote(probe_program(targeted=True)))

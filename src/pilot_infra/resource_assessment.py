@@ -63,7 +63,7 @@ def calibration_devices(observation, gpu_ids):
 
 def calibration_conditions(plan, limits, evidence, observation):
     return digest({"serving": plan["serving"], "workload": plan["workload"], "limits": limits,
-                   "assets_and_executor": {k: v for k, v in evidence.items() if k not in {"observation_digest", "single_node_host_limits"}},
+                   "assets_and_executor": {k: v for k, v in evidence.items() if k not in {"observation_digest", "single_node_host_limits", "single_node_pid_limit"}},
                    "devices": calibration_devices(observation, plan["gpu_ids"])})
 
 

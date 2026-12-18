@@ -293,7 +293,10 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
         image = getattr(engine, "image", {})
         driver_check = action in {"launch", "rollback"} and (image.get("stack_recipe") or {}).get("minimum_driver")
         probe_options = {}
-        if action == "calibrate" and grant and grant.get("pid_limit_failure_task_id"):
+        pid_binding = (grant or {}).get("deployment_pid_binding") if action in {"launch", "rollback", "calibrate"} else None
+        if pid_binding:
+            probe_options["pid_target"] = {"docker_parent": pid_binding["docker_parent"]}
+        elif action == "calibrate" and grant and grant.get("pid_limit_failure_task_id"):
             source = service.resources.pid_comparison_source(owner["plan"]["machine_id"], grant["pid_limit_failure_task_id"])
             probe_options["pid_target"] = source["pid_target"]
         probe = (
@@ -304,6 +307,13 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
             else machine_probe()
         )
         atomic_json(directory / "probe.json", probe)
+        if pid_binding:
+            from .fleet_worker import deployment_pid_binding
+
+            if deployment_pid_binding(probe.get("pid_headroom"), grant["limits"]["pid_limit"],
+                                      (probe.get("identity") or {}).get("machine_fingerprint")) != pid_binding:
+                raise ValueError("执行前无法核验宿主机与获批 Docker 父级的 PID 余量")
+            engine.task["_deployment_pid_binding"] = pid_binding
         if grant and "mla_pcp_placement" in grant:
             if observed_pcp_placement(probe, owner["plan"]) != grant["mla_pcp_placement"]:
                 raise ValueError("MLA PCP 执行前观测的物理 GPU 或算力与审批不符")

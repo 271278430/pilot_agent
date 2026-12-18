@@ -159,6 +159,25 @@ def test_single_node_host_limits_follow_current_policy_and_observations_without_
         DistributedReadiness(model_asset="model-0", single_node_host_limits=selected)
 
 
+def test_cli_can_refresh_ordinary_parent_without_one_off_comparison(tmp_path, monkeypatch, capsys):
+    from pilot_host.business_cli import main
+
+    calls = []
+    def rpc(root, api, action, payload, **_):
+        calls.append((action, payload))
+        if action == "resource-observe":
+            return {"ready": True}
+        return {"deployment_advice": {"single_node_pid_limit": 740,
+                                     "blocking_checks": ["observe_deployment_pid_parent"] if len(calls) == 1 else []}}
+    monkeypatch.setattr("pilot_host.owner_rpc.owner_request", rpc)
+    main(["--root", str(tmp_path), "distributed", "recommend", "--model-asset", "weights",
+          "--server-id", "node", "--single-node-gpu-count", "8", "--single-node-pid-limit", "740"])
+    assert json.loads(capsys.readouterr().out)["deployment_advice"]["blocking_checks"] == []
+    assert [v[0] for v in calls] == ["distributed-readiness", "resource-observe", "distributed-readiness"]
+    assert calls[1][1] == {"server_id": "node", "deployment_pid_headroom": True}
+    assert calls[0] == calls[-1] and "calibration_pid_limit" not in calls[0][1]
+
+
 def test_cli_single_node_host_limits_are_explicit_and_use_the_domain_query(tmp_path, monkeypatch, capsys):
     from pilot_host.business_cli import main
     from pilot_infra.service import InfraService
@@ -200,6 +219,72 @@ def test_selected_calibration_host_limits_require_a_new_approval_and_can_be_revo
     resources.revoke({"grant_id": task["plan"]["authorization_id"]})
     with pytest.raises(ValueError, match="撤销"):
         resources.check_task(task, "start")
+
+
+def test_explicit_pid_budget_requires_verified_ordinary_node_scope(reviewable_calibration, monkeypatch):
+    from pilot_infra.resource_transport import ResourceTransport
+    from tests.test_resource_pid_headroom import headroom_observation
+
+    domain, server, observation, _, _, resources = reviewable_calibration
+    query = {"server_ids": [server["id"]], "model_asset": "model-0", "single_node_gpu_count": 1, "single_node_pid_limit": 740}
+    def advice():
+        return domain.readiness(query, owner=True)["deployment_advice"]
+    assert "review_deployment_pid_limit" in advice()["blocking_checks"]
+    with pytest.raises(ValueError, match="登记"):
+        resources.observe({"server_id": server["id"], "deployment_pid_headroom": True}, owner=True)
+    with pytest.raises(ValueError):
+        DistributedReadiness.model_validate({**query, "calibration_pid_limit": 640})
+    with pytest.raises(ValueError):
+        DistributedReadiness.model_validate({**query, "single_node_gpu_count": None})
+    updated = domain.registry.policy({"server_id": server["id"], "expected_revision": server["revision"],
+                                     "policy": {**server["policy"], "max_pid_limit": 800, "deployment_pid_parent": "system.slice"}})
+    domain.registry.node_check_result(server["id"], updated["revision"], {**updated["last_node_check"], "server_revision": updated["revision"]})
+    executor = domain.assets.executor(server["id"], cleanup=True)
+    with domain.registry.db() as db:
+        executor.update(server_snapshot=updated, server_revision=updated["revision"])
+        db.execute("UPDATE fleet_executors SET data=? WHERE server_id=?", (json.dumps(executor), server["id"]))
+    resources.observe({"server_id": server["id"]}, owner=True)
+    assert "observe_deployment_pid_parent" in advice()["blocking_checks"]
+    cid = "c" * 64
+    origin = {"machine_identity": observation["identity"]["machine_fingerprint"], "boot_id": executor["probe"]["boot_id"],
+              "cgroup_device": 55, "container_id": cid, "cgroup_path": "/system.slice/docker-" + cid + ".scope",
+              "task_id": "1" * 32, "job_id": "2" * 32, "failure_log_sha256": "3" * 64}
+    snapshot = headroom_observation({"pid_target": origin})["pid_headroom"]
+    snapshot["target"] = {k: origin[k] for k in ("machine_identity", "boot_id", "cgroup_device")} | {"docker_parent": "system.slice"}
+    def observe(self, machine, *, pid_target):
+        assert pid_target == {"docker_parent": "system.slice"}
+        return copy.deepcopy({**observation, "pid_headroom": snapshot})
+    monkeypatch.setattr(ResourceTransport, "observe", observe)
+    public = resources.dispatch("resource-observe", "agent-session", "infra-lead", {"server_id": server["id"], "deployment_pid_headroom": True})
+    assert public["pid_headroom_status"] == "observed" and "system.slice" not in json.dumps(public)
+    assert "system.slice" not in json.dumps(resources.dispatch("resource-observe", "agent-session", "infra-lead", {"server_id": server["id"]}))
+    template = calibration_template(domain, single_node_gpu_count=1, single_node_pid_limit=740)
+    assert template["limits"]["pid_limit"] == 740 and not template["recommendation_evidence"].get("pid_limit_failure")
+    with pytest.raises(ValueError, match="PID"):
+        resources.propose({"request_id": "swapped-pid-limit", **template, "limits": {**template["limits"], "pid_limit": 741}}, "swapped-session")
+    with pytest.raises(ValueError):
+        resources.propose({"request_id": "swapped-pid-parent", **template,
+                           "recommendation_evidence": {**template["recommendation_evidence"], "pid_parent_sha256": "0" * 64}}, "swapped-session")
+    def propose(session):
+        fresh = calibration_template(domain, single_node_gpu_count=1, single_node_pid_limit=740)
+        pending = resources.propose({"request_id": session, **fresh}, session)
+        return {"proposal_id": pending["id"], "expected_digest": pending["digest"]}
+    target = propose("first-pid")
+    with pytest.raises(ValueError, match="未获"):
+        resources.activate(target, owner=True)
+    snapshot["ancestors"][0]["inode"] += 5
+    resources.observe({"server_id": server["id"]})
+    with pytest.raises(ValueError, match="PID"):
+        resources.decide({**target, "decision": "allowed-once"}, owner=True)
+    for session in ("next-pid", "third-pid"):
+        target = propose(session)
+        resources.decide({**target, "decision": "allowed-once"}, owner=True)
+        task = resources.activate(target, owner=True)["task"]
+        grant = resources.check_task(task, "start")
+        assert grant["deployment_pid_binding"]["docker_parent"] == "system.slice" and grant["limits"]["pid_limit"] == 740
+        resources.revoke({"grant_id": grant["id"]})
+        with pytest.raises(ValueError, match="撤销"):
+            resources.check_task(task, "start")
 
 
 def test_single_node_template_can_be_approved_below_the_old_pid_default(fleet):
@@ -1228,6 +1313,15 @@ def test_sequential_pid_comparison_requires_verified_saturation_and_a_separate_r
     sequential = target(owner=True)["proposal_template"]
     second, job = fail(sequential, "linker-source", True)
     blocked = target(owner=True)
+    from pilot_infra.fleet_worker import deployment_pid_parent
+    from pilot_infra.resource_pid import archived_pid_target
+
+    with resources.store.db() as db:
+        parent = archived_pid_target(resources.store, db, server["id"])
+    if case == "wrong_container":
+        assert not parent
+    else:
+        assert parent["task_id"] == second and deployment_pid_parent(parent) == "/docker"
     assert "proposal_template" not in blocked
     qualifying = case in {"hierarchical", "local", "headroom_lost", "missing_pool", "missing_phases"}
     if qualifying:

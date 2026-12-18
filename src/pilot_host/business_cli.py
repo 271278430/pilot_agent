@@ -32,6 +32,7 @@ def run(parser, argv):
     parser.add_argument("--objective", choices=["resource_efficiency", "latency", "throughput"])
     parser.add_argument("--comparison-engine", choices=["sglang", "vllm"], help="Compare measured placements using this engine")
     parser.add_argument("--single-node-gpu-count", type=int, choices=range(1, 9), help="Compare single-node layouts with exactly this many GPUs")
+    parser.add_argument("--single-node-pid-limit", type=int, help="Container process and thread limit for one independently reviewed run (64–1024)")
     parser.add_argument("--host-cpu-cores", type=int)
     parser.add_argument("--host-memory-gib", type=float)
     parser.add_argument("--host-disk-gib", type=float)
@@ -138,7 +139,7 @@ def run(parser, argv):
         ("model_asset", args.model_asset), ("context_length", args.context_length), ("concurrency", args.concurrency),
         ("input_tokens", args.input_tokens), ("output_tokens", args.output_tokens),
         ("objective", args.objective), ("comparison_engine", args.comparison_engine), ("single_node_gpu_count", args.single_node_gpu_count),
-        ("calibration_pid_limit", args.calibration_pid_limit), ("pd_transport", args.pd_transport), ("ttft_slo_ms", args.ttft_slo_ms)) if value is not None}
+        ("single_node_pid_limit", args.single_node_pid_limit), ("calibration_pid_limit", args.calibration_pid_limit), ("pd_transport", args.pd_transport), ("ttft_slo_ms", args.ttft_slo_ms)) if value is not None}
     host_limits = {key: getattr(args, "host_" + key) for key in ("cpu_cores", "memory_gib", "disk_gib", "duration_seconds")}
     if any(value is not None for value in host_limits.values()):
         if any(value is None for value in host_limits.values()) or args.single_node_gpu_count is None:
@@ -299,7 +300,18 @@ def run(parser, argv):
         elif advice:
             try:
                 query = payload if args.file else filters
-                if query.get("calibration_pid_limit") is not None:
+                if query.get("single_node_pid_limit") is not None and len(query.get("server_ids", [])) == 1:
+                    from pilot_infra.distributed_contracts import DistributedReadiness
+
+                    from .owner_rpc import owner_request
+
+                    DistributedReadiness.model_validate(query)
+                    value = owner_request(args.root, "pilot-infra-api", "distributed-readiness", query, timeout=180)
+                    if "observe_deployment_pid_parent" in (value.get("deployment_advice") or {}).get("blocking_checks", []):
+                        owner_request(args.root, "pilot-infra-api", "resource-observe",
+                                      {"server_id": query["server_ids"][0], "deployment_pid_headroom": True}, timeout=180)
+                        value = owner_request(args.root, "pilot-infra-api", "distributed-readiness", query, timeout=180)
+                elif query.get("calibration_pid_limit") is not None:
                     from .owner_rpc import owner_request
 
                     previous = owner_request(args.root, "pilot-infra-api", "distributed-readiness",

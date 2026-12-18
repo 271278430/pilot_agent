@@ -38,7 +38,13 @@ from .fleet_contracts import (
 )
 from .inference_optimization import OptimizationAdvance, OptimizationInspect, OptimizationPrepare
 from .network_service import NetworkPlan, NetworkRecommend, NetworkTarget
-from .resource_contracts import AssessRequest, ObserveRequest, ProposalTarget, ResourceProposal
+from .resource_contracts import (
+    AssessRequest,
+    DeploymentObservationRequest,
+    ObserveRequest,
+    ProposalTarget,
+    ResourceProposal,
+)
 from .service import ROLES
 from .serving_control import ServingQuery
 
@@ -83,6 +89,7 @@ DESCRIPTIONS = {
         "pd_transport to filter PD. Set comparison_engine and select the server_ids to compare measured placements on the same engine. "
         "Set single_node_gpu_count for layouts using exactly that many GPUs. When the user specifies a host sandbox, "
         "supply single_node_host_limits with cpu_cores, memory_gib, disk_gib and duration_seconds. Each run needs its own approval. "
+        "Use single_node_pid_limit for a fixed process/thread budget. If requested, resource_observe with deployment_pid_headroom=true checks the registered or previously verified Docker parent. "
         "For comparisons across servers, report client end-to-end latency and timed GPU-seconds. Read deployment_advice for the baseline, alternatives, blockers and "
         "one experiment at the same workload. For hybrid models, calibration identifies measurement "
         "targets, an optional reviewed Job template, phase-end measurements and missing evidence. Startup slots alone cannot establish capacity. Cite applicable "
@@ -170,7 +177,7 @@ SCHEMAS = {
     "engine_request_approval": EngineReview,
     "engine_build": JobRequest,
     "engine_rollback": JobRequest,
-    "resource_observe": ObserveRequest,
+    "resource_observe": DeploymentObservationRequest,
     "resource_assess": AssessRequest,
     "resource_propose": ResourceProposal,
     "resource_review": ProposalTarget,

@@ -62,7 +62,7 @@ def attach_layout_comparison(advice, runs, *, server_ids=()):
     report = {"status": "awaiting_tests", "reason": "awaiting_tests", "objective": advice["objective"],
               "metric": protocol["metric"], "ttft_slo_ms": protocol["ttft_slo_ms"],
               "model_asset": advice["model_asset"], "context_length": advice["context_length"],
-              **{k: advice[k] for k in ("input_tokens", "output_tokens", "single_node_gpu_count", "single_node_host_limits") if k in advice},
+              **{k: advice[k] for k in ("input_tokens", "output_tokens", "single_node_gpu_count", "single_node_host_limits", "single_node_pid_limit") if k in advice},
               "concurrency": advice["concurrency"], "total_layouts": len(keys), "tested_layouts": len(measured)}
     advice["layout_comparison"] = report
     if advice.get("single_node_gpu_count"):
@@ -152,8 +152,12 @@ def sources_verified(service, db, report, *, runs=None):
             summary = {"job_id": result["job_id"]}
             check_origin = report.get("comparison_scope") in {"across_servers", "within_server"}
             run = load_run(service, db, summary, max_bytes=2 << 20, placement=check_origin)
-            if selected_host := report.get("single_node_host_limits"):
-                selected_host = SingleNodeHostLimits.model_validate(selected_host).model_dump()
+            if report.get("single_node_host_limits") or report.get("single_node_pid_limit") is not None:
+                selected_host = SingleNodeHostLimits.model_validate(report["single_node_host_limits"]).model_dump() if report.get("single_node_host_limits") else {}
+                if report.get("single_node_pid_limit") is not None:
+                    if not run[0].get("pid_parent_sha256"):
+                        return False
+                    selected_host["pid_limit"] = report["single_node_pid_limit"]
                 row = db.execute("SELECT json_extract(data,'$.limits') FROM resource_grants WHERE task_id=?", (result["task_id"],)).fetchone()
                 approved = json.loads(row[0]) if row else {}
                 if any(approved.get(k) != requested for k, requested in selected_host.items()):
@@ -219,7 +223,8 @@ def current_placement(row, run, options, images, observations, executors):
         image = images[server, row["image_asset"]]
         cuda = executor.get("cuda_runtime") or {}
         binding = cuda_driver_binding(cuda.get("mode", "nvidia"), cuda.get("driver_mounts", [])) if image["platform"] == "cuda" else None
-        return (plan["serving"] == ServingConfig.model_validate(serving).model_dump() and plan["workload"] == workload
+        return (conditions.get("pid_parent_sha256") == (proposal.get("recommendation_evidence") or {}).get("pid_parent_sha256")
+                and plan["serving"] == ServingConfig.model_validate(serving).model_dump() and plan["workload"] == workload
                 and (plan["ttft_slo_ms"], plan["performance_required"]) == (slo, performance)
                 and conditions["settings"][7:] == (default_adapter_digest(), digest({}))
                 and {k: limits[k] for k in quota} == quota and (limits.get("cpu_ids"), limits.get("pid_limit")) == (cpus, pids)
@@ -255,6 +260,7 @@ def shared_decision(service, session, request, manifest, advice, images, observa
               AND json_extract(d.report,'$.ttft_slo_ms') IS ? AND json_extract(d.report,'$.results[0].model_manifest_sha256')=?
               AND json_extract(d.report,'$.comparison_engine') IS ?
               AND json_extract(d.report,'$.single_node_gpu_count') IS ?
+              AND json_extract(d.report,'$.single_node_pid_limit') IS ?
               AND json_extract(d.report,'$.single_node_host_limits') IS json(?)
               AND NOT EXISTS (SELECT 1 FROM json_each(d.report,'$.results')
                   WHERE json_extract(value,'$.output_tokens') IS NOT ?
@@ -267,7 +273,7 @@ def shared_decision(service, session, request, manifest, advice, images, observa
                   WHERE json_extract(value,'$.server_id') NOT IN (SELECT value FROM json_each(?)))
               AND json_extract(t.state,'$.session_id')=s.session_id
             ORDER BY d.rowid DESC LIMIT 1""", (session, request.model_asset, request.effective_context, request.concurrency or 1,
-                                              request.objective, request.ttft_slo_ms, manifest, request.comparison_engine, request.single_node_gpu_count,
+                                              request.objective, request.ttft_slo_ms, manifest, request.comparison_engine, request.single_node_gpu_count, request.single_node_pid_limit,
                                               request.single_node_host_limits.model_dump_json() if request.single_node_host_limits else None,
                                               request.output_tokens or 48, request.input_tokens, request.effective_context - (request.output_tokens or 48),
                                               json.dumps(sorted(server_ids)), len(server_ids), json.dumps(server_ids))).fetchone()
@@ -279,7 +285,7 @@ def shared_decision(service, session, request, manifest, advice, images, observa
             return {"id": row["id"], "basis": "owner_shared_archive", "source_status": "changed_or_missing"}
         report = saved["report"]
         value = {"id": saved["id"], "created": saved["created"], "objective": report["objective"], "metric": report["metric"],
-                 **{k: report[k] for k in ("input_tokens", "output_tokens", "single_node_gpu_count", "single_node_host_limits") if k in report},
+                 **{k: report[k] for k in ("input_tokens", "output_tokens", "single_node_gpu_count", "single_node_host_limits", "single_node_pid_limit") if k in report},
                  "tested_layouts": report["tested_layouts"], "basis": "owner_shared_archive"}
         if report.get("comparison_scope") in {"across_servers", "within_server"}:
             value.update(comparison_scope=report["comparison_scope"], timing_scope=report["timing_scope"], cost_scope=report["cost_scope"])

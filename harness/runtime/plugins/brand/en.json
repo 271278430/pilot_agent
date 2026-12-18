@@ -5439,5 +5439,9 @@
   "工作区磁盘 GiB": "Workspace disk (GiB)",
   "请核对单机主机配额的数值和单位。": "Check the values and units for the single-node host limits.",
   "单机 GPU 数（可选）": "GPUs per single-node deployment (optional)",
-  "单机 GPU 数须为 1 到 8 之间的整数。": "Enter a whole number from 1 to 8 for GPUs per single-node deployment."
+  "单机 GPU 数须为 1 到 8 之间的整数。": "Enter a whole number from 1 to 8 for GPUs per single-node deployment.",
+  "本次单机 PID 配额（可选）": "Container PID limit for this run (optional)",
+  "PID 配额须为 64 到 1024 之间的整数。": "The PID limit must be an integer from 64 to 1024.",
+  "刷新宿主机与 Docker 父级的 PID 余量": "Refresh host and Docker parent PID headroom",
+  "Docker 父级（可选，默认沿用已核验容器）": "Docker cgroup parent (optional, uses a previously verified container by default)"
 }

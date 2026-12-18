@@ -2,6 +2,7 @@
 
 from functools import cache
 
+from .fleet_worker import docker_parent_path
 from .node_source import node_source
 from .resource_pid import available_pid_slots, pid_ancestor_paths, sample_pid_headroom
 from .resource_pid import pid_headroom as pid_headroom
@@ -328,7 +329,7 @@ def probe_machine(*, accelerators_only=False, pid_target=None):
 @cache
 def probe_program(*, targeted=False):
     if targeted:
-        sources = (node_source(fn) for fn in (pid_ancestor_paths, available_pid_slots, sample_pid_headroom, probe_machine))
+        sources = (node_source(fn) for fn in (docker_parent_path, pid_ancestor_paths, available_pid_slots, sample_pid_headroom, probe_machine))
         return "\n".join((*sources, "import json,sys", "print(json.dumps(probe_machine(pid_target=json.load(sys.stdin)),ensure_ascii=False))"))
     return (
         node_source(probe_machine)

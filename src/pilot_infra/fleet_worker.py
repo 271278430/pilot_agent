@@ -3602,6 +3602,288 @@ def cpu_set_args(limits):
     return ["--cpuset-cpus", cpu_ranges(selected)]
 
 
+def docker_parent_path(parent):
+    import re
+
+    if not isinstance(parent, str) or not 1 <= len(parent) <= 1024:
+        raise ValueError("invalid_docker_cgroup_parent")
+    if parent.startswith("/"):
+        parts = parent[1:].split("/") if parent != "/" else []
+        if len(parts) <= 32 and all(re.fullmatch(r"[a-zA-Z0-9_@:+.-]{1,255}", p) and p not in {".", ".."} for p in parts):
+            return parent
+    elif parent == "-.slice":
+        return "/"
+    elif len(parent) <= 255 and re.fullmatch(r"[A-Za-z0-9_@.:]+(?:-[A-Za-z0-9_@.:]+)*\.slice", parent):
+        parts = parent[:-6].split("-")
+        if len(parts) <= 32:
+            return "/" + "/".join("-".join(parts[:i]) + ".slice" for i in range(1, len(parts) + 1))
+    raise ValueError("invalid_docker_cgroup_parent")
+
+
+def deployment_pid_parent(target):
+    if "docker_parent" in target:
+        parent = target["docker_parent"]
+        docker_parent_path(parent)
+        return parent
+    path = pid_ancestor_paths(target)[0]
+    if target["cgroup_path"].endswith(".scope"):
+        parent = path.rsplit("/", 1)[-1] or "-.slice"
+        if docker_parent_path(parent) != path:
+            raise ValueError("unverified_docker_cgroup_parent")
+        return parent
+    return path
+
+
+def pid_ancestor_paths(target):
+    import re
+
+    if isinstance(target, dict) and set(target) == {"docker_parent", "machine_identity", "boot_id", "cgroup_device"}:
+        path = docker_parent_path(target["docker_parent"])
+        if (not isinstance(target["machine_identity"], str) or not re.fullmatch(r"[0-9a-f]{64}", target["machine_identity"])
+                or not isinstance(target["boot_id"], str) or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", target["boot_id"])
+                or type(target["cgroup_device"]) is not int or not 0 < target["cgroup_device"] < 2**64):
+            raise ValueError("invalid_pid_target")
+        parts = path[1:].split("/") if path != "/" else []
+        return ["/" + "/".join(parts[:i]) for i in reversed(range(len(parts) + 1))]
+    fields = {"task_id", "job_id", "failure_log_sha256", "container_id", "cgroup_path",
+              "cgroup_device", "machine_identity", "boot_id"}
+    if not isinstance(target, dict) or set(target) != fields:
+        raise ValueError("invalid_pid_target")
+    for key, length in (("task_id", 32), ("job_id", 32), ("failure_log_sha256", 64),
+                        ("container_id", 64), ("machine_identity", 64)):
+        if not isinstance(target[key], str) or not re.fullmatch(f"[0-9a-f]{{{length}}}", target[key]):
+            raise ValueError("invalid_pid_target")
+    device, boot, path = (target[key] for key in ("cgroup_device", "boot_id", "cgroup_path"))
+    if (type(device) is not int or not 0 < device < 2**64 or not isinstance(boot, str)
+            or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", boot)
+            or not isinstance(path, str) or len(path) > 4096 or not path.startswith("/")):
+        raise ValueError("invalid_pid_target")
+    parts = path[1:].split("/")
+    container = target["container_id"]
+    if (len(parts) > 64 or parts[-1] not in (container, f"docker-{container}.scope")
+            or any(part in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9_@.:+=-]{1,255}", part) for part in parts)):
+        raise ValueError("invalid_pid_target")
+    return ["/" + "/".join(parts[:index]) for index in reversed(range(len(parts)))]
+
+
+def available_pid_slots(snapshot, target):
+    def count(value, minimum=0):
+        return type(value) is int and minimum <= value < 2**64
+
+    paths = pid_ancestor_paths(target)
+    if (snapshot["status"] != "observed" or type(snapshot["schema_version"]) is not int or snapshot["schema_version"] != 1
+            or pid_ancestor_paths(snapshot["target"]) != paths or snapshot["target"] != target
+            or snapshot["pids_enabled_for_children"] is not True):
+        raise ValueError("invalid_pid_observation")
+    host, mount, ancestors = (snapshot[key] for key in ("host", "cgroup_mount", "ancestors"))
+    if (host["machine_identity"] != target["machine_identity"] or host["boot_id"] != target["boot_id"]
+            or host["pid_namespace"] != "pid:[4026531836]" or host["cgroup_namespace"] != "cgroup:[4026531835]"
+            or mount != {"root": "/", "mountpoint": "/sys/fs/cgroup", "filesystem": "cgroup2", "device": target["cgroup_device"]}
+            or not count(mount["device"], 1) or not isinstance(ancestors, list) or len(ancestors) != len(paths)):
+        raise ValueError("invalid_pid_observation")
+    tasks, threads_max, pid_max = (host[key] for key in ("tasks", "threads_max", "pid_max"))
+    if not all(count(value, 1) for value in (tasks, threads_max, pid_max)) or pid_max <= 1:
+        raise ValueError("invalid_kernel_limits")
+    margins = [threads_max - tasks, pid_max - 1 - tasks]
+    inodes = set()
+    child_current = 0
+    for index, path in enumerate(paths):
+        row = ancestors[index]
+        inode, device, current, maximum = (row[key] for key in ("inode", "device", "current", "maximum"))
+        if (row["path"] != path or not count(device, 1) or device != target["cgroup_device"]
+                or not count(inode, 1) or inode in inodes):
+            raise ValueError("invalid_cgroup_ancestor")
+        inodes.add(inode)
+        if path == "/":
+            if maximum is not None or current is not None and (not count(current) or current > tasks):
+                raise ValueError("unverified_cgroup_root")
+        else:
+            if not count(current) or not child_current <= current <= tasks or maximum != "max" and not count(maximum):
+                raise ValueError("invalid_cgroup_counters")
+            child_current = current
+            if maximum != "max":
+                margins.append(maximum - current)
+    return max(0, min(margins))
+
+
+def sample_pid_headroom(target, *, proc="/proc", cgroups="/sys/fs/cgroup", machine_id_file="/etc/machine-id"):
+    import hashlib
+    import os
+    import re
+    import stat
+    from pathlib import Path
+
+    proc, cgroups = Path(proc), Path(cgroups)
+
+    def read(path, budget=4096):
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("nonregular_kernel_file")
+        with path.open("rb") as stream:
+            if not os.path.samestat(info, os.fstat(stream.fileno())):
+                raise ValueError("kernel_file_replaced")
+            data = stream.read(budget + 1)
+        if len(data) > budget:
+            raise ValueError("oversized_kernel_file")
+        return data.decode("ascii").strip()
+
+    def number(value):
+        if not re.fullmatch(r"[0-9]{1,20}", value) or int(value) >= 2**64:
+            raise ValueError("invalid_kernel_counter")
+        return int(value)
+
+    def mounted_tree(paths):
+        members = ("pids.current", "pids.max", "cgroup.subtree_control")
+        protected = {"/sys/fs/cgroup" + path.rstrip("/") + "/" + member for path in paths for member in members}
+        proc_members = ("sys/kernel/threads-max", "sys/kernel/pid_max", "sys/kernel/random/boot_id", "loadavg")
+        protected.update("/proc/" + member for member in proc_members)
+        protected.update(f"/proc/{pid}/{member}" for pid in ("self", str(os.getpid()))
+                         for member in ("mountinfo", "ns/pid", "ns/cgroup"))
+        found = {}
+        for line in read(proc / "self/mountinfo", 2**20).splitlines():
+            before, separator, after = line.partition(" - ")
+            fields, fs = before.split(), after.split()
+            if not separator or len(fields) < 6 or len(fs) < 3:
+                raise ValueError("invalid_mountinfo")
+            mountpoint = fields[4]
+            if mountpoint in {"/sys/fs/cgroup", "/proc"}:
+                expected = "proc" if mountpoint == "/proc" else "cgroup2"
+                if mountpoint in found or fs[0] != expected or fields[3] != "/":
+                    raise ValueError("incomplete_kernel_mount")
+                found[mountpoint] = (fields[0], fields[2])
+            elif mountpoint.startswith(("/sys/fs/cgroup/", "/proc/")) and any(
+                    name == mountpoint or name.startswith(mountpoint + "/") for name in protected):
+                raise ValueError("overmounted_kernel_file")
+        if set(found) != {"/sys/fs/cgroup", "/proc"}:
+            raise ValueError("missing_kernel_mount")
+        for name, path in (("/sys/fs/cgroup", cgroups), ("/proc", proc)):
+            major, colon, minor = found[name][1].partition(":")
+            if not colon or os.makedev(number(major), number(minor)) != path.stat().st_dev:
+                raise ValueError("kernel_mount_device_mismatch")
+        return found
+
+    def host_state():
+        machine_id = read(Path(machine_id_file).resolve(strict=True))
+        if not machine_id or machine_id in {"uninitialized", "0" * 32}:
+            raise ValueError("unknown_machine_identity")
+        identity = hashlib.sha256(machine_id.encode()).hexdigest()
+        boot = read(proc / "sys/kernel/random/boot_id")
+        pid_ns = os.readlink(proc / "self/ns/pid")
+        cgroup_ns = os.readlink(proc / "self/ns/cgroup")
+        if identity != target["machine_identity"] or boot != target["boot_id"]:
+            raise ValueError("archive_machine_or_boot_changed")
+        if pid_ns != "pid:[4026531836]" or cgroup_ns != "cgroup:[4026531835]":
+            raise ValueError("non_host_kernel_namespace")
+        fields = read(proc / "loadavg").split()
+        if len(fields) != 5 or not re.fullmatch(r"[0-9]{1,20}/[0-9]{1,20}", fields[3]):
+            raise ValueError("invalid_host_task_count")
+        runnable, tasks = map(number, fields[3].split("/"))
+        if not tasks or runnable > tasks:
+            raise ValueError("invalid_host_task_count")
+        return {"machine_identity": identity, "boot_id": boot, "pid_namespace": pid_ns, "cgroup_namespace": cgroup_ns,
+                "tasks": tasks, "threads_max": number(read(proc / "sys/kernel/threads-max")),
+                "pid_max": number(read(proc / "sys/kernel/pid_max"))}
+
+    def ancestry(paths):
+        rows = []
+        for path in reversed(paths):
+            directory = cgroups.joinpath(*path[1:].split("/"))
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_dev != target["cgroup_device"]:
+                raise ValueError("archive_cgroup_device_or_path_changed")
+            if path == "/":
+                try:
+                    (directory / "pids.max").lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise ValueError("hidden_cgroup_ancestors")
+                maximum = None
+                try:
+                    current = number(read(directory / "pids.current"))
+                except FileNotFoundError:
+                    current = None
+            else:
+                current = number(read(directory / "pids.current"))
+                value = read(directory / "pids.max")
+                maximum = value if value == "max" else number(value)
+            if path == paths[0] and "pids" not in read(directory / "cgroup.subtree_control").split():
+                raise ValueError("parent_pid_controller_disabled")
+            rows.append({"path": path, "device": info.st_dev, "inode": info.st_ino, "current": current, "maximum": maximum})
+        return rows[::-1]
+
+    try:
+        if isinstance(target, dict) and set(target) == {"docker_parent"}:
+            docker_parent_path(target["docker_parent"])
+            mid = read(Path(machine_id_file).resolve(strict=True))
+            target = {**target, "machine_identity": hashlib.sha256(mid.encode()).hexdigest(),
+                      "boot_id": read(proc / "sys/kernel/random/boot_id"), "cgroup_device": cgroups.stat().st_dev}
+        paths = pid_ancestor_paths(target)
+        mounts = mounted_tree(paths)
+        before_host = host_state()
+        before = ancestry(paths)
+        ancestors = ancestry(paths)
+        host = host_state()
+        if mounted_tree(paths) != mounts:
+            raise ValueError("kernel_mount_changed")
+        tasks = max(before_host.pop("tasks"), host["tasks"])
+        if any(host[key] != value for key, value in before_host.items()):
+            raise ValueError("host_limits_changed")
+        host["tasks"] = tasks
+        for index, first in enumerate(before):
+            last = ancestors[index]
+            initial = first.pop("current")
+            if any(last[key] != value for key, value in first.items()) or (initial is None) != (last["current"] is None):
+                raise ValueError("cgroup_generation_or_limit_changed")
+            if initial is not None:
+                last["current"] = max(initial, last["current"])
+        snapshot = {"schema_version": 1, "status": "observed", "target": dict(target), "host": host,
+                    "cgroup_mount": {"root": "/", "mountpoint": "/sys/fs/cgroup", "filesystem": "cgroup2",
+                                     "device": target["cgroup_device"]},
+                    "pids_enabled_for_children": True, "ancestors": ancestors}
+        snapshot["available"] = available_pid_slots(snapshot, target)
+        return snapshot
+    except OSError as error:
+        result = {"status": "unavailable", "reason": "kernel_read_unavailable", "error": type(error).__name__}
+        if error.filename:
+            result["file"] = Path(error.filename).name[:255]
+        return result
+    except (AttributeError, OverflowError, UnicodeError) as error:
+        return {"status": "unavailable", "reason": "kernel_read_unavailable", "error": type(error).__name__}
+    except ValueError as error:
+        return {"status": "unavailable", "reason": str(error)}
+
+
+def deployment_pid_binding(snapshot, limit, machine):
+    try:
+        target = snapshot["target"]
+        available = available_pid_slots(snapshot, target)
+        if (target["machine_identity"] != machine or type(limit) is not int or not 64 <= limit <= 1024
+                or type(snapshot["available"]) is not int or snapshot["available"] != available or available < limit):
+            return None
+        return {"docker_parent": deployment_pid_parent(target), "machine_identity": machine, "boot_id": target["boot_id"],
+                "cgroup_device": target["cgroup_device"], "ancestor_inodes": [row["inode"] for row in snapshot["ancestors"]]}
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def check_launch_pid_parent(request, obj):
+    if "deployment_pid_binding" not in request:
+        return
+    binding = request["deployment_pid_binding"]
+    selected = request["limits"].get("pid_limit")
+    parent = binding["docker_parent"]
+    driver = docker(["info", "--format", "{{.CgroupDriver}}"]).stdout.strip()
+    if (request.get("boot_id") != binding["boot_id"] or not request.get("pid_limit_grant_id")
+            or driver != ("cgroupfs" if parent.startswith("/") else "systemd")
+            or obj.get("HostConfig", {}).get("CgroupParent") != parent or obj["HostConfig"].get("PidsLimit") != selected
+            or obj.get("State", {}).get("Status") != "created"):
+        raise ValueError("Created container does not match the approved PID parent")
+    snapshot = sample_pid_headroom({"docker_parent": parent})
+    if deployment_pid_binding(snapshot, selected, request["machine_identity"]) != binding:
+        raise ValueError("PID headroom or cgroup parent identity changed before container start")
+
+
 def pid_budget(value):
     if value is None:
         return 512
@@ -3645,13 +3927,24 @@ def container_cpu_ids(obj, *, proc=Path("/proc"), cgroups=Path("/sys/fs/cgroup")
         return effective
 
 
-def container_pid_limit(obj, inspect_current, *, proc=Path("/proc"), cgroups=Path("/sys/fs/cgroup")):
+def container_pid_limit(obj, inspect_current, *, binding=None, proc=Path("/proc"), cgroups=Path("/sys/fs/cgroup")):
     identity = live_container_cgroup(obj, proc, cgroups)
     configured = (obj.get("HostConfig") or {}).get("PidsLimit")
     state = obj.get("State") or {}
     cid, pid, started = obj.get("Id"), state.get("Pid"), state.get("StartedAt")
     if identity is None or type(configured) is not int or not isinstance(started, str) or not started:
         return None
+    if binding is not None:
+        parent = binding["docker_parent"]
+        if (obj["HostConfig"].get("CgroupParent") != parent or identity[1]["device"] != binding["cgroup_device"]
+                or identity[1]["path"].rsplit("/", 1)[0] != docker_parent_path(parent).rstrip("/")):
+            return None
+        try:
+            relative = identity[0].relative_to(cgroups)
+            if [cgroups.joinpath(p).stat().st_ino for p in relative.parents] != binding["ancestor_inodes"]:
+                return None
+        except (OSError, ValueError):
+            return None
     effective = cgroup_counter(identity[0] / "pids.max")
     if type(effective) is not int or effective != configured:
         return None
@@ -3660,8 +3953,14 @@ def container_pid_limit(obj, inspect_current, *, proc=Path("/proc"), cgroups=Pat
     pids = (current.get("HostConfig") or {}).get("PidsLimit")
     if (current.get("Id") == cid and live.get("StartedAt") == started and live.get("Pid") == pid
             and type(pids) is int and pids == configured
+            and (binding is None or current["HostConfig"].get("CgroupParent") == binding["docker_parent"])
             and identity == live_container_cgroup(current, proc, cgroups)):
         return effective
+
+
+def reviewed_pid_limit(obj, receipt):
+    options = {"binding": receipt["deployment_pid_binding"]} if "deployment_pid_binding" in receipt else {}
+    return container_pid_limit(obj, lambda: inspect(receipt["name"]), **options)
 
 
 def startup_cgroup_sample(obj, receipt, *, proc=Path("/proc"), cgroups=Path("/sys/fs/cgroup")):
@@ -4054,8 +4353,10 @@ def service_identity(root, task_id, *, startup_receipt=None, initializing=False)
     if receipt.get("pid_limit") is not None:
         effective = None
         if all(checks.values()) and receipt.get("container_id") == obj["Id"]:
-            effective = container_pid_limit(obj, lambda: inspect(receipt["name"]))
+            effective = reviewed_pid_limit(obj, receipt)
         pid_receipt["effective_pid_limit"] = effective
+        if effective is not None and "deployment_pid_binding" in receipt:
+            pid_receipt["pid_parent_sha256"] = digest(receipt["deployment_pid_binding"])
         checks["pid_limit"] = type(effective) is int and effective == pid_budget(receipt["pid_limit"])
     port = int(ports[0]["HostPort"]) if ports else 30000
     address = "127.0.0.1" if ports else binding.get("IPAddress")
@@ -4327,6 +4628,17 @@ def create_service(root, request, operation_id):
                 or request.get("recipe", {}).get("engine") not in {"sglang", "vllm"}
                 or not re.fullmatch(r"[a-f0-9]{32}", str(request.get("pid_limit_grant_id")))):
             raise ValueError("Explicit pid_limit requires an ordinary deployment grant")
+    if "deployment_pid_binding" in request:
+        binding = request["deployment_pid_binding"]
+        if (selected_pid_limit is None or not isinstance(binding, dict) or set(binding) != {
+                "docker_parent", "boot_id", "machine_identity", "cgroup_device", "ancestor_inodes"}
+                or binding["machine_identity"] != request["machine_identity"] or binding["boot_id"] != request["boot_id"]):
+            raise ValueError("Explicit PID scope differs from the approved request")
+        target = {k: v for k, v in binding.items() if k != "ancestor_inodes"}
+        inodes = binding["ancestor_inodes"]
+        if (not isinstance(inodes, list) or len(inodes) != len(pid_ancestor_paths(target))
+                or any(type(n) is not int or not 0 < n < 2**64 for n in inodes) or len(set(inodes)) != len(inodes)):
+            raise ValueError("Invalid reviewed PID parent generations")
     if request["image"].get("image_store_sha256") != (_IMAGE_STORE or {}).get("sha256"):
         raise ValueError("Serving requires the storage used to verify the image")
     recipe = request["recipe"]
@@ -4575,6 +4887,7 @@ def create_service(root, request, operation_id):
         "cpu_nanos": cpu,
         **({"cpu_ids": limits["cpu_ids"]} if cpu_args else {}),
         **({"pid_limit": pids} if selected_pid_limit is not None else {}),
+        **({"deployment_pid_binding": request["deployment_pid_binding"]} if "deployment_pid_binding" in request else {}),
         "deadline": request["deadline"],
         "environment": environment,
         **({"jit_compile_jobs": s["jit_compile_jobs"]} if s.get("jit_compile_jobs") is not None else {}),
@@ -4635,6 +4948,7 @@ def create_service(root, request, operation_id):
         "no-new-privileges",
         "--pids-limit",
         str(pids),
+        *(["--cgroup-parent", request["deployment_pid_binding"]["docker_parent"]] if "deployment_pid_binding" in request else []),
         "--memory",
         str(memory),
         "--memory-swap",
@@ -4697,6 +5011,8 @@ def create_service(root, request, operation_id):
         check_node_pcp_placement(request, visible_ids)
         if cancelled(root, operation_id, request["deadline"]):
             raise InterruptedError("MLA PCP permission expired before launch")
+    if "deployment_pid_binding" in request:
+        check_launch_pid_parent(request, inspect(record["container_id"]))
     docker(["start", record["container_id"]])
     return wait_for_model(root, request, operation_id, record)
 
@@ -4857,6 +5173,7 @@ def run_calibration(root, request, operation_id, record=None):
             before_start = calibration_accounting_mode(request["gpu_uuids"], memory.origin) if accounting else None
             if cancelled(root, operation_id, request["deadline"]):
                 raise InterruptedError("Calibration cancelled before start")
+            check_launch_pid_parent(request, obj)
             docker(["start", record["container_id"]])
         return observe_calibration(root, request, operation_id, record, samples, memory, before_start)
 
@@ -4900,7 +5217,7 @@ def observe_calibration(root, request, operation_id, record, samples, memory, be
                 raise ValueError("Unexpected calibration phase")
             if phase == "loaded":
                 if (record.get("cpu_ids") and container_cpu_ids(obj) != record["cpu_ids"]
-                        or record.get("pid_limit") and container_pid_limit(obj, lambda: inspect(record["name"])) != record["pid_limit"]):
+                        or record.get("pid_limit") and reviewed_pid_limit(obj, record) != record["pid_limit"]):
                     raise ValueError("Calibration runtime quota changed")
             reading = calibration_memory(record["platform"], gpu_ids, request["gpu_uuids"])
             samples[phase] = reading[0] if reading else None

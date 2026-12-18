@@ -13,6 +13,7 @@ from .contracts import DEFAULT_DEPLOYMENT_MEMORY_LIMIT, CreateTask, InfraPlan
 from .fleet_worker import (
     check_pcp_instance_budget,
     checked_page_size,
+    deployment_pid_binding,
     jit_compile_jobs,
     layout_observer_available,
     mla_pcp_placement,
@@ -132,7 +133,7 @@ class ResourceService:
             servers = [{key: value for key, value in server.items() if key in visible} for server in servers]
             for server in servers:
                 server["policy"] = {key: value for key, value in server["policy"].items()
-                                    if key != "distributed_networks"}
+                                    if key not in {"distributed_networks", "deployment_pid_parent"}}
                 if server["observation"]:
                     server["observation"].pop("pid_headroom", None)
         return {
@@ -207,7 +208,24 @@ class ResourceService:
         if not server["enabled"]:
             raise ValueError("该服务器已停用")
         options = {}
-        if request.pid_limit_failure_task_id:
+        previous = self.latest(server["id"], required=False)
+        keep_parent = (previous and previous.get("deployment_pid_observed") is True
+                       and previous.get("policy_revision") == server["policy_revision"] and previous.get("server_revision") == server["revision"])
+        if request.deployment_pid_headroom or keep_parent and not request.pid_limit_failure_task_id:
+            if request.pid_limit_failure_task_id:
+                raise ValueError("每次观测仅选择一个 PID 父级来源")
+            if parent := server["policy"].get("deployment_pid_parent"):
+                options["pid_target"] = {"docker_parent": parent}
+            else:
+                from .resource_pid import archived_pid_target
+
+                with self.store.db() as db:
+                    options["pid_target"] = archived_pid_target(self.store, db, server["id"])
+                if not options["pid_target"] and not request.deployment_pid_headroom:
+                    options.clear()
+                elif not options["pid_target"]:
+                    raise ValueError("未找到已核验的容器父级，请由节点所有者登记现有 Docker 父级后重新观测")
+        elif request.pid_limit_failure_task_id:
             if owner is not True:
                 raise ValueError("原容器父级 PID 观测需要 Owner 明确选择")
             options["pid_target"] = self.pid_comparison_source(server["id"], request.pid_limit_failure_task_id)["pid_target"]
@@ -222,6 +240,7 @@ class ResourceService:
         # Freshness uses Host receipt time, never a remote clock.
         value = {
             **observation,
+            **({"deployment_pid_observed": True} if options and not request.pid_limit_failure_task_id else {}),
             "id": uuid.uuid4().hex,
             "server_id": server["id"],
             "received_at": self.clock(),
@@ -240,7 +259,12 @@ class ResourceService:
                 {"observation_id": value["id"], "digest": value["digest"]},
                 db,
             )
-        return {"ready": True, "observation": value, "policy": server["policy"]}
+        if request.deployment_pid_headroom and not owner:
+            return {"ready": True, "server_id": server["id"], "observation_id": value["id"], "observation_digest": value["digest"],
+                    "pid_headroom_status": (value.get("pid_headroom") or {}).get("status")}
+        policy = server["policy"] if owner else {k: v for k, v in server["policy"].items() if k != "deployment_pid_parent"}
+        visible = {k: v for k, v in value.items() if k != "pid_headroom"} if not owner and value.get("deployment_pid_observed") else value
+        return {"ready": True, "observation": visible, "policy": policy}
 
     def assessment(self, args):
         request = AssessRequest.model_validate(args)
@@ -286,6 +310,17 @@ class ResourceService:
         age = self.clock() - observation["received_at"]
         if not 0 <= age <= 600:
             raise ValueError("整机观测已过期，需重新观测和制定方案")
+
+    def check_pid_parent(self, server, observation, evidence):
+        if not (evidence or {}).get("single_node_pid_limit"):
+            return
+        binding = deployment_pid_binding(observation.get("pid_headroom"), evidence["single_node_pid_limit"],
+                                         (observation.get("identity") or {}).get("machine_fingerprint"))
+        if (not binding or digest(binding) != evidence.get("pid_parent_sha256")
+                or server["policy"].get("deployment_pid_parent") not in (None, binding["docker_parent"])
+                or server["connection"]["transport"] == "local"):
+            raise ValueError("当前宿主机或容器父级 PID 余量不足，或父级身份与方案不一致")
+        return binding
 
     def within_policy(self, server, plan, limits, observation=None, *, distributed_role=False, pid_comparison=False, requested_host=None):
         from .node_authority import require_operation
@@ -476,7 +511,8 @@ class ResourceService:
         model = {**assets["model"], "basis": "current", "revision": assets["model"]["fleet_asset_revision"]}
         request = DistributedReadiness(model_asset=model["id"], context_length=plan["serving"]["context_length"],
                                       concurrency=plan["workload"]["concurrency"][0],
-                                      single_node_gpu_count=len(plan["gpu_ids"]) if evidence.get("single_node_host_limits") else None,
+                                      single_node_gpu_count=len(plan["gpu_ids"]) if evidence.get("single_node_host_limits") or evidence.get("single_node_pid_limit") else None,
+                                      single_node_pid_limit=evidence.get("single_node_pid_limit"),
                                       single_node_host_limits=evidence.get("single_node_host_limits"),
                                       input_tokens=evidence.get("input_tokens"), output_tokens=evidence.get("output_tokens"))
         row = {"next_checks": [], "model_assets": [model], "idle_authorized_gpu_ids": available}
@@ -567,6 +603,18 @@ class ResourceService:
         self.within_policy(server, plan, limits, observation, pid_comparison=pid_comparison,
                            requested_host=(evidence or {}).get("single_node_host_limits"))
         frozen = self.snapshot_assets(plan)
+        selected = limits.get("pid_limit")
+        automatic = (evidence and (evidence.get("calibration") or evidence.get("pid_limit_failure")
+                     or selected is not None and selected < 512 and selected == server["policy"].get("max_pid_limit")))
+        if (selected is not None and not (evidence or {}).get("single_node_pid_limit") and not automatic
+                and server["connection"]["transport"] != "local"):
+            binding = deployment_pid_binding(observation.get("pid_headroom"), selected, (observation.get("identity") or {}).get("machine_fingerprint"))
+            if not binding or observation.get("deployment_pid_observed") is not True:
+                raise ValueError("申请单机 PID 配额前，请刷新宿主机与 Docker 父级的 PID 余量")
+            evidence = {**(evidence or {"model_manifest_sha256": frozen["model"]["manifest_digest"], "image_digest": frozen["image"]["digest"],
+                                       "observation_digest": observation["digest"]}),
+                        "single_node_pid_limit": selected, "pid_parent_sha256": digest(binding)}
+        self.check_pid_parent(server, observation, evidence)
         if evidence:
             current = {"model_manifest_sha256": frozen["model"].get("manifest_digest"),
                        "image_digest": frozen["image"].get("digest"), "observation_digest": observation["digest"],
@@ -697,6 +745,7 @@ class ResourceService:
             raise ValueError("方案审阅已过期，请重新观测和制定方案")
         current = self.latest(server["id"])
         self.fresh(server, current)
+        self.check_pid_parent(server, current, value.get("recommendation_evidence"))
         self.within_policy(server, value["plan"], value["limits"], current,
                            pid_comparison=bool((value.get("recommendation_evidence") or {}).get("pid_limit_failure")),
                            requested_host=(value.get("recommendation_evidence") or {}).get("single_node_host_limits"))
@@ -815,6 +864,10 @@ class ResourceService:
                     "source_edit": value.get("capacity_rule") not in {CALIBRATION_CAPACITY_RULE, CALIBRATED_TRIAL_RULE} and server["policy"]["allow_source_edit"],
                     "revoked": False,
                 }
+                if (value.get("recommendation_evidence") or {}).get("single_node_pid_limit"):
+                    observed = db.execute("SELECT data FROM resource_observations WHERE id=? AND server_id=?",
+                                          (value["observation_id"], server["id"])).fetchone()
+                    grant["deployment_pid_binding"] = self.check_pid_parent(server, json.loads(observed[0]), value["recommendation_evidence"])
                 if "mla_pcp_placement" in value:
                     grant["mla_pcp_placement"] = value["mla_pcp_placement"]
                     grant["mla_pcp_min_instance_mib"] = value["mla_pcp_capacity"]["planning_instance_mib_per_rank"]
@@ -913,7 +966,7 @@ class ResourceService:
             row = db.execute(
                 "SELECT g.data, json_extract(p.data,'$.limits'), json_extract(p.data,'$.recommendation_evidence.executor_binding_sha256'), "
                 "json_extract(p.data,'$.recommendation_evidence.calibration'), json_extract(p.data,'$.recommendation_evidence.pid_limit_failure'), "
-                "json_extract(p.data,'$.decision_source') "
+                "json_extract(p.data,'$.decision_source'), json_extract(p.data,'$.recommendation_evidence.pid_parent_sha256') "
                 "FROM resource_grants g "
                 "LEFT JOIN resource_proposals p ON p.id=g.proposal_id WHERE g.id=?", (grant_id,)
             ).fetchone()
@@ -922,6 +975,8 @@ class ResourceService:
         grant = json.loads(row[0])
         if row[1] is None or digest(grant["limits"]) != digest(json.loads(row[1])):
             raise ValueError("授权的资源配额与获批方案不符")
+        if (row[6] is not None or "deployment_pid_binding" in grant) and digest(grant.get("deployment_pid_binding")) != row[6]:
+            raise ValueError("授权绑定的 Docker 父级与获批方案不符")
         frozen_plan = {**plan, "authorization_id": None}
         if (
             grant["task_id"] != task["id"]

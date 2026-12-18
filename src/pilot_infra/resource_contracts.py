@@ -72,6 +72,7 @@ class Authority(Contract):
     )
     max_cpu_cores: int = Field(default=8, ge=1, le=256)
     max_pid_limit: PidLimit | None = None
+    deployment_pid_parent: str | None = Field(default=None, min_length=1, max_length=1024)
     max_deployment_memory_fraction: float | None = Field(default=None, strict=True, ge=0.05, lt=1)
     max_memory_gib: float = Field(default=20, ge=0.5, le=4096)
     max_disk_gib: float = Field(default=10, ge=0.1, le=100000)
@@ -85,6 +86,8 @@ class Authority(Contract):
     @model_serializer(mode="wrap")
     def serialize(self, handler):
         fields = handler(self)
+        if self.deployment_pid_parent is None:
+            fields.pop("deployment_pid_parent", None)
         if self.max_pid_limit is None:
             fields.pop("max_pid_limit", None)
         if self.max_deployment_memory_fraction is None:
@@ -93,6 +96,10 @@ class Authority(Contract):
 
     @model_validator(mode="after")
     def devices(self):
+        if self.deployment_pid_parent is not None:
+            from .fleet_worker import docker_parent_path
+
+            docker_parent_path(self.deployment_pid_parent)
         if self.operations is not None and len(set(self.operations)) != len(self.operations):
             raise ValueError("业务操作权限不能重复")
         if len(set(self.network_ports)) != len(self.network_ports):
@@ -126,7 +133,11 @@ class ObserveRequest(Contract):
     server_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
 
 
-class ResourceObservationRequest(ObserveRequest):
+class DeploymentObservationRequest(ObserveRequest):
+    deployment_pid_headroom: bool = Field(default=False, strict=True)
+
+
+class ResourceObservationRequest(DeploymentObservationRequest):
     pid_limit_failure_task_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
 
 
@@ -212,6 +223,8 @@ class RecommendationEvidence(Contract):
     image_digest: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
     observation_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
     single_node_host_limits: SingleNodeHostLimits | None = None
+    single_node_pid_limit: PidLimit | None = None
+    pid_parent_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     input_tokens: int | None = Field(default=None, strict=True, ge=16, le=16384)
     output_tokens: int | None = Field(default=None, strict=True, ge=8, le=512)
     model_revision: int | None = Field(default=None, strict=True, ge=1)
@@ -234,6 +247,10 @@ class ResourceProposal(Contract):
         if self.plan.kind not in {"deploy_verify", "capacity_calibration"} or self.plan.authorization_id:
             raise ValueError("Resource review creates a new deployment, never imports a grant")
         evidence = self.recommendation_evidence
+        if evidence and (bool(evidence.pid_parent_sha256) != (evidence.single_node_pid_limit is not None)
+                         or evidence.single_node_pid_limit is not None and (evidence.single_node_pid_limit != self.limits.pid_limit
+                                                                           or evidence.pid_limit_failure)):
+            raise ValueError("PID 配额与单机方案或已核验父级不符")
         if evidence and evidence.single_node_host_limits:
             chosen = evidence.single_node_host_limits.model_dump()
             if any(getattr(self.limits, name) != value for name, value in chosen.items()):

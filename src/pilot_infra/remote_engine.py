@@ -263,6 +263,8 @@ class RemoteEngine(SGLangEngine):
                 request["reviewed_page_size"] = size
             if request["limits"].get("pid_limit") is not None:
                 request["pid_limit_grant_id"] = self.task["plan"]["authorization_id"]
+                if self.task.get("_deployment_pid_binding"):
+                    request["deployment_pid_binding"] = self.task["_deployment_pid_binding"]
         if action in {"launch", "calibrate"} and self.executor.get("cuda_runtime"):
             request["cuda_runtime"] = self.executor["cuda_runtime"]
         previous = self.call("lookup", {"operation_id": operation})

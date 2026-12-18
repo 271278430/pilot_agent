@@ -1445,7 +1445,7 @@ window.__ModuleLoader__.load({
         review_ray_site:rayReviewStep,prepare_ray_site:'为目标负载登记 Ray 双机草稿并配置专用网络',
         wait_ray_reservation:'等待其他任务释放 Ray 所需的设备、端口或专用网络',
         verify_ray_assets:'重新核验 Ray 两端的模型与镜像',inspect_ray_draft:'核对 Ray 草稿的节点权限、容量与运行环境',
-        verify_host_limits:'核对主机配额与可用资源',check_context_limit:'核对模型支持的上下文上限',verify_state_pool_collector:'核验引擎的状态池采集能力'})
+        observe_deployment_pid_parent:'刷新宿主机与 Docker 父级的 PID 余量',verify_host_limits:'核对主机配额与可用资源',check_context_limit:'核对模型支持的上下文上限',verify_state_pool_collector:'核验引擎的状态池采集能力'})
       const calibrationMeasurements=localizedMap({linear_state_pool:'线性状态池槽数与数据类型',rank_device_mapping:'Rank 与物理设备的对应关系',runtime_peak_memory:'分阶段显存峰值'})
       const calibrationPhases=localizedMap({load:'模型加载',warmup:'预热',request:'请求处理'})
       const schedulerHooks=localizedMap({matched:'镜像已匹配调度器接口。各 rank 所在的物理卡由作业实测。',unmatched:'镜像调度器接口与采集器不匹配。本次可测生成和整卡占用，逐 rank 驻卡还需适配。',unverified:'镜像尚缺调度器接口核验。镜像检查可在加载权重前核对该接口。'})
@@ -2147,6 +2147,7 @@ window.__ModuleLoader__.load({
             {key:entry.id,'aria-pressed':entry.id===chosen?.id})),
           chosen&&h('div',null,h('p',null,chosen.report.context_length+' tokens · '+T('目标并发')+' '+chosen.report.concurrency+' · '+
               (chosen.report.single_node_gpu_count!=null?T('单机 GPU 数')+' '+chosen.report.single_node_gpu_count+' · ':'')+
+              (chosen.report.single_node_pid_limit!=null?'PID '+chosen.report.single_node_pid_limit+' · ':'')+
               T(chosen.source_status==='verified'?'验收原件已核对':'验收原件已变更或缺失。以下为保存时的结论。')),
             layoutDecision(chosen.report,{openTask}),
             session&&chosen.session===session&&(chosen.shared||chosen.source_status==='verified')&&h('div',null,
@@ -2197,6 +2198,7 @@ window.__ModuleLoader__.load({
         return h('section',{className:'infra-advice','aria-label':T('部署建议')},h('h4',null,T('部署建议')),
           h('p',null,deploymentObjectives[advice.objective],' · '+advice.context_length+' tokens · '+T('目标并发')+' '+advice.concurrency,
             advice.single_node_gpu_count!=null&&' · '+T('单机 GPU 数')+' '+advice.single_node_gpu_count,
+            advice.single_node_pid_limit!=null&&' · PID '+advice.single_node_pid_limit,
             advice.input_tokens!=null&&' · '+T('每请求输入 token')+' '+advice.input_tokens,
             advice.output_tokens!=null&&' · '+T('每请求输出上限')+' '+advice.output_tokens,
             Number.isFinite(advice.experiment_protocol?.ttft_slo_ms)&&' · '+T('首 token 延迟目标（毫秒）')+' '+advice.experiment_protocol.ttft_slo_ms),
@@ -2336,7 +2338,7 @@ window.__ModuleLoader__.load({
         const [objective,setObjective]=useState('resource_efficiency'),[selected,setSelected]=useState([])
         const [comparisonEngine,setComparisonEngine]=useState('')
         const [gpuCount,setGpuCount]=useState('')
-        const [hostLimits,setHostLimits]=useState(null)
+        const [hostLimits,setHostLimits]=useState(null),[pidLimit,setPidLimit]=useState('')
         const hostFields=[['cpu_cores','CPU 核数',1,256,1],['memory_gib','内存 GiB',0.5,4096,'any'],
           ['disk_gib','工作区磁盘 GiB',0.1,100000,'any'],['duration_seconds','授权时限 秒',120,14400,1]]
         const ticket=useRef(0),pending=useRef(false),requests=useRef(new Map()),currentServers=useRef(servers)
@@ -2349,6 +2351,7 @@ window.__ModuleLoader__.load({
         const validModel=/^[a-zA-Z0-9_-]{1,80}$/.test(model),validContext=validLimit(contextLength,512,262144),validConcurrency=validLimit(concurrency,1,8)
         const validInput=validLimit(inputTokens,16,16384),validOutput=validLimit(outputTokens,8,512)
         const validCount=validLimit(gpuCount,1,8)
+        const selectedPid=gpuCount&&pidLimit?Number(pidLimit):null
         const selectedHost=gpuCount&&hostLimits?Object.fromEntries(hostFields.map(([key])=>[key,Number(hostLimits[key])])):null
         const validHost=!selectedHost||hostFields.every(([key,,min,max,step])=>hostLimits[key]!==''&&
           Number.isFinite(selectedHost[key])&&selectedHost[key]>=min&&selectedHost[key]<=max&&(step!==1||Number.isInteger(selectedHost[key])))
@@ -2361,6 +2364,7 @@ window.__ModuleLoader__.load({
           !validContext?T('上下文须为 512 到 262144 之间的整数。'):!validConcurrency?T('并发须为 1 到 8 之间的整数。'):
           !validCount?T('单机 GPU 数须为 1 到 8 之间的整数。'):
           !validHost?T('请核对单机主机配额的数值和单位。'):
+          gpuCount&&!validLimit(pidLimit,64,1024)?T('PID 配额须为 64 到 1024 之间的整数。'):
           !validInput?T('每请求输入须为 16 到 16384 个 token。'):!validOutput?T('每请求输出上限须为 8 到 512 个 token。'):
           !fitsContext?T('输入与输出之和超过目标上下文，请调整负载或上下文。'):
           !fitsEngine?T('SGLang 还需要预留 2 个上下文 token。'):
@@ -2383,7 +2387,7 @@ window.__ModuleLoader__.load({
           try{
             const query={model_asset:model,server_ids:selected,objective,...(transport?{pd_transport:transport}:{}),
               ...(gpuCount?{single_node_gpu_count:Number(gpuCount)}:{}),
-              ...(selectedHost?{single_node_host_limits:selectedHost}:{}),
+              ...(selectedHost?{single_node_host_limits:selectedHost}:{}),...(selectedPid?{single_node_pid_limit:selectedPid}:{}),
               ...(comparisonEngine?{comparison_engine:comparisonEngine}:{}),
               ...(contextLength?{context_length:Number(contextLength)}:{}),...(concurrency?{concurrency:Number(concurrency)}:{}),
               ...(inputTokens?{input_tokens:Number(inputTokens)}:{}),...(outputTokens?{output_tokens:Number(outputTokens)}:{}),
@@ -2392,15 +2396,26 @@ window.__ModuleLoader__.load({
               const checked=await rpc('resource-observe',{server_id:pidTarget.server_id,pid_limit_failure_task_id:pidTarget.pid_limit_failure.task_id})
               if(current!==ticket.current)return
               if(checked?.ready!==true)throw new Error(T('核验宿主机和原容器各父级的 PID 余量'))
+              if(selectedPid)throw new Error(T('部署建议与本次筛选条件不一致，请重新比较。'))
               query.calibration_pid_limit=640
             }
-            const value=await rpc('distributed-readiness',query)
+            let value=await rpc('distributed-readiness',query)
             if(current!==ticket.current)return
+            if(selectedPid&&selected.length===1&&value?.deployment_advice?.blocking_checks?.includes('observe_deployment_pid_parent')){
+              const observed=await rpc('resource-observe',{server_id:selected[0],deployment_pid_headroom:true})
+              if(current!==ticket.current)return
+              if(observed?.ready!==true)throw new Error(T('刷新宿主机与 Docker 父级的 PID 余量'))
+              value=await rpc('distributed-readiness',query)
+              if(current!==ticket.current)return
+            }
             const advice=value?.deployment_advice
             const count=query.single_node_gpu_count,report=advice?.layout_comparison
             const matchesHost=value=>sameFields(selectedHost,value??null)&&sameFields(value??null,selectedHost)
             const matchesHostTemplate=template=>!template||matchesHost(template.recommendation_evidence?.single_node_host_limits)&&
-              (!selectedHost||sameFields(selectedHost,template.limits))
+              (!selectedHost||sameFields(selectedHost,template.limits))&&
+              (template.recommendation_evidence?.single_node_pid_limit??null)===selectedPid&&
+              (selectedPid===null?!template.recommendation_evidence?.pid_parent_sha256:
+                template.limits?.pid_limit===selectedPid&&/^[a-f0-9]{64}$/.test(template.recommendation_evidence?.pid_parent_sha256))
             const sameCount=rows=>rows==null||Array.isArray(rows)&&rows.every(row=>Array.isArray(row?.gpu_ids)&&row.gpu_ids.length===count)
             const acceptable=row=>row&&Object.hasOwn(deploymentTopologies,row.topology)&&['reviewed_draft','capacity_estimate','calibrated_trial'].includes(row.basis)&&typeof row.engine==='string'&&
               Number.isInteger(row.total_gpus)&&row.total_gpus>0&&Array.isArray(row.nodes)&&row.nodes.length>0&&
@@ -2422,7 +2437,8 @@ window.__ModuleLoader__.load({
             const pair=value?.asset_proposal
             if(pair&&(pair.tensor_ranks_by_role!==undefined||pair.adoption_sha256!==undefined)&&!validPairWidths(pair))
               throw new Error(T('部署建议与本次筛选条件不一致，请重新比较。'))
-            if(!matchesHost(advice?.single_node_host_limits)||report&&!matchesHost(report.single_node_host_limits)||
+            if(!matchesHost(advice?.single_node_host_limits)||(advice?.single_node_pid_limit??null)!==selectedPid||
+              report&&(!matchesHost(report.single_node_host_limits)||(report.single_node_pid_limit??null)!==selectedPid)||
               [advice?.preferred,...(advice?.alternatives??[]),...(advice?.calibration?.targets??[])].some(row=>!matchesHostTemplate(row?.proposal_template))||
               (advice?.single_node_gpu_count??null)!==(count??null)||
               report&&((report.single_node_gpu_count??null)!==(count??null)||count!=null&&(!sameCount(report.results)||report.winner&&!sameCount([report.winner])))||
@@ -2526,7 +2542,9 @@ window.__ModuleLoader__.load({
               h('label',null,T('目标并发（可选）'),h('input',{type:'number',min:1,max:8,step:1,placeholder:'1–8',value:concurrency,
                 'aria-invalid':!validConcurrency,onChange:e=>change(setConcurrency,e.target.value)})),
               h('label',null,T('单机 GPU 数（可选）'),h('input',{type:'number',min:1,max:8,step:1,value:gpuCount,
-                'aria-label':T('单机 GPU 数（可选）'),'aria-invalid':!validCount,onChange:e=>{change(setGpuCount,e.target.value);if(e.target.value)setTransport('');else setHostLimits(null)}})),
+                'aria-label':T('单机 GPU 数（可选）'),'aria-invalid':!validCount,onChange:e=>{change(setGpuCount,e.target.value);if(e.target.value)setTransport('');else{setHostLimits(null);setPidLimit('')}}})),
+              gpuCount&&validCount&&h('label',null,T('本次单机 PID 配额（可选）'),h('input',{type:'number',min:64,max:1024,step:1,
+                value:pidLimit,'aria-label':T('本次单机 PID 配额（可选）'),'aria-invalid':!validLimit(pidLimit,64,1024),onChange:e=>change(setPidLimit,e.target.value)})),
               gpuCount&&validCount&&h('fieldset',null,h('label',null,h('input',{type:'checkbox',checked:!!hostLimits,'aria-label':T('指定本次单机主机配额'),
                 onChange:e=>change(setHostLimits,e.target.checked?{cpu_cores:'4',memory_gib:'16',disk_gib:'5',duration_seconds:'2400'}:null)}),T('指定本次单机主机配额')),
                 hostLimits&&hostFields.map(([key,label,min,max,step])=>h('label',{key},T(label),h('input',{type:'number',min,max,step,
@@ -2539,7 +2557,7 @@ window.__ModuleLoader__.load({
                 'aria-invalid':!validTtft,onChange:e=>change(setTtftSlo,e.target.value)})),
               h('label',null,T('实测比较使用的引擎'),h('select',{'aria-label':T('实测比较使用的引擎'),value:comparisonEngine,onChange:e=>change(setComparisonEngine,e.target.value)},
                 h('option',{value:''},T('全部引擎')),h('option',{value:'sglang'},'SGLang'),h('option',{value:'vllm'},'vLLM'))),
-              h('label',null,T('PD 传输方式'),h('select',{'aria-label':T('PD 传输方式'),value:transport,onChange:e=>{change(setTransport,e.target.value);if(e.target.value){setGpuCount('');setHostLimits(null)}}},h('option',{value:''},T('全部传输方式')),h('option',{value:'rdma'},'RDMA'),h('option',{value:'ssh_tcp'},'SSH/TCP'))))),
+              h('label',null,T('PD 传输方式'),h('select',{'aria-label':T('PD 传输方式'),value:transport,onChange:e=>{change(setTransport,e.target.value);if(e.target.value){setGpuCount('');setHostLimits(null);setPidLimit('')}}},h('option',{value:''},T('全部传输方式')),h('option',{value:'rdma'},'RDMA'),h('option',{value:'ssh_tcp'},'SSH/TCP'))))),
           issue&&h('p',{role:'alert'},issue),
           btn(T('比较当前条件'),()=>recommend(),busy||!valid,true,{'aria-busy':busy}),error&&h('p',{role:'alert'},domainDiagnostic(error)),
           result&&h('div',null,
@@ -5181,6 +5199,8 @@ window.__ModuleLoader__.load({
         function savePolicy(){
           if(busy||policyPid.error||fractionError)return
           const next={...policy,approvable_gpu_ids:numberList(gpuText),network_ports:numberList(portText),distributed_networks:networkText.split(/[,，]/).map(s=>s.trim()).filter(Boolean)}
+          if(!next.deployment_pid_parent?.trim())delete next.deployment_pid_parent
+          else next.deployment_pid_parent=next.deployment_pid_parent.trim()
           if(policyPid.value===undefined)delete next.max_pid_limit
           else next.max_pid_limit=policyPid.value
           if(policyFraction===undefined)delete next.max_deployment_memory_fraction
@@ -5216,7 +5236,8 @@ window.__ModuleLoader__.load({
           server&&h('section',{className:'infra-card'},h('div',{className:'infra-heading'},h('h2',null,server.label),btn(T('编辑连接'),()=>setEditing({request_id:crypto.randomUUID(),server_id:server.id,expected_revision:server.revision,label:server.label,enabled:server.enabled,connection:structuredClone(server.connection),docker:structuredClone(server.docker??{mode:'direct',credential_ref:null})}),busy)),
             h('p',null,T('接入：')+server.connection.transport+' · '+(server.enabled?T('已启用'):T('已停用'))+T(' · 节点执行器：')+(server.executor_available?T('已登记；任务仍须核验与审批'):T('未准备，可先连接与检测环境'))),
             server.node_readiness&&h('section',{role:'status'},h('p',null,T('节点已核验资产 ')+server.node_readiness.ready_assets+T(' 项')),...server.node_readiness.reasons.map(reason=>h('p',{className:'infra-meta',key:reason},reason))),
-            h('div',{className:'infra-actions'},btn(T('测试连接'),()=>act('test',{server_id:chosen}),busy),btn(T('刷新整机观测'),()=>act('observe',{server_id:chosen}),busy||!server.enabled)),
+            h('div',{className:'infra-actions'},btn(T('测试连接'),()=>act('test',{server_id:chosen}),busy),btn(T('刷新整机观测'),()=>act('observe',{server_id:chosen}),busy||!server.enabled),
+              btn(T('刷新宿主机与 Docker 父级的 PID 余量'),()=>act('observe',{server_id:chosen,deployment_pid_headroom:true}),busy||!server.enabled)),
             server.last_connection_test&&h('section',null,h('p',null,T('连接结果：')+(server.last_connection_test.ready?T('通过'):server.last_connection_test.message??server.last_connection_test.stage)),
               server.last_connection_test.stage==='host_identity'&&h('div',null,h('p',null,T('第 ')+(server.last_connection_test.hop+1)+T(' 跳指纹：')+server.last_connection_test.fingerprint),h('p',{className:'infra-meta'},T('先向资源管理员核对指纹；确认后再测试，才会提交凭据。')),btn(T('确认已核对的主机指纹'),()=>act('trust',{server_id:chosen,expected_revision:server.revision,hop:server.last_connection_test.hop,fingerprint:server.last_connection_test.fingerprint}),busy))),
             server.observation&&h('section',null,h('h3',null,T('整机当前状态 · ')+new Date(server.observation.received_at*1000).toLocaleString()),h('p',null,(server.observation.identity.hostname??T('未知主机'))+' · '+server.observation.accelerator_platform+' · '+server.observation.cpu.logical_cores+T(' 个逻辑CPU · 可用内存 ')+(server.observation.memory.available_bytes==null?T('未知'):(server.observation.memory.available_bytes/1024**3).toFixed(1))+' GiB'),
@@ -5235,6 +5256,7 @@ window.__ModuleLoader__.load({
             h('p',{className:'infra-meta'},T('RFC 1918 地址兼容既有策略；其他网段由所有者明确登记，地址仍须在节点核验接口中。网段登记不证明网络隔离。')),
             h('label',null,T('GPU 占用策略'),h('select',{value:policy.gpu_sharing??'exclusive',disabled:busy,onChange:e=>setPolicy(v=>({...v,gpu_sharing:e.target.value}))},h('option',{value:'exclusive'},T('仅使用无业务占用设备')),h('option',{value:'shared'},T('允许共享已有占用设备')))),
             h('div',{className:'infra-form-grid'},...Object.entries({max_cpu_cores:T('CPU核心上限'),max_memory_gib:T('内存上限 GiB'),max_disk_gib:T('工作区磁盘上限 GiB'),max_duration_seconds:T('授权时限上限 秒')}).map(([k,label])=>input(label,policy[k],v=>setPolicy(s=>({...s,[k]:Number(v)})),{type:'number',min:1}))),
+            input(T('Docker 父级（可选，默认沿用已核验容器）'),policy.deployment_pid_parent??'',v=>setPolicy(s=>({...s,deployment_pid_parent:v})),{maxLength:1024}),
             input(T('普通部署 PID 配额上限（可留空）'),policy.max_pid_limit??'',v=>setPolicy(s=>({...s,max_pid_limit:v})),{inputMode:'numeric',placeholder:'512','aria-invalid':!!policyPid.error}),
             h('p',{className:'infra-meta'},T('已登记的节点 PID 上限')+' · '+savedPidCeiling+' · '+T('留空使用默认值 512。PID 配额计入容器内的进程和线程。')),
             policyPid.error&&h('p',{className:'infra-error',role:'alert'},policyPid.error),

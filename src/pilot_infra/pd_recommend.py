@@ -495,7 +495,7 @@ def _deployment_knowledge(service, advice, servers, model_digest=None, images=()
         knowledge = lookup(db, model_digest=model_digest, images=images, servers=nodes)
     available_images = {(image["server_id"], image["id"]) for image in images}
     matched = []
-    if baseline_targets and not advice.get("single_node_host_limits") and advice.get("input_tokens") is None and advice.get("output_tokens") is None:
+    if baseline_targets and not advice.get("single_node_host_limits") and not advice.get("single_node_pid_limit") and advice.get("input_tokens") is None and advice.get("output_tokens") is None:
         with service.store.db() as db:
             matched = matching_baselines(db, baseline_targets, context_length=advice["context_length"], concurrency=advice["concurrency"],
                                          gpu_count=advice.get("single_node_gpu_count"))
@@ -583,7 +583,7 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
         targets = [baseline_target(registered[m["server_id"]], key, model_digest, image)
                    for key, m in matches.items() for image in registered_assets
                    if image["kind"] == "image" and image["server_id"] == m["server_id"]]
-        baselines = [] if request.single_node_host_limits else matching_baselines(db, targets, gpu_count=request.single_node_gpu_count)
+        baselines = [] if request.single_node_host_limits or request.single_node_pid_limit else matching_baselines(db, targets, gpu_count=request.single_node_gpu_count)
         if baselines:
             result["prior_single_node_baselines"] = baselines
         namespace = digest(str(service.root))

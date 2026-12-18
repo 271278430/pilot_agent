@@ -7,9 +7,11 @@ from .contracts import Workload, target_tokens
 from .distributed_preparation import runtime_preparation
 from .fleet_worker import (
     PCP_MAX_SEQS,
+    deployment_pid_binding,
     layout_observer_available,
     mla_pcp_placement,
     pcp_cuda_device,
+    pid_budget,
 )
 from .node_authority import allowed_operations
 from .parallel_layout import (
@@ -76,6 +78,7 @@ def advice_result(request, candidates=(), checks=(), exploratory=(), *, hybrid_c
         **({"comparison_engine": request.comparison_engine} if request.comparison_engine else {}),
         **({"single_node_gpu_count": request.single_node_gpu_count} if request.single_node_gpu_count else {}),
         **({"single_node_host_limits": request.single_node_host_limits.model_dump()} if request.single_node_host_limits else {}),
+        **({"single_node_pid_limit": request.single_node_pid_limit} if request.single_node_pid_limit is not None else {}),
         "alternatives_total": len(others), "status": "baseline_available" if preferred else "needs_evidence",
         "blocking_checks": [] if preferred else sorted(set(checks)),
         "next_experiment": experiment,
@@ -421,7 +424,20 @@ def single_node_candidates(request, server, row, observation, executor, matches,
                                    workspace_disk(observation.get("disks") or [], root), request.single_node_host_limits)
     if not limits:
         return [], {"verify_host_limits"}, []
-    if policy.get("max_pid_limit") is not None and policy["max_pid_limit"] < 512:
+    pid_binding = None
+    if request.single_node_pid_limit is not None:
+        if request.single_node_pid_limit > pid_budget(policy.get("max_pid_limit")):
+            return [], {"review_deployment_pid_limit"}, []
+        if server["connection"]["transport"] == "local" or not executor:
+            return [], {"prepare_executor"}, []
+        pid_binding = deployment_pid_binding(observation.get("pid_headroom"), request.single_node_pid_limit,
+                                             (observation.get("identity") or {}).get("machine_fingerprint"))
+        if (not pid_binding or executor.get("machine_identity") != pid_binding["machine_identity"]
+                or (executor.get("probe") or {}).get("boot_id") != pid_binding["boot_id"]
+                or policy.get("deployment_pid_parent") not in (None, pid_binding["docker_parent"])):
+            return [], {"observe_deployment_pid_parent"}, []
+        limits["pid_limit"] = request.single_node_pid_limit
+    elif policy.get("max_pid_limit") is not None and policy["max_pid_limit"] < 512:
         limits["pid_limit"] = policy["max_pid_limit"]
     if not verified:
         return [], {"verify_serving_image"}, []
@@ -523,11 +539,14 @@ def single_node_candidates(request, server, row, observation, executor, matches,
                 "proposal_template": {"plan": plan, "limits": limits, "reason": reason,
                                       "recommendation_evidence": evidence},
             })
+    selected = {}
     if request.single_node_host_limits:
-        selected = request.single_node_host_limits.model_dump()
-        for item in [*results, *calibrations]:
-            if template := item.get("proposal_template"):
-                template["recommendation_evidence"]["single_node_host_limits"] = selected
+        selected["single_node_host_limits"] = request.single_node_host_limits.model_dump()
+    if pid_binding:
+        selected.update(single_node_pid_limit=request.single_node_pid_limit, pid_parent_sha256=digest(pid_binding))
+    for item in [*results, *calibrations]:
+        if template := item.get("proposal_template"):
+            template["recommendation_evidence"].update(selected)
     groups = {}
     for option in results:
         if option.get("rank_capture_available"):
