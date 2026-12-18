@@ -90,7 +90,7 @@ def _observation(service, db, option, model, image, observation, executor, owner
         if not all(isinstance(k, str) and re.fullmatch("[0-9a-f]{32}", k) for k in (task_id, job_id)):
             return None
         approved, limits, previous = approved_environment(db, task_id, historical, data.get("started_epoch") or data["submitted_epoch"])
-        if template["recommendation_evidence"].get("single_node_host_limits") and limits["duration_seconds"] != template["limits"]["duration_seconds"]:
+        if (template.get("recommendation_evidence") or {}).get("single_node_host_limits") and limits["duration_seconds"] != template["limits"]["duration_seconds"]:
             continue
         original = approved["image"]
         if (approved["model"]["id"] != plan["model_asset"] or original["id"] != image["id"]
