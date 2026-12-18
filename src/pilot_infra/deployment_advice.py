@@ -65,6 +65,8 @@ def advice_result(request, candidates=(), checks=(), exploratory=(), *, hybrid_c
                                    if option["basis"] == "reviewed_draft" and option.get("required_checks")), experiment)
         if calibration and calibration.get("execution_blockers") in (["review_weight_loading_retry"], ["review_pid_limit"], ["review_pid_headroom"], ["review_pid_comparison"]):
             experiment = calibration["execution_blockers"][0]
+            if experiment == "review_pid_comparison" and "review_deployment_pid_limit" in checks:
+                experiment = "review_deployment_pid_limit"
             checks = (set(checks) - {"measure_state_pool"}) | {experiment}
     metric = {"resource_efficiency": "gpu_seconds_per_success",
               "latency": "ttft_p95_ms", "throughput": "ttft_goodput.requests_per_second"}[request.objective]
@@ -284,10 +286,14 @@ def _calibration_target(image, model, asset, observation, capacity, binding, lim
     return target
 
 
-def calibrated_trial(target, model, observation, ttft_slo_ms):
+def calibrated_trial(target, model, observation, ttft_slo_ms, *, max_pid_limit=None):
     source = target.get("calibration_observation")
-    if not source or target.get("review_blocker") == "review_pid_comparison":
+    template = target.get("proposal_template")
+    if not source or not template:
         return None, None
+    if template["recommendation_evidence"].get("pid_limit_failure") and (
+            type(max_pid_limit) is not int or max_pid_limit < template["limits"]["pid_limit"]):
+        return None, "review_deployment_pid_limit"
     readings = source["observations"]
     ids = target["gpu_ids"]
     pools = readings.get("rank_state_pool")
@@ -297,7 +303,6 @@ def calibrated_trial(target, model, observation, ttft_slo_ms):
         return None, "verify_rank_state_pool"
     if set(source["missing_measurements"]) - {"phase_memory_peaks", "rank_allocator_high_water", "rank_driver_high_water"} or not readings.get("phase_memory_samples"):
         return None, "verify_phase_samples"
-    template = target["proposal_template"]
     plan = template["plan"]
     fraction = plan["serving"]["mem_fraction_static"]
     known_static = calibration_static_mib(model, capacity, len(ids))

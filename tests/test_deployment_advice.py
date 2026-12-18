@@ -778,6 +778,10 @@ def run_calibrated_trial_fixture(domain, task, monkeypatch, profile=None, *, ope
                             "checks": dict.fromkeys(("devices", "command", "container", "node", "weights", "environment",
                                                       "cpu", "memory", "isolation", "running", "lease", "labels", "image"), True)}
                 live[task["id"]] = instance
+                if req["limits"].get("pid_limit") is not None:
+                    assert req["limits"]["pid_limit"] == 640 and req["pid_limit_grant_id"] == task["plan"]["authorization_id"]
+                    instance["effective_pid_limit"] = 640
+                    instance["checks"]["pid_limit"] = True
                 if req.get("operator_artifact"):
                     from pilot_infra.fleet_worker import operator_material
 
@@ -1094,7 +1098,7 @@ def test_weight_retry_requires_the_same_verified_runtime(reviewable_calibration)
         assert not _retry_image_matches(original, changed), path
 
 
-@pytest.mark.parametrize("case", ["hierarchical", "local", "headroom_lost", "below_limit", "no_denial", "oom", "wrong_container"])
+@pytest.mark.parametrize("case", ["hierarchical", "local", "headroom_lost", "below_limit", "no_denial", "oom", "wrong_container", "missing_pool", "missing_phases"])
 def test_sequential_pid_comparison_requires_verified_saturation_and_a_separate_review(reviewable_calibration, monkeypatch, case):
     from pilot_infra import worker
     from pilot_infra.fleet_transport import FleetTransport
@@ -1157,7 +1161,7 @@ def test_sequential_pid_comparison_requires_verified_saturation_and_a_separate_r
     second, job = fail(sequential, "linker-source", True)
     blocked = target(owner=True)
     assert "proposal_template" not in blocked
-    qualifying = case in {"hierarchical", "local", "headroom_lost"}
+    qualifying = case in {"hierarchical", "local", "headroom_lost", "missing_pool", "missing_phases"}
     if qualifying:
         assert blocked["review_blocker"] == "review_pid_limit" and blocked["pid_limit_failure"]["task_id"] == second
     else:
@@ -1237,7 +1241,14 @@ def test_sequential_pid_comparison_requires_verified_saturation_and_a_separate_r
         resources.activate(duplicate, owner=True)
     assert comparison["plan"]["authorization_id"] != domain.store.get(second)["plan"]["authorization_id"]
     assert "proposal_template" not in target(session_id="pid-comparison")
-    calls = install_calibration_node(monkeypatch, eligible_calibration_traces)
+    def comparison_traces(request, result):
+        traces = eligible_calibration_traces(request, result)
+        if case == "missing_pool":
+            traces["pool_evidence"] = None
+        if case == "missing_phases":
+            traces["memory_trace"] = None
+        return traces
+    calls = install_calibration_node(monkeypatch, comparison_traces)
     current_job = start(domain.infra, comparison)["task"]["state"]["active_job"]
     saved = domain.store.path(second, f"jobs/{job}/calibration-failure.json")
     if case == "local":
@@ -1251,6 +1262,61 @@ def test_sequential_pid_comparison_requires_verified_saturation_and_a_separate_r
         archived = target(owner=True)
         assert archived["calibration_observation"]["job_id"] == current_job and "proposal_template" not in archived
         assert archived["review_blocker"] == "review_pid_comparison" and domain.readiness(query, owner=True)["deployment_advice"]["preferred"] is None
+        assert archived["trial_blocker"] == "review_deployment_pid_limit"
+        if case in {"missing_pool", "missing_phases"}:
+            site_cap(640)
+            archived = target(owner=True)
+            assert archived["calibration_observation"]["job_id"] == current_job and "proposal_template" not in archived
+            assert archived["trial_blocker"] == ("verify_rank_state_pool" if case == "missing_pool" else "verify_phase_samples")
+            assert domain.readiness(query, owner=True)["deployment_advice"]["preferred"] is None
+            return
+        for ceiling in (384, 639):
+            site_cap(ceiling)
+            archived = target(selected=True, owner=True)
+            assert "calibration_observation" in archived, (ceiling, archived.get("review_blocker"), archived.get("trial_blocker"), list(archived))
+            assert archived["calibration_observation"]["job_id"] == current_job and archived["trial_blocker"] == "review_deployment_pid_limit"
+            assert "proposal_template" not in archived and domain.readiness(query, owner=True)["deployment_advice"]["preferred"] is None
+        site_cap(640)
+        def preferred():
+            return domain.readiness(query, owner=True)["deployment_advice"]["preferred"]
+        deployment = preferred()["proposal_template"]
+        assert deployment["plan"]["kind"] == "deploy_verify" and deployment["plan"]["performance_required"]
+        assert deployment["limits"] == review["limits"] and deployment["plan"]["serving"] == review["plan"]["serving"]
+        for key in ("machine_id", "gpu_ids", "model_asset", "image_asset", "deadline_seconds"):
+            assert deployment["plan"][key] == review["plan"][key]
+        assert {k: v for k, v in deployment["plan"]["workload"].items() if k != "requests_per_case"} == {
+            k: v for k, v in review["plan"]["workload"].items() if k != "requests_per_case"}
+        assert deployment["recommendation_evidence"]["calibration"] == {k: archived["calibration_observation"][k]
+                                                                      for k in ("job_id", "task_id", "evidence_sha256")}
+        assert not {"pid_limit_failure", "calibration_failure"}.intersection(deployment["recommendation_evidence"])
+        assert "proposal_template" not in target(selected=True, owner=True)
+        raw = domain.store.path(comparison["id"], f"jobs/{current_job}/result.json")
+        original = raw.read_bytes()
+        raw.write_bytes(original + b" ")
+        assert preferred() is None and "proposal_template" not in target(selected=True, owner=True)
+        with pytest.raises(ValueError):
+            resources.propose({**deployment, "request_id": "stale-pid-evidence"}, "new-deployment", owner=True)
+        raw.write_bytes(original)
+        task = activate_review_template(domain, "separate-deployment", deployment)
+        grant = resources.check_task(task, "start")
+        assert grant["id"] != comparison["plan"]["authorization_id"] and grant["limits"]["pid_limit"] == 640
+        assert "pid_limit_failure_sha256" not in grant
+        site_cap(639)
+        with pytest.raises(ValueError):
+            resources.check_task(task, "launch")
+        with pytest.raises(ValueError):
+            resources.trial_launch_devices(task, grant, observation, domain.assets.executor("node-0"))
+        site_cap(768)
+        deployment = preferred()["proposal_template"]
+        assert deployment["limits"]["pid_limit"] == 640
+        trial = activate_review_template(domain, "allowed-pid-deployment", deployment)
+        assert target(session_id="allowed-pid-deployment")["calibration_observation"]["job_id"] == current_job
+        assert "calibration_observation" not in target(session_id="unrelated")
+        run_calibrated_trial_fixture(domain, trial, monkeypatch)
+        reverify_calibration_image(domain, deployment["plan"]["image_asset"], "new-serving-registration")
+        assert preferred() is None and "calibration_observation" not in target(owner=True)
+        with pytest.raises(ValueError):
+            resources.propose({**deployment, "request_id": "different-image-record"}, "new-image-deployment", owner=True)
 
 
 def test_calibrated_trial_fences_changed_resources_protocol_and_evidence(reviewable_calibration, monkeypatch):

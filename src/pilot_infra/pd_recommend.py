@@ -716,18 +716,11 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
         blocked.add("register_server")
     measurement_plan = _calibration(service, calibration, targets, executors, images_by_node, namespace) if capacity else None
     if measurement_plan:
-        from .deployment_advice import calibrated_trial
         from .deployment_history import attach_calibration_observations
 
-        attach_calibration_observations(service, measurement_plan, observations, executors, matches, images_by_node,
-                                        owner=owner, session_id=session_id, pid_limit=request.calibration_pid_limit)
-        for target in measurement_plan["targets"]:
-            option, gap = calibrated_trial(target, matches[target["model_asset"]], observations[target["server_id"]], request.ttft_slo_ms)
-            if option:
-                options.append(option)
-            if gap:
-                target["trial_blocker"] = gap
-                blocked.add(gap)
+        options.extend(attach_calibration_observations(service, measurement_plan, observations, executors, matches, images_by_node,
+                       owner=owner, session_id=session_id, pid_limit=request.calibration_pid_limit, ttft_slo_ms=request.ttft_slo_ms))
+        blocked.update(target["trial_blocker"] for target in measurement_plan["targets"] if target.get("trial_blocker"))
     advice = advice_result(request, options, blocked, exploratory, hybrid_capacity=capacity, calibration=measurement_plan)
     weights = manifest_weight_bytes(signature["manifest"])
     if weights and not advice["preferred"]:

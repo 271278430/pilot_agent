@@ -434,7 +434,7 @@ class ResourceService:
 
     def calibration_review(self, server, plan, limits, assets, observation, evidence, *, owner=False, session_id=None, task_id=None):
         from .asset_service import AssetService
-        from .deployment_advice import calibrated_trial, single_node_candidates
+        from .deployment_advice import single_node_candidates
         from .deployment_history import apply_calibration_history
         from .distributed_contracts import DistributedReadiness
         from .fleet_transport import worker_current
@@ -475,18 +475,18 @@ class ResourceService:
             with self.store.db() as db:
                 db.execute("BEGIN")
                 try:
-                    apply_calibration_history(self, db, target, observation, executor, model, assets["image"], owner, session_id,
-                                              limits.get("pid_limit") if evidence.get("pid_limit_failure") else None, task_id)
+                    trial = apply_calibration_history(self, db, target, observation, executor, model, assets["image"], owner, session_id,
+                                                      limits.get("pid_limit") if evidence.get("pid_limit_failure") else None, task_id,
+                                                      ttft_slo_ms=plan.get("ttft_slo_ms"))
                 except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
                     raise ValueError("校准原件或其授权已变化，请重新生成建议") from error
             template = target.get("proposal_template")
         if reference and target:
-            trial, _ = calibrated_trial(target, model, observation, plan.get("ttft_slo_ms"))
             template = trial["proposal_template"] if trial else None
         if (not template or evidence != template["recommendation_evidence"] or limits != template["limits"]
                 or {**plan, "authorization_id": None} != InfraPlan.model_validate(template["plan"]).model_dump()):
             raise ValueError("校准方案、资源限额或执行器与当前推荐依据不匹配，请重新生成建议")
-        return trial
+        return trial if reference else None
 
     def trial_launch_devices(self, task, grant, observation, executor):
         from .deployment_comparison import approved_environment
@@ -496,6 +496,7 @@ class ResourceService:
         with self.store.db() as db:
             assets, limits, previous = approved_environment(db, task["id"], plan, self.clock())
             proposal = json.loads(db.execute("SELECT data FROM resource_proposals WHERE id=?", (grant["proposal_id"],)).fetchone()[0])
+        self.within_policy(server, plan, limits, observation)
         trial = self.calibration_review(server, plan, limits, assets, previous, proposal["recommendation_evidence"],
                                         owner=True, task_id=task["id"])
         self.check_calibration_capacity(server, plan, limits, assets, observation, executor, task_id=task["id"], trial=True)

@@ -386,6 +386,9 @@ def weight_loading_retry(service, db, target, observation, executor, model, imag
           AND json_extract(p.data,'$.recommendation_evidence.image_digest')=? AND json_extract(t.plan,'$.gpu_ids')=json(?)
           AND (? OR (p.root_session=? AND json_extract(t.state,'$.session_id')=p.root_session
                       AND EXISTS (SELECT 1 FROM bindings WHERE task_id=t.id AND session_id=p.root_session))
+               OR EXISTS (SELECT 1 FROM visible WHERE json_extract(proposal,'$.recommendation_evidence.calibration.task_id')=t.id
+                   AND json_extract(proposal,'$.recommendation_evidence.calibration.job_id')=o.id
+                   AND json_extract(proposal,'$.recommendation_evidence.calibration.evidence_sha256')=json_extract(o.data,'$.result.evidence_sha256'))
                OR EXISTS (SELECT 1 FROM resource_proposals retry JOIN resource_grants rg ON rg.proposal_id=retry.id
                    JOIN json_each('["calibration_failure","pid_limit_failure"]') ref
                    WHERE json_extract(retry.data,'$.recommendation_evidence.'||ref.value||'.task_id')=t.id
@@ -409,6 +412,8 @@ def weight_loading_retry(service, db, target, observation, executor, model, imag
         mode = old["serving"].get("weight_load_mode")
         previous_comparison = original_evidence.get("pid_limit_failure")
         expected_limits = {**limits, "pid_limit": source["limits"].get("pid_limit")} if previous_comparison else limits
+        if not previous_comparison and previous_comparison_task and pid_budget(limits.get("pid_limit")) < 512:
+            expected_limits = {k: v for k, v in limits.items() if k != "pid_limit"}
         if ({k: v for k, v in old["serving"].items() if k != "weight_load_mode"} != plan["serving"]
                 or any(old.get(k) != plan.get(k) for k in ("workload", "deadline_seconds", "max_tokens", "strategy", "engine_source_profile"))
                 or source["limits"] != expected_limits
@@ -492,7 +497,7 @@ def weight_loading_retry(service, db, target, observation, executor, model, imag
                 if not readback:
                     return
             selected = 640 if readback else pid_limit
-            if pid_reference["pid_limit"] != 512 or ceiling is not None and ceiling < 640:
+            if pid_reference["pid_limit"] != 512 or not readback and ceiling is not None and ceiling < 640:
                 target["review_blocker"] = "review_pid_limit"
                 return
             if selected != 640:
@@ -512,23 +517,36 @@ def weight_loading_retry(service, db, target, observation, executor, model, imag
         return retry
 
 
-def apply_calibration_history(service, db, target, observation, executor, model, image, owner, session_id, pid_limit=None, comparison_task_id=None):
+def apply_calibration_history(service, db, target, observation, executor, model, image, owner, session_id, pid_limit=None, comparison_task_id=None,
+                              *, ttft_slo_ms=None):
+    from .deployment_advice import calibrated_trial
+
     result = _calibration_result(service, db, target, observation, executor, owner, session_id)
-    if not result:
-        retry = weight_loading_retry(service, db, target, observation, executor, model, image, owner, session_id, pid_limit, comparison_task_id)
-        if retry:
-            target["proposal_template"] = retry
-            result = _calibration_result(service, db, target, observation, executor, owner, session_id)
+    try:
+        if not result:
+            retry = weight_loading_retry(service, db, target, observation, executor, model, image, owner, session_id, pid_limit, comparison_task_id)
+            if retry:
+                target["proposal_template"] = retry
+                result = _calibration_result(service, db, target, observation, executor, owner, session_id)
+        if result:
+            target["calibration_observation"] = result
+            pid_ceiling = None
+            if target["proposal_template"]["recommendation_evidence"].get("pid_limit_failure"):
+                pid_ceiling = service.registry.get(target["server_id"])["policy"].get("max_pid_limit")
+            option, gap = calibrated_trial(target, model, observation, ttft_slo_ms, max_pid_limit=pid_ceiling)
+            if gap:
+                target["trial_blocker"] = gap
+            return option
+    finally:
         if target.get("review_blocker") in {"review_weight_loading_retry", "review_pid_limit", "review_pid_headroom", "review_pid_comparison"}:
             target.pop("proposal_template", None)
-    if result:
-        target["calibration_observation"] = result
 
 
-def attach_calibration_observations(service, plan, observations, executors, models, images, *, owner=False, session_id=None, pid_limit=None):
+def attach_calibration_observations(service, plan, observations, executors, models, images, *, owner=False, session_id=None, pid_limit=None, ttft_slo_ms=None):
     targets = plan["targets"]
+    trials = []
     if not targets or owner is not True and not session_id:
-        return
+        return trials
     with service.store.db() as db:
         db.execute("BEGIN")
         for target in targets:
@@ -536,9 +554,12 @@ def attach_calibration_observations(service, plan, observations, executors, mode
                 continue
             node = target["server_id"]
             try:
-                apply_calibration_history(service, db, target, observations[node], executors[node], models[target["model_asset"]],
-                                          images[node, target["image_asset"]], owner, session_id, pid_limit)
+                trial = apply_calibration_history(service, db, target, observations[node], executors[node], models[target["model_asset"]],
+                                                  images[node, target["image_asset"]], owner, session_id, pid_limit, ttft_slo_ms=ttft_slo_ms)
+                if trial:
+                    trials.append(trial)
             except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, sqlite3.DatabaseError):
                 continue
     if all(not target.get("proposal_template") for target in targets):
         plan["execution_blockers"] = sorted({target["review_blocker"] for target in targets})
+    return trials

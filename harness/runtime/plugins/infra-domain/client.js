@@ -1425,6 +1425,7 @@ window.__ModuleLoader__.load({
         verify_pd_platform_backend:'为这组设备核验支持所选传输的 PD 站点后端。',select_pd_transport:'选择与两端设备及接入方式匹配的 PD 传输。'}
       const rayReviewStep='审阅 Ray 草稿，核验两端的专用网络与 GPU'
       const pidChecks={review_pid_limit:'核对设备链接失败原件和节点允许的 PID 上限',
+        review_deployment_pid_limit:'正式部署需要节点明确允许经过校准的 640 PID 配额',
         review_pid_headroom:'核验宿主机和原容器各父级的 PID 余量',
         review_pid_comparison:'查看已获批的 PID 配额对照任务与回执'}
       const deploymentExperiments=localizedMap({...pdBackendChecks,review_ray_site:rayReviewStep,
@@ -1768,6 +1769,7 @@ window.__ModuleLoader__.load({
       function calibratedTrial(row,advice,modelDigest){
         const proposal=row.proposal_template,plan=proposal?.plan,source=proposal?.recommendation_evidence?.calibration
         if(!calibrationSource(source)||row.engine!=='sglang'||row.nodes.length!==1||row.tensor_parallel_size!==row.total_gpus||
+           proposal.recommendation_evidence.calibration_failure||proposal.recommendation_evidence.pid_limit_failure||
            !matchesProposal(proposal,row.nodes[0],'deploy_verify',modelDigest)||!evidenceSha(proposal.recommendation_evidence.executor_binding_sha256)||
            plan.strategy!=='single'||plan.performance_required!==true||plan.serving?.context_length!==advice.context_length||
            row.mem_fraction_static!=null&&(!validMemoryFraction(row.mem_fraction_static)||row.mem_fraction_static!==(plan.serving.mem_fraction_static??.18))||

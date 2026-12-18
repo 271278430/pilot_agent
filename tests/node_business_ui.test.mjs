@@ -1714,6 +1714,8 @@ test('calibrated trials submit separate reviews and layout decisions stay tied t
       quality:{attempted:4,passed:4},cases:[sample]}}
   }
   const left=candidate([2],3),right=candidate([2,4],5),options=[left,right]
+  left.proposal_template.limits={...left.proposal_template.limits,pid_limit:640}
+  left.proposal_template.plan.serving={...left.proposal_template.plan.serving,weight_load_mode:'sequential'}
   const results=options.map(o=>{const b=o.observed_baseline;return {server_id:b.server_id,gpu_ids:b.gpu_ids,job_id:b.job_id,task_id:b.task_id,evidence_sha256:b.evidence_sha256,
     launch_job_id:b.launch_job_id,launch_evidence_sha256:b.launch_evidence_sha256,model_manifest_sha256:b.model_manifest_sha256,image_digest:b.image_digest,
     input_tokens:1024,output_tokens:48,peak_client_concurrency:2,attempted:4,successful:4,value:b.cases[0].gpu_seconds_per_success}})
@@ -1738,9 +1740,13 @@ test('calibrated trials submit separate reviews and layout decisions stay tied t
   btn('查看这份部署试跑申请').props.onClick();assert.equal(saved.root_session,'trial-root')
   const request=ui.calls.find(c=>c.op==='resource-propose')
   assert.deepEqual(request.payload.recommendation_evidence.calibration,source);assert.deepEqual(request.payload.plan.gpu_ids,[2])
+  assert.equal(request.payload.limits.pid_limit,640);assert.ok(text(ui.render()).includes('PID 640'))
   damage=true;await btn('保存比较结论').props.onClick();assert.ok(text(ui.render()).includes(tr('未能核对已保存的比较结论。')))
   damage=false;await btn('保存比较结论').props.onClick();assert.ok(text(ui.render()).includes(tr('比较结论已保存。')))
   const call=ui.calls.at(-1);assert.deepEqual(JSON.parse(JSON.stringify(call.payload)),{expected_sha256:report.evidence_sha256,query:{model_asset:'weights',server_ids:[],objective:'resource_efficiency'}})
+  left.proposal_template.recommendation_evidence.pid_limit_failure={...source,pid_limit:512}
+  await compare();assert.ok(!btn('提交部署试跑申请')&&!btn('查看这份部署试跑申请'))
+  delete left.proposal_template.recommendation_evidence.pid_limit_failure
   for(const [patch,expected] of [[{status:'awaiting_tests',reason:'awaiting_tests',tested_layouts:1},'请完成其余布局的独立验收后再次比较。'],
     [{status:'not_comparable',reason:'node_mismatch'},'实验节点或节点启动身份不同。'],[{status:'not_comparable',reason:'concurrency_unverified'},'客户端请求的重叠时段未能证明达到目标并发。'],
     [{results:[{...results[0],peak_client_concurrency:1},results[1]]},'比较结论与本次实测作业不一致。'],[{winner:null,reason:'tied'},'本批测量的最优值并列。'],
