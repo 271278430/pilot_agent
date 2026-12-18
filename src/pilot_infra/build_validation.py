@@ -376,5 +376,43 @@ def build_validation(task):
     return verdict
 
 
+def replay_bf16_results(db, task):
+    from .build_worker import business_evidence
+    from .store import digest
+
+    if (task.get("validation_template") != MUSA_BF16_RMS or all("business_evidence" in r for r in task.get("results", []))
+            or not trusted_template(task, {MUSA_BF16_RMS})):
+        return task
+    if not task.get("id") or not task.get("execution_scope"):
+        return task
+    scope = task.get("execution_scope")
+    candidates = {row["candidate_id"]: row for row in task["candidates"]}
+    results = list(task["results"])
+    for i, run in enumerate(results):
+        if "business_evidence" in run:
+            continue
+        steps, operation = run.get("steps"), run.get("operation_id")
+        if (not isinstance(steps, list) or len(steps) != 1 or not isinstance(steps[0], dict)
+                or steps[0].get("stage") != "operator_validation" or type(steps[0].get("exit_code")) is not int
+                or steps[0]["exit_code"] != 0 or not re.fullmatch(r"[0-9a-f]{32}", str(operation))
+                or run.get("gpu_execution") is not True or not benchmark_environment(run, scope) or scope["platform"] != "musa"
+                or run_validation(task, candidates.get(run.get("candidate_id")), run)["pipeline"] != "passed"):
+            continue
+        proof = business_evidence(steps[0])
+        if not proof or proof["protocol"] != "pilot-rmsnorm-musa-bf16-v1":
+            continue
+        row = db.execute("SELECT request_id,payload,result FROM build_operations WHERE id=? AND task_id=?",
+                         (operation, task["id"])).fetchone()
+        if not row or not row[2]:
+            continue
+        expected = {"task_id": task["id"], "candidate_id": run["candidate_id"], "request_id": row[0]}
+        try:
+            if json.loads(row[1]) == expected and digest(json.loads(row[2])) == digest(run):
+                results[i] = {**run, "business_evidence": proof}
+        except (ValueError, TypeError, RecursionError):
+            continue
+    return {**task, "results": results}
+
+
 def with_validation(task):
     return {**task, "validation": build_validation(task)}

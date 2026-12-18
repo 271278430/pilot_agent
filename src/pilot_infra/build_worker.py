@@ -380,6 +380,30 @@ def docker_run(argv, **kwargs):
     return result
 
 
+def business_evidence(step):
+    output = step.get("stdout") if isinstance(step, dict) else None
+    if not isinstance(output, str) or len(output) > 12000:
+        return None
+    try:
+        evidence = json.loads(output)
+    except (ValueError, RecursionError):
+        return None
+    if isinstance(evidence, dict) and isinstance(evidence.get("protocol"), str) and evidence["protocol"] in {
+        "pilot-http-metrics-contract-v1",
+        "pilot-rmsnorm-cuda-v1",
+        "pilot-rmsnorm-cuda-v2",
+        "pilot-rmsnorm-cuda-bf16-v1",
+        "pilot-swiglu-cuda-bf16-v1",
+        "pilot-rmsnorm-musa-v1",
+        "pilot-rmsnorm-musa-bf16-v1",
+        "pilot-cpu-profile-v1",
+        "pilot-gpu-profile-v1",
+        "pilot-pd-shared-storage-v1",
+    }:
+        return evidence
+    return None
+
+
 RUNNER = """import json,os,subprocess,time,shutil
 from pathlib import Path
 shutil.copytree('/input','/workspace',dirs_exist_ok=True)
@@ -602,21 +626,7 @@ def perform(action, root, task_id, args):
             result['benchmark_environment'] = environment
         if result.get("status") in {"completed", "failed"}:
             for step in result.get("steps", []):
-                try:
-                    evidence = json.loads(step.get("stdout", ""))
-                except (ValueError, TypeError):
-                    continue
-                if isinstance(evidence, dict) and evidence.get("protocol") in {
-                    "pilot-http-metrics-contract-v1",
-                    "pilot-rmsnorm-cuda-v1",
-                    "pilot-rmsnorm-cuda-v2",
-                    "pilot-rmsnorm-cuda-bf16-v1",
-                    "pilot-swiglu-cuda-bf16-v1",
-                    "pilot-rmsnorm-musa-v1",
-                    "pilot-cpu-profile-v1",
-                    "pilot-gpu-profile-v1",
-                    "pilot-pd-shared-storage-v1",
-                }:
+                if evidence := business_evidence(step):
                     result["business_evidence"] = evidence
         save(journal / "result.json", result)
         return result

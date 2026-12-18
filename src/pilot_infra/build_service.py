@@ -6,7 +6,7 @@ import os
 import re
 import shlex
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path, PurePosixPath
 
 import paramiko
@@ -24,7 +24,7 @@ from .build_contracts import (
     RecipeRetire,
     RecipeSave,
 )
-from .build_validation import with_validation
+from .build_validation import replay_bf16_results, with_validation
 from .registered_workbench import RegisteredWorkbench
 from .software_templates import (
     GPU_PROFILE_TEMPLATES,
@@ -225,13 +225,16 @@ class BuildService:
                 raise ValueError("Invalid bounded build step")
         return profile
 
-    def present(self, task, profiles=None):
+    def present(self, task, profiles=None, db=None):
         if "pipeline_stages" not in task:
             snapshot = self.root / ".local/build-executors" / (task["id"] + ".json")
             if snapshot.is_file():
                 profile = json.loads(snapshot.read_text(encoding="utf-8"))["profile"]
                 if digest(profile) == task["profile_digest"]:
                     task = {**task, "pipeline_stages": [s["stage"] for s in profile["steps"]]}
+        if task.get("validation_template") == MUSA_BF16_RMS and any("business_evidence" not in r for r in task["results"]):
+            with (nullcontext(db) if db is not None else self.store.db()) as connection:
+                task = replay_bf16_results(connection, task)
         result = with_validation(task)
         profile = result['validation'].get('gpu_profile') or {}
         experiment = profile.get('next_experiment') or {}
@@ -265,7 +268,7 @@ class BuildService:
         ]
         with self.store.db() as db:
             tasks = [
-                self.present(json.loads(r[0]), recipes)
+                self.present(json.loads(r[0]), recipes, db)
                 for r in db.execute("SELECT data FROM build_tasks ORDER BY rowid DESC")
             ]
         return {

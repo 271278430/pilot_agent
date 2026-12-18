@@ -506,17 +506,20 @@ def test_registered_operator_review_launch_and_rollback_on_missing_execution(tmp
         workbench = operator_benchmark(shape, MUSA_BF16_RMS) if bf16 else operator_benchmark(template="rmsnorm_musa")
         workbench["files"]["kernel.py"] = changed["engine_source"]["files"][MODULE]
         scope = {"image_digest": changed["image_digest"], "platform": "musa", "gpu_ids": [0], "server_id": "node-0"}
-        workbench["execution_scope"] = scope
+        workbench.update(id=build_id, execution_scope=scope)
         result = workbench["results"][0]
         result.update(operation_id=uuid.uuid4().hex, benchmark_environment={"image_digest": scope["image_digest"], "platform": "musa",
                       "gpu_id": 0, "device": observation["gpus"][0]["uuid"], "driver": observation["gpus"][0]["driver"]})
+        if bf16:
+            result["steps"][0]["stdout"] = json.dumps(result.pop("business_evidence"))
         workbench["results"].append({**deepcopy(result), "operation_id": uuid.uuid4().hex})
         BuildService(tmp_path)
         with infra.store.db() as db:
             db.execute("INSERT INTO build_tasks VALUES(?,?,?,?)", (build_id, uuid.uuid4().hex, None, json.dumps(workbench)))
             for result in workbench["results"]:
+                request = {"task_id": build_id, "candidate_id": "c1", "request_id": uuid.uuid4().hex}
                 db.execute("INSERT INTO build_operations VALUES(?,?,?,?,?)",
-                           (result["operation_id"], build_id, uuid.uuid4().hex, json.dumps({"candidate_id": "c1"}), json.dumps(result)))
+                           (result["operation_id"], build_id, request["request_id"], json.dumps(request), json.dumps(result)))
         domain = OptimizationService(infra)
         if bf16:
             profile = domain.dispatch("inspect", {"task_id": task["id"], "profile_job_id": baseline}, owner=True)

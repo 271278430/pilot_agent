@@ -50,23 +50,31 @@ def test_guest_cannot_mount_host_control_or_gpu_devices(tmp_path):
     assert args[args.index("--runtime") + 1] == "runc"
 
 
-def test_operator_worker_records_admitted_device_and_halts_on_changed_gpu(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("platform", "protocol"), [("cuda", "pilot-rmsnorm-cuda-bf16-v1"), ("musa", "pilot-rmsnorm-musa-bf16-v1")])
+def test_operator_worker_records_admitted_device_and_halts_on_changed_gpu(tmp_path, monkeypatch, platform, protocol):
     root, identity, profile = owned(tmp_path)
-    uuid = 'GPU-' + 'a' * 36
-    profile.update(kind='operator', platform='cuda', gpu_ids=[3], gpu_uuids=[uuid])
+    uuid = 'GPU-' + 'a' * 36 if platform == "cuda" else "0000:02:00.0"
+    if platform == "musa":
+        def bindings(ids, templates, *, expected_pci):
+            assert ids == [3] and expected_pci == {3: uuid}
+            return {"groups": [], "devices": ["/dev/mtgpu.3"], "visible_ids": ["3"]}
+        monkeypatch.setattr(worker, "musa_device_bindings", bindings)
+    profile.update(kind='operator', platform=platform, gpu_ids=[3], gpu_uuids=[uuid])
     (root / 'profile.json').write_text(json.dumps(profile), encoding='utf-8')
     worker.perform('freeze', root, identity, {'candidate_id': 'c1'})
     launches = []
 
     def docker(argv, **kwargs):
         launches.append(argv)
-        return SimpleNamespace(returncode=0, stdout='{"passed":true,"steps":[]}', stderr='')
+        step = {"stage": "operator_validation", "stdout": json.dumps({"protocol": protocol}), "exit_code": 0}
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"passed": True, "steps": [step]}), stderr="")
 
     monkeypatch.setattr(worker, 'docker_run', docker)
     device = {'index': 3, 'uuid': uuid, 'driver': 'fixture-version'}
     request = {'candidate_id': 'c1', 'operation_id': 'c' * 32, 'observed_devices': [device]}
     result = worker.perform('run', root, identity, request)
-    assert result['benchmark_environment'] == {'image_digest': profile['image_digest'], 'platform': 'cuda',
+    assert result['business_evidence'] == {"protocol": protocol}
+    assert result['benchmark_environment'] == {'image_digest': profile['image_digest'], 'platform': platform,
                                                 'gpu_id': 3, 'device': uuid, 'driver': 'fixture-version'}
     assert worker.perform('inspect', root, identity, {'operation_id': request['operation_id']}) == result
     request.update(operation_id='d' * 32, observed_devices=[{**device, 'uuid': 'different'}])

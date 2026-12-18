@@ -226,6 +226,49 @@ def test_musa_bf16_verifier_rejects_unbound_or_emulated_devices(monkeypatch, dev
         verify(64, 2048, "musa")
 
 
+@pytest.mark.parametrize("changed", [None, "operation", "request", "missing", "failed", "steps", "stdout", "scope", "checks", "protocol"])
+def test_archived_musa_bf16_stdout_binds_the_reviewed_operation_without_rewriting_it(tmp_path, changed):
+    from pilot_infra.build_service import BuildService
+
+    service = BuildService(tmp_path)
+    task_id, operation = "e" * 32, "d" * 32
+    image = "sha256:" + "a" * 64
+    task = candidate([64, 2048], MUSA_BF16_RMS)
+    task.update(id=task_id, execution_scope={"gpu_ids": [1], "platform": "musa", "image_digest": image})
+    run = task["results"][0]
+    run.update(operation_id=operation, benchmark_environment={"platform": "musa", "gpu_id": 1, "image_digest": image,
+                                                               "device": "fixture-device", "driver": "fixture-driver"})
+    proof = run.pop("business_evidence")
+    if changed == "protocol":
+        proof["protocol"] = "pilot-rmsnorm-cuda-bf16-v1"
+    step = run["steps"][0]
+    step["stdout"] = json.dumps(proof)
+    if changed == "failed":
+        step["exit_code"] = 1
+    if changed == "steps":
+        run["steps"].append(dict(step))
+    if changed == "stdout":
+        step["stdout"] = step["stdout"][:-10]
+    if changed == "scope":
+        task["execution_scope"]["gpu_ids"] = [3]
+    if changed == "checks":
+        run["checks_manifest"] = {**run["checks_manifest"], "verify.py": "f" * 64}
+    payload = {"task_id": task_id, "candidate_id": "c2" if changed == "request" else "c1", "request_id": "readback-original"}
+    raw = json.dumps(task)
+    original = json.dumps({**run, "passed": False} if changed == "operation" else run)
+    with service.store.db() as db:
+        db.execute("INSERT INTO build_tasks VALUES(?,?,?,?)", (task_id, "fixture-build", None, raw))
+        if changed != "missing":
+            db.execute("INSERT INTO build_operations VALUES(?,?,?,?,?)", (operation, task_id, payload["request_id"], json.dumps(payload), original))
+    result = service.task(task_id)
+    assert (result["validation"]["gpu_numerical"] == "passed") == (changed is None)
+    assert result["validation"]["inference_service"] == "not_validated"
+    with service.store.db() as db:
+        assert db.execute("SELECT data FROM build_tasks WHERE id=?", (task_id,)).fetchone()[0] == raw
+        if changed != "missing":
+            assert db.execute("SELECT result FROM build_operations WHERE id=?", (operation,)).fetchone()[0] == original
+
+
 @pytest.mark.parametrize("defect", ["custom_check", "wrong_check_hash", "custom_stage", "no_gpu", "old_protocol",
                                    "false_correctness", "missing_extra", "nan_error", "duplicate_shape"])
 def test_no_numerical_verdict_for_unbound_or_incomplete_evidence(defect):

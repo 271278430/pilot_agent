@@ -330,18 +330,19 @@ def profile_service(engine, identity, guard, workload, vocabulary):
 
 
 def validated_operator(db, build_id, task, image):
-    from .build_validation import build_validation
+    from .build_validation import build_validation, replay_bf16_results
     from .deployment_comparison import require
 
     require(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='build_tasks'").fetchone(), "operator_build_not_found")
     row = db.execute("SELECT data FROM build_tasks WHERE id=?", (build_id,)).fetchone()
     require(row, "operator_build_not_found")
-    build = json.loads(row[0])
+    original = json.loads(row[0])
+    build = replay_bf16_results(db, original)
     validation = build_validation(build)
     require(validation.get("operator_retest") == "reproduced" and validation.get("gpu_numerical") == "passed", "operator_retest_missing")
     frozen = next(c for c in build["candidates"] if c["candidate_id"] == validation["candidate_id"])
     results = [r for r in build["results"] if r["candidate_id"] == frozen["candidate_id"]][-2:]
-    for result in results:
+    for result in [r for r in original["results"] if r["candidate_id"] == frozen["candidate_id"]][-2:]:
         op = db.execute("SELECT result FROM build_operations WHERE id=? AND task_id=?", (result["operation_id"], build_id)).fetchone()
         require(op and json.loads(op[0]) == result, "operator_build_receipt_changed")
     scope = build["execution_scope"]
