@@ -135,3 +135,47 @@ def test_missing_host_stream_parser_returns_an_actionable_diagnostic(monkeypatch
     with pytest.raises(operator_trace.TraceEvidenceError) as failure:
         stream_trace.ranking_trace(io.BytesIO(), 1024)
     assert failure.value.diagnostic == {"code": "parser_unavailable"}
+
+
+@pytest.mark.parametrize(("ranks", "worlds", "kernels", "expected", "status"), [
+    ([1, 0], [2, 2], [1, 2], 2, "compute_kernels_observed"),
+    ([1, 0], [2, 2], [1, 0], 2, "compute_kernels_missing"),
+    ([0, 0], [2, 2], [1, 2], 2, "rank_coverage_unverified"),
+    ([0], [2], [1], 2, "rank_coverage_unverified"),
+    ([0, 1], [1, 2], [1, 2], 2, "rank_coverage_unverified"),
+    ([None, None], [None, None], [2, 1], 2, "rank_coverage_unverified"),
+])
+def test_service_compute_coverage_requires_a_timed_device_kernel_on_every_bound_rank(tmp_path, ranks, worlds, kernels, expected, status):
+    traces = []
+    for i, (rank, world, count) in enumerate(zip(ranks, worlds, kernels, strict=True)):
+        events = [{"cat": c, "ph": "X", "name": n, "dur": 3} for c, n in [
+            ("privateuse1_runtime", "musaLaunchKernel"), ("privateuse1_driver", "musaDriverGetVersion"),
+            ("gpu_user_annotation", "forward"), ("cpu_op", "aten::mm"), ("gpu_memcpy", "copy")]]
+        events.extend([{"cat": "kernel", "ph": "X", "name": "device_matmul", "dur": 2}] * count)
+        document = {"traceEvents": events}
+        if rank is not None:
+            document["distributedInfo"] = {"rank": rank, "world_size": world}
+        path = tmp_path / f"rank-{i:02}.json.gz"
+        path.write_bytes(gzip.compress(json.dumps(document).encode()))
+        report = stream_trace.offline_ranking(path)
+        assert report["compute_kernel_observed_in_file"] is bool(count)
+        assert report["activity"]["host_kernel_launches"] == report["activity"]["gpu_annotations"] == report["activity"]["transfers"] == 1
+        assert report["summary"]["kernel_events"] == count
+        counts = operator_trace.activity_counts()
+        assert operator_trace.summarize_document(document, 10, activity=counts) == report["summary"]
+        assert counts == report["activity"]
+        traces.append({"file": path.name, **report})
+    coverage = operator_trace.kernel_coverage(traces, expected)
+    assert coverage["status"] == status
+    if status == "compute_kernels_missing":
+        assert coverage["next_step"] == "profile_known_device_kernel" and "correlation ID" in coverage["next_action"]
+
+
+def test_host_launches_and_annotations_only_remain_inspectable_without_device_time(tmp_path):
+    path = tmp_path / "single.json"
+    path.write_text(json.dumps({"traceEvents": [{"cat": cat, "ph": "X", "name": name, "dur": 83} for cat, name in
+                              [("cuda_runtime", "cudaLaunchKernel"), ("user_annotation", "forward")]]}))
+    review = stream_trace.offline_ranking(path)
+    assert review["compute_kernel_observed_in_file"] is False
+    assert review["summary"]["event_duration_us"] == 0 and not review["summary"]["top"]
+    assert review["activity"]["host_kernel_launches"] == review["activity"]["user_annotations"] == 1

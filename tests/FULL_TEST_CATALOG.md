@@ -226,7 +226,7 @@ Python 测试脚本：166；Node 测试脚本：24；辅助脚本：11。
 - [test_business_boundaries.py](../agent_checks/test_business_boundaries.py)：2 个测试定义；Exercise business admission without contacting any machine or GPU.
 - [test_expert_settlement.py](../agent_checks/test_expert_settlement.py)：1 个测试定义；Check native expert completion and domain settlement without real devices.
 - [test_localization.py](../agent_checks/test_localization.py)：2 个测试定义；Product translations cover maintained catalogues without translating user data.
-- [test_operator_trace.py](../agent_checks/test_operator_trace.py)：8 个测试定义；GPU trace aggregation is bounded and does not equate duration with wall time.
+- [test_operator_trace.py](../agent_checks/test_operator_trace.py)：10 个测试定义；GPU trace aggregation is bounded and does not equate duration with wall time.
 - [test_operator_validation.py](../agent_checks/test_operator_validation.py)：17 个测试定义；Built-in operator verdicts require bound checks and consistent measurements.
 - [test_pd_accept.py](../agent_checks/test_pd_accept.py)：2 个测试定义；Real sockets exercise listener overload and recovery without remote hosts.
 - [test_pd_bridge.py](../agent_checks/test_pd_bridge.py)：9 个测试定义；Frame routing and control-channel isolation using real socket pairs.

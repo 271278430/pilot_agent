@@ -163,6 +163,8 @@ Linux 管理员可从同一固定运行包为站点已有的控制、观察与�
 
 第 23 项已接通大型服务 trace 的热点定位。正式采样的 gzip 单文件解压超过 16 MiB 时，Host 分块统计各 rank 的内核、复制和清零事件，保留调用数、累计时长和原件摘要。每任务最多解析 256 MiB，每份最多 100 万条事件。任一 rank 使用此模式时，算子替换仍须另行取得输入、源码和设备调用证据。单文件可用 `python -m pilot_infra.operator_trace FILE --service-ranking` 离线复算。现有回归用合成的 100,001 条设备事件核对排行，并覆盖正式作业读回和越限拒绝。[流式复算回归](../agent_checks/test_operator_trace.py) · [作业回归](../tests/test_operator_experiment.py)
 
+第 23 项按获批 GPU 布局逐 rank 核对设备计算内核时长。多卡采样核对每份原件自报的 rank 和 world_size，单卡支持唯一原件。主机发射、设备传输和 GPU 注解分别计数。对历史作业保留当时的门槛结果，当前交付与优化采用原件复核结论。S5000 一次固定请求的归档含 13 次主机到设备复制，累计 16.263 µs，设备计算内核为 0；当前复核结果为缺少计算计时。可在相同镜像、设备上用已知算子检查设备计时与关联 ID，再决定是否重测服务。[复核实现](../src/pilot_infra/service_profile.py) · [逐 rank 回归](../agent_checks/test_operator_trace.py)
+
 ## 在线服务
 
 | 编号 | 功能 | 当前状态与依据 | 验收出口 |

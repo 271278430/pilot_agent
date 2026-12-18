@@ -12,6 +12,7 @@ MAX_TRACE_BYTES = 16 * 1024 * 1024
 MAX_EVENTS = 100_000
 MAX_GROUPS = 4096
 GPU_CATEGORIES = {"kernel", "gpu_memcpy", "gpu_memset"}
+KERNEL_CHECK = "Profile a known compute operator on the same image and GPU. Check for a device kernel duration and a matching correlation ID before repeating the service profile."
 
 
 class TraceEvidenceError(ValueError):
@@ -56,28 +57,73 @@ def summarize_trace(path, top=20):
     return summarize_document(document, top)
 
 
-def summarize_document(document, top):
+def summarize_document(document, top, *, activity=None):
     events = document.get("traceEvents") if isinstance(document, dict) else None
     if not isinstance(events, list):
         raise TraceEvidenceError("missing_events", "Trace events are missing")
     if len(events) > MAX_EVENTS:
         raise TraceEvidenceError("event_limit", "Trace exceeds the event limit", MAX_EVENTS)
-    result = gpu_ranking(events, top)
+    if activity is not None:
+        info = document.get("distributedInfo")
+        if "distributedInfo" in document:
+            for key in ("rank", "world_size"):
+                value = info.get(key) if isinstance(info, dict) else None
+                activity[key] = value if type(value) is int and 0 <= value <= 2**31 else None
+    result = gpu_ranking(events, top, activity=activity)
     shapes = observed_operator_shapes(events, {r["name"] for r in result["top"] if r["category"] == "kernel"})
     if shapes:
         result["operator_shapes"] = shapes
     return result
 
 
-def gpu_ranking(events, top, *, name_limit=512, group_name_bytes=None):
+def activity_counts():
+    return dict.fromkeys(("cpu_ops", "runtime_calls", "driver_calls", "host_kernel_launches", "user_annotations", "gpu_annotations", "transfers"), 0)
+
+
+def observe_host_event(activity, category, name):
+    if category == "cpu_op":
+        activity["cpu_ops"] += 1
+    elif category in {"cuda_runtime", "privateuse1_runtime", "hip_runtime", "cuda_driver", "privateuse1_driver", "hip_driver"}:
+        activity["runtime_calls" if category.endswith("_runtime") else "driver_calls"] += 1
+        if isinstance(name, str) and name.startswith(("musaLaunchKernel", "cudaLaunchKernel", "cuLaunchKernel", "hipLaunchKernel")):
+            activity["host_kernel_launches"] += 1
+    elif category in {"user_annotation", "gpu_user_annotation"}:
+        activity["gpu_annotations" if category == "gpu_user_annotation" else "user_annotations"] += 1
+
+
+def kernel_coverage(traces, expected):
+    ranks = []
+    for trace in traces:
+        summary = trace.get("summary") or {}
+        activity = trace.get("activity") or {}
+        rank, world = activity.get("rank"), activity.get("world_size")
+        if expected == 1 and len(traces) == 1 and "rank" not in activity and "world_size" not in activity:
+            rank, world = 0, 1
+        bound = type(rank) is int and type(world) is int and world == expected and 0 <= rank < expected
+        count = summary.get("kernel_events")
+        ranks.append({"file": trace.get("file"), "rank": rank if bound else None,
+                      "kernel_events": count if type(count) is int and count >= 0 else None})
+    complete = type(expected) is int and 1 <= expected <= 8 and len(ranks) == expected and {r["rank"] for r in ranks} == set(range(expected))
+    result = {"expected_ranks": expected, "ranks": ranks}
+    if not complete:
+        return {**result, "status": "rank_coverage_unverified", "next_step": "verify_rank_metadata"}
+    if not all(r["kernel_events"] for r in ranks):
+        return {**result, "status": "compute_kernels_missing", "next_step": "profile_known_device_kernel", "next_action": KERNEL_CHECK}
+    return {**result, "status": "compute_kernels_observed"}
+
+
+def gpu_ranking(events, top, *, name_limit=512, group_name_bytes=None, activity=None):
     totals = {}
     skipped = 0
     names_size = 0
     for event in events:
-        if (not isinstance(event, dict) or not isinstance(event.get("cat"), str)
-                or event["cat"] not in GPU_CATEGORIES or event.get("ph") != "X"):
+        if not isinstance(event, dict) or not isinstance(event.get("cat"), str) or event.get("ph") != "X":
             continue
         name, duration, category = event.get("name"), event.get("dur"), event["cat"]
+        if category not in GPU_CATEGORIES:
+            if activity is not None:
+                observe_host_event(activity, category, name)
+            continue
         if (not isinstance(name, str) or not name.strip() or len(name) > name_limit
                 or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
                 or type(duration) not in {int, float} or not 0 < duration <= 1e15):
@@ -93,11 +139,13 @@ def gpu_ranking(events, top, *, name_limit=512, group_name_bytes=None):
                     raise TraceEvidenceError("group_name_limit", "Trace exceeds the kernel name byte budget", group_name_bytes)
             totals[key] = {"category": category, "name": name, "count": 0, "total_us": 0.0}
         row = totals[key]
+        if activity is not None and category != "kernel":
+            activity["transfers"] += 1
         row["count"] += 1
         row["total_us"] += duration
         if not math.isfinite(row["total_us"]):
             raise ValueError("Trace duration is out of range")
-    if not totals:
+    if not totals and (activity is None or skipped or not any(activity.get(key) for key in ("cpu_ops", "runtime_calls", "driver_calls", "user_annotations", "gpu_annotations"))):
         raise TraceEvidenceError("no_gpu_events", "No valid GPU duration events in trace")
     total = math.fsum(row["total_us"] for row in totals.values())
     if not math.isfinite(total):

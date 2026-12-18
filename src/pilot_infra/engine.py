@@ -777,7 +777,7 @@ class SGLangEngine:
         slo = plan.get("ttft_slo_ms")
         target = target_assessment(cases, complete, slo)
         perf = complete and (slo is None or target["status"] == "passed")
-        profile_passed = bool(profile and profile_gate(profile, self.candidate))
+        profile_passed = bool(profile and profile_gate(profile, self.candidate, len(plan["gpu_ids"])))
         return {
             "protocol": benchmark.quality_protocol(workload, self.image.get("engine")),
             **({"quality_set": benchmark.quality_scope(workload)} if custom else {}),

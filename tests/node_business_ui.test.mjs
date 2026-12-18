@@ -2959,6 +2959,31 @@ test('large service traces show verified per-rank counts and durations without o
   assert.ok(!nodes(tree).some(n=>n.type==='h4'))
  }
 })
+test('service profile qualification distinguishes a legacy passing gate from transfers and host launches',async()=>{
+ const task='a'.repeat(32),job='c'.repeat(32)
+ const record={task_id:task,job_id:job,status:'verified_service_profile',request_id:'r',analysis_scope:'pilot-gpu-duration-ranking-v1',
+  recorded_operator_gate:true,operator_gate_qualified:false,compute_coverage:{status:'compute_kernels_missing',next_step:'profile_known_device_kernel'},
+  traces:[{file:'rank-00.json.gz',activity:{transfers:13,host_kernel_launches:61,gpu_annotations:2},
+   summary:{kernel_events:0,top:[{category:'gpu_memcpy',name:'copy',count:13,total_us:16.263}]}}]}
+ for(const lang of ['zh','en']){
+  const ui=fixture(()=>({ok:true,value:record}),'ServiceProfileEvidence',{taskId:task,sessionId:'root',jobs:[{job_id:job,candidate_id:'c1'}]},lang)
+  await nodes(ui.render()).find(n=>n.type==='button').props.onClick()
+  const tree=ui.render(),visible=nodes(tree).filter(n=>n.type==='p').map(text).join(' ')
+  assert.match(visible,lang==='en'?/Device compute kernel timing is missing/:/采样缺少设备计算内核计时/)
+  assert.match(visible,lang==='en'?/Recorded profile gate · Pass · Current profile qualification · failed/:/原作业采样门槛 · 通过 · 按当前规则复核 · 未通过/)
+  assert.match(visible,lang==='en'?/Device compute kernels 0 · Device transfers 13 · Host kernel launches 61 · GPU annotations 2/:/设备计算内核 0 · 设备传输 13 · 主机内核发射 61 · GPU 注解事件 2/)
+  assert.match(visible,lang==='en'?/same image and GPU.*correlation ID/:/同一镜像和设备.*关联 ID/)
+  assert.doesNotMatch(visible,/Use this ranking to locate hotspots|该排名用于定位热点/)
+  assert.match(nodes(tree).filter(n=>n.type==='li').map(text).join(' '),/copy · ×13 · 16.263 µs/)
+  const {group}=onlinePDCase()
+  for(const [reason,zh,en] of [['profile_review_required','原服务采样待复核','The original service profile needs review'],
+                              ['profile_retest_required','缺少计算内核证据，请重新验收','Compute kernel evidence is missing. Retest the service']]){
+   const members=group.members.map(m=>({...m,reason}))
+   const panel=fixture(()=>{},'ServiceControlPanel',{service:{...group,members},tasks:[],act:()=>{}},lang)
+   assert.ok(nodes(panel.render()).filter(n=>n.type==='li').map(text).some(line=>line.includes(lang==='en'?en:zh)))
+  }
+ }
+})
 test('a BF16 hotspot with incomplete arguments explains the missing evidence in both languages',async()=>{
  const task='a'.repeat(32),job='b'.repeat(32)
  const reasons=[
