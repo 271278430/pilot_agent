@@ -194,6 +194,7 @@
 | [speculative_decoding.py](speculative_decoding.py) | 核对固定 SGLang 版本的 NGRAM 参数与逐请求草稿计数。 |
 | [stack_catalog.py](stack_catalog.py) | Evidence-labelled hard filtering; a vendor label never proves execution. |
 | [store.py](store.py) | Transactional business state; full conversations remain in official Sessions. |
+| [stream_trace.py](stream_trace.py) | 分块读取受限的大型服务 trace，按设备事件时长统计热点。 |
 | [swiglu_bf16_check.py](swiglu_bf16_check.py) | 在原生支持 BF16 的 CUDA 卡上，将 SwiGLU 候选及 SGLang 原算子对照 FP64 参考，再对二者交替计时。 |
 | [usage_guide.json](usage_guide.json) | 业务入口、步骤和权限说明的同源目录。 |
 | [usage_guide.py](usage_guide.py) | One business guide shared by the settings page and generated Markdown. |

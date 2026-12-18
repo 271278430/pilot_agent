@@ -7,7 +7,6 @@ import json
 import math
 import os
 import re
-import stat
 import time
 import zlib
 from bisect import bisect_right
@@ -17,7 +16,7 @@ import httpx
 
 from repopilot.storage import atomic_json
 
-from . import benchmark
+from . import benchmark, stream_trace
 from .engine_source import artifact_path
 from .inference_http import GenerationStream
 from .operator_trace import (
@@ -25,6 +24,7 @@ from .operator_trace import (
     TraceEvidenceError,
     observed_operator_shapes,
     summarize_document,
+    trace_bytes,
 )
 from .software_templates import (
     BF16_RMS,
@@ -223,27 +223,29 @@ def rmsnorm_calls(events, root, modules):
     return list(found.values()), incomplete
 
 
-def trace_contents(path, module_paths=(), *, remote=False, primary_inputs=False):
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= MAX_TRACE_BYTES:
-        raise ValueError("Trace file is outside the admitted scope")
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
-    with os.fdopen(fd, "rb") as stream:
-        if not os.path.samestat(info, os.fstat(stream.fileno())):
-            raise ValueError("Trace file changed")
-        content = stream.read(MAX_TRACE_BYTES + 1)
-    if len(content) != info.st_size:
-        raise ValueError("Trace size changed")
+def trace_contents(path, module_paths=(), *, remote=False, primary_inputs=False, expanded_budget=None):
+    content = trace_bytes(path, MAX_TRACE_BYTES)
     with ExitStack() as stack:
         source = io.BytesIO(content)
         if path.suffix == ".gz":
             source = stack.enter_context(gzip.GzipFile(fileobj=source))
         try:
-            data = source.read(MAX_TRACE_BYTES + 1)
+            limit = min(MAX_TRACE_BYTES, expanded_budget[0]) if expanded_budget is not None else MAX_TRACE_BYTES
+            data = source.read(limit + 1)
+            if expanded_budget is not None and len(data) > expanded_budget[0]:
+                raise TraceEvidenceError("uncompressed_byte_limit", "Trace exceeds the expanded byte budget", stream_trace.MAX_EXPANDED_BYTES)
+            if expanded_budget is not None and len(data) > MAX_TRACE_BYTES and path.suffix == ".gz":
+                del data
+                source.seek(0)
+                ranked = stream_trace.ranking_trace(source, expanded_budget[0])
+                expanded_budget[0] -= ranked["expanded_bytes"]
+                return {"sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content), **ranked}
         except (EOFError, gzip.BadGzipFile, zlib.error) as error:
             raise TraceEvidenceError("invalid_compression", "Invalid compressed service trace") from error
     if len(data) > MAX_TRACE_BYTES:
         raise TraceEvidenceError("uncompressed_byte_limit", "Trace exceeds the uncompressed size limit", MAX_TRACE_BYTES)
+    if expanded_budget is not None:
+        expanded_budget[0] -= len(data)
     try:
         doc = json.loads(data)
     except (ValueError, RecursionError) as error:
@@ -280,7 +282,7 @@ def trace_contents(path, module_paths=(), *, remote=False, primary_inputs=False)
     return {"sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content), "summary": summary, "observed_run_modules": sorted(observed), **linked}
 
 
-def collect_traces(directory, module_paths=(), *, remote=False, primary_inputs=False):
+def collect_traces(directory, module_paths=(), *, remote=False, primary_inputs=False, allow_ranking=False):
     directory = artifact_path(directory)
     if directory.is_symlink() or not directory.is_dir():
         raise ValueError("Profile directory changed")
@@ -293,7 +295,9 @@ def collect_traces(directory, module_paths=(), *, remote=False, primary_inputs=F
             raise ValueError("Profile exceeds the rank trace file limit")
     if not files:
         raise ValueError("Engine produced no trace files")
-    return [{"file": path.name, **trace_contents(path, module_paths, remote=remote, primary_inputs=primary_inputs)} for path in sorted(files)]
+    expanded = [stream_trace.MAX_EXPANDED_BYTES] if allow_ranking else None
+    return [{"file": path.name, **trace_contents(path, module_paths, remote=remote, primary_inputs=primary_inputs, expanded_budget=expanded)}
+            for path in sorted(files)]
 
 
 def profiled_modules(candidate):
@@ -302,7 +306,14 @@ def profiled_modules(candidate):
     return [recipe["module"]] if recipe.get("backend") == "sglang-node-module" else source.get("changed_files", [])
 
 
+def profile_gate(profile, candidate):
+    return profile["status"] == "captured" and ("analysis_scope" not in profile
+            or profile["analysis_scope"] == stream_trace.PROTOCOL and not profiled_modules(candidate))
+
+
 def operator_inputs(traces, template):
+    if any(trace.get("analysis_scope") == stream_trace.PROTOCOL for trace in traces):
+        return
     dtypes = {"half": "torch.float16", "c10::half": "torch.float16", "float16": "torch.float16", "torch.float16": "torch.float16",
               "bfloat16": "torch.bfloat16", "c10::bfloat16": "torch.bfloat16", "torch.bfloat16": "torch.bfloat16"}
     for trace in traces:
@@ -492,7 +503,7 @@ def profile_service(engine, identity, guard, workload, vocabulary):
             except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
                 return trace_failure(descriptor, remote, "download", exc)
     try:
-        traces = collect_traces(directory, modules, remote=remote)
+        traces = collect_traces(directory, modules, remote=remote, allow_ranking=True)
         if remote and not public_trace_labels(traces):
             raise TraceEvidenceError("unsupported_labels", "Unsupported remote service trace labels")
     except (OSError, ValueError, EOFError, RecursionError, zlib.error) as exc:
@@ -500,7 +511,8 @@ def profile_service(engine, identity, guard, workload, vocabulary):
             for item in files:
                 (directory / item["file"]).unlink(missing_ok=True)
         return trace_failure(descriptor, remote, "parse", exc)
-    return {**descriptor, "status": "captured", "sample": sample, "input_length": length, "input_payload_sha256": digest(payload),
+    return {**descriptor, "status": "captured", **({"analysis_scope": stream_trace.PROTOCOL} if any("analysis_scope" in t for t in traces) else {}),
+            "sample": sample, "input_length": length, "input_payload_sha256": digest(payload),
             "output_tokens": workload["max_new_tokens"], "traces": traces, "scope": "service_window"}
 
 
@@ -619,9 +631,12 @@ def review_profile(infra, db, task, job, build_id):
                 for r in other), "profile_request_reused")
     source = candidate.get("engine_source") or {}
     directory = infra.store.path(tid, f"candidates/{candidate['id']}/container-state/profile-{job}")
-    traces = collect_traces(directory, profiled_modules(candidate), remote=remote, primary_inputs=True)
+    ranking_only = profile.get("analysis_scope") == stream_trace.PROTOCOL
+    require("analysis_scope" not in profile or ranking_only, "profile_changed")
+    traces = collect_traces(directory, profiled_modules(candidate), remote=remote, primary_inputs=not ranking_only, allow_ranking=ranking_only)
+    require(ranking_only == any(t.get("analysis_scope") == stream_trace.PROTOCOL for t in traces), "profile_changed")
     swiglu_called = any([trace.pop("swiglu_device_call", False) for trace in traces])
-    rms = [trace.pop("rmsnorm_review") for trace in traces]
+    rms = [trace.pop("rmsnorm_review", ([], {})) for trace in traces]
     shapes = [trace.pop("service_input_shapes", None) for trace in traces]
     require(traces == profile["traces"], "profile_changed")
     for trace, linked in zip(traces, shapes, strict=True):
@@ -645,6 +660,18 @@ def review_profile(infra, db, task, job, build_id):
               "service_gain": "requires_paired_inference_runs"}
     if "requested_capture" in profile:
         answer["requested_capture"] = profile["requested_capture"]
+    if remote and source:
+        from .remote_operator import verify_mount
+
+        verify_mount(infra, task, candidate, identity, assets)
+    if ranking_only:
+        require(not build_id, "operator_function_execution_unverified")
+        answer["analysis_scope"] = stream_trace.PROTOCOL
+        for trace in traces:
+            trace["summary"].pop("operator_shapes", None)
+            trace.pop("unweighted_bf16_rmsnorm", None)
+            trace["observed_run_modules"] = []
+        return answer
     platform = image.get("platform") or (image.get("stack_recipe") or {}).get("platform")
     if platform in {"cuda", "musa"}:
         templates = [MUSA_BF16_RMS if platform == "musa" else "rmsnorm_bf16_cuda"]
@@ -661,10 +688,6 @@ def review_profile(infra, db, task, job, build_id):
             answer["operator_recipe_requirement"] = ("musa_weighted_rmsnorm" if platform == "musa" and "musa_weighted_rmsnorm" in incomplete_rms
                                                     else "unweighted_bf16_rmsnorm_arguments")
 
-    if remote and source:
-        from .remote_operator import verify_mount
-
-        verify_mount(infra, task, candidate, identity, assets)
     if not build_id:
         return answer
     operator = validated_operator(db, build_id, task, identity["image"])

@@ -124,6 +124,7 @@ FILES = {
     "node_source.py": "按顶层名称提取节点程序，核对源码与 Host 已加载的函数。",
     "speculative_decoding.py": "核对固定 SGLang 版本的 NGRAM 参数与逐请求草稿计数。",
     "service_profile.py": "在受管服务上采集独立请求的算子 trace，核对来源和实际执行模块。",
+    "stream_trace.py": "分块读取受限的大型服务 trace，按设备事件时长统计热点。",
     "service_exit.py": "核对普通作业的服务容器代次，归档和读回 Docker 终止状态。",
     "parallel_layout.py": "按模型和镜像能力编译并核对 rank、设备和层分段。",
     "parallel_measurement.py": "复核同请求的 rank 和层测量，用层耗时与参数显存预算计算连续分段。",
