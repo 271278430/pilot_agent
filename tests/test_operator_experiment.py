@@ -785,9 +785,10 @@ def test_remote_profile_discards_unverified_bytes_and_preserves_uncertain_contro
 
 
 @pytest.mark.parametrize(("diagnostic", "changed", "retained"), [
-    ("event_limit", False, True), ("invalid_json", False, False), ("group_limit", True, False),
+    ("event_limit", False, True), ("parser_unavailable", False, True), ("invalid_gpu_event", False, True),
+    ("invalid_json", False, False), ("group_limit", True, False),
 ])
-def test_remote_profile_preserves_only_digest_matched_compressed_files_on_resource_limits(tmp_path, monkeypatch, diagnostic, changed, retained):
+def test_remote_profile_preserves_only_digest_matched_compressed_files_for_reinspection(tmp_path, monkeypatch, diagnostic, changed, retained):
     import base64
     import gzip
 

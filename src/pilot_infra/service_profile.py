@@ -101,7 +101,8 @@ def trace_failure(descriptor, remote, stage, error):
 
 def failed_profile_archive(directory, files, diagnostic):
     if diagnostic.get("code") not in {"uncompressed_byte_limit", "event_limit", "group_limit", "string_limit",
-                                      "number_limit", "depth_limit", "event_field_limit", "group_name_limit"}:
+                                      "number_limit", "depth_limit", "event_field_limit", "group_name_limit",
+                                      "parser_unavailable", "invalid_gpu_event", "no_gpu_events"}:
         return False
     try:
         if not 1 <= len(files) <= 8 or sum(item["bytes"] for item in files) > MAX_TRACE_BYTES:
