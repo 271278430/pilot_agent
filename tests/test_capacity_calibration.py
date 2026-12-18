@@ -926,11 +926,12 @@ def test_planning_rechecks_original_rank_pool_before_reusing_capacity(calibratio
     assert recalled() is None
 
 
-def test_missing_rank_diagnostics_survive_review_and_original_receipt_checks(calibration, monkeypatch):
+@pytest.mark.parametrize("reason", ["inspection_denied", "visibility_absent", "visibility_duplicate", "visibility_limit", "visibility_invalid", "visibility_denied"])
+def test_missing_rank_diagnostics_survive_review_and_original_receipt_checks(calibration, monkeypatch, reason):
     domain, session, task, _ = calibration
     diagnostic = {"expected_ranks": 1, "marker_count": 0, "markers_match": False, "checkpoints": {
         "loaded": {"reason": "scheduler_markers", "marker_count": 0, "residents": 3},
-        "warmed": {"reason": "inspection_denied", "residents": 3}}}
+        "warmed": {"reason": reason, "residents": 3}}}
     calls = install_calibration_node(monkeypatch, lambda *_: {"rank_evidence": None, "pool_evidence": None,
                                                               "memory_trace": None, "rank_diagnostic": diagnostic})
     job = start(domain.infra, task)["task"]["state"]["active_job"]

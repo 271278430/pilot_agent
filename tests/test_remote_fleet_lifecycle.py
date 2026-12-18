@@ -1087,7 +1087,8 @@ def test_rank_capture_joins_vendor_memory_to_the_live_container_process(tmp_path
 
 @pytest.mark.parametrize("change", ["valid", "foreign", "changed_process", "conflicting_pid", "other_container", "extra_marker",
                                     "missing_marker", "bad_marker", "duplicate_host", "foreign_device", "permission_denied", "holder_changed",
-                                    "rotated_markers", "missing_scheduler", "helper_exited"])
+                                    "rotated_markers", "missing_scheduler", "helper_exited", "variable_absent", "variable_duplicate",
+                                    "environment_large", "variable_non_ascii", "variable_outside", "environment_unterminated", "exited_during_read"])
 @pytest.mark.parametrize("platform", ["cuda", "musa"])
 def test_auxiliary_gpu_processes_require_two_owned_samples_and_distinct_live_scheduler_markers(monkeypatch, change, platform):
     ids, container, op = [3, 1], "a" * 64, "b" * 32
@@ -1123,8 +1124,14 @@ def test_auxiliary_gpu_processes_require_two_owned_samples_and_distinct_live_sch
         assert int(path.parent.name) in {p["host_pid"] for p in ranks}
         if change == "permission_denied":
             raise PermissionError
+        if change == "exited_during_read":
+            raise FileNotFoundError
         import io
-        return io.BytesIO(b"MUSA_VISIBLE_DEVICES=0,1\0" if platform == "musa" else b"CUDA_VISIBLE_DEVICES=GPU-3,GPU-1\0")
+        key, value = (b"MUSA_VISIBLE_DEVICES=", b"0,1") if platform == "musa" else (b"CUDA_VISIBLE_DEVICES=", b"GPU-3,GPU-1")
+        normal = key + value + b"\0"
+        entries = {"variable_absent": b"\0" * 32, "variable_duplicate": normal * 2, "environment_large": normal + b"\0" * 65536,
+                   "variable_non_ascii": key + b"\xff\0", "variable_outside": key + b"3,8\0", "environment_unterminated": normal[:-1]}
+        return io.BytesIO(entries.get(change, normal))
     monkeypatch.setattr(worker, "docker", docker)
     monkeypatch.setattr(worker, "calibration_process", lambda path: identities[int(path.name)])
     monkeypatch.setattr(worker, "calibration_process_memory", lambda _: (dict(zip(ids, uids, strict=True)), memory))
@@ -1138,8 +1145,11 @@ def test_auxiliary_gpu_processes_require_two_owned_samples_and_distinct_live_sch
         samples[phase] = worker.calibration_rank_sample({"Id": container, "State": {"Pid": init["host_pid"]}}, record, uids, op, diagnostic)
         if samples[phase] is None:
             assert diagnostic["reason"] == {"foreign": "unattributed_resident", "extra_marker": "scheduler_markers", "missing_marker": "scheduler_markers",
-                "bad_marker": "process_generation", "permission_denied": "inspection_denied", "holder_changed": "process_generation",
-                "missing_scheduler": "scheduler_residency"}[change]
+                "bad_marker": "process_generation", "permission_denied": "visibility_denied", "holder_changed": "process_generation",
+                "missing_scheduler": "scheduler_residency", "variable_absent": "visibility_absent", "variable_duplicate": "visibility_duplicate",
+                "environment_large": "visibility_limit", "variable_non_ascii": "visibility_invalid", "variable_outside": "visibility_invalid",
+                "environment_unterminated": "visibility_invalid", "exited_during_read": "process_generation"}[change]
+            assert set(diagnostic) <= {"reason", "residents", "marker_count"}
             return
     original = worker.calibration_rank_receipt(log, samples, record, uids, op)
     assert original["method"] == "sglang_tp_residency_v2" and all(len(s["processes"]) == 2 for s in samples.values())
@@ -1164,6 +1174,35 @@ def test_auxiliary_gpu_processes_require_two_owned_samples_and_distinct_live_sch
         assert len(worker.rank_state_pool(calibration_pool_evidence(original), layout, original, uids, [32000, 32000])) == 2
     else:
         assert layout is None
+
+
+@pytest.mark.parametrize("case", ["supported", "different_version", "different_runtime", "shadowed_package", "legacy_job"])
+def test_pinned_calibration_preserves_scheduler_environment_before_first_import(tmp_path, case):
+    library = tmp_path / "installed"
+    package = library / "setproctitle"
+    package.mkdir(parents=True)
+    module = "import os\nfirst_import = os.environ.get('SPT_NOENV')\n"
+    (package / "__init__.py").write_text(module)
+    (library / "sitecustomize.py").write_text("import setproctitle\n")
+    version = "1.3.7" if case == "different_version" else "1.3.8"
+    metadata = library / f"setproctitle-{version}.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text(f"Metadata-Version: 2.1\nName: setproctitle\nVersion: {version}\n")
+    roots = [str(library)]
+    if case == "shadowed_package":
+        shadow = tmp_path / "shadow" / "setproctitle"
+        shadow.mkdir(parents=True)
+        (shadow / "__init__.py").write_text(module)
+        roots.insert(0, str(shadow.parent))
+    environment = {**os.environ, "PYTHONPATH": os.pathsep.join(roots), "PYTHONDONTWRITEBYTECODE": "1"}
+    environment.pop("SPT_NOENV", None)
+    profile = {"torch_musa_runtime": "different" if case == "different_runtime" else "2.9.0.post1+0217ad8"}
+    args = [{}, {}, "operation"] + ([] if case == "legacy_job" else [profile])
+    script = "import setproctitle;print('first_import',setproctitle.first_import)"
+    boot = worker.CALIBRATION_BOOT.replace("/tmp/pilot-calibration.py", (tmp_path / "guest.py").as_posix())
+    reply = subprocess.run([sys.executable, "-B", "-c", boot, script, json.dumps(args)], cwd=tmp_path,
+                           env=environment, capture_output=True, text=True, check=True, timeout=20)
+    assert reply.stdout.strip() == ("first_import 1" if case == "supported" else "first_import None")
 
 
 @pytest.mark.parametrize("actual_rank,actual_gpu,expected", [(1, 1, True), (0, 1, False), (1, 0, False)])

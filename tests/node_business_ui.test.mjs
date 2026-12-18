@@ -2099,6 +2099,11 @@ test('calibration tasks distinguish observations from capacity and keep recovery
   observation.rank_diagnostic={expected_ranks:2,marker_count:0,markers_match:false,checkpoints:{
     loaded:{reason:'scheduler_markers',residents:4,marker_count:0},warmed:{reason:'inspection_denied',residents:4}}}
   assert.ok(text(ui.render()).includes(tr('实收 / 预期标记')+' · 0 / 2')&&text(ui.render()).includes(tr('进程检查权限不足')))
+  for(const [reason,description] of Object.entries({visibility_absent:'调度进程缺少可见设备声明',visibility_duplicate:'调度进程的可见设备声明重复',
+    visibility_limit:'调度进程的环境大小超出读取上限',visibility_invalid:'调度进程的可见设备声明无效',visibility_denied:'无权读取调度进程的可见设备声明'})){
+    observation.rank_diagnostic.checkpoints.warmed.reason=reason
+    assert.ok(text(ui.render()).includes(tr(description)))
+  }
   Object.assign(observation.rank_diagnostic,{marker_count:2,markers_match:true,checkpoints:Object.fromEntries(['loaded','warmed'].map(p=>[p,{reason:'sampled',marker_count:2,residents:4}]))})
   assert.ok(text(ui.render()).includes(tr('两个阶段均有采样，调度器身份与物理设备的对应关系未通过交叉核验。')))
   observation.rank_diagnostic.checkpoints.warmed.reason='unexpected-private-path'

@@ -1962,6 +1962,9 @@ window.__ModuleLoader__.load({
           device_inventory:'设备清单无法核验',resident_count:'驻卡进程数超出采集范围',scheduler_markers:'调度器标记不齐或不匹配',
           unattributed_resident:'存在无法归属的驻卡进程',scheduler_residency:'部分已标记的调度器缺少驻卡记录',
           process_generation:'进程身份不一致',process_visibility:'进程设备可见性无法核验',
+          visibility_absent:'调度进程缺少可见设备声明',visibility_duplicate:'调度进程的可见设备声明重复',
+          visibility_limit:'调度进程的环境大小超出读取上限',visibility_invalid:'调度进程的可见设备声明无效',
+          visibility_denied:'无权读取调度进程的可见设备声明',
           sampled:'已采到驻卡进程',inspection_denied:'进程检查权限不足'})
         const phases=['loaded','warmed'],checks=diagnostic?.checkpoints
         const showDiagnostic=!mapped&&unmeasured.includes('rank_device_mapping')&&diagnostic?.expected_ranks===gpus.length&&

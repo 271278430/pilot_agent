@@ -156,7 +156,7 @@ Python 测试脚本：166；Node 测试脚本：24；辅助脚本：11。
 - [test_rdma_topology.py](test_rdma_topology.py)：8 个测试定义
 - [test_recovery.py](test_recovery.py)：5 个测试定义
 - [test_registration_retirement.py](test_registration_retirement.py)：11 个测试定义
-- [test_remote_fleet_lifecycle.py](test_remote_fleet_lifecycle.py)：52 个测试定义；Lifecycle effects are owned, bounded and recoverable; scripted GPU reads.
+- [test_remote_fleet_lifecycle.py](test_remote_fleet_lifecycle.py)：53 个测试定义；Lifecycle effects are owned, bounded and recoverable; scripted GPU reads.
 - [test_request_intent_host.py](test_request_intent_host.py)：3 个测试定义；Adversarial scripted model over the installed native tool admission pipeline.
 - [test_resource_authority.py](test_resource_authority.py)：47 个测试定义；Behavioral authorization and machine decisions, without real GPU effects.
 - [test_resource_official_approval.py](test_resource_official_approval.py)：1 个测试定义；Real installed Harness turn/approval/preset integration; scripted model, no GPU.

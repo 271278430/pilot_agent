@@ -388,7 +388,8 @@ def checked_calibration_request(row, binding):
 
 def checked_rank_diagnostic(record, gpu_ids):
     reasons = {"container_identity", "container_inventory", "device_inventory", "resident_count", "scheduler_markers",
-               "unattributed_resident", "scheduler_residency", "process_generation", "process_visibility", "sampled", "inspection_denied"}
+               "unattributed_resident", "scheduler_residency", "process_generation", "process_visibility", "sampled", "inspection_denied",
+               "visibility_absent", "visibility_duplicate", "visibility_limit", "visibility_invalid", "visibility_denied"}
     if (type(record) is not dict or set(record) != {"expected_ranks", "marker_count", "markers_match", "checkpoints"}
             or type(record["expected_ranks"]) is not int or record["expected_ranks"] != len(gpu_ids)
             or type(record["marker_count"]) is not int or not 0 <= record["marker_count"] <= 2**20

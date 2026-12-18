@@ -798,8 +798,26 @@ if __name__ == '__main__':
     run()
 """
 
-CALIBRATION_BOOT = ("import os,sys;from pathlib import Path;p=Path('/tmp/pilot-calibration.py');"
-                    "p.write_text(sys.argv[1]);os.execv(sys.executable,[sys.executable,str(p),sys.argv[2]])")
+CALIBRATION_BOOT = """import json,os,sys
+from pathlib import Path
+
+args = json.loads(sys.argv[2])
+profile = args[3] if len(args) == 4 else None
+if isinstance(profile, dict) and profile.get('torch_musa_runtime') == '2.9.0.post1+0217ad8':
+    from importlib.metadata import PackageNotFoundError, distribution
+    from importlib.util import find_spec
+    try:
+        installed = distribution('setproctitle')
+        spec = find_spec('setproctitle')
+        if (installed.version == '1.3.8' and spec and spec.origin
+                and Path(spec.origin).samefile(installed.locate_file('setproctitle/__init__.py'))):
+            os.environ['SPT_NOENV'] = '1'
+    except (PackageNotFoundError, OSError, ValueError):
+        pass
+path = Path('/tmp/pilot-calibration.py')
+path.write_text(sys.argv[1])
+os.execv(sys.executable, [sys.executable, str(path), sys.argv[2]])
+"""
 CALIBRATION_PHASES = ("loaded", "warmed", "generated")
 CALIBRATION_SAMPLE_LIMIT = 4096
 CALIBRATION_MEMFD_SEALS = 0x0F
@@ -963,6 +981,7 @@ def calibration_rank_sample(obj, record, gpu_uuids, operation_id=None, diagnosti
             return None
         result, helpers = [], []
         variable = b"MUSA_VISIBLE_DEVICES=" if platform == "musa" else b"CUDA_VISIBLE_DEVICES="
+        group_visibility = ",".join(str(i) for i in range(len(gpu_ids))) if platform == "musa" else ",".join(gpu_uuids)
         for pid, allocations in selected:
             path = proc / str(pid)
             status["reason"] = "process_generation"
@@ -976,12 +995,30 @@ def calibration_rank_sample(obj, record, gpu_uuids, operation_id=None, diagnosti
                 if any(marker[k] != before[pid][k] for k in ("pid", "start_ticks", "pid_ns")):
                     return None
             status["reason"] = "process_visibility"
-            with (path / "environ").open("rb") as source:
-                env = source.read(65537)
-            visible = [v[len(variable):].decode("ascii") for v in env.split(b"\0") if v.startswith(variable)]
-            if len(env) > 65536 or len(visible) != 1 or calibration_process(path) != before[pid]:
+            try:
+                with (path / "environ").open("rb") as source:
+                    env = source.read(65537)
+            except PermissionError:
+                status["reason"] = "visibility_denied"
                 return None
-            result.append({**before[pid], "visible_devices": visible[0], "memory_mib": allocations})
+            except FileNotFoundError:
+                status["reason"] = "process_generation"
+                return None
+            status["reason"] = "process_generation"
+            if calibration_process(path) != before[pid]:
+                return None
+            if len(env) > 65536:
+                status["reason"] = "visibility_limit"
+                return None
+            visible = [v[len(variable):] for v in env.split(b"\0") if v.startswith(variable)]
+            if len(visible) != 1:
+                status["reason"] = "visibility_duplicate" if visible else "visibility_absent"
+                return None
+            status["reason"] = "visibility_invalid"
+            declared = visible[0].decode("ascii")
+            if not env.endswith(b"\0") or declared != group_visibility and (platform != "cuda" or declared not in gpu_uuids):
+                return None
+            result.append({**before[pid], "visible_devices": declared, "memory_mib": allocations})
         if len(result) != len(gpu_ids):
             status["reason"] = "scheduler_residency"
             return None
