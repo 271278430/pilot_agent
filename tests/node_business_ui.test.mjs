@@ -2959,6 +2959,28 @@ test('large service traces show verified per-rank counts and durations without o
   assert.ok(!nodes(tree).some(n=>n.type==='h4'))
  }
 })
+test('service profile shows MT-Perf connection counts only for a recognized diagnostic in the reviewed job',async()=>{
+ const task='a'.repeat(32),job='b'.repeat(32),code='musa_mt_perf_connection_failed'
+ for(const lang of ['zh','en']){
+  const record={task_id:task,job_id:job,status:'verified_service_profile',request_id:'r',traces:[],
+   recorded_operator_gate:true,operator_gate_qualified:false,compute_coverage:{status:'compute_kernels_missing',next_step:'profile_known_device_kernel'}}
+  const ui=fixture(()=>({ok:true,value:record}),'ServiceProfileEvidence',{taskId:task,sessionId:'root',jobs:[{job_id:job,candidate_id:'c1'}]},lang)
+  for(const [diagnostic,counts] of [[undefined,null],[{code,km_errors:0,hw_errors:0},null],[{code,km_errors:3},null],
+   [{code:'unknown',km_errors:2,hw_errors:4},null],[{code,km_errors:-1,hw_errors:1},null],
+   [{code,km_errors:2,hw_errors:5},'km 2 · hw 5'],[{code,km_errors:0,hw_errors:1},'km 0 · hw 1']]){
+   record.compute_coverage.profiler_diagnostic=diagnostic
+   await nodes(ui.render()).find(n=>n.type==='button').props.onClick()
+   const visible=text(ui.render())
+   if(counts){
+    assert.ok(visible.includes((lang==='zh'?'本作业日志中的 MUPTI MT-Perf 连接失败次数':'MUPTI MT-Perf connection failures in this job’s log')+' · '+counts))
+    assert.match(visible,lang==='zh'?/单独采样一个已知计算算子.*MUPTI 日志.*关联 ID/:/known compute operator separately.*MUPTI log.*correlation ID/)
+   }else{
+    assert.doesNotMatch(visible,/MUPTI|MT-Perf/)
+    assert.match(visible,lang==='zh'?/同一镜像和设备.*关联 ID/:/same image and GPU.*correlation ID/)
+   }
+  }
+ }
+})
 test('service profile qualification distinguishes a legacy passing gate from transfers and host launches',async()=>{
  const task='a'.repeat(32),job='c'.repeat(32)
  const record={task_id:task,job_id:job,status:'verified_service_profile',request_id:'r',analysis_scope:'pilot-gpu-duration-ranking-v1',

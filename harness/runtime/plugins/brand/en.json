@@ -2456,6 +2456,8 @@
   "设备传输": "Device transfers",
   "主机内核发射": "Host kernel launches",
   "GPU 注解事件": "GPU annotations",
+  "本作业日志中的 MUPTI MT-Perf 连接失败次数": "MUPTI MT-Perf connection failures in this job’s log",
+  "在相同镜像和 GPU 上单独采样一个已知计算算子，核对 MUPTI 日志、设备内核时长和关联 ID。": "Profile a known compute operator separately on the same image and GPU. Check the MUPTI log, device kernel duration and correlation ID.",
   "在同一镜像和设备上采样一个已知计算算子，核对设备内核时长和关联 ID 后，再决定是否重测服务。": "Profile a known compute operator on the same image and GPU. Check the device kernel duration and correlation ID before repeating the service profile.",
   "逐份核对采样文件中的 rank、进程总数与获批 GPU 布局。": "Check each trace's rank and world size against the approved GPU layout.",
   "原作业通过": "Original job passed",

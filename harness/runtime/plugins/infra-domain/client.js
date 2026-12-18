@@ -4800,6 +4800,10 @@ window.__ModuleLoader__.load({
         }
         const ranking=receipt?.analysis_scope==='pilot-gpu-duration-ranking-v1'
         const coverage=receipt?.compute_coverage
+        const diagnostic=coverage?.profiler_diagnostic
+        const mtPerf=diagnostic?.code==='musa_mt_perf_connection_failed'&&
+          [diagnostic.km_errors,diagnostic.hw_errors].every(n=>Number.isSafeInteger(n)&&n>=0)&&
+          (diagnostic.km_errors>0||diagnostic.hw_errors>0)
         const incomplete=coverage&&coverage.status!=='compute_kernels_observed'
         const count=n=>Number.isSafeInteger(n)&&n>=0?n:'—'
         const primaryInputs=ranking||incomplete?[]:[...new Set((receipt?.traces??[]).flatMap(trace=>{
@@ -4821,7 +4825,9 @@ window.__ModuleLoader__.load({
                 ' · '+T('按当前规则复核')+' · '+(receipt.operator_gate_qualified===true?T('通过'):T('未通过'))),
               ...(receipt.traces??[]).map(t=>h('p',{key:t.file},t.file+' · rank '+count(coverage.ranks?.find(r=>r.file===t.file)?.rank)+' · '+T('设备计算内核')+' '+count(t.summary?.kernel_events)+
                 ' · '+T('设备传输')+' '+count(t.activity?.transfers)+' · '+T('主机内核发射')+' '+count(t.activity?.host_kernel_launches)+' · '+T('GPU 注解事件')+' '+count(t.activity?.gpu_annotations))),
-              coverage.next_step==='profile_known_device_kernel'&&h('p',null,T('在同一镜像和设备上采样一个已知计算算子，核对设备内核时长和关联 ID 后，再决定是否重测服务。')),
+              mtPerf&&h('p',null,T('本作业日志中的 MUPTI MT-Perf 连接失败次数')+' · km '+diagnostic.km_errors+' · hw '+diagnostic.hw_errors),
+              mtPerf?h('p',null,T('在相同镜像和 GPU 上单独采样一个已知计算算子，核对 MUPTI 日志、设备内核时长和关联 ID。')):
+                coverage.next_step==='profile_known_device_kernel'&&h('p',null,T('在同一镜像和设备上采样一个已知计算算子，核对设备内核时长和关联 ID 后，再决定是否重测服务。')),
               coverage.next_step==='verify_rank_metadata'&&h('p',null,T('逐份核对采样文件中的 rank、进程总数与获批 GPU 布局。'))),
             (ranking||incomplete)&&h('div',null,ranking&&!incomplete&&h('p',null,T('大型服务 trace 可按 rank 查看 GPU 内核和传输事件的调用次数与累计时长。该排名用于定位热点，算子替换还须核对输入形状、源码和实际设备调用。')),
               ...(receipt.traces??[]).map(trace=>h('section',{key:trace.file},h('strong',null,trace.file),
