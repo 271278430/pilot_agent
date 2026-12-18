@@ -330,6 +330,10 @@ def load_run(service, db, summary, *, max_bytes=None, optimization=None, operato
             and (not operator_module or optimization and plan["workload"].get("operator_profile")), "job_not_eligible")
     summary.update(task_id=task_id, candidate_id=cid)
     result = read_result(service.store, task_id, job, max_bytes)
+    if plan["workload"].get("operator_profile") and not operator_module:
+        from .service_profile import require_profile_gate, review_profile
+
+        require_profile_gate(review_profile(service, db, service.store.get(task_id), job_id, None))
     require(result["job_id"] == job_id and result["candidate_id"] == data["candidate_id"]
             and data["result"] in state["experiments"] and 0 < data["started_epoch"] <= result["observed_at"] <= data["ended_epoch"],
             "evidence_changed")

@@ -291,7 +291,9 @@ class InfraService:
             }
         except ValueError as error:
             authority = {"valid": False, "reason": str(error)}
+        coverage = self.recorded_profile_coverage(task)
         return {
+            **({"recorded_profile_coverage": coverage} if coverage else {}),
             "task": {
                 **task,
                 "state": {
@@ -315,7 +317,7 @@ class InfraService:
             },
             "service_candidate": owner["state"].get("service_candidate"),
             "service_launch_job_id": test_launch,
-            "current_acceptance": self.current_acceptance(task, owner, verify_service=verify_service),
+            "current_acceptance": self.current_acceptance(task, owner, verify_service=verify_service, coverage=coverage),
             "authority": authority,
             "engine_source": self.engine_source_view(owner),
         }
@@ -363,7 +365,28 @@ class InfraService:
             if callable(close):
                 close()
 
-    def current_acceptance(self, task, owner, *, verify_service: bool = True):
+    def recorded_profile_coverage(self, task):
+        from .deployment_comparison import read_artifact
+        from .operator_trace import kernel_coverage
+
+        last = task["state"]["experiments"][-1] if task["state"].get("experiments") else {}
+        profile = last.get("operator_profile") or {}
+        if not task["plan"]["workload"].get("operator_profile") or profile.get("status") != "captured":
+            return None
+        if "compute_coverage" in profile:
+            return profile["compute_coverage"]
+        traces = []
+        job = last.get("job_id")
+        if isinstance(job, str) and re.fullmatch(r"[a-f0-9]{32}", job):
+            try:
+                data = read_artifact(self.store.path(task["id"], f"jobs/{job}/result.json"), 16 << 20)
+                if hashlib.sha256(data).hexdigest() == last.get("evidence_sha256"):
+                    traces = json.loads(data)["operator_profile"]["traces"]
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        return kernel_coverage(traces, len(task["plan"]["gpu_ids"]))
+
+    def current_acceptance(self, task, owner, *, verify_service: bool = True, coverage=None):
         if task["plan"]["kind"] == "capacity_calibration":
             return {"current": False, "reason": "Capacity calibration has no serving endpoint"}
         results = task["state"]["experiments"]
@@ -405,7 +428,21 @@ class InfraService:
         if not verify_service:
             if not launch_id or not job_id or not receipt["observed_at"] or receipt["passed"] is None:
                 return {"current": False, "reason": "Incomplete recorded service acceptance"}
+            if task["plan"]["workload"].get("operator_profile"):
+                from .service_profile import profile_gate
+
+                receipt["operator_gate_qualified"] = profile_gate(last.get("operator_profile") or {"status": "unavailable"}, candidate, len(task["plan"]["gpu_ids"]),
+                                                                 coverage=coverage or self.recorded_profile_coverage(task))
             return {**receipt, "current": False, "verification": "recorded"}
+        if task["plan"]["workload"].get("operator_profile"):
+            from .service_profile import require_profile_gate, review_profile
+
+            try:
+                with self.store.db() as db:
+                    require_profile_gate(review_profile(self, db, task, job_id, None))
+            except (OSError, ValueError, KeyError, TypeError):
+                return {**receipt, "current": False, "operator_gate_qualified": False, "verification": "recorded",
+                        "reason": "Service compute profile has not passed independent review"}
         try:
             if not self.verify_service_identity(owner, candidate, identity):
                 return {"current": False, "reason": "Accepted service exited or its runtime identity changed"}
@@ -1549,8 +1586,10 @@ class InfraService:
         reviewed_profile = None
         if task["plan"]["workload"].get("operator_profile"):
             from .inference_optimization import OptimizationService
+            from .service_profile import require_profile_gate
 
             reviewed_profile = OptimizationService(self).dispatch("inspect", {"task_id": task["id"], "profile_job_id": job["id"]}, owner=True)
+            require_profile_gate(reviewed_profile)
         from .process_engine import engine_for
 
         candidate = next(c for c in owner["state"]["candidates"] if c["id"] == current)
@@ -2181,6 +2220,7 @@ class InfraService:
                 "active_job": state["active_job"],
                 "service_candidate": view["service_candidate"],
                 "current_acceptance": view["current_acceptance"],
+                **({"recorded_profile_coverage": view["recorded_profile_coverage"]} if view.get("recorded_profile_coverage") else {}),
                 "authority": {k: v for k, v in view["authority"].items() if k in {"valid", "kind", "reason"}},
                 "actions": view["actions"],
                 "strategy": state["strategy"],
@@ -2262,7 +2302,22 @@ class InfraService:
                 raise ValueError("No completed report")
             if task["plan"]["kind"] == "capacity_calibration":
                 return self.calibration_status(task["id"])["outcome"]
-            return task["state"]["outcome"]
+            outcome = task["state"]["outcome"]
+            if task["plan"]["workload"].get("operator_profile"):
+                from .deployment_comparison import Incomparable
+                from .service_profile import review_profile
+
+                results = outcome.get("results") or []
+                final = results[-1] if results else {}
+                try:
+                    with self.store.db() as db:
+                        reviewed = review_profile(self, db, task, final.get("job_id"), None)
+                    audit = {key: reviewed[key] for key in ("job_id", "recorded_operator_gate", "operator_gate_qualified", "compute_coverage")}
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    audit = {"job_id": final.get("job_id"), "recorded_operator_gate": (final.get("gates") or {}).get("operator_profile"),
+                             "operator_gate_qualified": False, "reason": str(error) if isinstance(error, Incomparable) else "profile_unverified"}
+                return {**outcome, "service_profile_review": audit}
+            return outcome
         if endpoint == "idle":
             task = self.reconcile(task["id"])
             expected = args.get("expected_revision")

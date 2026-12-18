@@ -374,12 +374,12 @@ def test_swiglu_service_opt_in_from_profile_to_confirmed_candidate_or_original(t
     assert domain.dispatch("advance", ref, owner=True)["status"] == "restored"
 
 
-@pytest.mark.parametrize("large", [False, True])
-def test_registered_sglang_profile_rechecks_approval_launch_and_private_chunks(tmp_path, monkeypatch, large):
+@pytest.mark.parametrize(("large", "compute", "historical"), [(False, True, False), (True, True, False), (True, False, False), (False, False, True)])
+def test_registered_sglang_profile_rechecks_approval_launch_and_private_chunks(tmp_path, monkeypatch, large, compute, historical):
     import base64
     import gzip
 
-    from pilot_infra import service_profile, stream_trace
+    from pilot_infra import service_profile, stream_trace, worker
     from pilot_infra.engine_source import artifact_path
     from tests.test_deployment_advice import (
         activate_review_template,
@@ -410,7 +410,7 @@ def test_registered_sglang_profile_rechecks_approval_launch_and_private_chunks(t
         db.execute("UPDATE fleet_executors SET data=? WHERE server_id='node-0'", (json.dumps(executor),))
     assert next(m for m in domain.infra.assets.read()["machines"] if m["id"] == "node-0")["service_profile_supported"] is True
     task = activate_review_template(domain, "profile-approval", template)
-    events = [{"cat": "kernel", "ph": "X", "name": "norm", "dur": 5}]
+    events = [{"cat": "kernel" if compute else "gpu_memcpy", "ph": "X", "name": "norm" if compute else "copy", "dur": 5}]
     document = {"private_source": "/internal/weights", "traceEvents": events}
     if large:
         monkeypatch.setattr(service_profile, "MAX_TRACE_BYTES", 1024)
@@ -424,7 +424,41 @@ def test_registered_sglang_profile_rechecks_approval_launch_and_private_chunks(t
         calls.append((op, scope))
         value = files if op == "manifest" else base64.b64encode(contents).decode() if op == "read" else True
         return {"op": op, "scope": scope, "value": value}
-    job = run_calibrated_trial_fixture(domain, task, monkeypatch, node)
+    def incomplete(active):
+        infra = domain.infra
+        cid = infra.candidate(active, {"request_id": "compute-gate", "serving": active["plan"]["serving"], "reason": "Verify the service kernel evidence"})["id"]
+        worker.run(infra.root, infra.submit(active, "launch", cid)["job_id"])
+        job = infra.submit(infra.store.get(active["id"]), "test", cid)["job_id"]
+        with monkeypatch.context() as patch:
+            if historical:
+                original = service_profile.profile_service
+                def historical_profile(*args):
+                    profile = original(*args)
+                    profile.pop("compute_coverage")
+                    for trace in profile["traces"]:
+                        trace.pop("activity")
+                    return profile
+                patch.setattr(service_profile, "profile_service", historical_profile)
+                patch.setattr(service_profile, "profile_gate", lambda *args: True)
+            result = worker.run(infra.root, job)
+        assert result["passed"] is historical and result["gates"]["operator_profile"] is historical
+        saved = infra.store.path(active["id"], f"jobs/{job}/result.json").read_bytes()
+        with pytest.raises(ValueError, match="compute_kernels_missing|has not passed"):
+            infra.finish(active)
+        assert infra.store.path(active["id"], f"jobs/{job}/result.json").read_bytes() == saved
+        view = infra.view(infra.store.get(active["id"]), verify_service=False)
+        assert view["current_acceptance"]["operator_gate_qualified"] is False
+        assert view["recorded_profile_coverage"]["status"] == "compute_kernels_missing"
+        assert infra.current_acceptance(infra.store.get(active["id"]), infra.owner(infra.store.get(active["id"])))["current"] is False
+        if historical:
+            prior = {"passed": True, "results": infra.store.get(active["id"])["state"]["experiments"]}
+            infra.store.update(active["id"], outcome=prior)
+            exported = infra.dispatch("report", "profile-approval", "owner", {})
+            assert exported["passed"] is True and exported["service_profile_review"]["recorded_operator_gate"] is True
+            assert exported["service_profile_review"]["operator_gate_qualified"] is False
+            assert infra.store.get(active["id"])["state"]["outcome"] == prior
+        return job
+    job = run_calibrated_trial_fixture(domain, task, monkeypatch, node, operator_scenario=None if compute else incomplete)
     assert [op for op, _ in calls] == ["prepare", "manifest", "read", "manifest", "cleanup"]
     assert all(scope == calls[0][1] and scope["job_id"] == job for _, scope in calls)
     inspection = {"task_id": task["id"], "profile_job_id": job}
@@ -434,7 +468,9 @@ def test_registered_sglang_profile_rechecks_approval_launch_and_private_chunks(t
     with monkeypatch.context() as patch:
         patch.setattr(domain.infra.assets, "read", lambda: {})
         assert inspect() == report
-    assert report["status"] == "verified_service_profile" and report["traces"][0]["summary"]["top"][0]["name"] == "norm"
+    assert report["status"] == "verified_service_profile" and report["traces"][0]["summary"]["top"][0]["name"] == ("norm" if compute else "copy")
+    assert report["recorded_operator_gate"] is (compute or historical) and report["operator_gate_qualified"] is compute
+    assert report["compute_coverage"]["status"] == ("compute_kernels_observed" if compute else "compute_kernels_missing")
     assert report.get("analysis_scope") == (stream_trace.PROTOCOL if large else None)
     if large:
         trace = report["traces"][0]
@@ -1019,15 +1055,16 @@ def test_stream_ranking_uses_one_expanded_budget_across_ranks(tmp_path, monkeypa
 def test_stream_ranking_allows_parameter_trials_and_requires_source_evidence_for_operators():
     from pilot_infra import service_profile, stream_trace
 
-    receipt = {"status": "captured", "analysis_scope": stream_trace.PROTOCOL}
+    traces = [{"file": "rank.json", "summary": {"kernel_events": 1}}]
+    receipt = {"status": "captured", "analysis_scope": stream_trace.PROTOCOL, "traces": traces}
     candidate = {"parent_id": "c1", "serving": {"max_running_requests": 2}}
-    assert service_profile.profile_gate(receipt, candidate)
-    assert not service_profile.profile_gate({**receipt, "analysis_scope": "unknown"}, candidate)
+    assert service_profile.profile_gate(receipt, candidate, 1)
+    assert not service_profile.profile_gate({**receipt, "analysis_scope": "unknown"}, candidate, 1)
     for source in [{"changed_files": [MODULE]}, {"profile": {"module": MODULE, "backend": "sglang-node-module"}}]:
         changed = {**candidate, "engine_source": source}
-        assert not service_profile.profile_gate(receipt, changed)
-        assert service_profile.profile_gate({"status": "captured"}, changed)
-    assert not service_profile.profile_gate({"status": "trace_unverified"}, candidate)
+        assert not service_profile.profile_gate(receipt, changed, 1)
+        assert service_profile.profile_gate({"status": "captured", "traces": traces}, changed, 1)
+    assert not service_profile.profile_gate({"status": "trace_unverified"}, candidate, 1)
     complete = {"summary": {"top": [{"name": "k", "category": "kernel"}]},
                 "unweighted_bf16_rmsnorm": [{"kernel": "k", "input_shapes": [[64, 2048]]}]}
     assert list(service_profile.operator_inputs([complete], MUSA_BF16_RMS))

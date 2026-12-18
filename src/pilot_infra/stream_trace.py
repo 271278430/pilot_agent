@@ -6,7 +6,14 @@ import re
 import zlib
 from decimal import Decimal
 
-from .operator_trace import MAX_TRACE_BYTES, TraceEvidenceError, gpu_ranking, trace_bytes
+from .operator_trace import (
+    KERNEL_CHECK,
+    MAX_TRACE_BYTES,
+    TraceEvidenceError,
+    activity_counts,
+    gpu_ranking,
+    trace_bytes,
+)
 
 PROTOCOL = "pilot-gpu-duration-ranking-v1"
 MAX_EXPANDED_BYTES = 256 << 20
@@ -83,7 +90,7 @@ class TraceReader:
         return data
 
 
-def ranking_trace(source, remaining, top=10):
+def ranking_trace(source, remaining, top=10, *, activity=None):
     try:
         import ijson
     except ImportError as error:
@@ -96,6 +103,9 @@ def ranking_trace(source, remaining, top=10):
         nonlocal count
         depth, seen, active, event_tokens = 0, False, False, 0
         root_key = field = event = None
+        distribution = False
+        rank_field = None
+        rank_keys = set()
         for token, value in ijson.basic_parse(reader, buf_size=CHUNK_BYTES):
             if active and depth >= 3:
                 event_tokens += 1
@@ -105,6 +115,24 @@ def ranking_trace(source, remaining, top=10):
                 raise TraceEvidenceError("missing_events", "Expected a Chrome trace object")
             if depth == 1 and token == "map_key":
                 root_key = value
+            elif activity is not None and depth == 1 and root_key == "distributedInfo":
+                if "rank" in activity:
+                    raise TraceEvidenceError("invalid_json", "Invalid distributed trace metadata")
+                activity.update(rank=None, world_size=None)
+                distribution = token == "start_map"
+                root_key = None
+            elif distribution and depth == 2:
+                if token == "end_map":
+                    distribution = False
+                elif token == "map_key":
+                    rank_field = value if value in {"rank", "world_size"} else None
+                    if rank_field is not None:
+                        if rank_field in rank_keys:
+                            raise TraceEvidenceError("invalid_json", "Ambiguous distributed trace rank")
+                        rank_keys.add(rank_field)
+                elif rank_field:
+                    activity[rank_field] = value if token == "number" and type(value) is int and 0 <= value <= 2**31 else None
+                    rank_field = None
             elif depth == 1 and root_key == "traceEvents":
                 if seen or token != "start_array":
                     raise TraceEvidenceError("invalid_json", "Trace must contain exactly one event array")
@@ -138,13 +166,13 @@ def ranking_trace(source, remaining, top=10):
             raise TraceEvidenceError("missing_events", "Trace events are missing")
 
     try:
-        summary = gpu_ranking(events(), top, name_limit=4096, group_name_bytes=MAX_GROUP_NAME_BYTES)
+        summary = gpu_ranking(events(), top, name_limit=4096, group_name_bytes=MAX_GROUP_NAME_BYTES, activity=activity)
     except (ijson.JSONError, UnicodeError, OverflowError) as error:
         raise TraceEvidenceError("invalid_json", "Trace is not valid JSON") from error
     if summary["invalid_gpu_events"]:
         raise TraceEvidenceError("invalid_gpu_event", "Complete GPU ranking requires valid duration events")
     return {"analysis_scope": PROTOCOL, "expanded_bytes": reader.total, "event_count": count,
-            "summary": summary, "observed_run_modules": []}
+            "summary": summary, "observed_run_modules": [], **({"activity": activity} if activity is not None else {})}
 
 
 def offline_ranking(path, top=10):
@@ -154,6 +182,10 @@ def offline_ranking(path, top=10):
     data = io.BytesIO(content)
     try:
         with gzip.GzipFile(fileobj=data) if path.suffix.lower() == ".gz" else data as source:
-            return {"sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content), **ranking_trace(source, MAX_EXPANDED_BYTES, top)}
+            ranked = ranking_trace(source, MAX_EXPANDED_BYTES, top, activity=activity_counts())
+            return {"sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content), **ranked,
+                    "compute_kernel_observed_in_file": ranked["summary"]["kernel_events"] > 0,
+                    "service_qualification": "requires_approved_complete_rank_set",
+                    **({"next_step": "profile_known_device_kernel", "next_action": KERNEL_CHECK} if not ranked["summary"]["kernel_events"] else {})}
     except (EOFError, gzip.BadGzipFile, zlib.error) as error:
         raise TraceEvidenceError("invalid_compression", "Invalid compressed service trace") from error

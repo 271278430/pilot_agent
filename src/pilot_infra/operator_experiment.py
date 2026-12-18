@@ -43,7 +43,12 @@ def engine_measurement(infra, db, task, job, candidate, *, operator=False, build
     require(job["action"] == "test" and job["status"] == "completed", "job_not_eligible")
     data = json.loads(job["data"])
     require(data["consumer_task_id"] == tid and data["candidate_id"] == cid and data["result"] in task["state"]["experiments"], "job_scope_changed")
-    profile = review_profile(infra, db, task, job["id"], build_id) if operator else None
+    profile = None
+    if operator or plan["workload"].get("operator_profile"):
+        from .service_profile import require_profile_gate
+
+        profile = review_profile(infra, db, task, job["id"], build_id)
+        require_profile_gate(profile)
     raw = read_result(infra.store, tid, job, 16 << 20)
     identity = raw["identity"]
     if operator and identity.get("runtime") == "remote-docker":
