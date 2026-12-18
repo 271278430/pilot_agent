@@ -83,6 +83,11 @@ class ResourceService:
                 CREATE TABLE IF NOT EXISTS resource_observations(id TEXT PRIMARY KEY, server_id TEXT, data TEXT);
                 CREATE TABLE IF NOT EXISTS resource_proposals(id TEXT PRIMARY KEY, request_id TEXT UNIQUE, root_session TEXT, data TEXT);
                 CREATE TABLE IF NOT EXISTS resource_grants(id TEXT PRIMARY KEY, proposal_id TEXT UNIQUE, task_id TEXT UNIQUE, data TEXT);
+                CREATE UNIQUE INDEX IF NOT EXISTS resource_collector_replay_attempt ON resource_proposals(
+                    json_extract(data,'$.recommendation_evidence.calibration_replay.task_id'),
+                    json_extract(data,'$.recommendation_evidence.calibration_replay.job_id'), json_extract(data,'$.recommendation_evidence.collector_sha256'),
+                    coalesce(json_extract(data,'$.recommendation_evidence.calibration_replay_after.task_id'),''))
+                    WHERE json_extract(data,'$.status')='activated' AND json_type(data,'$.recommendation_evidence.calibration_replay')='object';
                 CREATE TABLE IF NOT EXISTS resource_audit(seq INTEGER PRIMARY KEY AUTOINCREMENT, server_id TEXT, kind TEXT, data TEXT, created TEXT);
             """)
 
@@ -448,7 +453,18 @@ class ResourceService:
                     evidence = json.loads(receipt[0])["recommendation_evidence"] if receipt else {}
                     weight = evidence.get("calibration_failure")
                     row = db.execute("SELECT state FROM tasks WHERE id=?", (weight["task_id"],)).fetchone() if weight else None
-                    if not row or verified_weight_loader_failure(self.store, db, weight["task_id"], json.loads(row[0])) != weight:
+                    replay = evidence.get("calibration_replay")
+                    if replay:
+                        from .deployment_history import (
+                            calibration_replay_history,
+                            calibration_replay_source,
+                        )
+
+                        after, blocker = calibration_replay_history(self, db, replay, executor["probe"]["worker_sha256"], task_id)
+                        if (blocker or after != evidence.get("calibration_replay_after")
+                                or calibration_replay_source(self, db, plan, limits, evidence, observation, executor, model, image, replay) != replay):
+                            raise ValueError("采集器复测绑定的来源或原审批已变化")
+                    elif not row or verified_weight_loader_failure(self.store, db, weight["task_id"], json.loads(row[0])) != weight:
                         raise ValueError("原校准失败证据已变化，无法提交这次校准")
                     pid = evidence.get("pid_limit_failure")
                     if pid:
@@ -521,7 +537,7 @@ class ResourceService:
         target = next((t for t in targets if t["gpu_ids"] == plan["gpu_ids"] and t.get("proposal_template")), None)
         template = target["proposal_template"] if target else None
         trial = None
-        if target and (reference or evidence.get("calibration_failure")):
+        if target and (reference or evidence.get("calibration_failure") or evidence.get("calibration_replay")):
             with self.store.db() as db:
                 db.execute("BEGIN")
                 try:
@@ -579,6 +595,8 @@ class ResourceService:
             del payload["recommendation_evidence"]
         else:
             payload["recommendation_evidence"] = request.recommendation_evidence.model_dump(exclude_none=True)
+        if (payload.get("recommendation_evidence") or {}).get("calibration_replay") and owner is not True:
+            raise ValueError("采集器复测需要 Owner 单独提交")
         if previous:
             for key in ("memory_gib", "disk_gib"):
                 if payload["limits"][key] == saved["limits"][key]:
@@ -782,7 +800,10 @@ class ResourceService:
         with self.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
             value = self.proposal(target, session_id, owner, db)
-            if (value.get("recommendation_evidence") or {}).get("pid_limit_failure") and (owner is not True or source != "owner-web"):
+            evidence = value.get("recommendation_evidence") or {}
+            if evidence.get("calibration_replay") and (owner is not True or source != "owner-web"):
+                raise ValueError("采集器复测需要 Owner 独立审批")
+            if evidence.get("pid_limit_failure") and (owner is not True or source != "owner-web"):
                 raise ValueError("一次性 PID 配额对照需要 Owner 独立审批")
             if value["decision"]:
                 if value["decision"] != request.decision:
@@ -817,11 +838,23 @@ class ResourceService:
         with self.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
             value = self.proposal(args, session_id, owner, db)
+            replay = (value.get("recommendation_evidence") or {}).get("calibration_replay")
+            if replay and (owner is not True or value.get("decision_source") != "owner-web"):
+                raise ValueError("采集器复测需要 Owner 独立审批")
             if value["status"] == "activated":
                 task_id = value["task_id"]
             else:
                 if value["status"] != "approved" or value["decision"] != "allowed-once":
                     raise ValueError("此方案未获一次性批准")
+                if replay:
+                    from .deployment_history import calibration_replay_history
+
+                    evidence = value["recommendation_evidence"]
+                    after, blocker = calibration_replay_history(self, db, replay, evidence["collector_sha256"])
+                    if blocker == "review_pending_collector_replay":
+                        raise ValueError("此前的采集器复测尚未确认回收")
+                    if blocker or after != evidence.get("calibration_replay_after"):
+                        raise ValueError("原校准已经绑定一项采集器复测")
                 pid_source = (value.get("recommendation_evidence") or {}).get("pid_limit_failure")
                 if pid_source:
                     if owner is not True or value.get("decision_source") != "owner-web":
@@ -871,6 +904,8 @@ class ResourceService:
                 if "mla_pcp_placement" in value:
                     grant["mla_pcp_placement"] = value["mla_pcp_placement"]
                     grant["mla_pcp_min_instance_mib"] = value["mla_pcp_capacity"]["planning_instance_mib_per_rank"]
+                if replay:
+                    grant["calibration_replay_sha256"] = digest([replay, evidence["collector_sha256"], after])
                 if pid_source:
                     grant["pid_limit_failure_sha256"] = digest(pid_source)
                     grant["pid_limit_failure_task_id"] = pid_source["task_id"]
@@ -966,7 +1001,9 @@ class ResourceService:
             row = db.execute(
                 "SELECT g.data, json_extract(p.data,'$.limits'), json_extract(p.data,'$.recommendation_evidence.executor_binding_sha256'), "
                 "json_extract(p.data,'$.recommendation_evidence.calibration'), json_extract(p.data,'$.recommendation_evidence.pid_limit_failure'), "
-                "json_extract(p.data,'$.decision_source'), json_extract(p.data,'$.recommendation_evidence.pid_parent_sha256') "
+                "json_extract(p.data,'$.decision_source'), json_extract(p.data,'$.recommendation_evidence.pid_parent_sha256'), "
+                "json_extract(p.data,'$.recommendation_evidence.calibration_replay'), json_extract(p.data,'$.recommendation_evidence.collector_sha256'), "
+                "json_extract(p.data,'$.recommendation_evidence.calibration_replay_after') "
                 "FROM resource_grants g "
                 "LEFT JOIN resource_proposals p ON p.id=g.proposal_id WHERE g.id=?", (grant_id,)
             ).fetchone()
@@ -975,6 +1012,9 @@ class ResourceService:
         grant = json.loads(row[0])
         if row[1] is None or digest(grant["limits"]) != digest(json.loads(row[1])):
             raise ValueError("授权的资源配额与获批方案不符")
+        if row[7] is not None or "calibration_replay_sha256" in grant:
+            if not row[7] or row[5] != "owner-web" or digest([json.loads(row[7]), row[8], json.loads(row[9]) if row[9] else None]) != grant.get("calibration_replay_sha256"):
+                raise ValueError("采集器复测来源与 Owner 批准的回执不符")
         if (row[6] is not None or "deployment_pid_binding" in grant) and digest(grant.get("deployment_pid_binding")) != row[6]:
             raise ValueError("授权绑定的 Docker 父级与获批方案不符")
         frozen_plan = {**plan, "authorization_id": None}

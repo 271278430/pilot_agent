@@ -1952,6 +1952,86 @@ test('calibration proposals stay in the reviewed scope and retry against the sam
   assert.ok(!review.calls.some(c=>['resource-execute','start'].includes(c.op)))
  }
 })
+test('collector replay binds the original measurement and approval to one independent PID-scoped review',async()=>{
+ for(const language of ['zh','en']){
+  const tr=key=>language==='zh'?key:english[key],{target,proposal,advice}=calibrationExample()
+  const source={task_id:'1'.repeat(32),job_id:'2'.repeat(32),evidence_sha256:'3'.repeat(64),approval_sha256:'4'.repeat(64)}
+  const after={task_id:'a'.repeat(32),job_id:'b'.repeat(32),settlement_sha256:'c'.repeat(64)}
+  const collector='8'.repeat(64)
+  const evidence={...proposal.recommendation_evidence,single_node_pid_limit:740,pid_parent_sha256:'5'.repeat(64),calibration_replay:source,collector_sha256:collector}
+  proposal.recommendation_evidence=evidence;proposal.limits.pid_limit=740;proposal.plan.serving.weight_load_mode='sequential'
+  target.calibration_replay=source;target.collector_sha256=collector;Object.assign(advice,{single_node_gpu_count:2,single_node_pid_limit:740})
+  const saved={...proposal,id:'6'.repeat(32),digest:'7'.repeat(64),status:'pending',server_id:server.id,root_session:'replay-root',review_expires_at:Date.now()/1000+60}
+  let returned=source,returnedCollector=collector,returnedAfter,failure=''
+  const ui=fixture((op,input)=>{
+   if(op==='distributed-readiness')return {ok:true,value:{model_asset:'weights',model_manifest_digest:target.model_manifest_sha256,deployment_advice:advice}}
+   if(op==='new-session')return {ok:true,value:{sessionId:saved.root_session}}
+   assert.equal(op,'resource-propose');assert.deepEqual({...input.recommendation_evidence.calibration_replay},source)
+   if(failure)throw new Error(failure)
+   return {ok:true,value:{...saved,recommendation_evidence:{...evidence,calibration_replay:returned,collector_sha256:returnedCollector,calibration_replay_after:returnedAfter}}}
+  },'PDRecommendation',{tasks:[],models:[{id:'weights'}],servers:[server],openProposal(){}},language)
+  const tree=()=>nodes(ui.render()),button=key=>tree().find(n=>n.type==='button'&&text(n)===tr(key))
+  const change=(n,value)=>n.props.onChange({target:{value}}),set=(key,value)=>change(tree().find(n=>n.props['aria-label']===tr(key)),value)
+  const compare=()=>button('比较当前条件').props.onClick()
+  change(tree().find(n=>n.props.list),'weights');set('单机 GPU 数（可选）','2');set('本次单机 PID 配额（可选）','740');await compare()
+  assert.equal(ui.calls.at(-1).payload.single_node_pid_limit,740);assert.equal(ui.calls.at(-1).payload.calibration_pid_limit,undefined)
+  const details=tree().find(n=>n.type==='details'&&text(n.children[0])===tr('采集器复测的原校准'))
+  for(const value of [...Object.values(source),collector])assert.ok(details&&text(details).includes(value))
+  assert.ok(text(ui.render()).includes('PID 740'))
+  returnedAfter=after;await button('提交校准申请').props.onClick();assert.ok(!button('查看这份校准申请'))
+  target.calibration_replay_after=after;evidence.calibration_replay_after=after;await compare()
+  for(const value of [tr('上次失败或取消的复测'),after.task_id,after.job_id,after.settlement_sha256])assert.ok(text(ui.render()).includes(value))
+  for(const invalid of [null,{...after,job_id:'e'.repeat(32)},{...after,extra:true}]){
+   target.calibration_replay_after=invalid;await compare();assert.ok(!button('提交校准申请'))
+  }
+  target.calibration_replay_after=after;await compare()
+  for(returnedAfter of [null,{...after,extra:true},{...after,settlement_sha256:'d'.repeat(64)}]){
+   await button('提交校准申请').props.onClick();assert.ok(!button('查看这份校准申请'))
+  }
+  returnedAfter=after
+  for(const wrong of [{...source,approval_sha256:'a'.repeat(64)},{...source,extra:true},{...source,job_id:'bad'},null]){
+   target.calibration_replay=wrong;await compare();assert.ok(!button('提交校准申请'))
+   assert.ok(text(ui.render()).includes(tr('采集器复测来源或配额不符，请重新比较。')))
+  }
+  target.calibration_replay=source
+  for(const invalid of ['a'.repeat(64),null,'bad']){
+   target.collector_sha256=invalid;await compare();assert.ok(!button('提交校准申请'))
+  }
+  target.collector_sha256=collector;await compare()
+  for(failure of ['采集器复测需要 Owner 单独提交','采集器复测需要 Owner 独立审批','原校准已经绑定一项采集器复测',
+    '采集器复测绑定的来源或原审批已变化','采集器复测来源与 Owner 批准的回执不符','此前的采集器复测尚未确认回收']){
+   await button('提交校准申请').props.onClick();assert.ok(text(ui.render()).includes(tr(failure)))
+  }
+  failure=''
+  for(returned of [{...source,extra:true},{...source,approval_sha256:'a'.repeat(64)},null]){
+   await button('提交校准申请').props.onClick();assert.ok(!button('查看这份校准申请'))
+   assert.ok(text(ui.render()).includes(tr('请重新核对校准申请的会话与回执。')))
+  }
+  returned=source;returnedCollector='b'.repeat(64);await button('提交校准申请').props.onClick();assert.ok(!button('查看这份校准申请'))
+  returnedCollector=collector;await button('提交校准申请').props.onClick();assert.ok(button('查看这份校准申请'))
+  delete target.proposal_template
+  for(const [blocker,label] of [['review_collector_replay','请核对同版本采集器已有的复测结果和回收记录。'],
+   ['review_pending_collector_replay','另一版本的采集器复测尚待结束或确认回收，请核对原复测作业。']]){
+   target.review_blocker=blocker;await compare()
+   assert.ok(!button('提交校准申请')&&text(ui.render()).includes(tr(label)))
+   assert.ok(text(ui.render()).includes(source.approval_sha256)&&text(ui.render()).includes(collector))
+  }
+  const catalog={assets:{models:[],images:[],machines:[]},servers:[],proposals:[saved],audit:[]}
+  const review=fixture(op=>({ok:true,value:op==='resource-catalog'?catalog:{}}),'Resources',{sessionId:saved.root_session,proposalId:saved.id},language)
+  review.render();await settle()
+  const action=key=>nodes(review.render()).find(n=>n.type==='button'&&text(n)===tr(key))
+  for(const [status,key] of [['pending','批准此方案一次'],['approved','生成待启动任务']]){
+   saved.status=status;saved.recommendation_evidence=evidence;assert.ok(!action(key).props.disabled&&text(review.render()).includes(source.job_id))
+   for(const fields of [{calibration_replay:null},{calibration_replay:{...source,extra:true}},{single_node_pid_limit:641},
+    {pid_parent_sha256:null},{collector_sha256:null},{collector_sha256:'bad'},{calibration_failure:source},{pid_limit_failure:source},{calibration:source},
+    {calibration_replay_after:{...after,task_id:source.task_id}},{calibration_replay_after:{...after,extra:true}}]){
+    saved.recommendation_evidence={...evidence,...fields}
+    assert.ok(action(key).props.disabled&&text(review.render()).includes(tr('采集器复测来源或配额不符，请重新比较。')))
+   }
+  }
+  assert.ok(![...review.calls,...ui.calls].some(c=>['resource-execute','start'].includes(c.op)))
+ }
+})
 test('PID comparison requires a targeted observation and an explicit Owner selection',async()=>{
  for(const language of ['zh','en']){
   const tr=key=>language==='zh'?key:english[key],{target,proposal,advice}=calibrationExample()

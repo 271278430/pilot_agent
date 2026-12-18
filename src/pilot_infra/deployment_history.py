@@ -243,7 +243,7 @@ def optimization_history(infra, db, observed):
     return entries
 
 
-def _calibration_result(service, db, target, observation, executor, owner, session_id):
+def _calibration_result(service, db, target, observation, executor, owner, session_id, *, job_id=None):
     from .calibration_evidence import (
         calibration_measurements,
         calibration_scope,
@@ -272,7 +272,7 @@ def _calibration_result(service, db, target, observation, executor, owner, sessi
         WHERE json_valid(t.plan) AND json_extract(t.plan,'$.kind')='capacity_calibration'
           AND json_extract(t.plan,'$.machine_id')=? AND json_extract(t.plan,'$.model_asset')=?
           AND json_extract(t.plan,'$.image_asset')=? AND json_extract(t.plan,'$.gpu_ids')=json(?)
-          AND json_extract(o.data,'$.calibration_conditions')=?
+          AND json_extract(o.data,'$.calibration_conditions')=? AND (? IS NULL OR o.id=?)
           AND (? OR (p.root_session=? AND json_extract(p.data,'$.root_session')=p.root_session
               AND json_extract(t.state,'$.session_id')=p.root_session AND EXISTS
               (SELECT 1 FROM bindings WHERE task_id=t.id AND session_id=p.root_session))
@@ -286,7 +286,7 @@ def _calibration_result(service, db, target, observation, executor, owner, sessi
                    AND json_extract(trial.data,'$.recommendation_evidence.calibration.evidence_sha256')=json_extract(o.data,'$.result.evidence_sha256')))
         ORDER BY o.rowid DESC LIMIT 8
         """, (node, plan["model_asset"], plan["image_asset"], json.dumps(ids),
-              calibration_conditions(plan, template.limits.model_dump(), evidence, observation), owner is True, session_id, session_id))
+              calibration_conditions(plan, template.limits.model_dump(), evidence, observation), job_id, job_id, owner is True, session_id, session_id))
     for row in rows:
         old, proposal, data = (json.loads(row[k]) for k in ("plan", "proposal", "data"))
         if (old["serving"] != plan["serving"] or old["workload"] != plan["workload"]
@@ -371,6 +371,99 @@ def _retry_image_matches(original, current):
                         ("architecture", "toolkits", "probe_accelerator", "probe_model", "probe_profile", "runtime_packages_sha256")))
     except Incomparable:
         return False
+
+
+def calibration_replay_source(service, db, plan, limits, evidence, observation, executor, model, image, source=None):
+    from .calibration_evidence import verify_calibration_outcome
+    from .fleet_worker import deployment_pid_binding
+
+    ids, node = plan["gpu_ids"], plan["machine_id"]
+    probe = executor.get("probe") or {}
+    limit = evidence.get("single_node_pid_limit")
+    supported = probe.get("sglang_sequential_weight_load")
+    if (not limit or limit != limits.get("pid_limit") or type(supported) is not int or supported != 1
+            or source and evidence.get("collector_sha256") != probe["worker_sha256"]):
+        return None
+    machine = executor["machine_identity"]
+    parent = deployment_pid_binding(observation.get("pid_headroom"), limit, machine)
+    if not parent or digest(parent) != evidence.get("pid_parent_sha256") or parent["boot_id"] != probe["boot_id"]:
+        return None
+    rows = db.execute("""
+        SELECT t.id,t.plan,t.state,o.id AS job,o.data AS operation,p.data AS proposal,g.data AS grant_data
+        FROM tasks t INDEXED BY deployment_task_placement
+        JOIN resource_grants g ON g.task_id=t.id AND g.id=json_extract(t.plan,'$.authorization_id')
+        JOIN resource_proposals p ON p.id=g.proposal_id
+        JOIN bindings b ON b.task_id=t.id AND b.session_id=p.root_session
+        JOIN operations o ON o.task_id=t.id AND o.id=json_extract(t.state,'$.outcome.job_id')
+        WHERE json_extract(t.plan,'$.kind')='capacity_calibration' AND json_valid(t.plan)
+          AND json_extract(t.plan,'$.machine_id')=? AND json_extract(t.plan,'$.model_asset')=?
+          AND json_extract(t.plan,'$.gpu_ids')=json(?) AND json_extract(t.plan,'$.serving.weight_load_mode')='sequential'
+          AND json_extract(t.state,'$.session_id')=p.root_session AND json_extract(p.data,'$.decision_source')='owner-web'
+          AND json_extract(p.data,'$.root_session')=p.root_session AND o.action='calibrate' AND o.status='completed'
+          AND json_extract(t.state,'$.status')='completed' AND json_extract(p.data,'$.limits.pid_limit')=?
+          AND json_extract(p.data,'$.recommendation_evidence.image_digest')=?
+          AND json_extract(p.data,'$.recommendation_evidence.model_manifest_sha256')=?
+          AND (? IS NULL OR t.id=?) ORDER BY o.rowid DESC LIMIT 16
+        """, (node, plan["model_asset"], json.dumps(ids), limit, image["digest"], model["manifest"]["digest"],
+              source and source["task_id"], source and source["task_id"]))
+    for row in rows:
+        old, state, job, proposal, grant = (json.loads(row[k]) for k in ("plan", "state", "operation", "proposal", "grant_data"))
+        scope = job["calibration_binding"]["scope"]
+        serving = {**plan["serving"], "weight_load_mode": "sequential"}
+        if (old != {**plan, "image_asset": old["image_asset"], "authorization_id": grant["id"], "serving": serving}
+                or proposal["limits"] != limits or scope["worker_sha256"] == probe["worker_sha256"]
+                or any(scope[k] != executor[k] for k in ("node_identity", "machine_identity", "root")) or scope["boot_id"] != probe["boot_id"]
+                or not job["submitted_epoch"] <= job["started_epoch"] <= job["ended_epoch"] or len(state["candidates"]) != 1):
+            continue
+        assets, _, previous = approved_environment(db, row["id"], old, job["ended_epoch"])
+        approved_environment(db, row["id"], old, job["started_epoch"])
+        if (calibration_devices(previous, ids) != calibration_devices(observation, ids)
+                or deployment_pid_binding(previous.get("pid_headroom"), limit, machine) != parent
+                or assets["model"]["manifest"] != model["manifest"] or not _retry_image_matches(assets["image"], image)
+                or state["candidates"][0].get("runtime_packages_sha256") != (image.get("environment") or {}).get("runtime_packages_sha256")):
+            continue
+        prior_executor = {**executor, "probe": {**probe, "executor_epoch": scope["executor_epoch"], "worker_sha256": scope["worker_sha256"]}}
+        prior = {key: proposal[key] for key in ("plan", "reason", "limits", "recommendation_evidence")}
+        target = {"proposal_template": prior, "model_manifest_sha256": model["manifest"]["digest"], "image_digest": image["digest"]}
+        verify_calibration_outcome(service.store, db, row["id"], state, plan=old)
+        result = _calibration_result(service, db, target, previous, prior_executor, True, None, job_id=row["job"])
+        if result and result["task_id"] == row["id"] and result["job_id"] == row["job"]:
+            reference = {k: result[k] for k in ("task_id", "job_id", "evidence_sha256")}
+            reference["approval_sha256"] = digest({"scope": proposal["digest"], "grant": grant})
+            return reference if source in (None, reference) else None
+    return None
+
+
+def calibration_replay_history(service, db, source, collector, current_task=None):
+    from .calibration_evidence import verify_calibration_outcome
+
+    after = None
+    rows = db.execute("""SELECT t.id,t.state,t.plan,json_extract(p.data,'$.recommendation_evidence.collector_sha256') AS collector,
+            json_extract(p.data,'$.recommendation_evidence.calibration_replay_after') AS predecessor,
+            EXISTS(SELECT 1 FROM locks WHERE task_id=t.id) AS locked
+        FROM resource_proposals p JOIN resource_grants g ON g.proposal_id=p.id JOIN tasks t ON t.id=g.task_id
+        WHERE json_extract(p.data,'$.status')='activated' AND json_type(p.data,'$.recommendation_evidence.calibration_replay')='object'
+          AND json_extract(p.data,'$.recommendation_evidence.calibration_replay.task_id')=?
+          AND json_extract(p.data,'$.recommendation_evidence.calibration_replay.job_id')=?
+        ORDER BY g.rowid DESC""", (source["task_id"], source["job_id"]))
+    for row in rows:
+        if row["id"] == current_task:
+            continue
+        state = json.loads(row["state"])
+        if (row["locked"] or state.get("active_job") or state["status"] not in {"completed", "failed", "cancelled"}
+                or (state.get("outcome") or {}).get("cleanup_confirmed") is not True):
+            return None, "review_pending_collector_replay"
+        try:
+            verify_calibration_outcome(service.store, db, row["id"], state, plan=json.loads(row["plan"]))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError):
+            return None, "review_pending_collector_replay"
+        if row["collector"] == collector:
+            if state["status"] == "completed":
+                return json.loads(row["predecessor"]) if row["predecessor"] else None, "review_collector_replay"
+            if after is None:
+                outcome = state["outcome"]
+                after = {"task_id": row["id"], "job_id": outcome["job_id"], "settlement_sha256": digest(outcome)}
+    return after, None
 
 
 def weight_loading_retry(service, db, target, observation, executor, model, image, owner, session_id, pid_limit=None, comparison_task_id=None):
@@ -539,7 +632,28 @@ def apply_calibration_history(service, db, target, observation, executor, model,
 
     result = _calibration_result(service, db, target, observation, executor, owner, session_id)
     try:
-        if not result and not target["proposal_template"]["recommendation_evidence"].get("single_node_pid_limit"):
+        template = target["proposal_template"]
+        evidence = template["recommendation_evidence"]
+        if not result and owner is True and evidence.get("single_node_pid_limit"):
+            from .resource_contracts import ResourceProposal
+
+            reviewed = ResourceProposal.model_validate({"request_id": "history-check", **template})
+            replay = calibration_replay_source(service, db, reviewed.plan.model_dump(), reviewed.limits.model_dump(),
+                                               evidence, observation, executor, model, image)
+            if replay:
+                collector = executor["probe"]["worker_sha256"]
+                target.update(calibration_replay=replay, collector_sha256=collector)
+                after, blocker = calibration_replay_history(service, db, replay, collector, comparison_task_id)
+                retry = {"calibration_replay_after": after} if after else {}
+                target.update(retry)
+                template = {**template, "plan": {**template["plan"], "serving": {**template["plan"]["serving"], "weight_load_mode": "sequential"}},
+                            "recommendation_evidence": {**evidence, "calibration_replay": replay, "collector_sha256": collector, **retry},
+                            "reason": "Repeat the verified sequential calibration with the current collector and an independent resource grant."}
+                target["proposal_template"] = template
+                if blocker:
+                    target["review_blocker"] = blocker
+                result = _calibration_result(service, db, target, observation, executor, owner, session_id)
+        if not result and not evidence.get("single_node_pid_limit"):
             retry = weight_loading_retry(service, db, target, observation, executor, model, image, owner, session_id, pid_limit, comparison_task_id)
             if retry:
                 target["proposal_template"] = retry
@@ -554,7 +668,8 @@ def apply_calibration_history(service, db, target, observation, executor, model,
                 target["trial_blocker"] = gap
             return option
     finally:
-        if target.get("review_blocker") in {"review_weight_loading_retry", "review_pid_limit", "review_pid_headroom", "review_pid_comparison"}:
+        if target.get("review_blocker") in {"review_weight_loading_retry", "review_pid_limit", "review_pid_headroom", "review_pid_comparison",
+                                            "review_collector_replay", "review_pending_collector_replay"}:
             target.pop("proposal_template", None)
 
 

@@ -344,7 +344,7 @@ def calibrated_trial(target, model, observation, ttft_slo_ms, *, max_pid_limit=N
              "kind": "deploy_verify", "performance_required": True, "workload": workload}
     if ttft_slo_ms is not None:
         trial["ttft_slo_ms"] = ttft_slo_ms
-    evidence = {k: v for k, v in template["recommendation_evidence"].items() if k not in {"calibration_failure", "pid_limit_failure"}}
+    evidence = {k: v for k, v in template["recommendation_evidence"].items() if k not in {"calibration_failure", "pid_limit_failure", "calibration_replay", "collector_sha256", "calibration_replay_after"}}
     evidence["calibration"] = {k: source[k] for k in ("task_id", "job_id", "evidence_sha256")}
     return {"topology": "single_gpu" if len(ids) == 1 else "single_node_tp", "engine": target["engine"],
             "basis": "calibrated_trial", "nodes": [{**{k: target[k] for k in ("server_id", "gpu_ids", "model_asset", "image_asset")}, "role": "serve"}],

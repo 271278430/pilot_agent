@@ -1253,7 +1253,7 @@ def test_weight_retry_requires_the_same_verified_runtime(reviewable_calibration)
         assert not _retry_image_matches(original, changed), path
 
 
-@pytest.mark.parametrize("case", ["hierarchical", "local", "headroom_lost", "below_limit", "no_denial", "oom", "wrong_container", "missing_pool", "missing_phases"])
+@pytest.mark.parametrize("case", ["hierarchical", "local", "headroom_lost", "below_limit", "no_denial", "oom", "wrong_container", "missing_pool", "missing_phases", "collector_replay", "collector_replay_failure"])
 def test_sequential_pid_comparison_requires_verified_saturation_and_a_separate_review(reviewable_calibration, monkeypatch, case):
     from pilot_infra import worker
     from pilot_infra.fleet_transport import FleetTransport
@@ -1272,8 +1272,8 @@ def test_sequential_pid_comparison_requires_verified_saturation_and_a_separate_r
     def target(selected=False, **scope):
         request = {**query, "calibration_pid_limit": 640} if selected else query
         return domain.readiness(request, **scope)["deployment_advice"]["calibration"]["targets"][0]
-    def fail(template, session, linker):
-        task = activate_review_template(domain, session, template)
+    def fail(template, session, linker, *, approved=None):
+        task = approved or activate_review_template(domain, session, template)
         job = start(domain.infra, task)["task"]["state"]["active_job"]
         install_calibration_node(monkeypatch)
         call = FleetTransport.call
@@ -1325,7 +1325,7 @@ def test_sequential_pid_comparison_requires_verified_saturation_and_a_separate_r
     else:
         assert parent["task_id"] == second and deployment_pid_parent(parent) == "/docker"
     assert "proposal_template" not in blocked
-    qualifying = case in {"hierarchical", "local", "headroom_lost", "missing_pool", "missing_phases"}
+    qualifying = case in {"hierarchical", "local", "headroom_lost", "missing_pool", "missing_phases", "collector_replay", "collector_replay_failure"}
     if qualifying:
         assert blocked["review_blocker"] == "review_pid_limit" and blocked["pid_limit_failure"]["task_id"] == second
     else:
@@ -1348,7 +1348,11 @@ def test_sequential_pid_comparison_requires_verified_saturation_and_a_separate_r
     def observe(self, server, *, pid_target=None):
         current = copy.deepcopy(observation)
         if pid_target:
-            value = headroom_observation({"pid_target": pid_target})["pid_headroom"]
+            if set(pid_target) == {"docker_parent"}:
+                value = headroom_observation({"pid_target": parent})["pid_headroom"]
+                value["target"] = {k: parent[k] for k in ("machine_identity", "boot_id", "cgroup_device")} | pid_target
+            else:
+                value = headroom_observation({"pid_target": pid_target})["pid_headroom"]
             if capacity_changed:
                 value["ancestors"][0]["current"] = 600
                 value["available"] = 400
@@ -1407,7 +1411,7 @@ def test_sequential_pid_comparison_requires_verified_saturation_and_a_separate_r
     assert "proposal_template" not in target(session_id="pid-comparison")
     def comparison_traces(request, result):
         traces = eligible_calibration_traces(request, result)
-        if case == "missing_pool":
+        if case in {"missing_pool", "collector_replay", "collector_replay_failure"}:
             traces["pool_evidence"] = None
         if case == "missing_phases":
             traces["memory_trace"] = None
@@ -1427,6 +1431,101 @@ def test_sequential_pid_comparison_requires_verified_saturation_and_a_separate_r
         assert archived["calibration_observation"]["job_id"] == current_job and "proposal_template" not in archived
         assert archived["review_blocker"] == "review_pid_comparison" and domain.readiness(query, owner=True)["deployment_advice"]["preferred"] is None
         assert archived["trial_blocker"] == "review_deployment_pid_limit"
+        if case in {"collector_replay", "collector_replay_failure"}:
+            import hashlib
+            from pathlib import Path
+
+            from pilot_infra import fleet_transport
+
+            resources.revoke({"grant_id": comparison["plan"]["authorization_id"]})
+            site_cap(640)
+            resources.observe({"server_id": server["id"], "deployment_pid_headroom": True}, owner=True)
+            selected = {**query, "single_node_gpu_count": len(comparison["plan"]["gpu_ids"]), "single_node_pid_limit": 640}
+            def replay_target(request=selected, **scope):
+                return domain.readiness(request, **scope)["deployment_advice"]["calibration"]["targets"][0]
+            assert "calibration_replay" not in replay_target(owner=True)
+            new_worker = domain.root / "fleet_worker.py"
+            worker_bytes = Path(fleet_transport.__file__).with_name("fleet_worker.py").read_bytes()
+            monkeypatch.setattr(fleet_transport, "__file__", str(domain.root / "fleet_transport.py"))
+            def collector(version):
+                new_worker.write_bytes(worker_bytes + b"\n" * version)
+                executor["probe"].update(worker_sha256=hashlib.sha256(new_worker.read_bytes()).hexdigest(), executor_epoch=f"{version:032x}")
+                with domain.registry.db() as db:
+                    db.execute("UPDATE fleet_executors SET data=? WHERE server_id=?", (json.dumps(executor), server["id"]))
+            collector(2)
+            replay = replay_target(owner=True)["proposal_template"]
+            reference = replay["recommendation_evidence"]["calibration_replay"]
+            assert {k: reference[k] for k in ("task_id", "job_id", "evidence_sha256")} == {
+                k: archived["calibration_observation"][k] for k in ("task_id", "job_id", "evidence_sha256")}
+            assert len(reference["approval_sha256"]) == 64
+            assert replay["recommendation_evidence"]["collector_sha256"] == executor["probe"]["worker_sha256"]
+            assert replay["limits"] == review["limits"] and replay["plan"] == review["plan"]
+            assert not {"pid_limit_failure", "calibration_failure"}.intersection(replay["recommendation_evidence"])
+            assert "calibration_replay" not in replay_target(session_id="unrelated")
+            other_load = domain.readiness({**selected, "context_length": 1024}, owner=True)["deployment_advice"]
+            assert not any("calibration_replay" in t for t in (other_load.get("calibration") or {}).get("targets", []))
+            with pytest.raises(ValueError):
+                resources.propose({**replay, "request_id": "agent-collector-replay"}, "peer")
+            changed = {**replay["plan"]["workload"], "requests_per_case": replay["plan"]["workload"]["requests_per_case"] + 1}
+            with pytest.raises(ValueError):
+                resources.propose({**replay, "plan": {**replay["plan"], "workload": changed}, "request_id": "different-replay-load"}, "different", owner=True)
+            original = domain.store.path(comparison["id"], f"jobs/{current_job}/result.json")
+            content = original.read_bytes()
+            original.write_bytes(content + b" ")
+            with pytest.raises(ValueError):
+                resources.propose({**replay, "request_id": "changed-replay-source"}, "changed", owner=True)
+            original.write_bytes(content)
+            with resources.store.db() as db:
+                previous_grant = db.execute("SELECT data FROM resource_grants WHERE task_id=?", (comparison["id"],)).fetchone()[0]
+                grant = json.loads(previous_grant)
+                db.execute("UPDATE resource_grants SET data=? WHERE task_id=?", (json.dumps({**grant, "revoked_at": grant["revoked_at"] + 1}), comparison["id"]))
+            with pytest.raises(ValueError):
+                resources.propose({**replay, "request_id": "changed-source-authority"}, "changed-authority", owner=True)
+            with resources.store.db() as db:
+                db.execute("UPDATE resource_grants SET data=? WHERE task_id=?", (previous_grant, comparison["id"]))
+            approvals = []
+            for session in ("original-collector-replay", "duplicate-collector-replay"):
+                proposal = resources.propose({**replay, "request_id": session}, session, owner=True)
+                approval = {"proposal_id": proposal["id"], "expected_digest": proposal["digest"]}
+                resources.decide({**approval, "decision": "allowed-once"}, owner=True)
+                approvals.append(approval)
+            repeated = resources.activate(approvals[0], owner=True)["task"]
+            with pytest.raises(ValueError):
+                resources.activate(approvals[1], owner=True)
+            assert repeated["plan"]["authorization_id"] != comparison["plan"]["authorization_id"]
+            if case == "collector_replay_failure":
+                collector(3)
+                pending = replay_target(owner=True)
+                assert pending["review_blocker"] == "review_pending_collector_replay" and "proposal_template" not in pending
+                collector(2)
+                assert replay_target(owner=True)["review_blocker"] == "review_pending_collector_replay"
+                failed, failed_job = fail(replay, "failed-collector", False, approved=repeated)
+                collector(3)
+                third = replay_target(owner=True)["proposal_template"]["recommendation_evidence"]
+                assert third["calibration_replay"] == reference and third["collector_sha256"] == executor["probe"]["worker_sha256"]
+                assert "calibration_replay_after" not in third
+                collector(2)
+                retry = replay_target(owner=True)
+                outcome = domain.store.get(failed)["state"]["outcome"]
+                after = {"task_id": failed, "job_id": failed_job, "settlement_sha256": digest(outcome)}
+                assert retry["calibration_replay_after"] == retry["proposal_template"]["recommendation_evidence"]["calibration_replay_after"] == after
+                with pytest.raises(ValueError):
+                    resources.activate(approvals[1], owner=True)
+                with pytest.raises(ValueError):
+                    resources.propose({**replay, "request_id": "stale-collector-generation"}, "stale-generation", owner=True)
+                repeated = activate_review_template(domain, "reviewed-collector-retry", retry["proposal_template"])
+            new_job = start(domain.infra, repeated)["task"]["state"]["active_job"]
+            assert new_job != current_job
+            new_calls = install_calibration_node(monkeypatch, eligible_calibration_traces)
+            result = worker.run(domain.root, new_job)
+            assert result["passed"] and result["cleanup_confirmed"] and new_calls.count("submit") == 1
+            assert original.read_bytes() == content and result["observations"]["output_token_sha256"]
+            measured = replay_target(owner=True)
+            assert measured["calibration_observation"]["job_id"] == new_job and measured["review_blocker"] == "review_collector_replay"
+            trial = domain.readiness(selected, owner=True)["deployment_advice"]["preferred"]["proposal_template"]
+            assert trial["plan"]["kind"] == "deploy_verify" and trial["recommendation_evidence"]["calibration"]["job_id"] == new_job
+            assert not {"collector_sha256", "calibration_replay", "calibration_replay_after"}.intersection(trial["recommendation_evidence"])
+            return
         if case in {"missing_pool", "missing_phases"}:
             site_cap(640)
             archived = target(owner=True)

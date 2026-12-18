@@ -206,6 +206,16 @@ class CalibrationReference(Contract):
     evidence_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
+class CalibrationReplayReference(CalibrationReference):
+    approval_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class CalibrationSettlementReference(Contract):
+    task_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    job_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    settlement_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class CalibrationFailureReference(CalibrationReference):
     failure_log_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
@@ -231,6 +241,9 @@ class RecommendationEvidence(Contract):
     image_revision: int | None = Field(default=None, strict=True, ge=1)
     executor_binding_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     calibration: CalibrationReference | None = None
+    calibration_replay: CalibrationReplayReference | None = None
+    calibration_replay_after: CalibrationSettlementReference | None = None
+    collector_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     calibration_failure: CalibrationFailureReference | None = None
     pid_limit_failure: CalibrationPidFailure | None = None
 
@@ -261,8 +274,14 @@ class ResourceProposal(Contract):
         failure = self.recommendation_evidence and self.recommendation_evidence.calibration_failure
         if failure and self.plan.kind != "capacity_calibration":
             raise ValueError("A calibration failure can only authorize a separate calibration review")
-        if self.plan.kind == "capacity_calibration" and bool(failure) != (self.plan.serving.weight_load_mode == "sequential"):
-            raise ValueError("Sequential weight calibration requires the verified original failure")
+        replay = evidence and evidence.calibration_replay
+        if bool(replay) != bool(evidence and evidence.collector_sha256) or evidence and evidence.calibration_replay_after and not replay:
+            raise ValueError("Collector replay requires the reviewed worker digest")
+        if replay and (self.plan.kind != "capacity_calibration" or not evidence.single_node_pid_limit
+                       or failure or evidence.pid_limit_failure or evidence.calibration):
+            raise ValueError("A collector replay requires an independent bounded calibration")
+        if self.plan.kind == "capacity_calibration" and bool(failure or replay) != (self.plan.serving.weight_load_mode == "sequential"):
+            raise ValueError("Sequential weight calibration requires verified original evidence")
         pid_failure = evidence and evidence.pid_limit_failure
         if pid_failure and (not failure or pid_failure.task_id == failure.task_id or pid_failure.last <= pid_failure.first
                             or self.limits.pid_limit != 640 or pid_failure.pid_limit != 512):

@@ -139,6 +139,7 @@ window.__ModuleLoader__.load({
       ?T('按所选负载测量推理质量、延迟和吞吐。'):plan.goal
     const proposalReasons=localizedMap({
       'Collect runtime evidence for the unknown memory footprint in one isolated batch.':'在隔离容器中测量状态池和固定负载下的显存余量。',
+      'Repeat the verified sequential calibration with the current collector and an independent resource grant.':'使用当前采集器和独立授权，在相同条件下复测串行校准。',
       'Run an independent serving trial at the calibrated placement and workload.':'用校准时的设备和负载独立验证推理服务。',
       'Measure a resource-matched baseline.':'用当前资源测量推理基线。',
       'Measure a resource-matched baseline. The SGLang baseline leaves at least 2 context tokens free for its fixed-length generation test.':'用当前资源测量推理基线。SGLang 在定长生成时预留至少两个上下文 token。',
@@ -1430,6 +1431,8 @@ window.__ModuleLoader__.load({
         verify_pd_platform_backend:'为这组设备核验支持所选传输的 PD 站点后端。',select_pd_transport:'选择与两端设备及接入方式匹配的 PD 传输。'}
       const rayReviewStep='审阅 Ray 草稿，核验两端的专用网络与 GPU'
       const pidChecks={review_pid_limit:'核对设备链接失败原件和节点允许的 PID 上限',
+        review_collector_replay:'请核对同版本采集器已有的复测结果和回收记录。',
+        review_pending_collector_replay:'另一版本的采集器复测尚待结束或确认回收，请核对原复测作业。',
         review_deployment_pid_limit:'正式部署需要节点明确允许经过校准的 640 PID 配额',
         review_pid_headroom:'核验宿主机和原容器各父级的 PID 余量',
         review_pid_comparison:'查看已获批的 PID 配额对照任务与回执'}
@@ -1658,6 +1661,23 @@ window.__ModuleLoader__.load({
       const jobId=value=>typeof value==='string'&&/^[a-f0-9]{32}$/.test(value)
       const evidenceSha=value=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value)
       const calibrationSource=value=>value&&jobId(value.task_id)&&jobId(value.job_id)&&evidenceSha(value.evidence_sha256)
+      const replayReference=value=>calibrationSource(value)&&evidenceSha(value.approval_sha256)&&Object.keys(value).length===4
+      const replaySettlement=(after,replay)=>jobId(after?.task_id)&&jobId(after.job_id)&&evidenceSha(after.settlement_sha256)&&
+        Object.keys(after).length===3&&after.task_id!==replay?.task_id&&after.job_id!==replay?.job_id
+      function sameReplayScope(left,right){
+        return (left?.collector_sha256??null)===(right?.collector_sha256??null)&&
+          ['calibration_replay','calibration_replay_after'].every(key=>
+            sameFields(left?.[key]??null,right?.[key]??null)&&sameFields(right?.[key]??null,left?.[key]??null))
+      }
+      function replayScopeMatches({plan,limits,recommendation_evidence:evidence}){
+        const replay=evidence?.calibration_replay,after=evidence?.calibration_replay_after,sequential=plan?.serving?.weight_load_mode==='sequential'
+        if(replay==null)return evidence?.collector_sha256==null&&after==null&&(plan?.kind!=='capacity_calibration'||!sequential||
+          calibrationSource(evidence?.calibration_failure)&&evidenceSha(evidence.calibration_failure.failure_log_sha256))
+        return replayReference(replay)&&(after==null||replaySettlement(after,replay))&&plan?.kind==='capacity_calibration'&&sequential&&
+          evidence.calibration==null&&evidence.calibration_failure==null&&evidence.pid_limit_failure==null&&
+          Number.isSafeInteger(limits?.pid_limit)&&limits.pid_limit>=64&&limits.pid_limit<=1024&&limits.pid_limit===evidence.single_node_pid_limit&&
+          evidenceSha(evidence.pid_parent_sha256)&&evidenceSha(evidence.executor_binding_sha256)&&evidenceSha(evidence.collector_sha256)
+      }
       const sameFields=(sent,frozen)=>sent===frozen||(sent!==null&&typeof sent==='object'&&frozen!==null&&typeof frozen==='object'&&
         Array.isArray(sent)===Array.isArray(frozen)&&(!Array.isArray(sent)||sent.length===frozen.length)&&
         Object.keys(sent).every(k=>Object.hasOwn(frozen,k)&&sameFields(sent[k],frozen[k])))
@@ -1775,7 +1795,7 @@ window.__ModuleLoader__.load({
       function calibratedTrial(row,advice,modelDigest){
         const proposal=row.proposal_template,plan=proposal?.plan,source=proposal?.recommendation_evidence?.calibration
         if(!calibrationSource(source)||row.engine!=='sglang'||row.nodes.length!==1||row.tensor_parallel_size!==row.total_gpus||
-           proposal.recommendation_evidence.calibration_failure||proposal.recommendation_evidence.pid_limit_failure||
+           proposal.recommendation_evidence.calibration_failure||proposal.recommendation_evidence.pid_limit_failure||!replayScopeMatches(proposal)||
            !matchesProposal(proposal,row.nodes[0],'deploy_verify',modelDigest)||!evidenceSha(proposal.recommendation_evidence.executor_binding_sha256)||
            plan.strategy!=='single'||plan.performance_required!==true||plan.serving?.context_length!==advice.context_length||
            row.mem_fraction_static!=null&&(!validMemoryFraction(row.mem_fraction_static)||row.mem_fraction_static!==(plan.serving.mem_fraction_static??.18))||
@@ -1800,10 +1820,11 @@ window.__ModuleLoader__.load({
         const proposal=target.proposal_template
         if(!matchesProposal(proposal,target,'capacity_calibration',target.model_manifest_sha256))return null
         const {plan,limits,recommendation_evidence:evidence}=proposal,load=plan.workload
-        const failure=evidence.calibration_failure,pid=evidence.pid_limit_failure
+        const failure=evidence.calibration_failure,pid=evidence.pid_limit_failure,replay=evidence.calibration_replay
+        if(!replayScopeMatches(proposal)||!sameReplayScope(evidence,target))return null
         if(pid&&(!failure||!validPidFailure(pid)||pid.task_id===failure.task_id||limits.pid_limit!==640||
           !sameFields(pid,target.pid_limit_failure)))return null
-        if(failure||plan.serving?.weight_load_mode){
+        if(failure||plan.serving?.weight_load_mode&&replay==null){
           if(plan.serving?.weight_load_mode!=='sequential'||!calibrationSource(failure)||!evidenceSha(failure.failure_log_sha256))return null
         }
         const single=(values,n)=>Array.isArray(values)&&values.length===1&&values[0]===n
@@ -1823,12 +1844,23 @@ window.__ModuleLoader__.load({
         return validPidFailure(row)&&h('p',null,T('设备链接失败的原作业')+' ',h('code',null,row.job_id),
           ' · PID '+row.pid_limit+(limit?' → '+limit:'')+' · '+row.counter+' '+row.first+' → '+row.last+' · '+T('样本数')+' '+row.sample_count)
       }
-      function proposalScope(plan,limits,showSandbox=true,failure=null,pid=null){
+      function replayDetails({calibration_replay:replay,collector_sha256:collector,calibration_replay_after:after}={}){
+        return replayReference(replay)&&evidenceSha(collector)&&h('details',null,h('summary',null,T('采集器复测的原校准')),
+          h('p',null,T('原任务')+' ',h('code',null,replay.task_id),' · '+T('校准作业')+' ',h('code',null,replay.job_id)),
+          h('p',null,T('原测量回执摘要')+' ',h('code',null,replay.evidence_sha256)),
+          h('p',null,T('原审批摘要')+' ',h('code',null,replay.approval_sha256)),
+          h('p',null,T('本次采集器摘要')+' ',h('code',null,collector)),
+          replaySettlement(after,replay)&&h('p',null,T('上次失败或取消的复测')+' · '+T('原任务')+' ',h('code',null,after.task_id),
+            ' · '+T('校准作业')+' ',h('code',null,after.job_id),h('br'),T('上次复测结算摘要')+' ',h('code',null,after.settlement_sha256)))
+      }
+      function proposalScope(plan,limits,showSandbox=true,evidence){
         if(!Array.isArray(plan?.workload?.input_lengths)||!Array.isArray(plan.workload.concurrency))return null
+        const failure=evidence?.calibration_failure
         return h('div',null,h('p',null,T('输入 / 输出 token')+' · '+plan.workload.input_lengths.join(', ')+' / '+plan.workload.max_new_tokens+' · '+T('目标并发')+' '+plan.workload.concurrency.join(', ')),
           plan.serving?.weight_load_mode==='sequential'&&h('p',null,T('逐个加载权重分片'),calibrationSource(failure)&&evidenceSha(failure.failure_log_sha256)&&
             h('span',null,' · '+T('线程创建失败的原作业')+' ',h('code',null,failure.job_id))),
-          pidFailureScope(pid,limits?.pid_limit),
+          pidFailureScope(evidence?.pid_limit_failure,limits?.pid_limit),
+          replayDetails(evidence??{}),
           plan.kind==='deploy_verify'&&h('p',null,T('计时请求')+' '+plan.workload.requests_per_case,
             Number.isFinite(plan.ttft_slo_ms)&&' · TTFT ≤ '+plan.ttft_slo_ms+' ms'),
           limits&&h('p',null,T('CPU核心')+' '+limits.cpu_cores+' · '+T('内存 GiB')+' '+limits.memory_gib+' · '+T('工作区磁盘 GiB')+' '+limits.disk_gib+
@@ -1987,6 +2019,9 @@ window.__ModuleLoader__.load({
               h('p',null,target.context_length+' tokens · '+T('目标并发')+' '+target.concurrency),
               Object.hasOwn(schedulerHooks,target.scheduler_hook)&&h('p',{className:'infra-meta'},schedulerHooks[target.scheduler_hook]),
               !blockers&&target.review_blocker&&Object.hasOwn(calibrationBlockers,target.review_blocker)&&h('p',null,T('执行校准还需准备')+' · '+calibrationBlockers[target.review_blocker]),
+              ['review_collector_replay','review_pending_collector_replay'].includes(target.review_blocker)&&replayDetails(target),
+              !blockers&&!target.review_blocker&&!proposal&&(target.calibration_replay!=null||target.proposal_template?.recommendation_evidence?.calibration_replay!=null)&&
+                h('p',{role:'alert'},T('采集器复测来源或配额不符，请重新比较。')),
               !proposal&&pidFailureScope(target.pid_limit_failure),
               target.pid_limit_review_available===true&&['review_pid_limit','review_pid_headroom'].includes(target.review_blocker)&&
                 validPidFailure(target.pid_limit_failure)&&btn(T('核验余量并审阅一次 640 PID 校准'),()=>reviewPid(target),false),
@@ -2468,7 +2503,7 @@ window.__ModuleLoader__.load({
           }catch(e){if(current===ticket.current)setError(e.message)}finally{pending.current=false;setBusy(false)}
         }
         function requestControl(target,proposal,verifyFrozen){
-          if(verifyFrozen&&(!openProposal||result?.model_asset!==model))return null
+          if(!replayScopeMatches(proposal)||verifyFrozen&&(!openProposal||result?.model_asset!==model))return null
           const pid=proposal.recommendation_evidence?.pid_limit_failure
           if(pid&&(result?.query?.calibration_pid_limit!==640||result.pidTarget?.server_id!==target.server_id||
             !sameFields(result.pidTarget.gpu_ids,target.gpu_ids)||result.pidTarget.image_asset!==target.image_asset||
@@ -2494,12 +2529,13 @@ window.__ModuleLoader__.load({
                 saved.server_id!==target.server_id||!matchesProposal({...proposal,plan:saved.plan},target,proposal.plan.kind,target.model_manifest_sha256)||
                 !sameFields(proposal.plan,saved.plan)||
                 !sameFields(proposal.limits,saved.limits)||!sameFields(proposal.recommendation_evidence,saved.recommendation_evidence)||
+                !replayScopeMatches(saved)||!sameReplayScope(saved.recommendation_evidence,proposal.recommendation_evidence)||
                 (verifyFrozen&&(saved.reason!==proposal.reason||!verifyFrozen(saved)||!sameFields(saved.limits,proposal.limits)||!sameFields(saved.recommendation_evidence,proposal.recommendation_evidence))))
                 throw new Error(mismatch)
               request.saved={id:saved.id,root_session:request.root}
             }catch(e){request.error=e.message}finally{request.busy=false;if(requests.current.get(key)===request)refreshRequests(n=>n+1)}
           }
-          return h('div',null,proposalScope(proposal.plan,proposal.limits,true,proposal.recommendation_evidence?.calibration_failure,proposal.recommendation_evidence?.pid_limit_failure),
+          return h('div',null,proposalScope(proposal.plan,proposal.limits,true,proposal.recommendation_evidence),
             previous?.saved?btn(T(calibration?'查看这份校准申请':'查看这份部署试跑申请'),()=>{if(version===ticket.current)openProposal(previous.saved)},false):
               btn(T(calibration?'提交校准申请':'提交部署试跑申请'),submit,Boolean(previous?.busy)),
             previous?.error&&h('p',{role:'alert'},domainDiagnostic(previous.error)))
@@ -5379,7 +5415,8 @@ window.__ModuleLoader__.load({
               Number.isFinite(p.plan.serving?.mem_fraction_static)&&['sglang','vllm'].includes(p.assets?.image?.engine)&&
                 h('p',null,T(p.assets.image.engine==='vllm'?'设备总显存使用比例':'静态显存比例')+' '+p.plan.serving.mem_fraction_static),
               p.recommendation_evidence?.calibration&&h('p',null,T('校准作业')+' · ',h('code',null,p.recommendation_evidence.calibration.job_id)),
-              proposalScope(p.plan,p.limits,true,p.recommendation_evidence?.calibration_failure,p.recommendation_evidence?.pid_limit_failure)),
+              proposalScope(p.plan,p.limits,true,p.recommendation_evidence)),
+            !replayScopeMatches(p)&&h('p',{role:'alert'},T('采集器复测来源或配额不符，请重新比较。')),
             pipelineMemoryDetails(p.plan,p.assets?.parallel_layout,p.pipeline_memory),
             mlaPcpBudgetDetails(p.plan,p.mla_pcp_capacity,p.mla_pcp_placement,frozenMlaPcpMatches(p)),
             p.limits?.cpu_ids&&h('p',null,T('固定容器 CPU 编号')+' · '+p.limits.cpu_ids.join(', ')),
@@ -5388,8 +5425,8 @@ window.__ModuleLoader__.load({
             p.plan.serving?.prefill_token_budget&&h('p',null,T('vLLM 分块预填充每步 token 预算')+' · '+p.plan.serving.prefill_token_budget),
             h('details',null,h('summary',null,T('冻结方案、资产与配额')),h('pre',null,JSON.stringify({plan:p.plan,limits:p.limits,assets:p.assets,observation_id:p.observation_id,policy_revision:p.policy_revision},null,2))),
             ['pending','registering'].includes(p.status)&&h('div',{className:'infra-actions'},btn(T('批准此方案一次'),()=>act('decision',{proposal_id:p.id,expected_digest:p.digest,decision:'allowed-once'}),busy||Date.now()/1000>p.review_expires_at||
-              !frozenMlaPcpMatches(p)||p.pipeline_memory!=null&&!pipelineMemoryMatches(p.plan,p.assets?.parallel_layout,p.pipeline_memory),true),btn(T('拒绝'),()=>act('decision',{proposal_id:p.id,expected_digest:p.digest,decision:'rejected'}),busy)),
-            p.status==='approved'&&btn(T('生成待启动任务'),()=>act('execute',{proposal_id:p.id,expected_digest:p.digest}),busy||!frozenMlaPcpMatches(p),true),
+              !replayScopeMatches(p)||!frozenMlaPcpMatches(p)||p.pipeline_memory!=null&&!pipelineMemoryMatches(p.plan,p.assets?.parallel_layout,p.pipeline_memory),true),btn(T('拒绝'),()=>act('decision',{proposal_id:p.id,expected_digest:p.digest,decision:'rejected'}),busy)),
+            p.status==='approved'&&btn(T('生成待启动任务'),()=>act('execute',{proposal_id:p.id,expected_digest:p.digest}),busy||!replayScopeMatches(p)||!frozenMlaPcpMatches(p),true),
             p.task_id&&btn(T('查看任务'),async()=>{const v=await rpc('open',{task_id:p.task_id});onTask(v.sessionId,true)},busy),p.grant_id&&btn(T('撤销执行授权'),()=>act('revoke',{grant_id:p.grant_id}),busy))):h('p',null,T('尚无资源审批方案。'))),
           h('details',{className:'infra-card'},h('summary',null,T('资源与权限审计')),...data.audit.map(a=>h('p',{key:a.seq},'#'+a.seq+' · '+a.created+' · '+a.kind+' · '+JSON.stringify(a.data)))))
       }

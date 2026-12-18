@@ -85,6 +85,12 @@ def approved_environment(db, task_id, plan, observed):
                                         observation["identity"]["machine_fingerprint"])
         require(parent and grant["deployment_pid_binding"] == parent and digest(parent) == evidence.get("pid_parent_sha256")
                 and evidence["single_node_pid_limit"] == grant["limits"]["pid_limit"], "approval_mismatch")
+    replay = evidence.get("calibration_replay")
+    if replay or grant.get("calibration_replay_sha256"):
+        require(replay and sha(evidence.get("collector_sha256")) and proposal.get("decision_source") == "owner-web"
+                and grant.get("calibration_replay_sha256") == digest([replay, evidence["collector_sha256"], evidence.get("calibration_replay_after")])
+                and plan["kind"] == "capacity_calibration" and evidence.get("single_node_pid_limit")
+                and plan["serving"].get("weight_load_mode") == "sequential", "approval_mismatch")
     pid_source = evidence.get("pid_limit_failure")
     if pid_source or grant.get("pid_limit_failure_sha256"):
         require(pid_source and grant.get("pid_limit_failure_sha256") == digest(pid_source) and proposal.get("decision_source") == "owner-web"
