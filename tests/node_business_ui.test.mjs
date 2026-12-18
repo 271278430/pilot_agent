@@ -2772,6 +2772,10 @@ test('BF16 workbench binds a bounded hotspot shape; other recipes keep their ori
   assert.match(text(ui.render()),language==='en'?/Service hotspot input width/:/服务热点输入宽度/)
   await submit()
   assert.deepEqual(Array.from(ui.calls.at(-1).payload.recipe.benchmark_shape),[64,2048])
+  template().props.onChange({target:{value:'rmsnorm_bf16_musa'}})
+  await submit()
+  assert.equal(ui.calls.at(-1).payload.recipe.template,'rmsnorm_bf16_musa')
+  assert.deepEqual(Array.from(ui.calls.at(-1).payload.recipe.benchmark_shape),[64,2048])
   template().props.onChange({target:{value:'swiglu_bf16_cuda'}})
   change(1,'2050')
   assert.match(text(ui.render()),language==='en'?/Combined gate and up input width/:/拼接后 gate 与 up 的总宽度/)
@@ -2831,7 +2835,8 @@ test('retiring a software recipe reviews its exact node and revision before an O
 test('reviewed service profile shows primary input shapes only for the lead kernel',async()=>{
  const task='a'.repeat(32),job='b'.repeat(32)
  const record={task_id:task,job_id:job,status:'verified_service_profile',request_id:'r',
-  suggested_operator_recipes:[{template:'rmsnorm_bf16_cuda',benchmark_shape:[64,2048]},{template:'swiglu_bf16_cuda',benchmark_shape:[32,4096]}],traces:[{summary:{
+  suggested_operator_recipes:[{template:'rmsnorm_bf16_cuda',benchmark_shape:[64,2048]},{template:'swiglu_bf16_cuda',benchmark_shape:[32,4096]},
+   {template:'rmsnorm_bf16_musa',benchmark_shape:[16,1024]},{template:'rmsnorm_bf16_musa',benchmark_shape:[-1,64]}],traces:[{summary:{
   top:[{name:'copy',category:'gpu_memcpy'},{name:'fast_norm',category:'kernel'},{name:'other',category:'kernel'}],
   operator_shapes:[{kernel:'fast_norm',operator:'aten::rms_norm',input_shapes:[[64,2048],[2048]],input_dtypes:['c10::BFloat16','Half']},
    {kernel:'other',operator:'different',input_shapes:[[1,32]],input_dtypes:['Half']}]}}]}
@@ -2844,6 +2849,8 @@ test('reviewed service profile shows primary input shapes only for the lead kern
   assert.match(text(tree),lang==='en'?/Primary inputs linked to the top kernel/:/首位内核关联的主输入/)
   assert.match(text(tree),lang==='en'?/Suggested workbench recipe for this shape/:/建议在软件工作区登记 CUDA BF16 RMSNorm 配方/)
   assert.match(text(tree),/SwiGLU.*32 × 4096/)
+  assert.match(text(tree),/MUSA BF16 RMSNorm.*16 × 1024/)
+  assert.doesNotMatch(text(tree),/-1 × 64/)
  }
 })
 test('Docker view offers no mutation to an external container',async()=>{

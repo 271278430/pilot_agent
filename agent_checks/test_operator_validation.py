@@ -8,7 +8,7 @@ import pytest
 
 from pilot_infra.build_validation import build_validation, trusted_template
 from pilot_infra.build_worker import RUNNER, perform
-from pilot_infra.software_templates import RMS_NATIVE_SEED, material
+from pilot_infra.software_templates import MUSA_BF16_RMS, RMS_NATIVE_SEED, material
 
 
 def candidate(bf16_shape=None, template=None):
@@ -37,6 +37,10 @@ def candidate(bf16_shape=None, template=None):
                      compute_capability=[8, 0], device="Native BF16 fixture", benchmark_dtype="torch.bfloat16", benchmark_shape=list(bf16_shape),
                      cases=[{"shape": list(shape), "layout": layout, "eps": eps, "dtype": "torch.bfloat16",
                              "max_scaled_error": .003, "tolerance": 1/128} for shape, layout, eps in rows])
+    if template in {"rmsnorm_musa", MUSA_BF16_RMS}:
+        proof.update(protocol="pilot-rmsnorm-musa-v1", timing_method="musa_events_alternating_20")
+        if template == MUSA_BF16_RMS:
+            proof.update(protocol="pilot-rmsnorm-musa-bf16-v1", compute_capability=[3, 1], reference_device="cpu")
     if template == "swiglu_bf16_cuda":
         shapes = list(dict.fromkeys(((1, 16), (17, 272), (256, 1024), tuple(bf16_shape))))
         proof.update(protocol="pilot-swiglu-cuda-bf16-v1", sglang_version="0.5.17", native_operator="sgl_kernel::silu_and_mul",
@@ -183,6 +187,43 @@ def test_musa_verdict_requires_the_musa_check_and_measurement_protocol():
     assert build_validation(task)["operator_performance"] == "improved"
     proof["timing_method"] = "cuda_events_alternating_20"
     assert build_validation(task)["operator_performance"] == "not_validated"
+
+
+@pytest.mark.parametrize("field,value", [("native_bf16", False), ("compute_capability", [2, 1]), ("reference_device", "cuda"),
+                                        ("protocol", "pilot-rmsnorm-cuda-bf16-v1"), ("timing_method", "cuda_events_alternating_20")])
+def test_musa_bf16_requires_native_support_cpu_oracle_and_musa_timings(field, value):
+    task = candidate([64, 2048], MUSA_BF16_RMS)
+    assert build_validation(task)["operator_performance"] == "improved"
+    task["results"][0]["business_evidence"][field] = value
+    assert build_validation(task)["operator_performance"] == "not_validated"
+
+
+def test_archived_cuda_bf16_verifier_is_only_valid_for_its_original_recipe():
+    old = "e21c1a34207d697bfca46aadbe9d06792544f7ddf026fff97de111d10027b89a"
+    for template in ("rmsnorm_bf16_cuda", MUSA_BF16_RMS):
+        task = candidate([64, 2048], template)
+        task["checks_manifest"]["verify.py"] = old
+        assert trusted_template(task, {template}) is (template == "rmsnorm_bf16_cuda")
+        task["checks_manifest"]["steps.json"] = "0" * 64
+        assert not trusted_template(task, {template})
+
+
+@pytest.mark.parametrize("device_count,native", [(0, True), (2, True), (1, False)])
+def test_musa_bf16_verifier_rejects_unbound_or_emulated_devices(monkeypatch, device_count, native):
+    import sys
+    from types import SimpleNamespace
+
+    from pilot_infra.rmsnorm_bf16_check import verify
+
+    def supported(*, including_emulation):
+        assert including_emulation is False
+        return native
+    musa = SimpleNamespace(is_available=lambda: True, device_count=lambda: device_count,
+                           get_device_capability=lambda: (3, 1), is_bf16_supported=supported)
+    monkeypatch.setitem(sys.modules, "torch_musa", musa)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(get_device_module=lambda key: musa if key == "musa" else None))
+    with pytest.raises(RuntimeError, match="MUSA"):
+        verify(64, 2048, "musa")
 
 
 @pytest.mark.parametrize("defect", ["custom_check", "wrong_check_hash", "custom_stage", "no_gpu", "old_protocol",

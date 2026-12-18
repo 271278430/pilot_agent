@@ -14,7 +14,7 @@ from pilot_infra.engine_source import file_manifest
 from pilot_infra.inference_optimization import OptimizationService
 from pilot_infra.operator_experiment import LOCAL_CHECKS
 from pilot_infra.service_profile import collect_traces
-from pilot_infra.software_templates import SWIGLU, SWIGLU_MODULE, swiglu_module
+from pilot_infra.software_templates import MUSA_BF16_RMS, SWIGLU, SWIGLU_MODULE, swiglu_module
 from pilot_infra.store import digest
 from tests.test_engine_source import approve, artifact, candidate, fixture
 from tests.test_inference_metrics import record_tp_test
@@ -363,9 +363,9 @@ def test_registered_sglang_profile_rechecks_approval_launch_and_private_chunks(t
         inspect()
 
 
-@pytest.mark.parametrize("observed_function", [True, False])
+@pytest.mark.parametrize("observed_function,bf16", [(True, False), (False, False), (True, True), (False, True)])
 @pytest.mark.pilot_scenario("online_optimization")
-def test_registered_operator_review_launch_and_rollback_on_missing_execution(tmp_path, monkeypatch, observed_function):
+def test_registered_operator_review_launch_and_rollback_on_missing_execution(tmp_path, monkeypatch, observed_function, bf16):
     import base64
     import gzip
 
@@ -435,8 +435,9 @@ def test_registered_operator_review_launch_and_rollback_on_missing_execution(tmp
     template["plan"]["engine_source_profile"] = payload["id"]
     template["plan"]["workload"]["operator_profile"] = True
     task = activate_review_template(domain, "operator-rollout", template)
+    shape = [64, 2048] if bf16 else [2048, 4096]
     events = [{"cat": "cpu_op", "ph": "X", "name": "aten::rms_norm", "args": {"External id": 3,
-               "Input Dims": [[2048, 4096]], "Input type": ["Half"]}},
+               "Input Dims": [shape], "Input type": ["BFloat16" if bf16 else "Half"]}},
               {"cat": "kernel", "ph": "X", "dur": 500, "name": "fixture_norm", "args": {"External id": 3}}]
     baseline_digest = None
     def trace(args):
@@ -471,7 +472,7 @@ def test_registered_operator_review_launch_and_rollback_on_missing_execution(tmp
         source.patch(task, {"path": MODULE, "expected_sha256": saved["baseline_sha256"], "old_text": "return x", "new_text": "return x.contiguous()"})
         changed = build(first["id"])
         build_id = uuid.uuid4().hex
-        workbench = operator_benchmark()
+        workbench = operator_benchmark(shape, MUSA_BF16_RMS) if bf16 else operator_benchmark(template="rmsnorm_musa")
         workbench["files"]["kernel.py"] = changed["engine_source"]["files"][MODULE]
         scope = {"image_digest": changed["image_digest"], "platform": "musa", "gpu_ids": [0], "server_id": "node-0"}
         workbench["execution_scope"] = scope
@@ -486,6 +487,9 @@ def test_registered_operator_review_launch_and_rollback_on_missing_execution(tmp
                 db.execute("INSERT INTO build_operations VALUES(?,?,?,?,?)",
                            (result["operation_id"], build_id, uuid.uuid4().hex, json.dumps({"candidate_id": "c1"}), json.dumps(result)))
         domain = OptimizationService(infra)
+        if bf16:
+            profile = domain.dispatch("inspect", {"task_id": task["id"], "profile_job_id": baseline}, owner=True)
+            assert profile["suggested_operator_recipes"] == [{"template": MUSA_BF16_RMS, "benchmark_shape": shape}]
         report = domain.dispatch("prepare", {"task_id": task["id"], "baseline_job_id": baseline, "request_id": "remote-operator",
                                  "factor": "operator_build", "value": build_id, "objective": "ttft_p95_ms", "minimum_gain_pct": 1.0,
                                  "maximum_rollback_regression_pct": 20.0}, owner=True)
@@ -498,6 +502,9 @@ def test_registered_operator_review_launch_and_rollback_on_missing_execution(tmp
             run(domain.dispatch("advance", ref, owner=True)["jobs"]["confirm"])
             accepted = domain.dispatch("inspect", ref, owner=True)
             assert accepted["status"] == "accepted" and accepted["assessment"]["operator_execution"]["module"] == MODULE, accepted
+            if bf16:
+                entry = accepted["assessment"]["operator_execution"]
+                assert entry["template"] == MUSA_BF16_RMS and entry["benchmark_shape"] == shape and entry["benchmark_dtype"] == "torch.bfloat16"
         else:
             assert review["reason"] == "operator_function_execution_unverified"
             for name in ("rollback", "rollback_test"):

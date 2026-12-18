@@ -630,14 +630,15 @@ def test_swiglu_recipe_uses_the_registered_module_and_preserves_other_invocation
         domain.materials(saved)
 
 
-def test_musa_resource_limits_are_reviewed_and_not_silently_escalated(tmp_path, monkeypatch):
+@pytest.mark.parametrize("template", ["rmsnorm_musa", "rmsnorm_bf16_musa"])
+def test_musa_resource_limits_are_reviewed_and_not_silently_escalated(tmp_path, monkeypatch, template):
     from pilot_infra.resource_contracts import Authority
     from pilot_infra.resource_registry import ResourceRegistry
 
     s = service(tmp_path)
     s.save_profile({"recipe": {"id": "musa-rms", "label": "MUSA RMS",
         "server_id": "fixture-server", "image_digest": "sha256:" + "d" * 64,
-        "template": "rmsnorm_musa"}})
+        "template": template}})
     registry = ResourceRegistry(tmp_path)
     registry.policy({"server_id": "fixture-server", "expected_revision": 1,
         "policy": Authority(mode="review", approvable_gpu_ids=[1], max_memory_gib=2).model_dump()})

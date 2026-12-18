@@ -4,10 +4,11 @@ import ast
 from pathlib import Path
 
 GPU_PROFILE_TEMPLATES = {"gpu_profile_cuda": "cuda", "gpu_profile_musa": "musa"}
-RMS_TEMPLATES = {"rmsnorm_cuda", "rmsnorm_torch", "rmsnorm_musa", "rmsnorm_bf16_cuda"}
+MUSA_BF16_RMS = "rmsnorm_bf16_musa"
+RMS_TEMPLATES = {"rmsnorm_cuda", "rmsnorm_torch", "rmsnorm_musa", "rmsnorm_bf16_cuda", MUSA_BF16_RMS}
 SWIGLU = "swiglu_bf16_cuda"
 SWIGLU_MODULE = "sglang/srt/layers/activation.py"
-SHAPED_OPERATORS = {"rmsnorm_bf16_cuda", SWIGLU}
+SHAPED_OPERATORS = {"rmsnorm_bf16_cuda", MUSA_BF16_RMS, SWIGLU}
 OPERATOR_TEMPLATES = RMS_TEMPLATES | {SWIGLU}
 
 GPU_PROFILE_SEED = """def run(x):
@@ -201,9 +202,11 @@ def material(template, python, benchmark_shape=None):
             raise ValueError("Invalid BF16 benchmark input shape")
         check_name, seed = ("swiglu_bf16_check.py", SWIGLU_SEED) if template == SWIGLU else ("rmsnorm_bf16_check.py", RMS_NATIVE_SEED)
         check = Path(__file__).with_name(check_name).read_text(encoding="utf-8")
-        return {"kind": "operator", "platform": "cuda", "files": {"kernel.py": seed},
+        platform = "musa" if template == MUSA_BF16_RMS else "cuda"
+        args = [*map(str, benchmark_shape), *(["musa"] if template == MUSA_BF16_RMS else [])]
+        return {"kind": "operator", "platform": platform, "files": {"kernel.py": seed},
                 "checks": {"verify.py": check}, "steps": [{"stage": "operator_validation",
-                    "argv": [python, "-B", "/checks/verify.py", *map(str, benchmark_shape)], "timeout": 60}]}
+                    "argv": [python, "-B", "/checks/verify.py", *args], "timeout": 60}]}
     if template in GPU_PROFILE_TEMPLATES:
         platform = GPU_PROFILE_TEMPLATES[template]
         checks = {name: Path(__file__).with_name(source).read_text(encoding="utf-8")

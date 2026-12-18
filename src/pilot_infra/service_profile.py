@@ -20,6 +20,7 @@ from .engine_source import artifact_path
 from .inference_http import GenerationStream
 from .operator_trace import MAX_TRACE_BYTES, observed_operator_shapes, summarize_document
 from .software_templates import (
+    MUSA_BF16_RMS,
     SHAPED_OPERATORS,
     SWIGLU,
     SWIGLU_MODULE,
@@ -451,8 +452,9 @@ def review_profile(infra, db, task, job, build_id):
     answer = {"task_id": tid, "job_id": job, "candidate_id": candidate["id"], "status": "verified_service_profile",
               "request_id": sample["client_request_id"], "engine_request_id": ids.pop(), "scope": "service_window", "traces": traces,
               "service_gain": "requires_paired_inference_runs"}
-    if image.get("platform") == "cuda" or (image.get("stack_recipe") or {}).get("platform") == "cuda":
-        templates = ["rmsnorm_bf16_cuda"]
+    platform = image.get("platform") or (image.get("stack_recipe") or {}).get("platform")
+    if platform in {"cuda", "musa"}:
+        templates = [MUSA_BF16_RMS if platform == "musa" else "rmsnorm_bf16_cuda"]
         if swiglu_image(image) and image["digest"] == identity["image"]:
             templates.append(SWIGLU)
         suggestions = []

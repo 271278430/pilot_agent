@@ -26,7 +26,13 @@ from .build_contracts import (
 )
 from .build_validation import with_validation
 from .registered_workbench import RegisteredWorkbench
-from .software_templates import GPU_PROFILE_TEMPLATES, OPERATOR_TEMPLATES, SHAPED_OPERATORS, SWIGLU
+from .software_templates import (
+    GPU_PROFILE_TEMPLATES,
+    MUSA_BF16_RMS,
+    OPERATOR_TEMPLATES,
+    SHAPED_OPERATORS,
+    SWIGLU,
+)
 from .store import InfraStore, digest
 
 
@@ -34,7 +40,7 @@ def execution_limits(profile):
     """Return the fixed container allocation to be reviewed with a recipe."""
     if profile.get("kind") == "pd":
         return {"cpu_cores": 2, "memory_gib": 4}
-    large = profile.get("template") in {"rmsnorm_musa", *GPU_PROFILE_TEMPLATES}
+    large = profile.get("template") in {"rmsnorm_musa", MUSA_BF16_RMS, *GPU_PROFILE_TEMPLATES}
     return {"cpu_cores": 1, "memory_gib": 4 if large else 2}
 
 

@@ -175,7 +175,7 @@
 | [resource_registry.py](resource_registry.py) | Owner-controlled access configuration; never includes plaintext secrets in views. |
 | [resource_service.py](resource_service.py) | Resource decisions and bounded task authority shared by native tools and Web. |
 | [resource_transport.py](resource_transport.py) | 按登记的主机指纹连接 SSH 跳板和节点，在原时限内重试瞬时握手故障。 |
-| [rmsnorm_bf16_check.py](rmsnorm_bf16_check.py) | 在已分配的 CUDA 设备上核验 BF16 RMSNorm 的误差与独立计时。 |
+| [rmsnorm_bf16_check.py](rmsnorm_bf16_check.py) | 在已分配的 CUDA 或 MUSA 设备上核验 BF16 RMSNorm 的误差与独立计时。 |
 | [routing.py](routing.py) | Evidence admission only; native Sessions own expert execution and history. |
 | [service.py](service.py) | One machine domain service shared by official tools and Web RPC. |
 | [service_profile.py](service_profile.py) | 在受管服务上采集独立请求的算子 trace，核对来源和实际执行模块。 |

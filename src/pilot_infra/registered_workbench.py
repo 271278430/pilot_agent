@@ -10,7 +10,7 @@ from .fleet_transport import FleetTransport
 from .node_authority import require_operation
 from .resource_assessment import check_gpu_occupancy
 from .resource_registry import ResourceRegistry
-from .software_templates import OPERATOR_TEMPLATES
+from .software_templates import MUSA_BF16_RMS, OPERATOR_TEMPLATES
 
 
 class RegisteredWorkbench:
@@ -56,7 +56,7 @@ class RegisteredWorkbench:
         if (current["policy"]["max_cpu_cores"] < limits["cpu_cores"]
                 or current["policy"]["max_memory_gib"] < limits["memory_gib"]):
             raise ValueError("节点授权的CPU或内存限额不足，需调整授权后重新审阅")
-        if self.profile.get("template") == "rmsnorm_musa" and limits["memory_gib"] < 4:
+        if self.profile.get("template") in {"rmsnorm_musa", MUSA_BF16_RMS} and limits["memory_gib"] < 4:
             raise ValueError("MUSA算子任务需按4GiB内存重新审阅")
         if self.profile["timeout"] > current["policy"]["max_duration_seconds"]:
             raise ValueError("软件任务时限超过节点授权")

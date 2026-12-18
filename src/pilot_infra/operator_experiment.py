@@ -12,7 +12,7 @@ from .deployment_comparison import (
 )
 from .engine_source import EngineSource
 from .service_profile import operator_inputs, review_profile, validated_operator
-from .software_templates import SWIGLU, SWIGLU_MODULE
+from .software_templates import MUSA_BF16_RMS, SWIGLU, SWIGLU_MODULE
 from .store import deployment_assets, digest
 
 LOCAL_CHECKS = ("devices", "image", "labels", "command", "mounts", "environment", "isolation", "user", "limits",
@@ -124,9 +124,11 @@ def select_operator(infra, db, task, first, build_id):
     target = verified["benchmark_shape"]
     template = verified["template"]
     profile = first[0]["profile"]
+    if template in {SWIGLU, MUSA_BF16_RMS}:
+        require({"template": template, "benchmark_shape": target} in profile.get("suggested_operator_recipes", []),
+                "matching_service_hotspot_shape_missing")
     if template == SWIGLU:
-        require({"template": template, "benchmark_shape": target} in profile.get("suggested_operator_recipes", [])
-                and parent["engine_source"]["profile"]["version"] == verified["sglang_version"], "matching_service_hotspot_shape_missing")
+        require(parent["engine_source"]["profile"]["version"] == verified["sglang_version"], "matching_service_hotspot_shape_missing")
     hits = [hit for hit, dtype, i in operator_inputs(profile["traces"], template)
             if hit["input_shapes"][i] == target and dtype == verified["benchmark_dtype"]
             and (template != SWIGLU or verified["native_output_index"] == 1 - i)]

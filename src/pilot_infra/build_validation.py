@@ -9,6 +9,7 @@ import statistics
 from .operator_trace import GPU_CATEGORIES, MAX_EVENTS, MAX_GROUPS
 from .software_templates import (
     GPU_PROFILE_TEMPLATES,
+    MUSA_BF16_RMS,
     OPERATOR_TEMPLATES,
     SHAPED_OPERATORS,
     SWIGLU,
@@ -39,6 +40,9 @@ def trusted_template(task, allowed):
         "policy.json": json.dumps({"timeout": timeout, "gpu_execution": gpu}, ensure_ascii=False),
     }
     expected = {name: hashlib.sha256(value.encode("utf-8")).hexdigest() for name, value in expected.items()}
+    prior_cuda_check = "e21c1a34207d697bfca46aadbe9d06792544f7ddf026fff97de111d10027b89a"
+    if template == "rmsnorm_bf16_cuda" and task["checks_manifest"].get("verify.py") == prior_cuda_check:
+        expected["verify.py"] = prior_cuda_check
     return (task["checks_manifest"] == expected
             and task.get("pipeline_stages") == [spec["steps"][0]["stage"]])
 
@@ -148,12 +152,17 @@ def legacy_rms_numerics(evidence, musa):
 
 def bf16_numerics(evidence, shape, template):
     capability, cases = evidence.get("compute_capability"), evidence.get("cases")
-    protocol = "pilot-swiglu-cuda-bf16-v1" if template == SWIGLU else "pilot-rmsnorm-cuda-bf16-v1"
+    musa = template == MUSA_BF16_RMS
+    platform = "musa" if musa else "cuda"
+    protocol = "pilot-swiglu-cuda-bf16-v1" if template == SWIGLU else f"pilot-rmsnorm-{platform}-bf16-v1"
     if (evidence.get("protocol") != protocol or evidence.get("native_bf16") is not True
             or evidence.get("reference_dtype") != "torch.float64" or evidence.get("correctness_passed") is not True
             or not isinstance(evidence.get("device"), str) or not evidence["device"].strip()
             or not isinstance(capability, list) or len(capability) != 2 or any(type(n) is not int for n in capability)
-            or not (8 <= capability[0] <= 99 and 0 <= capability[1] <= 99) or not isinstance(cases, list)):
+            or not (0 < capability[0] <= 99 and 0 <= capability[1] <= 99) or not isinstance(cases, list)):
+        return False
+    minimum = [2, 2] if musa else [8, 0]
+    if capability < minimum or (musa and evidence.get("reference_device") != "cpu"):
         return False
     if template == SWIGLU:
         if (evidence.get("sglang_version") != "0.5.17" or evidence.get("native_operator") != "sgl_kernel::silu_and_mul"
@@ -231,7 +240,7 @@ def run_validation(task, candidate, run):
         and run.get("gpu_execution") is True
         and trusted_template(task, OPERATOR_TEMPLATES)
     ):
-        musa = task.get("validation_template") == "rmsnorm_musa"
+        musa = task.get("validation_template") in {"rmsnorm_musa", MUSA_BF16_RMS}
         bf16 = task.get("validation_template") in SHAPED_OPERATORS
         benchmark_shape = task["benchmark_shape"] if bf16 else [2048, 4096]
         correct = bf16_numerics(evidence, benchmark_shape, task["validation_template"]) if bf16 else legacy_rms_numerics(evidence, musa)
@@ -343,7 +352,8 @@ def build_validation(task):
         return verdict
     scope = task.get('execution_scope')
     environment = benchmark_environment(latest, scope)
-    if (environment is None or template in SHAPED_OPERATORS and environment["platform"] != "cuda"
+    platform = "musa" if template in {MUSA_BF16_RMS, "rmsnorm_musa"} else "cuda"
+    if (environment is None or environment["platform"] != platform
             or not re.fullmatch(r'[a-f0-9]{32}', str(latest.get('operation_id', '')))):
         verdict['operator_retest'] = 'missing_environment'
         return verdict

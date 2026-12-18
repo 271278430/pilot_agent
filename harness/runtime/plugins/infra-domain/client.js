@@ -650,6 +650,10 @@ window.__ModuleLoader__.load({
               c.owned&&c.task_id&&onOpenTask&&btn(T('查看所属任务'),()=>onOpenTask(c),busy))),
             h('details',null,h('summary',null,T('镜像 ')+data.images.length+T(' 项')),...data.images.map(i=>h('p',{key:i.Id},(i.RepoTags??[]).join(', ')+' · '+i.Id+' · '+(i.Size/1024**3).toFixed(2)+' GiB')))))
       }
+      function validOperatorShape(template,shape){
+        return Array.isArray(shape)&&shape.length===2&&shape.every(n=>Number.isSafeInteger(n)&&n>0)&&
+          shape[0]<=8192&&shape[1]<=16384&&shape[0]*shape[1]<=8388608&&(template!=='swiglu_bf16_cuda'||shape[1]%16===0)
+      }
       function SoftwareRecipeForm({onSaved,profiles=[]}) {useLocale();
         const [retiring,setRetiring]=useState(null)
         const [models,setModels]=useState([]),[modelId,setModelId]=useState('')
@@ -658,14 +662,14 @@ window.__ModuleLoader__.load({
         useEffect(()=>{let active=true;rpc('resource-catalog',{}).then(v=>{if(active){setServers(v.servers);setNode(v.servers[0]?.id??'')}}).catch(e=>setError(e.message));return()=>{active=false}},[])
         useEffect(()=>{let active=true;setModelId('');rpc('asset-catalog',{}).then(v=>{if(active)setModels(v.assets.filter(a=>a.server_id===node&&a.kind==='model'&&a.status==='ready'))}).catch(e=>{if(active)setError(e.message)});return()=>{active=false}},[node])
         useEffect(()=>{let active=true;setImages([]);setImage('');setError('');if(node)rpc('asset-docker-inventory',{server_id:node}).then(v=>{if(active){setImages(v.images);setImage(v.images[0]?.Id??'');setError('')}}).catch(e=>{if(active)setError(e.message)});return()=>{active=false}},[node])
-        const swiglu=template==='swiglu_bf16_cuda',isBf16=template==='rmsnorm_bf16_cuda'||swiglu,shape=[Number(rows),Number(width)]
-        const validShape=shape.every(n=>Number.isSafeInteger(n)&&n>0)&&shape[0]<=8192&&shape[1]<=16384&&shape[0]*shape[1]<=8388608&&(!swiglu||shape[1]%16===0)
+        const swiglu=template==='swiglu_bf16_cuda',isBf16=['rmsnorm_bf16_cuda','rmsnorm_bf16_musa'].includes(template)||swiglu,shape=[Number(rows),Number(width)]
+        const validShape=validOperatorShape(template,shape)
         const input=(name,value,change,options={})=>h('label',null,name,h('input',{value,required:true,disabled:busy,onChange:e=>change(e.target.value),...options}))
         return h('details',{className:'infra-card'},h('summary',null,T('登记软件验证配方')),h('p',null,T('固定节点、已有镜像、镜像内解释器与独立检查。自定义编译配方也可通过业务 CLI 登记。')),
           h('form',{onSubmit:async e=>{e.preventDefault();if(isBf16&&!validShape)return;setBusy(true);setError('');try{await rpc('workbench-save-profile',{expected_revision:0,recipe:{id,label,server_id:node,image_digest:image,python,template,timeout:template==='pd_vllm_shared'?600:120,...isBf16?{benchmark_shape:shape}:{},...template==='pd_vllm_shared'?{model_asset_id:modelId}:{}}});await onSaved()}catch(e){setError(e.message)}finally{setBusy(false)}}},
             input(T('配方ID'),id,setId),input(T('配方名称'),label,setLabel),h('label',null,T('已登记服务器'),h('select',{value:node,disabled:busy,onChange:e=>setNode(e.target.value)},...servers.map(s=>h('option',{key:s.id,value:s.id},s.label)))),
             h('label',null,T('节点已有固定镜像'),h('select',{value:image,disabled:busy,onChange:e=>setImage(e.target.value)},...images.map(i=>h('option',{key:i.Id,value:i.Id},(i.RepoTags??[]).join(', ')+' · '+i.Id.slice(7,19))))),
-            input(T('镜像内 Python 绝对路径'),python,setPython),h('label',null,T('独立验证模板'),h('select',{value:template,disabled:busy,onChange:e=>setTemplate(e.target.value)},h('option',{value:'http_metrics'},T('推理评测指标脚本')),h('option',{value:'cpu_profile'},'CPU profiling'),h('option',{value:'gpu_profile_cuda'},T('CUDA 热点采集')),h('option',{value:'gpu_profile_musa'},T('MUSA 热点采集')),h('option',{value:'rmsnorm_cuda'},T('CUDA RMSNorm 数值与性能')),h('option',{value:'rmsnorm_torch'},T('PyTorch RMSNorm 候选')),h('option',{value:'rmsnorm_musa'},T('MUSA RMSNorm 候选')),h('option',{value:'rmsnorm_bf16_cuda'},T('CUDA BF16 RMSNorm 数值与性能')),h('option',{value:'swiglu_bf16_cuda'},T('CUDA BF16 SwiGLU 数值与性能')),h('option',{value:'pd_vllm_shared'},T('vLLM 0.8.5 同机1P1D KV复用验证')))),
+            input(T('镜像内 Python 绝对路径'),python,setPython),h('label',null,T('独立验证模板'),h('select',{value:template,disabled:busy,onChange:e=>setTemplate(e.target.value)},h('option',{value:'http_metrics'},T('推理评测指标脚本')),h('option',{value:'cpu_profile'},'CPU profiling'),h('option',{value:'gpu_profile_cuda'},T('CUDA 热点采集')),h('option',{value:'gpu_profile_musa'},T('MUSA 热点采集')),h('option',{value:'rmsnorm_cuda'},T('CUDA RMSNorm 数值与性能')),h('option',{value:'rmsnorm_torch'},T('PyTorch RMSNorm 候选')),h('option',{value:'rmsnorm_musa'},T('MUSA RMSNorm 候选')),h('option',{value:'rmsnorm_bf16_cuda'},T('CUDA BF16 RMSNorm 数值与性能')),h('option',{value:'rmsnorm_bf16_musa'},T('MUSA BF16 RMSNorm 数值与性能')),h('option',{value:'swiglu_bf16_cuda'},T('CUDA BF16 SwiGLU 数值与性能')),h('option',{value:'pd_vllm_shared'},T('vLLM 0.8.5 同机1P1D KV复用验证')))),
             isBf16&&h('section',null,input(T('服务热点输入行数'),rows,setRows,{type:'number',min:1,max:8192}),input(swiglu?T('拼接后 gate 与 up 的总宽度'):T('服务热点输入宽度'),width,setWidth,{type:'number',min:swiglu?16:1,max:16384,step:swiglu?16:1}),
               h('p',{className:'infra-meta'},swiglu?T('按服务 trace 填写拼接输入的行数与总宽度。总宽度须为 16 的倍数，最多 8388608 个元素。'):T('按服务 trace 中的 BF16 主输入填写二维形状，最多 8388608 个元素。'))),
             template==='pd_vllm_shared'&&h('section',null,h('label',null,T('本节点已核验模型'),h('select',{required:true,value:modelId,disabled:busy,onChange:e=>setModelId(e.target.value)},h('option',{value:''},T('请选择模型')),...models.map(m=>h('option',{key:m.asset_id,value:m.asset_id},m.label)))),h('p',{className:'infra-meta'},T('使用上游 SharedStorageConnector 的调试路径，验证实际KV存取和输出一致性；不建立在线或跨机器PD服务。'))),
@@ -4706,7 +4710,9 @@ window.__ModuleLoader__.load({
           btn(T('核对采样原件'),inspect,busy||!jobs.some(job=>job.job_id===selected)||!!build&&!/^[a-f0-9]{32}$/.test(build)),
           error&&h('p',{role:'alert'},domainDiagnostic(error)),receipt&&h('div',null,h('p',null,T('请求编号')+' · '+receipt.request_id),
             primaryInputs.length>0&&h('section',null,h('h4',null,T('首位内核关联的主输入')),h('ul',null,...primaryInputs.map(input=>h('li',{key:input},input)))),
-            receipt.suggested_operator_recipes?.filter(p=>['rmsnorm_bf16_cuda','swiglu_bf16_cuda'].includes(p?.template)&&Array.isArray(p.benchmark_shape)).map(p=>h('p',{key:p.template+String(p.benchmark_shape)},(p.template==='swiglu_bf16_cuda'?T('建议在软件工作区登记 CUDA BF16 SwiGLU 配方'):T('建议在软件工作区登记 CUDA BF16 RMSNorm 配方'))+' · '+p.benchmark_shape.join(' × '))),
+            Array.isArray(receipt.suggested_operator_recipes)&&receipt.suggested_operator_recipes.filter(p=>['rmsnorm_bf16_cuda','rmsnorm_bf16_musa','swiglu_bf16_cuda'].includes(p?.template)&&validOperatorShape(p.template,p.benchmark_shape)).map(p=>
+              h('p',{key:p.template+String(p.benchmark_shape)},({swiglu_bf16_cuda:T('建议在软件工作区登记 CUDA BF16 SwiGLU 配方'),
+                rmsnorm_bf16_musa:T('建议在软件工作区登记 MUSA BF16 RMSNorm 配方'),rmsnorm_bf16_cuda:T('建议在软件工作区登记 CUDA BF16 RMSNorm 配方')})[p.template]+' · '+p.benchmark_shape.join(' × '))),
             h('details',null,h('summary',null,T('实验与作业证据')),h('pre',null,JSON.stringify(receipt,null,2)))))
       }
       function DeploymentOperations({view,sessionId,tasks,baseline,disabled,run,machine}){
