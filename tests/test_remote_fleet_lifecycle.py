@@ -1201,6 +1201,83 @@ def test_calibration_scheduler_emits_native_rank_only_at_matching_ready_handshak
                           "start_ticks": 301}
 
 
+@pytest.mark.skipif(not os.environ.get("PILOT_TEST_MUSA29_SOURCE"), reason="The frozen vendor SGLang image sources are unavailable")
+def test_released_musa_engine_forwards_tp2_schedulers_and_the_original_ready_pipe(monkeypatch):
+    import ast
+    import importlib
+    from contextlib import nullcontext
+
+    source = Path(os.environ["PILOT_TEST_MUSA29_SOURCE"]) / "sglang"
+    def original(path, sha):
+        content = (source / path).read_bytes()
+        assert hashlib.sha256(content).hexdigest() == sha
+        return ast.parse(content).body
+    def execute(nodes):
+        tree = ast.parse("from __future__ import annotations")
+        tree.body.extend(nodes)
+        exec(compile(tree, "pinned-sglang-release", "exec"), scope)
+
+    class Completed(Exception):
+        pass
+    def noop(*args, **kwargs):
+        pass
+    ready, identities = [], []
+    def process(target, args):
+        def start():
+            target(*args)
+            if len(ready) == 2:
+                raise Completed
+        return SimpleNamespace(start=start)
+
+    class Scheduler:
+        def __init__(self, server, ports, gpu, tp, *args):
+            self.gpu_id, self.tp_rank = gpu, tp
+            self.max_total_num_tokens, self.max_req_input_len = 512, 462
+            self.metrics_reporter, self.gracefully_exit = SimpleNamespace(_shutdown_fpm=noop), False
+            scope["_TP"] = SimpleNamespace(rank_in_group=tp)
+        run_event_loop = noop
+
+    scope = {"importlib": importlib, "load_plugins": noop, "logger": SimpleNamespace(info=noop), "atexit": SimpleNamespace(register=noop),
+             "init_tokenizer_manager": noop, "run_detokenizer_process": noop, "configure_logger": noop, "_set_envs_and_config": noop, "_set_gc": noop,
+             "ServerArgs": SimpleNamespace, "PortArgs": SimpleNamespace(init_new=noop), "maybe_reindex_device_id": nullcontext,
+             "TorchMemorySaverAdapter": SimpleNamespace(create=lambda **kw: SimpleNamespace(configure_subprocess=nullcontext)),
+             "numa_utils": SimpleNamespace(configure_subprocess=lambda *args: nullcontext()), "configure_scheduler_process": noop,
+             "mp": SimpleNamespace(Pipe=lambda **kw: (None, SimpleNamespace(send=ready.append)), Process=process),
+             "Scheduler": Scheduler, "psutil": SimpleNamespace(Process=lambda: SimpleNamespace(parent=noop)), "_ENABLE_PDMUX_P_TP": False}
+    execute(n for n in original("srt/distributed/parallel_state.py", "08353ecfa6b69c37aa8bfa787c9fcb6ebb527fabd9bdbbadc1458cee79898229")
+            if getattr(n, "name", None) in {"get_tp_group", "get_tensor_model_parallel_rank"})
+    schedulers = original("srt/managers/scheduler.py", "6fc7d30533f16ab617ca7c6cc45dcbd49fdfc586ba58476fbcc9227e1010e2e1")
+    scheduler = next(n for n in schedulers if isinstance(n, ast.ClassDef) and n.name == "Scheduler")
+    execute(n for n in scheduler.body if getattr(n, "name", None) == "get_init_info")
+    Scheduler.get_init_info = scope["get_init_info"]
+    execute(n for n in schedulers if getattr(n, "name", None) == "run_scheduler_process")
+    engine_source = original("srt/entrypoints/engine.py", "3fc01012d5e06050767573a31ea6a5b07447e88136d23cb7fd8454743dac1db4")
+    execute(n for n in engine_source if getattr(n, "name", None) in {"_calculate_rank_ranges", "_compute_parallelism_ranks"})
+    engine = next(n for n in engine_source if isinstance(n, ast.ClassDef) and n.name == "Engine")
+    engine.bases = []
+    engine.body = [n for n in engine.body if isinstance(n, ast.AnnAssign) or getattr(n, "name", None) in {"__init__", "_launch_subprocesses", "_launch_scheduler_processes"}]
+    execute([engine])
+    scope["Engine"].shutdown = noop
+    execute(n for n in original("utils.py", "bc572d5377e80f44684224412a371cdd11862548d5799d86b522aa6951740072") if getattr(n, "name", None) == "LazyImport")
+    monkeypatch.setitem(sys.modules, "sglang.utils", SimpleNamespace(LazyImport=scope["LazyImport"]))
+    monkeypatch.setitem(sys.modules, "sglang.srt.entrypoints.engine", SimpleNamespace(Engine=scope["Engine"]))
+    monkeypatch.setitem(sys.modules, "sglang.srt.managers.scheduler", SimpleNamespace(run_scheduler_process=scope["run_scheduler_process"]))
+    execute(n for n in original("__init__.py", "ffda05a78218ed47a7fad82a86c8a1068ac6549cb0ddecf9959fe8752034b9c8")
+            if isinstance(n, ast.Assign) and any(getattr(t, "id", None) == "Engine" for t in n.targets))
+    program = {"__name__": "calibration"}
+    exec(worker.CALIBRATION_RUNNER, program)
+    def emit(operation, server, rank, gpu, owner, observer):
+        identities.append((rank, gpu, owner.tp_rank, owner.gpu_id, scope["get_tensor_model_parallel_rank"]()))
+    program["emit_rank"] = emit
+    settings = SimpleNamespace(dp_size=1, tp_size=2, nnodes=1, pp_size=1, node_rank=0, base_gpu_id=0, gpu_id_step=1, ep_join_mode="none",
+                               enable_dp_attention=False, attn_cp_size=1, moe_dp_size=1, ep_size=1, enable_memory_saver=False, enable_trace=False,
+                               remote_instance_weight_loader_start_seed_via_transfer_engine=False, check_server_args=noop,
+                               reasoning_parser=None, tool_call_parser=None)
+    with pytest.raises(Completed):
+        program["observed_engine"](scope["Engine"], "a" * 32)(server_args=settings)
+    assert identities == [(0, 0, 0, 0, 0), (1, 1, 1, 1, 1)] and [reply["status"] for reply in ready] == ["ready", "ready"]
+
+
 @pytest.mark.parametrize("mode", ["standard", "legacy", "extended", "wrong_device", "other_worker", "wrong_parallel_state",
                                   "cuda_native", "cuda_async", "unapproved_version"])
 def test_frozen_scheduler_observes_live_model_state_before_notifying_engine(monkeypatch, mode):
