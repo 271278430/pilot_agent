@@ -84,7 +84,7 @@ Python 测试脚本：165；Node 测试脚本：24；辅助脚本：11。
 - [test_native_history_isolation.py](test_native_history_isolation.py)：1 个测试定义；Actual native Web, persisted events and compaction; a scripted model only.
 - [test_node_business_management.py](test_node_business_management.py)：13 个测试定义；Permission, frozen checks and recovery failures cannot become business success.
 - [test_node_registration.py](test_node_registration.py)：15 个测试定义；Node storage and remote adapter boundaries, without GPU or real Docker.
-- [test_operator_experiment.py](test_operator_experiment.py)：10 个测试定义
+- [test_operator_experiment.py](test_operator_experiment.py)：11 个测试定义
 - [test_parallel_layout.py](test_parallel_layout.py)：32 个测试定义
 - [test_pd_attention_dp_native.py](test_pd_attention_dp_native.py)：2 个测试定义
 - [test_pd_attention_dp_runtime.py](test_pd_attention_dp_runtime.py)：7 个测试定义

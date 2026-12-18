@@ -52,12 +52,24 @@ def operator_member(module):
     return module
 
 
+def operator_wheel_version(version):
+    if not isinstance(version, str) or not 1 <= len(version) <= 48:
+        return None
+    match = re.fullmatch(
+        r"((?:[0-9]+!)?[0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?(?:\.dev[0-9]+)?)"
+        r"(?:\+([a-z0-9]+(?:[._-][a-z0-9]+)*))?", version, re.IGNORECASE | re.ASCII)
+    if not match:
+        return None
+    public, local = match.groups()
+    return public if local is None else public + "+" + re.sub("[-_]", ".", local.lower())
+
+
 def operator_wheel(module, version, source):
     operator_member(module)
-    if (not isinstance(version, str) or not re.fullmatch(r"[0-9A-Za-z.]{1,48}", version)
-            or not isinstance(source, bytes) or not 0 < len(source) <= 400000):
+    component = operator_wheel_version(version)
+    if not component or not isinstance(source, bytes) or not 0 < len(source) <= 400000:
         raise ValueError("Invalid operator distribution or source size")
-    metadata = "pilot_sglang_operator-" + version + ".dist-info/"
+    metadata = "pilot_sglang_operator-" + component + ".dist-info/"
     members = {module: source, metadata + "METADATA": f"Metadata-Version: 2.1\nName: pilot-sglang-operator\nVersion: {version}\n".encode(),
                metadata + "WHEEL": b"Wheel-Version: 1.0\nGenerator: Pilot\nRoot-Is-Purelib: true\nTag: py3-none-any\n"}
     records = io.StringIO()

@@ -17,6 +17,7 @@ from pathlib import Path
 from repopilot.storage import atomic_json
 
 from .contracts import EngineReview, EngineSourcePatch, EngineSourceRead, EngineSourceSearch
+from .fleet_worker import operator_wheel_version
 from .store import deployment_assets, digest
 
 
@@ -66,7 +67,9 @@ def profile(root, identity):
     row = next((p for p in profiles(root) if p["id"] == identity), None)
     if not row or row.get("backend") not in {"sglang-python-wheel", "sglang-node-module"}:
         raise ValueError("No admitted SGLang Python source recipe")
-    if not re.fullmatch(r"[0-9A-Za-z.]+", row["version"]) or not 60 <= row["build_timeout"] <= 3600:
+    version = row["version"]
+    valid_version = operator_wheel_version(version) if row["backend"] == "sglang-node-module" else re.fullmatch(r"[0-9A-Za-z.]+", version)
+    if not valid_version or not 60 <= row["build_timeout"] <= 3600:
         raise ValueError("Invalid engine version or build deadline")
     base = Path(row["source_root"])
     expected = Path(root).resolve() / ".local/engine-source-inputs" / row["id"]
@@ -451,6 +454,11 @@ class EngineSource:
             or value["source_digest"] != candidate["engine_source"]["source_digest"]
         ):
             raise ValueError("Engine artifact belongs to another source candidate")
+        recipe = candidate["engine_source"]["profile"]
+        if recipe["backend"] == "sglang-node-module":
+            component = operator_wheel_version(recipe["version"])
+            if not component or value.get("version") != recipe["version"] or Path(value["wheel"]).name != f"pilot_sglang_operator-{component}-py3-none-any.whl":
+                raise ValueError("Operator artifact version differs from the frozen recipe")
         base = artifact_path(self.store.path(task["id"], f"candidates/{candidate['id']}"))
         for key in ("wheel", "runtime"):
             target = base / value[key]

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from repopilot.storage import atomic_json
 
-from .fleet_worker import operator_member, operator_wheel
+from .fleet_worker import operator_member, operator_wheel, operator_wheel_version
 from .store import digest
 
 
@@ -48,7 +48,7 @@ def image_binding(image):
 def image_matches(recipe, image):
     return bool(image and image.get("server_id") and image.get("backend") == "docker" and image.get("engine") == "sglang"
                 and re.fullmatch(r"sha256:[0-9a-f]{64}", str(image.get("digest")))
-                and re.fullmatch("[0-9A-Za-z.]{1,48}", str(recipe.get("version") or "")) and re.fullmatch("[0-9a-f]{64}", str(recipe.get("runtime_packages_sha256")))
+                and operator_wheel_version(recipe.get("version")) is not None and re.fullmatch("[0-9a-f]{64}", str(recipe.get("runtime_packages_sha256")))
                 and all(recipe.get(k) == v for k, v in image_binding(image).items()))
 
 
@@ -138,7 +138,8 @@ def build_module(candidate, operation, recipe, destination, cancelled):
     if candidate["engine_source"]["files"] != {name: hashed}:
         raise ValueError("Remote recipe permits exactly the registered SGLang module")
     compile(source, name, "exec")
-    wheel = destination / f"pilot_sglang_operator-{recipe['version']}-py3-none-any.whl"
+    component = operator_wheel_version(recipe["version"])
+    wheel = destination / f"pilot_sglang_operator-{component}-py3-none-any.whl"
     wheel.write_bytes(operator_wheel(name, recipe["version"], source))
     runtime = destination / "runtime" / name
     runtime.parent.mkdir(parents=True)
@@ -162,7 +163,7 @@ def launch_artifact(engine):
     module = recipe["module"]
     base = artifact_path(engine.paths()[0])
     source = (base / artifact["runtime"] / module).read_bytes()
-    if (artifact.get("build_runtime") != "pure_python_module" or artifact.get("build_image") != engine.image["digest"]
+    if (artifact.get("version") != recipe["version"] or artifact.get("build_runtime") != "pure_python_module" or artifact.get("build_image") != engine.image["digest"]
             or hashlib.sha256(operator_wheel(module, recipe["version"], source)).hexdigest() != artifact["wheel_sha256"]):
         raise ValueError("Remote operator wheel differs from the approved candidate")
     return {"module": module, "version": recipe["version"], "baseline_sha256": recipe["baseline_sha256"], "wheel_sha256": artifact["wheel_sha256"],
@@ -188,6 +189,6 @@ def mount_matches(task, candidate, identity, artifact):
     expected = {"module": module, "version": recipe["version"], "source_sha256": files[module], "source_digest": digest(files),
                 "wheel_sha256": artifact["wheel_sha256"], "review_sha256": digest({"task_id": task["id"], "candidate_digest": candidate["digest"], "artifact": artifact}),
                 "launch_operation": identity["launch_operation"], "runtime_packages_sha256": recipe["runtime_packages_sha256"], "candidate_digest": candidate["digest"]}
-    return (artifact.get("build_runtime") == "pure_python_module" and artifact["build_image"] == identity["image"]
+    return (artifact.get("version") == recipe["version"] and artifact.get("build_runtime") == "pure_python_module" and artifact["build_image"] == identity["image"]
             and files == candidate["engine_source"]["files"] and len(files) == 1 and identity["checks"].get("operator_mount") is True
             and identity.get("operator_mount") == expected)

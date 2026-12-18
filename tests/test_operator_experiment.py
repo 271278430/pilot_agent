@@ -1,12 +1,16 @@
 import hashlib
+import importlib.util
 import json
 import uuid
+import zipfile
 from copy import deepcopy
+from email import message_from_bytes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from types import SimpleNamespace
 
 import pytest
+from packaging.version import Version
 
 from agent_checks.test_operator_validation import candidate as operator_benchmark
 from pilot_infra.build_service import BuildService
@@ -21,6 +25,7 @@ from tests.test_inference_metrics import record_tp_test
 from tests.test_pilot_infra import create, plan, start
 
 MODULE = "sglang/srt/layers/sampler.py"
+DEV_VERSION = "0.0.0.dev1729+g123abc.d20260101"
 ACTIVATION = "from sgl_kernel import silu_and_mul\n\nclass SiluAndMul:\n    def forward_cuda(self, x):\n        return silu_and_mul(x)\n"
 
 
@@ -363,14 +368,17 @@ def test_registered_sglang_profile_rechecks_approval_launch_and_private_chunks(t
         inspect()
 
 
-@pytest.mark.parametrize("observed_function,bf16", [(True, False), (False, False), (True, True), (False, True)])
+@pytest.mark.parametrize(("observed_function", "bf16", "version"), [
+    (True, False, "0.5.17"), (True, False, DEV_VERSION), (False, False, "1.4.dev2+vendor_5.GIT-a17"),
+    (True, True, DEV_VERSION), (False, True, "0.5.17"),
+])
 @pytest.mark.pilot_scenario("online_optimization")
-def test_registered_operator_review_launch_and_rollback_on_missing_execution(tmp_path, monkeypatch, observed_function, bf16):
+def test_registered_operator_review_launch_and_rollback_on_missing_execution(tmp_path, monkeypatch, observed_function, bf16, version):
     import base64
     import gzip
 
     from pilot_infra import fleet_worker, remote_operator, worker
-    from pilot_infra.engine_source import EngineSource
+    from pilot_infra.engine_source import EngineSource, artifact_path
     from pilot_infra.fleet_transport import FleetTransport
     from tests.test_deployment_advice import (
         activate_review_template,
@@ -402,6 +410,7 @@ def test_registered_operator_review_launch_and_rollback_on_missing_execution(tmp
                 config.update(config.pop("text_config"), layer_types=["full_attention"] * 40)
             else:
                 asset["prepared"]["environment"]["runtime_packages_sha256"] = signature
+                asset["prepared"]["environment"]["packages"]["sglang"] = version
                 asset["runtime_packages"] = {"manifest_sha256": signature}
             db.execute("UPDATE fleet_assets SET data=? WHERE id=?", (json.dumps(asset), asset_id))
     def registration(self, server, executor, action, args):
@@ -413,6 +422,7 @@ def test_registered_operator_review_launch_and_rollback_on_missing_execution(tmp
     with monkeypatch.context() as patch:
         patch.setattr(FleetTransport, "call", registration)
         saved = remote_operator.register(infra, payload)
+        assert saved["version"] == version
         assert remote_operator.register(infra, payload) == saved and saved["baseline_sha256"] == hashlib.sha256(original).hexdigest()
         asset_catalog = infra.dispatch("infra-asset-catalog", "", "owner", {})
         pins = next(a["operator_registration"] for a in asset_catalog["assets"] if a["asset_id"] == image["id"])
@@ -430,6 +440,9 @@ def test_registered_operator_review_launch_and_rollback_on_missing_execution(tmp
 
     drifted = [{**a, "digest": "sha256:" + "e" * 64} for a in assets["images"]]
     assert not catalog(tmp_path, assets["machines"], drifted)
+    other = deepcopy(next(i for i in assets["images"] if i["id"] == image["id"]))
+    other["environment"]["packages"]["sglang"] = version + ".1"
+    assert not catalog(tmp_path, assets["machines"], [other])
     query = {"model_asset": "model-0", "server_ids": ["node-0"], "context_length": 512, "concurrency": 1}
     template = domain.readiness(query, owner=True)["deployment_advice"]["preferred"]["proposal_template"]
     template["plan"]["engine_source_profile"] = payload["id"]
@@ -471,6 +484,24 @@ def test_registered_operator_review_launch_and_rollback_on_missing_execution(tmp
         run(baseline)
         source.patch(task, {"path": MODULE, "expected_sha256": saved["baseline_sha256"], "old_text": "return x", "new_text": "return x.contiguous()"})
         changed = build(first["id"])
+        built = source.admitted(task, changed)
+        base = artifact_path(infra.store.path(task["id"], "candidates/" + changed["id"]))
+        wheel = base / built["wheel"]
+        assert built["version"] == version and wheel.name == f"pilot_sglang_operator-{Version(version)}-py3-none-any.whl"
+        with zipfile.ZipFile(wheel) as archive:
+            metadata = archive.read(f"pilot_sglang_operator-{Version(version)}.dist-info/METADATA")
+            assert message_from_bytes(metadata)["Version"] == version
+        spec = importlib.util.spec_from_file_location("operator_fixture", base / built["runtime"] / MODULE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        assert module.run(SimpleNamespace(contiguous=lambda: "changed")) == "changed"
+        saved_artifact = base / "engine-artifact.json"
+        original_receipt = saved_artifact.read_bytes()
+        for wrong in ({"version": version + ".1"}, {"wheel": "other-py3-none-any.whl"}):
+            saved_artifact.write_text(json.dumps({**built, **wrong}))
+            with pytest.raises(ValueError, match="artifact version"):
+                source.admitted(task, changed)
+        saved_artifact.write_bytes(original_receipt)
         build_id = uuid.uuid4().hex
         workbench = operator_benchmark(shape, MUSA_BF16_RMS) if bf16 else operator_benchmark(template="rmsnorm_musa")
         workbench["files"]["kernel.py"] = changed["engine_source"]["files"][MODULE]
@@ -519,6 +550,15 @@ def test_registered_operator_review_launch_and_rollback_on_missing_execution(tmp
     assert fleet_worker.read_operator_module(node_root, signature, MODULE) == original
 
 
+@pytest.mark.parametrize("version", [None, "", "nightly", "0.5.dev1+", "1+abc..def", "1+abc+def",
+                                     "1+app/alt", "1+app\\alt", "1+local:other", "1+fullwidth＋", "1+local\n", "1+" + "a" * 47])
+def test_operator_version_rejects_invalid_wheel_identity(version):
+    from pilot_infra.fleet_worker import operator_wheel
+
+    with pytest.raises(ValueError, match="distribution"):
+        operator_wheel(MODULE, version, b"pass")
+
+
 @pytest.mark.parametrize("field", ["source", "baseline_sha256", "wheel_sha256", "module", "grant", "version"])
 def test_node_checks_operator_blob_pins_before_launch_and_redacts_settlement(tmp_path, field):
     import base64
@@ -533,7 +573,7 @@ def test_node_checks_operator_blob_pins_before_launch_and_redacts_settlement(tmp
     baseline.write_bytes(b"def run(x): return x\n")
     operation = "a" * 32
     edited = b"def run(x): return x.contiguous()\n"
-    version = "0.5.17"
+    version = DEV_VERSION
     wheel = operator_wheel(MODULE, version, edited)
     request = {"action": "launch", "profile_grant_id": "a" * 32, "recipe": {"engine": "sglang"},
                "image": {"environment": {"packages": {"sglang": version}, "runtime_packages_sha256": signature}},
@@ -551,7 +591,7 @@ def test_node_checks_operator_blob_pins_before_launch_and_redacts_settlement(tmp
         request.pop("profile_grant_id")
     else:
         request["operator_artifact"][field] = {"source": "", "baseline_sha256": "3" * 64, "wheel_sha256": "4" * 64,
-                                              "module": "sglang/srt/../layers/op.py", "version": "other"}[field]
+                                              "module": "sglang/srt/../layers/op.py", "version": version.upper()}[field]
     assert not same_node_request(row, request)
     with pytest.raises(ValueError):
         operator_material(tmp_path, request, operation)
