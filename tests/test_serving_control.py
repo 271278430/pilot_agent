@@ -148,6 +148,87 @@ def dispatch_checkpoint_stream(root, endpoint):
     call(ServingControl(infra), "generate", request_id="checkpoint", prompt="private checkpoint prompt", timeout_seconds=45.0)
 
 
+def require_legacy_profile(control, task):
+    with control.infra.store.db() as db:
+        db.execute("UPDATE tasks SET plan=json_set(plan,'$.workload.operator_profile',json('true')) WHERE id=?", (task,))
+
+
+def test_old_profile_cannot_admit_new_traffic_or_elastic_scale_but_drains_inflight(serving, monkeypatch):
+    control, deploy, _, _, arrivals, stopped, started, resume, _, _ = serving
+    baseline, standby = deploy(0), deploy(1, cold=True)
+    call(control, "create", task_id=baseline, policy={"queue_threshold": 1, "max_concurrency": 2, "per_replica": 1,
+                                                     "max_queue": 0, "cooldown_seconds": 30})
+    call(control, "scale", expected_revision=1, request_id="standby", task_ids=[baseline], standby_task_ids=[standby])
+    reviewed = []
+
+    def deny(task):
+        reviewed.append(task["id"])
+        raise ValueError("compute_kernels_missing")
+
+    monkeypatch.setattr(control.infra, "verified_acceptance", deny)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        inflight = pool.submit(call, control, "generate", request_id="before-upgrade", prompt="wait")
+        try:
+            assert started.wait(5)
+            assert call(control, "generate", request_id="overloaded", prompt="overload")["reason"] == "queue_full"
+            with control.infra.store.db() as db:
+                db.execute("UPDATE serving_services SET last_scale=0 WHERE service_id='chat'")
+            require_legacy_profile(control, baseline)
+            upgraded = ServingControl(control.infra)
+            view = call(upgraded, "view")
+            assert view["ready_replicas"] == 0 and view["members"][0]["reason"] == "profile_review_required"
+            rejected = call(upgraded, "generate", request_id="after-upgrade", prompt="must not run")
+            assert rejected["status"] == "rejected" and rejected.get("attempt_id") is None
+            for _ in range(2):
+                view = call(upgraded, "reconcile")
+                assert view["members"][0]["reason"] == "profile_retest_required" and view["members"][1]["phase"] == "cold"
+            with pytest.raises(ValueError, match="recovery"):
+                call(upgraded, "scale", expected_revision=view["revision"], request_id="reselect", task_ids=[baseline], standby_task_ids=[standby])
+        finally:
+            resume.set()
+        assert inflight.result(5)["status"] == "succeeded"
+    assert len(arrivals) == 1 and not stopped and reviewed == [baseline]
+
+
+@pytest.mark.parametrize("coverage", ["compute_kernels_missing", "verified"])
+def test_old_profile_canary_waits_for_review_of_its_own_generation(serving, monkeypatch, coverage):
+    control, deploy, _, _, arrivals, stopped, _, _, _, _ = serving
+    baseline, candidate = deploy(0), deploy(1)
+    call(control, "create", task_id=baseline)
+    call(control, "release", expected_revision=1, request_id="canary", candidate_task_id=candidate,
+         steps=[50, 100], min_samples=1, min_quality_rate=1.0, max_p95_ms=20000.0)
+    original = control.infra.verified_acceptance(control.infra.store.get(candidate))
+    require_legacy_profile(control, candidate)
+    upgraded = ServingControl(control.infra)
+    checked = []
+
+    def review(task):
+        checked.append(task["id"])
+        if coverage != "verified":
+            raise ValueError(coverage)
+        return original
+
+    monkeypatch.setattr(control.infra, "verified_acceptance", review)
+    rid = route_ids("unchecked")["canary"]
+    assert call(upgraded, "generate", request_id=rid, prompt="route")["task_id"] == baseline
+    view = call(upgraded, "reconcile")
+    assert view["release"]["state"] == "active" and view["release"]["percent"] == 50
+    assert checked == [candidate] and not stopped
+    verified = coverage == "verified"
+    assert view["members"][1]["phase"] == ("ready" if verified else "unhealthy")
+    rid = route_ids("checked")["canary"]
+    assert call(upgraded, "generate", request_id=rid, prompt="route")["task_id"] == (candidate if verified else baseline)
+    assert checked == [candidate] and len(arrivals) == 2
+    if verified:
+        with control.infra.store.db() as db:
+            row = db.execute("SELECT snapshot FROM serving_members WHERE task_id=?", (candidate,)).fetchone()
+            snapshot = json.loads(row[0])
+            assert snapshot["compute_profile_v1"] == original[2]["evidence_sha256"]
+            db.execute("UPDATE serving_members SET snapshot=json_set(snapshot,'$.compute_profile_v1',?) WHERE task_id=?", ("0"*64, candidate))
+        assert call(upgraded, "generate", request_id=route_ids("changed")["canary"], prompt="route")["task_id"] == baseline
+        assert not stopped
+
+
 @pytest.mark.parametrize("adapter,request_limit,effective,stop", [
     ({}, 20, 20, ["候选结束"]), ({"max_tokens": 12, "stop": ["适配结束"]}, 20, 12, ["适配结束"]),
     ({"max_tokens": 64, "stop": []}, 32, 32, []), ({"max_tokens": 12}, 3, 3, ["候选结束"]),

@@ -207,6 +207,7 @@ class ServingRequests:
         lane = "canary" if bucket < fraction else "baseline"
         if not head or head[0] != rid or active >= policy["max_concurrency"]:
             return
+        self.control.hold_unreviewed_profiles(db, sid)
         member = self.member(db, sid, lane, policy, allowed, output_limit)
         if not member:
             if lane == "canary" and not db.execute(

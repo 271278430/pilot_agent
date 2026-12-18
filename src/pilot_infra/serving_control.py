@@ -164,6 +164,22 @@ class ServingControl:
                     db.execute("ALTER TABLE " + table + " ADD COLUMN " + name + " " + definition)
                     if name == "desired":
                         db.execute("UPDATE serving_services SET desired=json_array(origin)")
+            self.hold_unreviewed_profiles(db)
+
+    @staticmethod
+    def hold_unreviewed_profiles(db, service_id=None):
+        db.execute("""
+            UPDATE serving_members AS m SET phase='unhealthy', reason='profile_review_required'
+            WHERE (? IS NULL OR m.service_id=?) AND m.job_id IS NULL
+              AND (m.phase='ready' OR (m.phase='unhealthy' AND m.reason='health_check_failed'))
+              AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=m.task_id AND json_extract(t.plan,'$.workload.operator_profile')=1
+                  AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.id=json_extract(m.snapshot,'$.test_id')
+                      AND o.task_id=t.id AND o.id=json_extract(t.state,'$.experiments[#-1].job_id')
+                      AND o.status='completed' AND o.action IN ('test','rollback')
+                      AND json_extract(o.data,'$.candidate_id')=json_extract(m.snapshot,'$.candidate_id')
+                      AND json_extract(t.state,'$.experiments[#-1].evidence_sha256')=json_extract(m.snapshot,'$.compute_profile_v1')
+                      AND json_extract(o.data,'$.result.evidence_sha256')=json_extract(m.snapshot,'$.compute_profile_v1')))
+            """, (service_id, service_id))
 
     def validate(self, action, args):
         if action not in self.contracts:
@@ -504,6 +520,7 @@ class ServingControl:
                 raise ValueError("Serving revision conflict; reload current service")
             if group["lifecycle"] != "active":
                 raise ValueError("Serving service has already entered retirement")
+            self.hold_unreviewed_profiles(db, sid)
             return group
 
         with self.infra.store.db() as db:
@@ -648,6 +665,10 @@ class ServingControl:
         candidate = db.execute("SELECT phase FROM serving_members WHERE service_id=? AND task_id=?",
                                (sid, release["candidate_task_id"])).fetchone()
         release_ids = [release["candidate_task_id"], *release["baseline_task_ids"]]
+        if db.execute("SELECT 1 FROM serving_members WHERE service_id=? AND task_id IN (SELECT value FROM json_each(?)) "
+                      "AND phase='unhealthy' AND reason IN ('profile_review_required','profile_retest_required')",
+                      (sid, json.dumps(release_ids))).fetchone():
+            return
         if (candidate["phase"] == "released" and not db.execute(
                 "SELECT 1 FROM serving_members WHERE service_id=? AND phase!='released'", (sid,)).fetchone()):
             expired = db.execute("SELECT json_extract(snapshot,'$.backend') FROM serving_members WHERE service_id=? AND task_id IN (SELECT value FROM json_each(?)) "
@@ -851,6 +872,23 @@ class ServingControl:
             except (ValueError, RuntimeError, OSError):
                 self.update_member(member, phase="cleanup", reason="acceptance_failed")
 
+    def requalify_profile(self, member, frozen):
+        tid = member["task_id"]
+        tests = self.infra.store.get(tid)["state"]["experiments"]
+        latest = tests[-1].get("job_id") if tests else None
+        if not latest or latest == frozen.get("profile_retest_after"):
+            return
+        try:
+            reviewed = self.replicas.freeze(tid)
+        except ValueError as error:
+            if str(error) in {"compute_kernels_missing", "rank_coverage_unverified", "operator_function_execution_unverified"}:
+                self.update_member(member, phase="unhealthy", reason="profile_retest_required",
+                                   snapshot={**frozen, "profile_retest_after": latest})
+            return
+        if reviewed.get("compute_profile_v1") and all(reviewed[k] == frozen[k] for k in
+                ("launch_id", "candidate_id", "digest", "container_id", "started_at")):
+            self.update_member(member, phase="ready", snapshot=reviewed)
+
     def step(self, member):
         phase, role, sid = member["phase"], member["role"], member["service_id"]
         if phase != "released" and "standby_review_revision" in (standby := json.loads(member["snapshot"])):
@@ -888,6 +926,8 @@ class ServingControl:
                 self.replicas.dispatch(sid, member, "launch")
             elif phase == "untested":
                 self.replicas.dispatch(sid, member, "test")
+            elif phase == "unhealthy" and member["reason"] in {"profile_review_required", "profile_retest_required"}:
+                self.requalify_profile(member, frozen)
             elif phase in {"ready", "unhealthy"}:
                 with self.replicas.engine(json.loads(member["snapshot"])) as engine:
                     with httpx.Client(trust_env=False, follow_redirects=False, timeout=3) as client:
@@ -917,6 +957,7 @@ class ServingControl:
             self.authorize(db, request, allowed)
             self.group(db, sid)
             self.requests.sweep(db, sid)
+            self.hold_unreviewed_profiles(db, sid)
             members = self.members(db, sid)
         for member in members:
             self.step(member)
@@ -932,6 +973,7 @@ class ServingControl:
                     self.record(db, sid, "retired", {"cleanup_confirmed": True})
                 db.commit()
                 return self.view(View(service_id=sid), single=True, allowed=readable)
+            self.hold_unreviewed_profiles(db, sid)
             baseline = [m for m in self.members(db, sid) if m["role"] == "baseline" and m["phase"] != "released"]
             if set(json.loads(group["desired"])).issubset(m["task_id"] for m in baseline if m["phase"] == "ready"):
                 db.execute("UPDATE serving_members SET role='drain' WHERE service_id=? AND role='fallback'", (sid,))
