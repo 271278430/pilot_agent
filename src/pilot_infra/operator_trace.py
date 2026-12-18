@@ -4,6 +4,8 @@ import argparse
 import gzip
 import json
 import math
+import os
+import stat
 from pathlib import Path
 
 MAX_TRACE_BYTES = 16 * 1024 * 1024
@@ -18,6 +20,20 @@ class TraceEvidenceError(ValueError):
         self.diagnostic = {"code": code}
         if limit is not None:
             self.diagnostic["limit"] = limit
+
+
+def trace_bytes(path, limit):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= limit:
+        raise ValueError("Trace file is outside the admitted scope")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+    with os.fdopen(fd, "rb") as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise ValueError("Trace file changed")
+        content = stream.read(limit + 1)
+    if len(content) != info.st_size:
+        raise ValueError("Trace size changed")
+    return content
 
 
 def summarize_trace(path, top=20):
@@ -46,14 +62,23 @@ def summarize_document(document, top):
         raise TraceEvidenceError("missing_events", "Trace events are missing")
     if len(events) > MAX_EVENTS:
         raise TraceEvidenceError("event_limit", "Trace exceeds the event limit", MAX_EVENTS)
+    result = gpu_ranking(events, top)
+    shapes = observed_operator_shapes(events, {r["name"] for r in result["top"] if r["category"] == "kernel"})
+    if shapes:
+        result["operator_shapes"] = shapes
+    return result
+
+
+def gpu_ranking(events, top, *, name_limit=512, group_name_bytes=None):
     totals = {}
     skipped = 0
+    names_size = 0
     for event in events:
         if (not isinstance(event, dict) or not isinstance(event.get("cat"), str)
                 or event["cat"] not in GPU_CATEGORIES or event.get("ph") != "X"):
             continue
         name, duration, category = event.get("name"), event.get("dur"), event["cat"]
-        if (not isinstance(name, str) or not name.strip() or len(name) > 512
+        if (not isinstance(name, str) or not name.strip() or len(name) > name_limit
                 or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
                 or type(duration) not in {int, float} or not 0 < duration <= 1e15):
             skipped += 1
@@ -62,6 +87,10 @@ def summarize_document(document, top):
         if key not in totals:
             if len(totals) >= MAX_GROUPS:
                 raise TraceEvidenceError("group_limit", "Trace exceeds the distinct kernel limit", MAX_GROUPS)
+            if group_name_bytes is not None:
+                names_size += len(name.encode("utf-8"))
+                if names_size > group_name_bytes:
+                    raise TraceEvidenceError("group_name_limit", "Trace exceeds the kernel name byte budget", group_name_bytes)
             totals[key] = {"category": category, "name": name, "count": 0, "total_us": 0.0}
         row = totals[key]
         row["count"] += 1
@@ -77,9 +106,7 @@ def summarize_document(document, top):
     for row in rows:
         row["mean_us"] = row["total_us"] / row["count"]
         row["share_percent"] = 100 * (row["total_us"] / total)
-    shapes = observed_operator_shapes(events, {r["name"] for r in rows[:top] if r["category"] == "kernel"})
     return {"protocol": "pilot-gpu-trace-summary-v1", "event_duration_us": total,
-            **({"operator_shapes": shapes} if shapes else {}),
             "kernel_events": sum(row["count"] for row in rows if row["category"] == "kernel"),
             "distinct_groups": len(rows), "invalid_gpu_events": skipped, "top": rows[:top],
             "limitation": "Durations can overlap across streams; their sum is not wall time or utilization."}
@@ -121,10 +148,17 @@ def observed_operator_shapes(events, kernels):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", help="Existing local .json or .json.gz trace")
-    parser.add_argument("--top", type=int, default=20)
+    parser.add_argument("--top", type=int)
+    parser.add_argument("--service-ranking", action="store_true", help="Replay bounded service GPU duration ranking without source attribution")
     args = parser.parse_args()
     try:
-        print(json.dumps(summarize_trace(args.trace, args.top), ensure_ascii=False, indent=2))
+        if args.service_ranking:
+            from .stream_trace import offline_ranking
+
+            result = offline_ranking(Path(args.trace), 10 if args.top is None else args.top)
+        else:
+            result = summarize_trace(args.trace, 20 if args.top is None else args.top)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
     except ValueError as exc:
         parser.error(str(exc))
 

@@ -374,10 +374,12 @@ def test_swiglu_service_opt_in_from_profile_to_confirmed_candidate_or_original(t
     assert domain.dispatch("advance", ref, owner=True)["status"] == "restored"
 
 
-def test_registered_sglang_profile_rechecks_approval_launch_and_private_chunks(tmp_path, monkeypatch):
+@pytest.mark.parametrize("large", [False, True])
+def test_registered_sglang_profile_rechecks_approval_launch_and_private_chunks(tmp_path, monkeypatch, large):
     import base64
     import gzip
 
+    from pilot_infra import service_profile, stream_trace
     from pilot_infra.engine_source import artifact_path
     from tests.test_deployment_advice import (
         activate_review_template,
@@ -408,7 +410,12 @@ def test_registered_sglang_profile_rechecks_approval_launch_and_private_chunks(t
         db.execute("UPDATE fleet_executors SET data=? WHERE server_id='node-0'", (json.dumps(executor),))
     assert next(m for m in domain.infra.assets.read()["machines"] if m["id"] == "node-0")["service_profile_supported"] is True
     task = activate_review_template(domain, "profile-approval", template)
-    contents = gzip.compress(json.dumps({"private_source": "/internal/weights", "traceEvents": [{"cat": "kernel", "ph": "X", "name": "norm", "dur": 5}]}).encode())
+    events = [{"cat": "kernel", "ph": "X", "name": "norm", "dur": 5}]
+    document = {"private_source": "/internal/weights", "traceEvents": events}
+    if large:
+        monkeypatch.setattr(service_profile, "MAX_TRACE_BYTES", 1024)
+        document["padding"] = "x" * 4096
+    contents = gzip.compress(json.dumps(document).encode())
     files = [{"file": "rank-00.json.gz", "bytes": len(contents), "sha256": hashlib.sha256(contents).hexdigest()}]
     calls = []
     def node(payload):
@@ -428,6 +435,13 @@ def test_registered_sglang_profile_rechecks_approval_launch_and_private_chunks(t
         patch.setattr(domain.infra.assets, "read", lambda: {})
         assert inspect() == report
     assert report["status"] == "verified_service_profile" and report["traces"][0]["summary"]["top"][0]["name"] == "norm"
+    assert report.get("analysis_scope") == (stream_trace.PROTOCOL if large else None)
+    if large:
+        trace = report["traces"][0]
+        assert trace["analysis_scope"] == report["analysis_scope"] and trace["event_count"] == 1
+        assert trace["expanded_bytes"] == len(json.dumps(document).encode())
+        assert trace["observed_run_modules"] == [] and "operator_shapes" not in trace["summary"]
+        assert "suggested_operator_recipes" not in report and "operator_recipe_requirement" not in report
     assert report["requested_capture"] == {"record_shapes": True, "with_stack": False}
     assert report["service_gain"] == "requires_paired_inference_runs" and "/internal" not in json.dumps(report)
     with pytest.raises(ValueError, match="remote_operator_artifact_unavailable"):
@@ -437,6 +451,15 @@ def test_registered_sglang_profile_rechecks_approval_launch_and_private_chunks(t
     original = receipt.read_bytes()
     value = json.loads(original)
     assert value["workspace_cleaned"] is True and value["files"] == files
+    if large:
+        result = artifact_path(domain.store.path(task["id"], f"jobs/{job}/result.json"))
+        saved = result.read_bytes()
+        invalid = json.loads(saved)
+        assert invalid["operator_profile"].pop("analysis_scope") == stream_trace.PROTOCOL
+        result.write_text(json.dumps(invalid))
+        with pytest.raises(ValueError):
+            inspect()
+        result.write_bytes(saved)
     receipt.write_text(json.dumps({**value, "requested_capture": {"record_shapes": True, "with_stack": True}}))
     with pytest.raises(ValueError, match="profile_cleanup_unverified"):
         inspect()
@@ -451,16 +474,16 @@ def test_registered_sglang_profile_rechecks_approval_launch_and_private_chunks(t
         inspect()
 
 
-@pytest.mark.parametrize(("observed_function", "bf16", "version"), [
-    (True, False, "0.5.17"), (True, False, DEV_VERSION), (False, False, "1.4.dev2+vendor_5.GIT-a17"),
-    (True, True, DEV_VERSION), (False, True, "0.5.17"),
+@pytest.mark.parametrize(("observed_function", "bf16", "version", "rank_only"), [
+    (True, False, "0.5.17", False), (True, False, DEV_VERSION, False), (False, False, "1.4.dev2+vendor_5.GIT-a17", False),
+    (True, True, DEV_VERSION, False), (False, True, "0.5.17", False), (True, True, "0.5.17", True),
 ])
 @pytest.mark.pilot_scenario("online_optimization")
-def test_registered_operator_review_launch_and_rollback_on_missing_execution(tmp_path, monkeypatch, observed_function, bf16, version):
+def test_registered_operator_review_launch_and_rollback_on_missing_execution(tmp_path, monkeypatch, observed_function, bf16, version, rank_only):
     import base64
     import gzip
 
-    from pilot_infra import fleet_worker, remote_operator, worker
+    from pilot_infra import fleet_worker, remote_operator, service_profile, stream_trace, worker
     from pilot_infra.engine_source import EngineSource, artifact_path
     from pilot_infra.fleet_transport import FleetTransport
     from tests.test_deployment_advice import (
@@ -537,13 +560,18 @@ def test_registered_operator_review_launch_and_rollback_on_missing_execution(tmp
     events = [{"cat": "cpu_op", "ph": "X", "name": "aten::rms_norm", "pid": 3, "tid": 4, "ts": 3, "dur": 2, "args": cpu_args},
               {"cat": "kernel", "ph": "X", "ts": 4, "dur": 500, "name": "fixture_norm", "args": {"External id": 3}}]
     baseline_digest = None
+    if rank_only:
+        monkeypatch.setattr(service_profile, "MAX_TRACE_BYTES", 1024)
     def trace(args):
         nonlocal baseline_digest
         baseline_digest = baseline_digest or args["scope"]["candidate_digest"]
         observed = list(events)
         if observed_function or args["scope"]["candidate_digest"] == baseline_digest:
             observed.append({"cat": "python_function", "ph": "X", "name": "/pilot-packages/" + MODULE + "(1): run", "ts": 1, "pid": 3, "tid": 4, "dur": 5})
-        blob = gzip.compress(json.dumps({"traceEvents": observed}).encode(), mtime=0)
+        document = {"traceEvents": observed}
+        if rank_only and args["scope"]["candidate_digest"] != baseline_digest:
+            document["padding"] = "x" * 4096
+        blob = gzip.compress(json.dumps(document).encode(), mtime=0)
         value = [{"file": "rank-00.json.gz", "bytes": len(blob), "sha256": hashlib.sha256(blob).hexdigest()}]
         if args["op"] != "manifest":
             value = base64.b64encode(blob).decode() if args["op"] == "read" else True
@@ -615,7 +643,7 @@ def test_registered_operator_review_launch_and_rollback_on_missing_execution(tmp
         for name in ("launch", "test"):
             run(domain.dispatch("advance", ref, owner=True)["jobs"][name])
         review = domain.dispatch("inspect", ref, owner=True)
-        if observed_function:
+        if observed_function and not rank_only:
             assert review["status"] == "confirm_required", review
             run(domain.dispatch("advance", ref, owner=True)["jobs"]["confirm"])
             accepted = domain.dispatch("inspect", ref, owner=True)
@@ -624,6 +652,13 @@ def test_registered_operator_review_launch_and_rollback_on_missing_execution(tmp
                 entry = accepted["assessment"]["operator_execution"]
                 assert entry["template"] == MUSA_BF16_RMS and entry["benchmark_shape"] == shape and entry["benchmark_dtype"] == "torch.bfloat16"
         else:
+            if rank_only:
+                test_job = review["jobs"]["test"]
+                raw = json.loads(infra.store.path(task["id"], f"jobs/{test_job}/result.json").read_bytes())
+                assert raw["gates"]["operator_profile"] is False and raw["passed"] is False
+                profile = domain.dispatch("inspect", {"task_id": task["id"], "profile_job_id": test_job}, owner=True)
+                assert profile["analysis_scope"] == stream_trace.PROTOCOL and not profile.get("suggested_operator_recipes")
+                assert profile["traces"][0]["observed_run_modules"] == []
             assert review["reason"] == "operator_function_execution_unverified"
             for name in ("rollback", "rollback_test"):
                 run(domain.dispatch("advance", ref, owner=True)["jobs"][name])
@@ -956,3 +991,44 @@ def test_remote_manifest_rejection_does_not_guess_size_or_publish_the_node_error
     result = trace_failure({}, True, "download", failure.value)
     assert result["diagnostic"] == {"stage": "download", "code": "node_operation_unconfirmed"}
     assert "private" not in json.dumps(result)
+
+
+def test_stream_ranking_uses_one_expanded_budget_across_ranks(tmp_path, monkeypatch):
+    import gzip
+
+    from pilot_infra import service_profile, stream_trace
+    from pilot_infra.operator_trace import TraceEvidenceError
+
+    limits = [1750, 50]
+    document = {"traceEvents": [{"cat": "kernel", "ph": "X", "name": "k", "dur": 2}]}
+    sizes = []
+    for rank, padding in enumerate(limits):
+        raw = json.dumps({**document, "padding": "x" * padding}).encode()
+        (tmp_path / f"rank-{rank:02}.json.gz").write_bytes(gzip.compress(raw))
+        sizes.append(len(raw))
+    monkeypatch.setattr(service_profile, "MAX_TRACE_BYTES", 256)
+    monkeypatch.setattr(stream_trace, "MAX_EXPANDED_BYTES", sum(sizes))
+    traces = collect_traces(tmp_path, allow_ranking=True)
+    assert [p.get("analysis_scope") for p in traces] == [stream_trace.PROTOCOL, None]
+    monkeypatch.setattr(stream_trace, "MAX_EXPANDED_BYTES", sum(sizes) - 1)
+    with pytest.raises(TraceEvidenceError) as failure:
+        collect_traces(tmp_path, allow_ranking=True)
+    assert failure.value.diagnostic == {"code": "uncompressed_byte_limit", "limit": sum(sizes) - 1}
+
+
+def test_stream_ranking_allows_parameter_trials_and_requires_source_evidence_for_operators():
+    from pilot_infra import service_profile, stream_trace
+
+    receipt = {"status": "captured", "analysis_scope": stream_trace.PROTOCOL}
+    candidate = {"parent_id": "c1", "serving": {"max_running_requests": 2}}
+    assert service_profile.profile_gate(receipt, candidate)
+    assert not service_profile.profile_gate({**receipt, "analysis_scope": "unknown"}, candidate)
+    for source in [{"changed_files": [MODULE]}, {"profile": {"module": MODULE, "backend": "sglang-node-module"}}]:
+        changed = {**candidate, "engine_source": source}
+        assert not service_profile.profile_gate(receipt, changed)
+        assert service_profile.profile_gate({"status": "captured"}, changed)
+    assert not service_profile.profile_gate({"status": "trace_unverified"}, candidate)
+    complete = {"summary": {"top": [{"name": "k", "category": "kernel"}]},
+                "unweighted_bf16_rmsnorm": [{"kernel": "k", "input_shapes": [[64, 2048]]}]}
+    assert list(service_profile.operator_inputs([complete], MUSA_BF16_RMS))
+    assert not list(service_profile.operator_inputs([complete, receipt], MUSA_BF16_RMS))

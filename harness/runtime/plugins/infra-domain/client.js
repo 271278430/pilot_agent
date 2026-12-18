@@ -4771,6 +4771,9 @@ window.__ModuleLoader__.load({
           uncompressed_byte_limit:T('解压大小超过字节上限'),invalid_compression:T('压缩文件无效'),
           invalid_json:T('采样文件无法解析为 JSON'),missing_events:T('缺少事件列表'),event_limit:T('事件数超过上限'),
           group_limit:T('设备事件分组数超过上限'),no_gpu_events:T('缺少有效 GPU 计时事件'),
+          string_limit:T('采样字符串超过字节上限'),number_limit:T('采样数值超过字节上限'),depth_limit:T('采样 JSON 嵌套过深'),
+          event_field_limit:T('单个采样事件过大'),group_name_limit:T('设备事件名称总量超过上限'),invalid_gpu_event:T('GPU 计时事件不完整'),
+          parser_unavailable:T('控制端缺少大型采样文件的解析依赖'),
           unsupported_labels:T('采样标签无法公开展示'),http_rejected:T('采样请求被拒绝'),
         }
         const detail=Object.hasOwn(messages,diagnostic.code)?messages[diagnostic.code]:T('采样原件未通过核验')
@@ -4793,7 +4796,8 @@ window.__ModuleLoader__.load({
             setReceipt(record)
           }catch(e){setError(e.message)}finally{setBusy(false)}
         }
-        const primaryInputs=[...new Set((receipt?.traces??[]).flatMap(trace=>{
+        const ranking=receipt?.analysis_scope==='pilot-gpu-duration-ranking-v1'
+        const primaryInputs=ranking?[]:[...new Set((receipt?.traces??[]).flatMap(trace=>{
           const first=trace.summary?.top?.find(row=>row.category==='kernel')?.name
           return (trace.summary?.operator_shapes??[]).filter(row=>row.kernel===first&&row.input_shapes?.[0]?.length&&row.input_dtypes?.[0])
             .map(row=>row.operator+' · '+row.input_dtypes[0]+' · '+row.input_shapes[0].join(' × '))
@@ -4805,10 +4809,14 @@ window.__ModuleLoader__.load({
           btn(T('核对采样原件'),inspect,busy||!jobs.some(job=>job.job_id===selected)||!!build&&!/^[a-f0-9]{32}$/.test(build)),
           error&&(error.startsWith('profile_parse_')?profileFailure({diagnostic:{stage:'parse',code:error.slice('profile_parse_'.length)}}):
             h('p',{role:'alert'},domainDiagnostic(error))),receipt&&h('div',null,h('p',null,T('请求编号')+' · '+receipt.request_id),
+            ranking&&h('div',null,h('p',null,T('大型服务 trace 可按 rank 查看 GPU 内核和传输事件的调用次数与累计时长。该排名用于定位热点，算子替换还须核对输入形状、源码和实际设备调用。')),
+              ...(receipt.traces??[]).map(trace=>h('section',{key:trace.file},h('strong',null,trace.file),
+                h('ul',null,...(trace.summary?.top??[]).filter(r=>typeof r.name==='string'&&Number.isSafeInteger(r.count)&&r.count>0&&Number.isFinite(r.total_us))
+                  .slice(0,10).map(r=>h('li',{key:r.category+' '+r.name},r.name+' · ×'+r.count+' · '+r.total_us+' µs')))))),
             primaryInputs.length>0&&h('section',null,h('h4',null,T('首位内核关联的主输入')),h('ul',null,...primaryInputs.map(input=>h('li',{key:input},input)))),
-            receipt.operator_recipe_requirement==='unweighted_bf16_rmsnorm_arguments'&&h('p',null,T('要使用 BF16 无权重配方，服务采样须同时记录设备内核、主输入、单末维归一化、空权重和 epsilon 1e-6。')),
-            receipt.operator_recipe_requirement==='musa_weighted_rmsnorm'&&h('p',null,T('这个 MUSA 热点使用模型权重或原位更新残差，需要与原生实现对照的专用配方。')),
-            Array.isArray(receipt.suggested_operator_recipes)&&receipt.suggested_operator_recipes.filter(p=>['rmsnorm_bf16_cuda','rmsnorm_bf16_musa','swiglu_bf16_cuda'].includes(p?.template)&&validOperatorShape(p.template,p.benchmark_shape)).map(p=>
+            !ranking&&receipt.operator_recipe_requirement==='unweighted_bf16_rmsnorm_arguments'&&h('p',null,T('要使用 BF16 无权重配方，服务采样须同时记录设备内核、主输入、单末维归一化、空权重和 epsilon 1e-6。')),
+            !ranking&&receipt.operator_recipe_requirement==='musa_weighted_rmsnorm'&&h('p',null,T('这个 MUSA 热点使用模型权重或原位更新残差，需要与原生实现对照的专用配方。')),
+            !ranking&&Array.isArray(receipt.suggested_operator_recipes)&&receipt.suggested_operator_recipes.filter(p=>['rmsnorm_bf16_cuda','rmsnorm_bf16_musa','swiglu_bf16_cuda'].includes(p?.template)&&validOperatorShape(p.template,p.benchmark_shape)).map(p=>
               h('p',{key:p.template+String(p.benchmark_shape)},({swiglu_bf16_cuda:T('建议在软件工作区登记 CUDA BF16 SwiGLU 配方'),
                 rmsnorm_bf16_musa:T('建议在软件工作区登记 MUSA BF16 RMSNorm 配方'),rmsnorm_bf16_cuda:T('建议在软件工作区登记 CUDA BF16 RMSNorm 配方')})[p.template]+' · '+p.benchmark_shape.join(' × '))),
             h('details',null,h('summary',null,T('实验与作业证据')),h('pre',null,JSON.stringify(receipt,null,2)))))

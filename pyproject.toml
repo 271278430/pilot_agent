@@ -13,7 +13,7 @@ dependencies = [
   "tree-sitter>=0.25,<0.26", "tree-sitter-python>=0.25,<0.26",
   "networkx>=3.4,<4", "python-dotenv>=1.0,<2",
   "deepseek-harness-sdk==0.2.1rc2",
-  "paramiko>=3.5,<5",
+  "paramiko>=3.5,<5", "ijson==3.6.0",
   "cryptography>=50,<51",
   "mcp==1.30.0", "tiktoken==0.14.0",
 ]

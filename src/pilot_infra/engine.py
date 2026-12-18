@@ -746,7 +746,7 @@ class SGLangEngine:
                 pass
         profile = None
         if workload.get("operator_profile"):
-            from .service_profile import ProfileRecoveryRequired, profile_service
+            from .service_profile import ProfileRecoveryRequired, profile_gate, profile_service
 
             try:
                 profile = profile_service(self, before, guard, workload, vocabulary)
@@ -777,6 +777,7 @@ class SGLangEngine:
         slo = plan.get("ttft_slo_ms")
         target = target_assessment(cases, complete, slo)
         perf = complete and (slo is None or target["status"] == "passed")
+        profile_passed = bool(profile and profile_gate(profile, self.candidate))
         return {
             "protocol": benchmark.quality_protocol(workload, self.image.get("engine")),
             **({"quality_set": benchmark.quality_scope(workload)} if custom else {}),
@@ -799,7 +800,7 @@ class SGLangEngine:
             "gates": {
                 "identity": identity,
                 **({"speculative_decoding": identity and ngram_verified} if ngram_requested else {}),
-                **({"operator_profile": profile["status"] == "captured"} if profile else {}),
+                **({"operator_profile": profile_passed} if profile else {}),
                 **({"parallel_layout": parallel["status"] == "captured"} if parallel else {}),
                 "quality": all(q["passed"] for q in quality),
                 "test_complete": complete,
@@ -807,7 +808,7 @@ class SGLangEngine:
             },
             "passed": identity
             and (not ngram_requested or ngram_verified)
-            and (not profile or profile["status"] == "captured")
+            and (not profile or profile_passed)
             and (not parallel or parallel["status"] == "captured")
             and all(q["passed"] for q in quality)
             and (perf if plan["performance_required"] else complete),

@@ -2939,6 +2939,26 @@ test('reviewed service profile shows primary input shapes only for the lead kern
   assert.doesNotMatch(text(tree),/-1 × 64/)
  }
 })
+test('large service traces show verified per-rank counts and durations without offering operator recipes',async()=>{
+ const task='a'.repeat(32),job='b'.repeat(32)
+ const record={task_id:task,job_id:job,status:'verified_service_profile',request_id:'r',analysis_scope:'pilot-gpu-duration-ranking-v1',
+  suggested_operator_recipes:[{template:'rmsnorm_bf16_cuda',benchmark_shape:[64,2048]}],operator_recipe_requirement:'musa_weighted_rmsnorm',
+  traces:[{file:'rank-00.json.gz',summary:{top:[{name:'copy',category:'gpu_memcpy',count:4,total_us:16},{name:'norm',category:'kernel',count:2,total_us:5.5}],
+    operator_shapes:[{kernel:'norm',operator:'aten::rms_norm',input_shapes:[[64,2048]],input_dtypes:['Half']}]}},
+   {file:'rank-01.json.gz',summary:{top:[{name:'fill',category:'gpu_memset',count:3,total_us:6}]}}]}
+ for(const lang of ['zh','en']){
+  const ui=fixture(()=>({ok:true,value:record}),'ServiceProfileEvidence',{taskId:task,sessionId:'root',jobs:[{job_id:job,candidate_id:'c1'}]},lang)
+  await nodes(ui.render()).find(n=>n.type==='button').props.onClick()
+  const tree=ui.render(),ranks=nodes(tree).filter(n=>n.type==='section').map(text)
+  assert.equal(ranks.length,2)
+  assert.match(ranks[0],/rank-00.json.gz.*copy · ×4 · 16 µs.*norm · ×2 · 5.5 µs/)
+  assert.match(ranks[1],/rank-01.json.gz.*fill · ×3 · 6 µs/)
+  const paragraphs=nodes(tree).filter(n=>n.type==='p').map(text).join(' ')
+  assert.match(paragraphs,lang==='en'?/Use this ranking to locate hotspots/:/该排名用于定位热点/)
+  assert.doesNotMatch(paragraphs,/Suggested workbench recipe|建议在软件工作区登记|residual in place|原位更新残差/)
+  assert.ok(!nodes(tree).some(n=>n.type==='h4'))
+ }
+})
 test('a BF16 hotspot with incomplete arguments explains the missing evidence in both languages',async()=>{
  const task='a'.repeat(32),job='b'.repeat(32)
  const reasons=[
