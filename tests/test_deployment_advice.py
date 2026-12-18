@@ -955,6 +955,8 @@ def run_calibrated_trial_fixture(domain, task, monkeypatch, profile=None, *, ope
         return jobs[operation]
 
     def inference(request):
+        if request.url.path == "/stop_profile" and profile is not None:
+            return httpx.Response(200)
         payload = json.loads(request.content)
         identifier = uuid.uuid4().hex
         if "messages" in payload:

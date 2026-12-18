@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import gzip
 import hashlib
@@ -7,6 +8,7 @@ import math
 import os
 import re
 import stat
+import time
 import zlib
 from bisect import bisect_right
 from contextlib import ExitStack, contextmanager
@@ -55,6 +57,39 @@ def control_failure(phase, error):
         diagnostic["code"] = "control_timeout"
     detail = f"HTTP {diagnostic['http_status']}" if "http_status" in diagnostic else diagnostic["code"]
     return ProfileRecoveryRequired(f"Reconcile the original profiler {phase} operation ({detail})", diagnostic)
+
+
+async def stop_profile(endpoint, guard, read_seconds):
+    interrupted = getattr(guard, "interrupted", lambda: False)
+    cleanup = interrupted()
+    budget = min(5, read_seconds) if cleanup else read_seconds
+    deadline = getattr(guard, "deadline", None)
+    if deadline is not None:
+        budget = min(budget, deadline - time.time())
+    if budget <= 0:
+        raise ProfileRecoveryRequired("Task deadline reached before profiler stop; reconcile the original operation",
+                                      {"stage": "stop", "code": "control_deadline"})
+    stop_by = asyncio.get_running_loop().time() + budget
+    async with httpx.AsyncClient(timeout=httpx.Timeout(min(5, budget), read=budget), trust_env=False,
+                                 follow_redirects=False) as client:
+        async def submit():
+            async with client.stream("POST", endpoint + "/stop_profile") as response:
+                response.raise_for_status()
+
+        request = asyncio.create_task(submit())
+        try:
+            async with asyncio.timeout_at(stop_by):
+                while not request.done():
+                    await asyncio.wait({request}, timeout=0.2)
+                    if not request.done() and not cleanup and interrupted():
+                        raise ProfileRecoveryRequired("Profiler stop interrupted; reconcile the original operation",
+                                                      {"stage": "stop", "code": "control_interrupted"})
+                await request
+        except TimeoutError as error:
+            raise httpx.ReadTimeout("Profiler stop timed out") from error
+        finally:
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
 
 
 def trace_failure(descriptor, remote, stage, error):
@@ -436,9 +471,10 @@ def profile_service(engine, identity, guard, workload, vocabulary):
             try:
                 if engine.verify_identity() != identity:
                     raise ValueError("Service changed while profiling")
-                with client.stream("POST", endpoint + "/stop_profile") as response:
-                    response.raise_for_status()
+                asyncio.run(stop_profile(endpoint, guard, workload["timeout_seconds"]))
                 atomic_json(receipt, {**descriptor, "status": "stopped"})
+            except ProfileRecoveryRequired:
+                raise
             except (OSError, ValueError, RuntimeError, httpx.HTTPError) as exc:
                 raise control_failure("stop", exc) from exc
         if (not sample.get("ok") or sample.get("input_tokens") != length or sample.get("output_tokens") != workload["max_new_tokens"]

@@ -780,8 +780,12 @@ def test_remote_profile_discards_unverified_bytes_and_preserves_uncertain_contro
         assert "workspace_cleaned" not in json.loads(receipt.read_bytes())
 
 
-@pytest.mark.parametrize(("start_code", "stop_code"), [(200, 200), (200, 503), (503, 200), (409, 200)])
-def test_profile_control_request_trace_and_unknown_cleanup(tmp_path, start_code, stop_code):
+@pytest.mark.parametrize(("start_code", "stop_code", "export_delay"), [
+    (200, 200, 0), (200, 200, 5.25), (200, 503, 0), (503, 200, 0), (409, 200, 0),
+])
+def test_profile_control_request_trace_and_unknown_cleanup(tmp_path, start_code, stop_code, export_delay):
+    import time
+
     from pilot_infra.service_profile import ProfileRecoveryRequired, profile_service
 
     calls = []
@@ -793,6 +797,8 @@ def test_profile_control_request_trace_and_unknown_cleanup(tmp_path, start_code,
                 args = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 assert args["record_shapes"] is True
                 (tmp_path / args["output_dir"].split("/")[-1] / "rank.json").write_text(json.dumps(trace))
+            elif self.path == "/stop_profile":
+                time.sleep(export_delay)
             self.send_response(stop_code if self.path == "/stop_profile" else start_code)
             self.end_headers()
         def log_message(self, *args):
@@ -807,7 +813,7 @@ def test_profile_control_request_trace_and_unknown_cleanup(tmp_path, start_code,
                 performance_payload=lambda *args: {}, endpoint=lambda: f"http://127.0.0.1:{server.server_port}",
                 request=lambda *args, **kwargs: {"ok": True, "client_request_id": uuid.uuid4().hex, "input_tokens": 16, "output_tokens": 8})
         try:
-            workload = {"input_lengths": [16], "max_new_tokens": 8, "timeout_seconds": 5}
+            workload = {"input_lengths": [16], "max_new_tokens": 8, "timeout_seconds": 10}
             if start_code == 409:
                 result = profile_service(engine, identity, SimpleNamespace(check=lambda: None), workload, 80)
                 assert result["status"] == "busy_or_rejected"
@@ -824,6 +830,30 @@ def test_profile_control_request_trace_and_unknown_cleanup(tmp_path, start_code,
         finally:
             server.shutdown()
             worker.join()
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_slow_export_respects_task_deadline_and_cancellation_without_replaying(monkeypatch, cancel):
+    import asyncio
+    import time
+
+    import httpx
+
+    from pilot_infra.service_profile import ProfileRecoveryRequired, stop_profile
+
+    calls = []
+    async def wait_for_export(request):
+        calls.append(request.url.path)
+        await asyncio.sleep(60)
+        pytest.fail("Export wait outlived its task")
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(wait_for_export), **kw))
+    guard = SimpleNamespace(interrupted=lambda: cancel and bool(calls), deadline=time.time() + (5 if cancel else 0.5))
+    expected = ProfileRecoveryRequired if cancel else httpx.ReadTimeout
+    with pytest.raises(expected):
+        asyncio.run(stop_profile("http://profile.invalid", guard, 30))
+    assert calls == ["/stop_profile"]
 
 
 @pytest.mark.parametrize(("data", "code", "limit"), [
