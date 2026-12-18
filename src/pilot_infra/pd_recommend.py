@@ -28,6 +28,7 @@ from .pd_capacity import (
     pd_capacity_advice,
     pd_kv_shard_layout,
     sglang_attention_layout,
+    weight_review_tp_widths,
 )
 from .resource_assessment import (
     GIB,
@@ -60,7 +61,7 @@ def _available(observed, required):
     return type(observed) in (int, float) and math.isfinite(observed) and observed >= required
 
 
-def _checkpoint_shortfall(server, observation, row, weight_bytes, count, *, owner):
+def _checkpoint_shortfall(server, observation, row, weight_bytes, count, *, config, owner):
     if (not weight_bytes or not observation or not row["model_assets"] or "verify_node" in row["next_checks"]
             or not server["enabled"] or server["policy"]["mode"] != "review"
             or not {"inference", "containers"} <= allowed_operations(server["policy"])
@@ -89,6 +90,10 @@ def _checkpoint_shortfall(server, observation, row, weight_bytes, count, *, owne
             if minimum is None and total >= weight_bytes:
                 minimum = cards
         gap["whole_node"] = {"gpu_count": len(sizes), "nominal_bytes": total, "minimum_weight_gpu_count": minimum}
+        if minimum is not None:
+            widths = weight_review_tp_widths(config, minimum, len(sizes))
+            if widths is not None:
+                gap["whole_node"]["attention_tp_widths"] = widths
     return gap
 
 
@@ -729,7 +734,8 @@ def recommend(service, request, servers, *, owner=False, session_id=None):
         shortfalls = []
         for node, row in inventory.items():
             observed = observations[node] or fresh_observation(service.infra.resources, registered[node])
-            if gap := _checkpoint_shortfall(registered[node], observed, row, weights, request.single_node_gpu_count, owner=owner):
+            if gap := _checkpoint_shortfall(registered[node], observed, row, weights, request.single_node_gpu_count,
+                                            config=signature["manifest"]["config"], owner=owner):
                 shortfalls.append(gap)
         if shortfalls:
             advice["checkpoint_capacity"] = {"model_manifest_sha256": model_digest, "nodes": shortfalls}

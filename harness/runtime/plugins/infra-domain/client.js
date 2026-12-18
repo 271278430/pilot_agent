@@ -2199,9 +2199,14 @@ window.__ModuleLoader__.load({
         const count=node.minimum_weight_gpu_count
         if(node.nominal_bytes<row.weight_bytes?count!==null:
            !Number.isSafeInteger(count)||count<1||count>node.gpu_count)return null
+        const widths=node.attention_tp_widths
+        const checked=count!==null&&Array.isArray(widths)&&widths.length<=8&&widths.every((w,i)=>
+          Number.isInteger(w)&&w>=count&&w<=Math.min(8,node.gpu_count)&&(i===0||w>widths[i-1]))
         return h('small',{className:'infra-meta'},' · '+T('整机物理显存')+' '+(node.nominal_bytes/1024**3).toFixed(2)+' GiB ('+
           node.gpu_count+' GPU) · '+(count===null?T('全节点显存仍低于权重文件大小')+' '+((row.weight_bytes-node.nominal_bytes)/1024**3).toFixed(2)+' GiB':
-          T('存放权重至少需要的卡数')+' '+count+' · '+T('可用并行布局须另行核验。')))
+          T('存放权重至少需要的卡数')+' '+count+' · '+(checked?
+            (widths.length?T('通过权重总量和注意力头数初筛的 TP 宽度')+' '+widths.join(', '):T('TP1–TP8 中没有宽度同时满足权重总量和注意力头数。'))+
+              ' · '+T('部署前仍需核验各卡显存、引擎与授权。'):T('可用并行布局须另行核验。'))))
       }
       function validPairWidths(pair){
         const widths=pair.tensor_ranks_by_role,shared=pair.tensor_ranks_per_node,protocol=pair.pd_aux_protocol

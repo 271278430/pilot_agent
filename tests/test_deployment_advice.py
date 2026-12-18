@@ -519,10 +519,61 @@ def test_unprepared_node_compares_archived_weight_files_with_the_largest_policy_
             assert "whole_node" not in row
         else:
             total, minimum = {"entire_node_short": (28, None), "exact_fit": (38, 2)}.get(change, (124, 1))
-            assert row["whole_node"] == {"gpu_count": 3, "nominal_bytes": total * 1024**3, "minimum_weight_gpu_count": minimum}
+            widths = [w for w in (1, 2) if minimum is not None and w >= minimum]
+            assert row["whole_node"] == {"gpu_count": 3, "nominal_bytes": total * 1024**3, "minimum_weight_gpu_count": minimum,
+                                         **({"attention_tp_widths": widths} if minimum is not None else {})}
         assert "proposal_template" not in row
     else:
         assert "checkpoint_capacity" not in advice and "checkpoint_capacity" not in owner
+
+
+@pytest.mark.pilot_scenario("resource_selection", workflow="checkpoint_capacity")
+def test_whole_node_weight_lower_bound_is_filtered_by_attention_layout_without_authorizing_devices(fleet):
+    from tests.test_pd_runtime_recipe import asymmetric_catalog
+
+    service, servers, observations, models, _ = fleet
+    asymmetric_catalog(fleet, [0, 1], [0, 1], weight_bytes=406_151_669_464)
+    manifest = models[0]["manifest"]
+    text = {"num_attention_heads": 32, "num_key_value_heads": 2, "num_hidden_layers": 2,
+            "layer_types": ["linear_attention", "full_attention"], "linear_num_key_heads": 8, "linear_num_value_heads": 32}
+    config = {"architectures": ["Qwen3_5MoeForConditionalGeneration"], "text_config": text}
+    manifest["config"] = config
+    manifest["files"][0]["sha256"] = digest(config)
+    manifest["digest"] = models[0]["manifest_digest"] = digest(manifest["files"])
+    obs = observations["node-0"]
+    obs["gpus"] = [{**obs["gpus"][0], "index": i, "uuid": f"gpu-{i}", "total_mib": 80 * 1024} for i in range(8)]
+    obs["digest"] = digest({k: v for k, v in obs.items() if k != "digest"})
+    def absent(_):
+        raise ValueError("Executor unavailable")
+    service.assets.executor = absent
+    query = {"model_asset": "model-0", "server_ids": ["node-0"]}
+    view = service.readiness(query, owner=True)
+    advice = view["deployment_advice"]
+    row, = advice["checkpoint_capacity"]["nodes"]
+    assert row["whole_node"] == {"gpu_count": 8, "nominal_bytes": 640 * 1024**3, "minimum_weight_gpu_count": 5, "attention_tp_widths": [8]}
+    assert not advice["preferred"] and not view["ready_for_execution"] and servers["node-0"]["policy"]["approvable_gpu_ids"] == [0, 1]
+    assert "whole_node" not in service.readiness(query)["deployment_advice"]["checkpoint_capacity"]["nodes"][0]
+
+
+@pytest.mark.parametrize(("change", "expected"), [("replicated", [2, 4, 8]), ("linear_heads", [2]), ("incomplete", None),
+                                                ("custom", None), ("unknown_arch", None), ("unknown_layers", None), ("no_width", [])])
+def test_weight_review_tp_widths_preserves_unknown_models_and_rejects_incompatible_head_groups(change, expected):
+    from pilot_infra.pd_capacity import weight_review_tp_widths
+
+    text = {"num_attention_heads": 32, "num_key_value_heads": 2, "num_hidden_layers": 2, "layer_types": ["linear_attention", "full_attention"],
+            "linear_num_key_heads": 8, "linear_num_value_heads": 32}
+    config = {"architectures": ["Qwen3_5MoeForConditionalGeneration"], "text_config": text}
+    if change in ("linear_heads", "no_width"):
+        text["linear_num_key_heads"] = 6
+    elif change == "incomplete":
+        del text["linear_num_value_heads"]
+    elif change == "custom":
+        config["auto_map"] = {"AutoModel": "custom.Model"}
+    elif change == "unknown_arch":
+        config["architectures"] = ["OtherForCausalLM"]
+    elif change == "unknown_layers":
+        text["layer_types"] = ["sliding_attention", "full_attention"]
+    assert weight_review_tp_widths(config, 5 if change == "no_width" else 2, 16) == expected
 
 
 @pytest.mark.parametrize(("change", "action"), [("worker_version", "prepare_executor"), ("fingerprint", "verify_node"), ("platform", "verify_node")])

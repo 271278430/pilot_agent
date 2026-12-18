@@ -11,6 +11,8 @@ from .store import digest
 UNEQUAL_TP_BLOCKER = "非等宽 TP 需要站点逐请求核验各层 KV 头的发送 rank、接收内容与 Decode 提交。"
 UNEQUAL_TP_CROSSING = "该 TP 组合需要跨 rank 拆头，原版 Mooncake 切片覆盖了错误的头范围。请改选分片边界可对齐的宽度。"
 MERGED_AUX_BLOCKER = "TP4 → TP2 的原版辅助消息没有发送 rank。请为支持的 BF16 纯 KV 模型新建带来源编号的双端配方，或选择可用的等宽 TP。"
+QWEN_NESTED_ATTENTION = {"Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"}
+QWEN_HYBRID_ATTENTION = QWEN_NESTED_ATTENTION | {"Qwen3NextForCausalLM"}
 
 
 def frozen_fractions(receipt, task_id, plan_digest):
@@ -60,21 +62,23 @@ def _attention_layout(model, image, width, attention_tp):
     if (image.get("engine") != "sglang" or not isinstance(packages, dict) or packages.get("sglang") != "0.5.17"
             or any(row["status"] != "passed" for row in runtime_preparation(environment, model))):
         return None
-    config = model["manifest"]["config"]
-    architectures = config["architectures"]
-    if len(architectures) != 1:
+    return _model_attention_layout(model["manifest"]["config"], width, attention_tp)
+
+
+def _model_attention_layout(config, width, attention_tp):
+    architectures = config.get("architectures")
+    if not isinstance(architectures, list) or len(architectures) != 1 or not isinstance(architectures[0], str):
         return None
     architecture = architectures[0]
     # srt/models/{llama,qwen2}.py select get_parallel().tp_size; the Qwen3
     # implementations below select get_parallel().attn_tp_size instead.
-    hybrid = {"Qwen3NextForCausalLM", "Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"}
     if architecture in {"LlamaForCausalLM", "Qwen2ForCausalLM"}:
         group = width
-    elif architecture in hybrid | {"Qwen3ForCausalLM", "Qwen3MoeForCausalLM"}:
+    elif architecture in QWEN_HYBRID_ATTENTION | {"Qwen3ForCausalLM", "Qwen3MoeForCausalLM"}:
         group = attention_tp
     else:
         return None
-    if architecture in {"Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"}:
+    if architecture in QWEN_NESTED_ATTENTION:
         config = config.get("text_config")
         if not isinstance(config, dict):
             return None
@@ -93,7 +97,7 @@ def _attention_layout(model, image, width, attention_tp):
         else:
             result.update(kv_heads_per_rank=max(1, kv // group), kv_replication_factor=max(1, group // kv))
     layout = config.get("layer_types")
-    if architecture in hybrid and isinstance(layout, list) and "linear_attention" in layout:
+    if architecture in QWEN_HYBRID_ATTENTION and isinstance(layout, list) and "linear_attention" in layout:
         # These CUDA/MUSA Gated DeltaNet implementations slice both head
         # counts by attention TP, including their per-rank state tensors.
         for key in ("linear_num_key_heads", "linear_num_value_heads"):
@@ -104,6 +108,29 @@ def _attention_layout(model, image, width, attention_tp):
                 else:
                     result[key + "_per_rank"] = heads // group
     return result
+
+
+def weight_review_tp_widths(config, minimum, gpu_count):
+    reference = _model_attention_layout(config, 1, 1)
+    text = config.get("text_config", config)
+    if not reference or not isinstance(text, dict) or config.get("auto_map") or text.get("auto_map"):
+        return None
+    query, kv = text.get("num_attention_heads"), text.get("num_key_value_heads")
+    if any(type(heads) is not int or heads <= 0 for heads in (query, kv)) or query % kv:
+        return None
+    architecture = reference["architecture"]
+    hybrid = architecture in QWEN_HYBRID_ATTENTION
+    if (text is not config) != (architecture in QWEN_NESTED_ATTENTION):
+        return None
+    layers = text.get("layer_types")
+    if hybrid or layers is not None:
+        if (not isinstance(layers, list) or not layers or len(layers) != text.get("num_hidden_layers")
+                or any(kind not in ("full_attention", "linear_attention") for kind in layers)
+                or ("linear_attention" in layers) != hybrid or "full_attention" not in layers):
+            return None
+    if hybrid and any(type(text.get(key)) is not int or text[key] <= 0 for key in ("linear_num_key_heads", "linear_num_value_heads")):
+        return None
+    return [width for width in range(minimum, min(gpu_count, 8) + 1) if not _model_attention_layout(config, width, width)["issues"]]
 
 
 def _head_ranges(width, heads):

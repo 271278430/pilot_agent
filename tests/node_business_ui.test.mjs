@@ -1553,6 +1553,18 @@ test('hybrid capacity explains the weight files and conventional KV estimate for
   size.whole_node={gpu_count:6,nominal_bytes:96*1024**3,minimum_weight_gpu_count:5}
   await compare()
   assert.ok(text(ui.render()).includes(tr('存放权重至少需要的卡数')+' 5'))
+  const widthsLabel=tr('通过权重总量和注意力头数初筛的 TP 宽度')
+  size.whole_node.attention_tp_widths=[6]
+  await compare()
+  assert.ok(text(ui.render()).includes(widthsLabel+' 6'))
+  size.whole_node.attention_tp_widths=[]
+  await compare()
+  assert.ok(text(ui.render()).includes(tr('TP1–TP8 中没有宽度同时满足权重总量和注意力头数。')))
+  for(const invalid of [[4],[6,6],[7],'6']){
+   size.whole_node.attention_tp_widths=invalid
+   await compare()
+   assert.ok(!text(ui.render()).includes(widthsLabel))
+  }
   size.whole_node={gpu_count:4,nominal_bytes:64*1024**3,minimum_weight_gpu_count:null}
   await compare()
   assert.ok(text(ui.render()).includes(tr('全节点显存仍低于权重文件大小')+' 4.00 GiB'))
