@@ -39,6 +39,9 @@ DEFAULT_ADAPTER = "def build_options():\n    return {}\n"
 def result_summary(result):
     value = dict(result)
     value.pop("measurement_evidence", None)
+    profile = value.get("operator_profile")
+    if isinstance(profile, dict) and profile.get("retained_files"):
+        value["operator_profile"] = {k: v for k, v in profile.items() if k != "sample"}
     if isinstance(value.get("artifact"), dict):
         artifact = value["artifact"]
         value["artifact"] = {k: v for k, v in artifact.items() if k != "runtime_files"}
@@ -1193,12 +1196,13 @@ class InfraService:
                     raise ValueError("Evidence exceeds the 512 MiB export bound")
                 content = stream.read(size)
         sha = hashlib.sha256(content).hexdigest()
-        if result_file and any(
-            e["kind"] == "job_settled" and e["data"].get("id") == job_id
-            and "pre_profile_counts" in (e["data"].get("result") or {})
-            and e["data"]["result"].get("evidence_sha256") != sha for e in events
-        ):
-            raise ValueError("evidence_changed")
+        if result_file:
+            saved = next((e["data"].get("result") or {} for e in reversed(events)
+                          if e["kind"] == "job_settled" and e["data"].get("id") == job_id), {})
+            profile = saved.get("operator_profile")
+            partial = "pre_profile_counts" in saved or isinstance(profile, dict) and profile.get("retained_files")
+            if partial and saved.get("evidence_sha256") != sha:
+                raise ValueError("evidence_changed")
         if calibration:
             operation = self.store.operation(job_id)
             saved = operation["data"].get("result") or {}

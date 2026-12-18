@@ -36,7 +36,7 @@ from .software_templates import (
     swiglu_image,
     valid_bf16_shape,
 )
-from .store import deployment_assets, digest
+from .store import deployment_assets, digest, read_private_archive
 
 BF16_TRACE_TYPES = {"bfloat16", "torch.bfloat16", "c10::bfloat16", "struct c10::bfloat16"}
 MUSA_RMS = {"musa_csrc_rmsnorm", "musa_csrc_fused_add_rmsnorm"}
@@ -97,6 +97,24 @@ def trace_failure(descriptor, remote, stage, error):
     diagnostic = error.diagnostic if isinstance(error, TraceEvidenceError) else {"code": "unverified"}
     return {**descriptor, "status": "trace_unverified", "reason": "remote_trace_unverified" if remote else str(error)[:180],
             "diagnostic": {"stage": stage, **diagnostic}}
+
+
+def failed_profile_archive(directory, files, diagnostic):
+    if diagnostic.get("code") not in {"uncompressed_byte_limit", "event_limit", "group_limit", "string_limit",
+                                      "number_limit", "depth_limit", "event_field_limit", "group_name_limit"}:
+        return False
+    try:
+        if not 1 <= len(files) <= 8 or sum(item["bytes"] for item in files) > MAX_TRACE_BYTES:
+            return False
+        for rank, item in enumerate(files):
+            if item["file"] != f"rank-{rank:02}.json.gz" or not 0 < item["bytes"] <= MAX_TRACE_BYTES:
+                return False
+            content = read_private_archive(directory / item["file"], item["bytes"])
+            if len(content) != item["bytes"] or hashlib.sha256(content).hexdigest() != item["sha256"]:
+                return False
+        return True
+    except (KeyError, TypeError, ValueError, OSError):
+        return False
 
 
 def swiglu_device_call(events, root):
@@ -496,10 +514,14 @@ def profile_service(engine, identity, guard, workload, vocabulary):
         if remote and not public_trace_labels(traces):
             raise TraceEvidenceError("unsupported_labels", "Unsupported remote service trace labels")
     except (OSError, ValueError, EOFError, RecursionError, zlib.error) as exc:
-        if remote:
+        failure = trace_failure(descriptor, remote, "parse", exc)
+        if remote and failed_profile_archive(directory, files, failure["diagnostic"]):
+            failure.update(retained_files=files, sample=sample, input_length=length, input_payload_sha256=digest(payload),
+                           output_tokens=workload["max_new_tokens"])
+        elif remote:
             for item in files:
                 (directory / item["file"]).unlink(missing_ok=True)
-        return trace_failure(descriptor, remote, "parse", exc)
+        return failure
     return {**descriptor, "status": "captured", "sample": sample, "input_length": length, "input_payload_sha256": digest(payload),
             "output_tokens": workload["max_new_tokens"], "traces": traces, "scope": "service_window"}
 
@@ -539,7 +561,7 @@ def validated_operator(db, build_id, task, image):
 
 
 def review_profile(infra, db, task, job, build_id):
-    from .deployment_comparison import approved_environment, read_artifact, read_result, require
+    from .deployment_comparison import Incomparable, approved_environment, read_artifact, read_result, require
     from .remote_engine import node_operation_id
 
     tid = task["id"]
@@ -553,10 +575,16 @@ def review_profile(infra, db, task, job, build_id):
     require(candidate and data.get("consumer_task_id") == tid and raw.get("job_id") == job and profile.get("task_id") == tid
             and profile.get("job_id") == job and profile.get("candidate_id") == raw.get("candidate_id") == candidate["id"]
             and profile.get("candidate_digest") == raw.get("candidate_digest") == identity.get("config_digest") == candidate["digest"]
-            and profile.get("status") == "captured" and profile.get("container_id") == identity["container_id"]
+            and profile.get("container_id") == identity["container_id"]
             and profile.get("started_at") == identity["started_at"] and identity.get("runtime") in {"docker", "remote-docker"}
             and identity.get("engine") == "sglang" and identity.get("passed") is True and raw["gates"].get("identity") is True
-            and profile["sample"].get("ok") is True and profile["directory"] == "profile-" + job, "profile_binding_mismatch")
+            and profile["directory"] == "profile-" + job, "profile_binding_mismatch")
+    if profile.get("status") == "trace_unverified":
+        diagnostic = profile.get("diagnostic") or {}
+        reason = str(diagnostic.get("code"))
+        if diagnostic.get("stage") == "parse" and re.fullmatch("[a-z_]{1,48}", reason):
+            raise Incomparable(f"profile_parse_{reason}")
+    require(profile.get("status") == "captured" and (profile.get("sample") or {}).get("ok") is True, "profile_capture_unverified")
     receipt = infra.store.path(tid, f"candidates/{candidate['id']}/profile-{job}.json")
     stopped = json.loads(read_artifact(artifact_path(receipt), 16384))
     binding = ("job_id", "task_id", "candidate_id", "candidate_digest", "container_id", "started_at", "directory")

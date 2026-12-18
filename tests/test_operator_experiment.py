@@ -784,6 +784,60 @@ def test_remote_profile_discards_unverified_bytes_and_preserves_uncertain_contro
         assert "workspace_cleaned" not in json.loads(receipt.read_bytes())
 
 
+@pytest.mark.parametrize(("diagnostic", "changed", "retained"), [
+    ("event_limit", False, True), ("invalid_json", False, False), ("group_limit", True, False),
+])
+def test_remote_profile_preserves_only_digest_matched_compressed_files_on_resource_limits(tmp_path, monkeypatch, diagnostic, changed, retained):
+    import base64
+    import gzip
+
+    import httpx
+
+    from pilot_infra import service_profile
+    from pilot_infra.service import result_summary
+
+    data = gzip.compress(b'{"traceEvents":[]}')
+    manifest = [{"file": "rank-00.json.gz", "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}]
+    operations = []
+
+    def node(_, request):
+        op = request["op"]
+        operations.append(op)
+        value = {"manifest": manifest, "read": base64.b64encode(data).decode()}.get(op, True)
+        return {"scope": request["scope"], "op": op, "value": value}
+
+    def parse(directory, *args, **kwargs):
+        if changed:
+            (directory / manifest[0]["file"]).write_bytes(b"x" * len(data))
+        raise service_profile.TraceEvidenceError(diagnostic, "fixture")
+
+    original, async_original = httpx.Client, httpx.AsyncClient
+    transport = httpx.MockTransport(lambda request: httpx.Response(200))
+    monkeypatch.setattr(httpx, "Client", lambda **opts: original(transport=transport, **opts))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **opts: async_original(transport=transport, **opts))
+    monkeypatch.setattr(service_profile, "collect_traces", parse)
+    identity = {"passed": True, "engine": "sglang", "runtime": "remote-docker", "container_id": "a" * 64,
+                "started_at": "initial", "machine_identity": "node", "boot_id": "boot", "launch_operation": "b" * 32}
+    job = uuid.uuid4().hex
+    engine = SimpleNamespace(task={"id": "c" * 32, "_operation_id": job, "plan": {"authorization_id": "grant"}},
+                             candidate={"id": "c1", "digest": "d" * 64}, executor={"probe": {"worker_sha256": "sha", "executor_epoch": "epoch"}},
+                             call=node, paths=lambda: (tmp_path, tmp_path, None), endpoint=lambda: "http://service.invalid",
+                             verify_identity=lambda: identity, performance_payload=lambda *args: {},
+                             request=lambda *args, **kwargs: {"ok": True, "input_tokens": 16, "output_tokens": 8, "output": "private"})
+    result = service_profile.profile_service(engine, identity, SimpleNamespace(check=lambda: None),
+                                             {"input_lengths": [16], "max_new_tokens": 8, "timeout_seconds": 15}, 80)
+    assert operations == ["prepare", "manifest", "read", "manifest", "cleanup"]
+    assert result["status"] == "trace_unverified" and result["diagnostic"]["code"] == diagnostic
+    path = tmp_path / ("profile-" + job) / manifest[0]["file"]
+    assert path.exists() is retained
+    if retained:
+        assert path.read_bytes() == data and result["retained_files"] == manifest
+        assert result["sample"]["output"] == "private" and "traces" not in result
+        assert "sample" not in result_summary({"operator_profile": result})["operator_profile"]
+    else:
+        assert "retained_files" not in result
+
+
 @pytest.mark.parametrize(("start_code", "stop_code", "export_delay", "module"), [
     (200, 200, 0, False), (200, 200, 0, True), (200, 200, 5.25, False), (200, 503, 0, False),
     (503, 200, 0, False), (409, 200, 0, False),

@@ -1475,6 +1475,9 @@ test('trace evidence failures show the observed stage and bound in both language
     const operator_profile={status:'trace_unverified',diagnostic:{stage:'parse',code:'event_limit',limit:100000}}
     const {taskUi}=await mountEngineView({language,measurements:{operator_profile}})
     assert.ok(text(taskUi.tree()).includes(expected+' (100000)'))
+    operator_profile.retained_files=[{file:'rank-00.json.gz',bytes:120,sha256:'a'.repeat(64)}]
+    const archived=await mountEngineView({language,measurements:{operator_profile}})
+    assert.ok(text(archived.taskUi.tree()).includes(language==='en'?'Compressed files with verified digests':'原作业保留了已核对摘要的压缩文件'))
   }
 })
 

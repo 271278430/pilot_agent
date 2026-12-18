@@ -4776,7 +4776,9 @@ window.__ModuleLoader__.load({
         const detail=Object.hasOwn(messages,diagnostic.code)?messages[diagnostic.code]:T('采样原件未通过核验')
         const limit=Number.isSafeInteger(diagnostic.limit)&&diagnostic.limit>0?' ('+diagnostic.limit+')':''
         const status=Number.isInteger(diagnostic.http_status)&&diagnostic.http_status>=100&&diagnostic.http_status<600?' · HTTP '+diagnostic.http_status:''
-        return h('p',{className:'infra-meta'},stages[diagnostic.stage]+' · '+detail+limit+status)
+        const archived=profile.status==='trace_unverified'&&Array.isArray(profile.retained_files)&&profile.retained_files.length>0
+        return h('p',{className:'infra-meta'},stages[diagnostic.stage]+' · '+detail+limit+status+
+          (archived?' · '+T('原作业保留了已核对摘要的压缩文件'):''))
       }
       function ServiceProfileEvidence({taskId,sessionId,jobs}){
         const [selected,setSelected]=useState(jobs.at(-1).job_id),[build,setBuild]=useState('')
@@ -4801,7 +4803,8 @@ window.__ModuleLoader__.load({
           ...jobs.map(job=>h('option',{key:job.job_id,value:job.job_id},job.candidate_id+' · '+job.job_id)))),
           h('label',null,T('算子构建任务编号（可留空）'),h('input',{value:build,disabled:busy,onChange:e=>{setBuild(e.target.value.trim());setReceipt(null);setError('')}})),
           btn(T('核对采样原件'),inspect,busy||!jobs.some(job=>job.job_id===selected)||!!build&&!/^[a-f0-9]{32}$/.test(build)),
-          error&&h('p',{role:'alert'},domainDiagnostic(error)),receipt&&h('div',null,h('p',null,T('请求编号')+' · '+receipt.request_id),
+          error&&(error.startsWith('profile_parse_')?profileFailure({diagnostic:{stage:'parse',code:error.slice('profile_parse_'.length)}}):
+            h('p',{role:'alert'},domainDiagnostic(error))),receipt&&h('div',null,h('p',null,T('请求编号')+' · '+receipt.request_id),
             primaryInputs.length>0&&h('section',null,h('h4',null,T('首位内核关联的主输入')),h('ul',null,...primaryInputs.map(input=>h('li',{key:input},input)))),
             receipt.operator_recipe_requirement==='unweighted_bf16_rmsnorm_arguments'&&h('p',null,T('要使用 BF16 无权重配方，服务采样须同时记录设备内核、主输入、单末维归一化、空权重和 epsilon 1e-6。')),
             receipt.operator_recipe_requirement==='musa_weighted_rmsnorm'&&h('p',null,T('这个 MUSA 热点使用模型权重或原位更新残差，需要与原生实现对照的专用配方。')),
