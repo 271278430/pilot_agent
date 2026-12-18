@@ -1861,8 +1861,15 @@ window.__ModuleLoader__.load({
         if(!['torch_cuda_native_allocator','torch_musa_native_allocator'].includes(value?.source)||value.scope!=='process_since_init_or_last_reset'||
           !Array.isArray(value.ranks)||value.ranks.length!==gpus.length)return null
         const musa=value.source==='torch_musa_native_allocator',runtime=value.allocator
-        if(musa&&(!runtime||runtime.backend!=='native'||runtime.torch_musa!=='2.13.0.post1'||runtime.sglang!=='0.5.17'||
-          !/^2\.13\.\d+[A-Za-z0-9.+-]{0,40}$/.test(runtime.torch)||runtime.memory_sha256!=='e23e7cca09209771069586452f1edae5233ca0ebc873b29ec85a5c6bbde400ba'))return null
+        if(musa){
+          if(runtime?.backend!=='native')return null
+          const upstream=runtime.torch_musa==='2.13.0.post1'&&runtime.torch_musa_runtime===undefined&&runtime.sglang==='0.5.17'&&
+            typeof runtime.torch==='string'&&/^2\.13\.\d+[A-Za-z0-9.+-]{0,40}$/.test(runtime.torch)&&
+            runtime.memory_sha256==='e23e7cca09209771069586452f1edae5233ca0ebc873b29ec85a5c6bbde400ba'
+          const vendor=runtime.torch==='2.9.0.post1'&&runtime.torch_musa===runtime.torch&&runtime.torch_musa_runtime==='2.9.0.post1+0217ad8'&&
+            runtime.sglang==='0.0.0.dev15644+gba75c5389.d20261021'&&runtime.memory_sha256==='ca19fa2b5416e5314e53678b65cc4a6613ab615a8851c76a3b254dbf29c4b4ba'
+          if(!upstream&&!vendor)return null
+        }
         const phases=localizedMap({loaded:'加载后',warmed:'预热后',generated:'生成后'})
         const rows=[]
         for(const [i,rank] of value.ranks.entries()){
@@ -1877,7 +1884,7 @@ window.__ModuleLoader__.load({
           }
         }
         return h('details',null,h('summary',null,T('PyTorch 进程显存高水位')),
-          musa&&h('p',null,'MUSA · torch_musa '+runtime.torch_musa+' · PyTorch '+runtime.torch),
+          musa&&h('p',null,'MUSA · torch_musa '+(runtime.torch_musa_runtime||runtime.torch_musa)+' · PyTorch '+runtime.torch+' · SGLang '+runtime.sglang),
           h('p',null,T('各检查点读取本进程分配器自初始化或上次重置以来的峰值。')),
           h('dl',{className:'infra-readiness'},...rows))
       }

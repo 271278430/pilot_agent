@@ -2019,6 +2019,16 @@ test('calibration tasks distinguish observations from capacity and keep recovery
   assert.ok(text(ui.render()).includes(tr('已分配峰值')+' 3 MiB'))
   observed.rank_allocator_high_water.allocator={...musa,backend:'cuda'}
   assert.ok(!text(ui.render()).includes(tr('已分配峰值')))
+  observed.rank_allocator_high_water.allocator={...musa,torch_musa_runtime:'unverified module'}
+  assert.ok(!text(ui.render()).includes('unverified module')&&!text(ui.render()).includes(tr('已分配峰值')))
+  const vendor={torch:'2.9.0.post1',torch_musa:'2.9.0.post1',torch_musa_runtime:'2.9.0.post1+0217ad8',sglang:'0.0.0.dev15644+gba75c5389.d20261021',
+   backend:'native',memory_sha256:'ca19fa2b5416e5314e53678b65cc4a6613ab615a8851c76a3b254dbf29c4b4ba'}
+  observed.rank_allocator_high_water.allocator=vendor
+  assert.ok(text(ui.render()).includes('MUSA · torch_musa 2.9.0.post1+0217ad8 · PyTorch 2.9.0.post1 · SGLang '+vendor.sglang)&&text(ui.render()).includes(tr('已分配峰值')))
+  for(const invalid of [{sglang:'0.5.16'},{torch_musa_runtime:vendor.torch_musa},{memory_sha256:musa.memory_sha256}]){
+    observed.rank_allocator_high_water.allocator={...vendor,...invalid}
+    assert.ok(!text(ui.render()).includes(tr('已分配峰值')))
+  }
   observed.rank_allocator_high_water=null
   const accounting={source:'nvidia_smi_accounting',scope:'process_lifetime_to_checkpoint',ranks:mapping.map(({rank,gpu_id})=>({rank,gpu_id,
    checkpoints:{loaded:{max_used_mib:3512},warmed:{max_used_mib:4612},generated:{max_used_mib:7137+rank}}}))}

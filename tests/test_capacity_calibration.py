@@ -151,28 +151,34 @@ def allocator_checkpoints(req, result, tmp_path, reserve_peaks=None):
     return {**traces, "allocator_evidence": {"clock_origin_ns": origin, "generated_residency": ranks["samples"]["warmed"],
                                               "checkpoints": checkpoints}, **({} if profile else {"accounting_evidence": None})}
 
-@pytest.mark.parametrize("defect", [None, "cuda_alias", "tensor_device", "torch_version", "backend", "source", "uninitialized"])
-def test_musa_allocator_requires_the_pinned_native_module_and_a_local_model_parameter(tmp_path, monkeypatch, defect):
+@pytest.mark.parametrize("sglang,torch_release,musa_release", [
+    ("0.5.17", "2.13.0", "2.13.0.post1"), ("0.0.0.dev15644+gba75c5389.d20261021", "2.9.0.post1", "2.9.0.post1")])
+@pytest.mark.parametrize("defect", [None, "cuda_alias", "tensor_device", "torch_version", "musa_runtime", "torch_runtime", "sglang_version",
+                                    "backend", "source", "uninitialized"])
+def test_musa_allocator_requires_the_pinned_native_module_and_a_local_model_parameter(tmp_path, monkeypatch, defect, sglang, torch_release, musa_release):
     import importlib.metadata
     import sys
 
     from pilot_infra import fleet_worker
 
-    versions = {"sglang":"0.5.17", "torch_musa":"2.13.0.post1", "torch":"2.13.0"}
+    versions = {"sglang": sglang, "torch_musa": musa_release, "torch": torch_release}
     profile = fleet_worker.musa_allocator_profile(versions)
-    assert profile and not fleet_worker.musa_allocator_profile({**versions, "torch_musa":"2.9.0.post1"})
+    assert profile and not fleet_worker.musa_allocator_profile({**versions, "sglang": sglang + ".1"})
+    assert not fleet_worker.musa_allocator_profile({**versions, "torch_musa": "2.9.0"})
     library = tmp_path / "memory.py"
-    library.write_bytes(b"x"*43427)
+    library.write_bytes(b"x" * (25020 if torch_release == "2.9.0.post1" else 43427))
     fixture_hash = hashlib.sha256(library.read_bytes()).hexdigest()
     memory = SimpleNamespace(__file__=str(library), get_allocator_backend=lambda:"async" if defect=="backend" else "native")
-    musa = SimpleNamespace(current_device=lambda:0, is_initialized=lambda:defect!="uninitialized", __version__=versions["torch_musa"])
-    torch = SimpleNamespace(musa=musa, __version__=versions["torch"], _C=SimpleNamespace(_get_privateuse1_backend_name=lambda:"musa"),
+    musa = SimpleNamespace(current_device=lambda:0, is_initialized=lambda:defect!="uninitialized",
+                           __version__="other" if defect=="musa_runtime" else profile.get("torch_musa_runtime", musa_release))
+    torch = SimpleNamespace(musa=musa, __version__="other" if defect=="torch_runtime" else torch_release,
+                            _C=SimpleNamespace(_get_privateuse1_backend_name=lambda:"musa"),
                             get_device_module=lambda name:object() if defect=="cuda_alias" else musa)
     model = SimpleNamespace(parameters=lambda:iter([SimpleNamespace(device=SimpleNamespace(type="musa", index=int(defect=="tensor_device")))]))
     scheduler = SimpleNamespace(tp_worker=SimpleNamespace(model_runner=SimpleNamespace(model=model)))
     monkeypatch.setitem(sys.modules, "torch_musa", musa)
     monkeypatch.setitem(sys.modules, "torch_musa.core", SimpleNamespace(memory=memory))
-    monkeypatch.setattr(importlib.metadata, "version", lambda name:"2.12.0" if defect=="torch_version" and name=="torch" else versions[name])
+    monkeypatch.setattr(importlib.metadata, "version", lambda name:"other" if defect==name+"_version" else versions[name])
     monkeypatch.setattr(importlib.metadata, "distribution", lambda _:SimpleNamespace(locate_file=lambda _:library))
     program = {"__name__":"calibration"}
     exec(fleet_worker.CALIBRATION_RUNNER, program)
@@ -181,9 +187,39 @@ def test_musa_allocator_requires_the_pinned_native_module_and_a_local_model_para
     assert program["allocator_module"](option, torch, "cuda", scheduler, 0) is None
 
 
+@pytest.mark.skipif(not os.environ.get("PILOT_TEST_MUSA29_SOURCE"), reason="The frozen MUSA 2.9 image sources are unavailable")
+def test_musa29_release_forwards_each_native_allocator_counter_to_the_selected_device():
+    import ast
+    import collections
+    from pathlib import Path
 
-@pytest.mark.parametrize("platform", ["cuda", "musa"])
-def test_allocator_readings_from_scoped_scheduler_reach_host_and_history(tmp_path, monkeypatch, platform):
+    from pilot_infra.fleet_worker import musa_allocator_profile
+
+    profile = musa_allocator_profile({"sglang": "0.0.0.dev15644+gba75c5389.d20261021", "torch": "2.9.0.post1", "torch_musa": "2.9.0.post1"})
+    data = (Path(os.environ["PILOT_TEST_MUSA29_SOURCE"]) / "torch_musa/core/memory.py").read_bytes()
+    assert hashlib.sha256(data).hexdigest() == profile["memory_sha256"] and len(data) == 25020
+    api = {"memory_stats", "memory_stats_as_nested_dict", "get_allocator_backend", "max_memory_allocated", "max_memory_reserved"}
+    tree = ast.parse("from __future__ import annotations")
+    tree.body.extend(n for n in ast.parse(data).body if isinstance(n, ast.FunctionDef) and n.name in api)
+    stats = {"allocated_bytes": {"all": {"current": 10, "peak": 22}}, "reserved_bytes": {"all": {"current": 27, "peak": 31}}}
+    calls = []
+    def native_stats(device):
+        calls.append(device)
+        return stats
+    native = SimpleNamespace(_musa_memoryStats=native_stats, _musa_getAllocatorBackend=lambda: "native")
+    scope = {"collections": collections, "is_initialized": lambda: True, "torch_musa": SimpleNamespace(_MUSAC=native),
+             "_get_musa_device_index": lambda device, optional: device}
+    exec(compile(tree, "torch_musa/core/memory.py", "exec"), scope)
+    assert scope["get_allocator_backend"]() == "native"
+    assert scope["memory_stats"](1) == {f"{metric}.all.{key}": value for metric, groups in stats.items() for key, value in groups["all"].items()}
+    assert scope["max_memory_allocated"](1) == 22 and scope["max_memory_reserved"](1) == 31 and calls == [1, 1, 1]
+
+
+
+@pytest.mark.parametrize("platform,versions", [
+    ("cuda", None), ("musa", ("2.13.0", "2.13.0.post1", "0.5.17")),
+    ("musa", ("2.9.0.post1", "2.9.0.post1", "0.0.0.dev15644+gba75c5389.d20261021"))])
+def test_allocator_readings_from_scoped_scheduler_reach_host_and_history(tmp_path, monkeypatch, platform, versions):
     from copy import deepcopy
 
     from pilot_infra.calibration_evidence import trace_observations
@@ -191,8 +227,8 @@ def test_allocator_readings_from_scoped_scheduler_reach_host_and_history(tmp_pat
     domain, _, _, _, image, _ = test_deployment_advice.calibration_fleet(tmp_path, monkeypatch, [1, 3], platform=platform)
     if platform == "musa":
         with domain.registry.db() as db:
-            db.execute("UPDATE fleet_assets SET data=json_set(data,'$.prepared.environment.packages.torch','2.13.0',"
-                       "'$.prepared.environment.packages.torch_musa','2.13.0.post1') WHERE id=?", (image["id"],))
+            db.execute("UPDATE fleet_assets SET data=json_set(data,'$.prepared.environment.packages.torch',?,"
+                       "'$.prepared.environment.packages.torch_musa',?,'$.prepared.environment.packages.sglang',?) WHERE id=?", (*versions, image["id"]))
     query = {"model_asset": "model-0", "server_ids": ["node-0"], "context_length": 512, "concurrency": 1}
     template = test_deployment_advice.calibration_template(domain, **query)
     task = test_deployment_advice.activate_review_template(domain, "cuda-calibration", template)
@@ -204,7 +240,7 @@ def test_allocator_readings_from_scoped_scheduler_reach_host_and_history(tmp_pat
     assert public["source"] == f"torch_{platform}_native_allocator" and public["scope"] == "process_since_init_or_last_reset"
     profile = public.get("allocator")
     if platform == "musa":
-        assert profile["torch_musa"] == "2.13.0.post1"
+        assert [profile[k] for k in ("torch", "torch_musa", "sglang")] == list(versions)
     assert [r["gpu_id"] for r in public["ranks"]] == [1, 3]
     assert [r["checkpoints"]["generated"]["reserved_peak_bytes"] for r in public["ranks"]] == [400, 401]
     assert "phase_memory_peaks" in result["missing_measurements"] and not result["capacity_verified"]
@@ -212,6 +248,16 @@ def test_allocator_readings_from_scoped_scheduler_reach_host_and_history(tmp_pat
     assert measured["observations"]["rank_allocator_high_water"] == public
     assert "host_pid" not in json.dumps(measured) and "time_namespace" not in json.dumps(measured)
     assert "calibration_observation" not in domain.readiness(query, session_id="another-session")["deployment_advice"]["calibration"]["targets"][0]
+    if versions and versions[0] == "2.9.0.post1":
+        with domain.registry.db() as db:
+            previous = db.execute("SELECT data FROM fleet_executors WHERE server_id='node-0'").fetchone()[0]
+            db.execute("UPDATE fleet_executors SET data=json_set(data,'$.enabled',json('false')) WHERE server_id='node-0'")
+        outcome = domain.infra.calibration_status(task["id"])["outcome"]
+        archived_summary = domain.infra.evidence(domain.store.get(task["id"]), {"path": outcome["evidence"]}, summary=True)
+        assert archived_summary["sha256"] == outcome["evidence_sha256"]
+        assert archived_summary["result"]["observations"]["rank_allocator_high_water"] == public
+        with domain.registry.db() as db:
+            db.execute("UPDATE fleet_executors SET data=? WHERE server_id='node-0'", (previous,))
     path = domain.store.path(task["id"], f"jobs/{job}/result.json")
     archived = json.loads(path.read_text())
     raw = archived["measurement_evidence"]

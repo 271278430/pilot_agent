@@ -538,6 +538,10 @@ _ACTIVE_DISTRIBUTED = {}
 
 def musa_allocator_profile(packages):
     torch = packages.get("torch") if isinstance(packages, dict) else None
+    if torch == "2.9.0.post1" and packages.get("torch_musa") == torch and packages.get("sglang") == "0.0.0.dev15644+gba75c5389.d20261021":
+        return {"torch": torch, "torch_musa": packages["torch_musa"], "sglang": packages["sglang"], "backend": "native",
+                "torch_musa_runtime": "2.9.0.post1+0217ad8",
+                "memory_sha256": "ca19fa2b5416e5314e53678b65cc4a6613ab615a8851c76a3b254dbf29c4b4ba"}
     if (not isinstance(torch, str) or not re.fullmatch(r"2\.13\.[0-9]+[A-Za-z0-9.+-]{0,40}", torch)
             or packages.get("torch_musa") != "2.13.0.post1" or packages.get("sglang") != "0.5.17"):
         return None
@@ -653,10 +657,8 @@ def emit_rank(operation, server, assigned_rank, assigned_gpu, scheduler, observe
 
 def allocator_module(option, torch, device, scheduler, local_gpu):
     from importlib.metadata import distribution, version
-    if version('sglang') != '0.5.17':
-        return None
     if (option is True or option == 'cuda_native_allocator') and device == 'cuda':
-        if torch.version.cuda and not torch.version.hip and torch.cuda.memory.get_allocator_backend() == 'native':
+        if version('sglang') == '0.5.17' and torch.version.cuda and not torch.version.hip and torch.cuda.memory.get_allocator_backend() == 'native':
             return torch.cuda.memory, None
         return None
     if not isinstance(option, dict) or device != 'musa':
@@ -666,16 +668,19 @@ def allocator_module(option, torch, device, scheduler, local_gpu):
     if (torch._C._get_privateuse1_backend_name() != 'musa' or torch.get_device_module('musa') is not torch_musa
             or torch.musa is not torch_musa or torch_musa.current_device() != local_gpu or not torch_musa.is_initialized()
             or any(version(name) != option[name] for name in ('sglang', 'torch', 'torch_musa'))
-            or str(torch.__version__) != option['torch'] or torch_musa.__version__ != option['torch_musa']
+            or str(torch.__version__) != option['torch']
+            or torch_musa.__version__ != option.get('torch_musa_runtime', option['torch_musa'])
             or memory.get_allocator_backend() != option['backend'] or option['backend'] != 'native'):
         return None
     parameter = next(scheduler.tp_worker.model_runner.model.parameters(), None)
     if parameter is None or parameter.device.type != 'musa' or parameter.device.index != local_gpu:
         return None
     source = Path(distribution('torch_musa').locate_file('torch_musa/core/memory.py'))
-    if not source.samefile(memory.__file__) or source.stat().st_size != 43427:
+    if not source.samefile(memory.__file__) or not 0 < source.stat().st_size <= 65536:
         return None
-    if hashlib.sha256(source.read_bytes()).hexdigest() != option['memory_sha256']:
+    with source.open('rb') as stream:
+        source_bytes = stream.read(65537)
+    if len(source_bytes) > 65536 or hashlib.sha256(source_bytes).hexdigest() != option['memory_sha256']:
         return None
     return memory, option
 

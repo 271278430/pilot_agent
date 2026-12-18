@@ -2,6 +2,7 @@
   "镜像已匹配调度器接口。各 rank 所在的物理卡由作业实测。": "The image exposes the supported scheduler interface. The calibration job checks each rank's physical GPU.",
   "镜像调度器接口与采集器不匹配。本次可测生成和整卡占用，逐 rank 驻卡还需适配。": "The scheduler interface does not match the collector. This job can check generation and sample GPU memory. Per-rank placement needs an adapter.",
   "镜像尚缺调度器接口核验。镜像检查可在加载权重前核对该接口。": "The scheduler interface is unverified. An image probe can check it before loading weights.",
+  "受支持的 MUSA 镜像可在加载、预热和生成后查看各 rank 的 PyTorch 分配与预留显存高水位。只有核验发行版本、实际模块、物理卡和原始读数后才展示。": "Supported MUSA images report each rank's allocated and reserved PyTorch memory peaks after loading, warm-up and generation. The view requires verified package versions, loaded modules, physical GPUs and original readings.",
   "容器身份无法核验": "Container identity could not be verified",
   "容器进程清单无法核验": "Container process inventory could not be verified",
   "设备清单无法核验": "Device inventory could not be verified",
