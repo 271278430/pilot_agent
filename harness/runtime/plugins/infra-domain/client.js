@@ -1899,7 +1899,7 @@ window.__ModuleLoader__.load({
           h('p',null,T('各检查点显示驱动从该进程启动以来在对应物理卡上记录的最大显存占用。')),
           h('dl',{className:'infra-readiness'},...rows))
       }
-      function calibrationMeasurementsView(observations,missing,gpus){
+      function calibrationMeasurementsView(observations,missing,gpus,diagnostic){
         const gaps=localizedMap({rank_device_mapping:'Rank 与物理设备的对应关系',phase_memory_peaks:'分阶段显存峰值',phase_memory_samples:'阶段内显存采样不完整',
           state_pool_allocation:'状态池分配量',rank_state_pool:'各 rank 的状态池分配',device_memory_samples:'设备剩余显存采样',
           rank_allocator_high_water:'PyTorch 进程显存高水位',rank_driver_high_water:'NVIDIA 驱动记录的进程显存高水位'})
@@ -1917,7 +1917,24 @@ window.__ModuleLoader__.load({
           const reading=calibrationGpuReadings(observations?.device_free_mib?.[key],gpus)
           return reading&&h('p',{key},label+' · '+reading)
         }).filter(Boolean)
+        const reasons=localizedMap({container_identity:'容器身份无法核验',container_inventory:'容器进程清单无法核验',
+          device_inventory:'设备清单无法核验',resident_count:'驻卡进程数超出采集范围',scheduler_markers:'调度器标记不齐或不匹配',
+          unattributed_resident:'存在无法归属的驻卡进程',scheduler_residency:'部分已标记的调度器缺少驻卡记录',
+          process_generation:'进程身份不一致',process_visibility:'进程设备可见性无法核验',
+          sampled:'已采到驻卡进程',inspection_denied:'进程检查权限不足'})
+        const phases=['loaded','warmed'],checks=diagnostic?.checkpoints
+        const showDiagnostic=!mapped&&unmeasured.includes('rank_device_mapping')&&diagnostic?.expected_ranks===gpus.length&&
+          Number.isSafeInteger(diagnostic.marker_count)&&diagnostic.marker_count>=0&&diagnostic.marker_count<=1048576&&typeof diagnostic.markers_match==='boolean'&&
+          (!diagnostic.markers_match||diagnostic.marker_count===gpus.length)&&phases.every(p=>Object.hasOwn(reasons,checks?.[p]?.reason)&&
+            (checks[p].marker_count===undefined||Number.isSafeInteger(checks[p].marker_count)&&checks[p].marker_count>=0&&checks[p].marker_count<=1048576)&&
+            (checks[p].residents===undefined||Number.isSafeInteger(checks[p].residents)&&checks[p].residents>=0&&checks[p].residents<=8192)&&
+            (checks[p].reason!=='sampled'||checks[p].marker_count===gpus.length&&checks[p].residents>=gpus.length&&checks[p].residents<=256))
         return h('div',null,unmeasured.length>0&&h('p',null,T('仍缺测')+' · '+unmeasured.map(key=>gaps[key]).join(' / ')),
+          showDiagnostic&&h('details',null,h('summary',null,T('调度器身份核验')),
+            h('p',null,T('实收 / 预期标记')+' · '+diagnostic.marker_count+' / '+gpus.length+' · '+T(diagnostic.markers_match?'标记匹配':'标记未核实')),
+            diagnostic.markers_match&&phases.every(p=>checks[p].reason==='sampled')&&h('p',null,T('两个阶段均有采样，调度器身份与物理设备的对应关系未通过交叉核验。')),
+            ...phases.map(p=>h('p',{key:p},stages[p]+' · '+reasons[checks[p].reason]+(checks[p].residents===undefined?'':' · '+T('驻卡进程数')+' '+checks[p].residents)+
+              (checks[p].marker_count===undefined?'':' · '+T('实收 / 预期标记')+' '+checks[p].marker_count+' / '+gpus.length)))),
           mapped&&h('p',null,T('已核验的 TP 设备')+' · '+mapping.map(row=>'Rank '+row.rank+' → GPU '+row.gpu_id).join(' / ')),
           pooled&&h('details',null,h('summary',null,T('各 rank 的状态池分配')),
             ...pools.map(row=>h('p',{key:row.rank},'Rank '+row.rank+' → GPU '+row.gpu_id+' · '+T('槽数')+' '+row.slots+' · '+T('层数')+' '+row.layers,
@@ -1966,7 +1983,7 @@ window.__ModuleLoader__.load({
               archived&&Object.hasOwn(calibrationBlockers,target.trial_blocker)&&h('p',null,T('部署试跑还需准备')+' · '+calibrationBlockers[target.trial_blocker]),
               log&&h('div',null,h('p',null,T('历史运行编号')+' ',h('code',null,receipt.run_id)),log),
               archived&&h('details',null,h('summary',null,T('匹配本次负载的校准回执')),h('p',null,T('校准作业')+' · ',h('code',null,prior.job_id)),
-                calibrationMeasurementsView(prior.observations,prior.missing_measurements,target.gpu_ids),h('p',null,'SHA-256 · ',h('code',null,prior.evidence_sha256))),
+                calibrationMeasurementsView(prior.observations,prior.missing_measurements,target.gpu_ids,prior.rank_diagnostic),h('p',null,'SHA-256 · ',h('code',null,prior.evidence_sha256))),
               proposal&&requestControl(target,proposal))
           }))
       }
@@ -5039,7 +5056,7 @@ window.__ModuleLoader__.load({
             h('small',null,' · '+T('此计数来自容器的 cgroup，无法定位触发限额的线程。'))),
           failure&&!checkedFailure&&h('p',null,T('本次失败的诊断原件未能核实。')),
           measured&&h('div',null,h('p',null,T('固定负载测量已完成，部署容量仍待核验。')),
-            calibrationMeasurementsView(receipt.observations,outcome.missing_measurements,plan.gpu_ids)),
+            calibrationMeasurementsView(receipt.observations,outcome.missing_measurements,plan.gpu_ids,receipt.rank_diagnostic)),
           sameSession&&path&&!dispatchFailed&&event?.evidence===path&&btn(T('查看原始结果'),()=>evidence(path),busy),
           h('div',{className:'infra-actions'},...view.actions.filter(a=>Object.hasOwn(buttons,a)).map(a=>btn(buttons[a],()=>run(a,{request_id:crypto.randomUUID(),expected_revision:task.revision}),busy||!sameSession||(a==='start'&&(assets.ready===false||view.session_permission==='observe')),a==='start',{key:a})),
             btn(T('回到任务对话'),openChat,busy),(recorded||dispatchFailed)&&view.actions.includes('report')&&btn(T('下载校准报告'),()=>run('report',{}),busy)))

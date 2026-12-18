@@ -238,6 +238,7 @@ def _calibration_result(service, db, target, observation, executor, owner, sessi
     from .calibration_evidence import (
         calibration_measurements,
         calibration_scope,
+        checked_rank_diagnostic,
         trace_observations,
     )
     from .container_runtime import runtime_digest
@@ -335,12 +336,17 @@ def _calibration_result(service, db, target, observation, executor, owner, sessi
         missing = calibration_measurements(observations, ids, workload, totals)
         if missing != result["missing_measurements"]:
             return
+        diagnostic = {}
+        if "rank_diagnostic" in result or "rank_diagnostic" in data["result"]:
+            if verified.get("rank_device_mapping") is not None or digest(result.get("rank_diagnostic")) != digest(data["result"].get("rank_diagnostic")):
+                return
+            diagnostic["rank_diagnostic"] = checked_rank_diagnostic(result["rank_diagnostic"], ids)
         return {"task_id": task_id, "job_id": job_id, "evidence_sha256": data["result"]["evidence_sha256"],
                 "server_id": node, "gpu_ids": ids, "model_manifest_sha256": result["model_manifest_sha256"],
                 "image_digest": result["image_digest"], "cleanup_confirmed": True, "capacity_verified": False, "workload": workload,
                 "observations": {"device_free_mib": observations["device_free_mib"], "completed_sequences": workload["concurrency"],
                                  "state_pool_log": observations["state_pool_log"], **verified},
-                "missing_measurements": sorted(missing)}
+                "missing_measurements": sorted(missing), **diagnostic}
 
 
 def _retry_image_matches(original, current):

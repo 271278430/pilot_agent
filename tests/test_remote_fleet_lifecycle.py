@@ -1072,6 +1072,87 @@ def test_rank_capture_joins_vendor_memory_to_the_live_container_process(tmp_path
     assert worker.calibration_rank_sample(obj, record, uids, proc=tmp_path) is None
 
 
+@pytest.mark.parametrize("change", ["valid", "foreign", "changed_process", "conflicting_pid", "other_container", "extra_marker",
+                                    "missing_marker", "bad_marker", "duplicate_host", "foreign_device", "permission_denied", "holder_changed",
+                                    "rotated_markers", "missing_scheduler", "helper_exited"])
+@pytest.mark.parametrize("platform", ["cuda", "musa"])
+def test_auxiliary_gpu_processes_require_two_owned_samples_and_distinct_live_scheduler_markers(monkeypatch, change, platform):
+    ids, container, op = [3, 1], "a" * 64, "b" * 32
+    uids = ["musa-03", "musa-01"] if platform == "musa" else ["GPU-3", "GPU-1"]
+    raw = calibration_rank_evidence(ids, uids, container, op)
+    sample = raw["samples"]["loaded"]
+    init, ranks = sample["init"], sample["processes"]
+    helpers = [{**init, "pid": 40 + i, "host_pid": 3700 + i, "start_ticks": 211 + i} for i in range(2)]
+    identities = {p["host_pid"]: {k: p[k] for k in init} for p in [init, *ranks, *helpers]}
+    memory = {p["host_pid"]: p["memory_mib"] for p in ranks}
+    memory.update({p["host_pid"]: dict.fromkeys(uids, 48) for p in helpers})
+    if change == "foreign":
+        memory[9900] = {uids[0]: 3}
+    elif change == "missing_scheduler":
+        del memory[ranks[1]["host_pid"]]
+    logs = raw["markers"].copy()
+    if change == "extra_marker":
+        logs.append(logs[0])
+    elif change == "missing_marker":
+        logs.pop()
+    elif change == "bad_marker":
+        logs[0] = {**logs[0], "start_ticks": 999}
+    log = "\n".join("PILOT_TP_RANK " + json.dumps(m) for m in logs)
+    reads = []
+    def docker(args, **kw):
+        if args == ["logs", container]:
+            return SimpleNamespace(stdout=log)
+        assert args == ["top", container, "-eo", "pid"]
+        reads.append(1)
+        pids = [p for p in identities if change != "holder_changed" or len(reads) != 2 or p != helpers[0]["host_pid"]]
+        return SimpleNamespace(stdout="PID\n" + "\n".join(map(str, pids)))
+    def environment(path, *args):
+        assert int(path.parent.name) in {p["host_pid"] for p in ranks}
+        if change == "permission_denied":
+            raise PermissionError
+        import io
+        return io.BytesIO(b"MUSA_VISIBLE_DEVICES=0,1\0" if platform == "musa" else b"CUDA_VISIBLE_DEVICES=GPU-3,GPU-1\0")
+    monkeypatch.setattr(worker, "docker", docker)
+    monkeypatch.setattr(worker, "calibration_process", lambda path: identities[int(path.name)])
+    monkeypatch.setattr(worker, "calibration_process_memory", lambda _: (dict(zip(ids, uids, strict=True)), memory))
+    monkeypatch.setattr(worker.Path, "open", environment)
+    record = {"container_id": container, "platform": platform, "gpu_ids": ids}
+    diagnostic, samples = {}, {}
+    for phase in ("loaded", "warmed"):
+        if phase == "warmed" and change == "helper_exited":
+            del memory[helpers[0]["host_pid"]]
+            del identities[helpers[0]["host_pid"]]
+        samples[phase] = worker.calibration_rank_sample({"Id": container, "State": {"Pid": init["host_pid"]}}, record, uids, op, diagnostic)
+        if samples[phase] is None:
+            assert diagnostic["reason"] == {"foreign": "unattributed_resident", "extra_marker": "scheduler_markers", "missing_marker": "scheduler_markers",
+                "bad_marker": "process_generation", "permission_denied": "inspection_denied", "holder_changed": "process_generation",
+                "missing_scheduler": "scheduler_residency"}[change]
+            return
+    original = worker.calibration_rank_receipt(log, samples, record, uids, op)
+    assert original["method"] == "sglang_tp_residency_v2" and all(len(s["processes"]) == 2 for s in samples.values())
+    assert [len(s["auxiliary_processes"]) for s in samples.values()] == [2, 1 if change == "helper_exited" else 2]
+    helper = samples["warmed"]["auxiliary_processes"][0]
+    if change == "changed_process":
+        helper["start_ticks"] += 1
+    elif change == "conflicting_pid":
+        helper["pid"] = ranks[0]["pid"]
+    elif change == "duplicate_host":
+        helper["host_pid"] = ranks[0]["host_pid"]
+    elif change == "foreign_device":
+        helper["memory_mib"] = {"musa-foreign": 1}
+    elif change == "other_container":
+        samples["warmed"]["container_id"] = "f" * 64
+    elif change == "rotated_markers":
+        swapped = [{**marker, "rank": 1 - marker["rank"], "local_gpu": 1 - marker["local_gpu"]} for marker in logs]
+        samples["warmed"]["markers_sha256"] = worker.digest(sorted(swapped, key=lambda marker: marker["rank"]))
+    layout = worker.calibration_rank_mapping(original, ids, uids, container, op)
+    if change in {"valid", "helper_exited"}:
+        assert layout == [{"rank": 0, "gpu_id": 3}, {"rank": 1, "gpu_id": 1}]
+        assert len(worker.rank_state_pool(calibration_pool_evidence(original), layout, original, uids, [32000, 32000])) == 2
+    else:
+        assert layout is None
+
+
 @pytest.mark.parametrize("actual_rank,actual_gpu,expected", [(1, 1, True), (0, 1, False), (1, 0, False)])
 @pytest.mark.parametrize("lazy", [False, True])
 def test_calibration_scheduler_emits_native_rank_only_at_matching_ready_handshake(tmp_path, monkeypatch, actual_rank, actual_gpu, expected, lazy):
@@ -1434,17 +1515,26 @@ def test_node_calibration_observes_stages_in_an_unpublished_scoped_container(tmp
     gaps = {"phase_memory_peaks", "phase_memory_samples", "device_memory_samples"}
     if mode == "ranked":
         assert result["rank_evidence"] == rank_evidence
+        assert "rank_diagnostic" not in verified
         assert verified["observations"]["rank_device_mapping"] == [{"rank": 0, "gpu_id": 7}]
         assert verified["observations"]["rank_state_pool"][0]["gpu_id"] == 7
         with pytest.raises(ValueError, match="differ from the engine"):
             checked_calibration({**row, "result": {**result, "pool_log_lines": pool_line.replace("127", "128") + "\n"}}, binding)
     else:
         assert result["rank_evidence"] is None
+        diagnostic = verified["rank_diagnostic"]
+        assert diagnostic == {"expected_ranks": 1, "marker_count": 0, "markers_match": False,
+                              "checkpoints": {phase: {"reason": "container_identity"} for phase in ("loaded", "warmed")}}
+        for invalid in [{"expected_ranks": 2}, {"markers_match": True}, {"marker_count": -1},
+                        {"checkpoints": {**diagnostic["checkpoints"], "warmed": {"reason": "sampled", "marker_count": 0, "residents": 2}}},
+                        {"checkpoints": {**diagnostic["checkpoints"], "loaded": {"reason": "inspection_denied", "host_pid": 369}}}]:
+            with pytest.raises(ValueError, match="diagnostic"):
+                checked_calibration({**row, "result": {**result, "rank_diagnostic": {**diagnostic, **invalid}}}, binding)
         gaps.update({"rank_device_mapping", "rank_state_pool"})
     assert set(verified["missing_measurements"]) == gaps
     previous_request = {k: v for k, v in req.items() if k != "calibration_schema"}
     previous_digest = worker.digest(previous_request)
-    old_value = {k: v for k, v in result.items() if k != "pool_evidence"}
+    old_value = {k: v for k, v in result.items() if k not in {"pool_evidence", "rank_diagnostic"}}
     with pytest.raises(ValueError, match="trace envelope"):
         checked_calibration({**row, "result": old_value}, binding)
     previous = checked_calibration({**row, "request": previous_request, "request_digest": previous_digest,

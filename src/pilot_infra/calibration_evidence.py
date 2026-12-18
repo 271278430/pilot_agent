@@ -328,7 +328,7 @@ def trace_observations(raw, receipt, gpu_uuids, platform, total_mib, allocator=N
         limits = dict(zip(gpu_uuids, total_mib, strict=True))
         if rank_evidence and any(
                 used > limits[uid] for snapshot in rank_evidence["samples"].values()
-                for process in snapshot["processes"] for uid, used in process["memory_mib"].items()):
+                for process in (*snapshot["processes"], *snapshot.get("auxiliary_processes", [])) for uid, used in process["memory_mib"].items()):
             raise ValueError("Process residency exceeds physical device memory")
         if trace and any(used > limit for _, _, row in trace["samples"] if row is not None
                          for used, limit in zip(row, total_mib, strict=True)):
@@ -357,6 +357,26 @@ def checked_calibration_request(row, binding):
             or request["task_id"] != binding["task_id"] or request["candidate"]["digest"] != binding["candidate_digest"]):
         raise ValueError("Original calibration job binding differs")
     return request
+
+
+def checked_rank_diagnostic(record, gpu_ids):
+    reasons = {"container_identity", "container_inventory", "device_inventory", "resident_count", "scheduler_markers",
+               "unattributed_resident", "scheduler_residency", "process_generation", "process_visibility", "sampled", "inspection_denied"}
+    if (type(record) is not dict or set(record) != {"expected_ranks", "marker_count", "markers_match", "checkpoints"}
+            or type(record["expected_ranks"]) is not int or record["expected_ranks"] != len(gpu_ids)
+            or type(record["marker_count"]) is not int or not 0 <= record["marker_count"] <= 2**20
+            or type(record["markers_match"]) is not bool or record["markers_match"] and record["marker_count"] != len(gpu_ids)
+            or type(record["checkpoints"]) is not dict or set(record["checkpoints"]) != {"loaded", "warmed"}):
+        raise ValueError("Invalid calibration rank diagnostic")
+    for checkpoint in record["checkpoints"].values():
+        if (type(checkpoint) is not dict or "reason" not in checkpoint or set(checkpoint) - {"reason", "residents", "marker_count"}
+                or type(checkpoint["reason"]) is not str or checkpoint["reason"] not in reasons
+                or "marker_count" in checkpoint and (type(checkpoint["marker_count"]) is not int or not 0 <= checkpoint["marker_count"] <= 2**20)
+                or "residents" in checkpoint and (type(checkpoint["residents"]) is not int or not 0 <= checkpoint["residents"] <= 8192)
+                or checkpoint["reason"] == "sampled" and
+                (checkpoint.get("marker_count") != len(gpu_ids) or not len(gpu_ids) <= checkpoint.get("residents", -1) <= 256)):
+            raise ValueError("Invalid calibration checkpoint diagnostic")
+    return record
 
 
 def checked_calibration(row, binding):
@@ -395,6 +415,10 @@ def checked_calibration(row, binding):
               "observations": observations, "missing_measurements": missing}
     if raw:
         result["measurement_evidence"] = raw
+    if "rank_diagnostic" in value:
+        if "rank_evidence" not in raw or raw["rank_evidence"] is not None:
+            raise ValueError("Unexpected diagnostic for calibration rank evidence")
+        result["rank_diagnostic"] = checked_rank_diagnostic(value["rank_diagnostic"], request["gpu_ids"])
     return result
 
 

@@ -874,18 +874,26 @@ def calibration_process(path):
             "pid_ns": (path / "ns/pid").stat().st_ino}
 
 
-def calibration_rank_sample(obj, record, gpu_uuids, *, proc=Path("/proc")):
+def calibration_container_pids(container, init_pid):
+    rows = docker(["top", container, "-eo", "pid"], timeout=4).stdout.strip().splitlines()
+    if not rows or rows[0].strip() != "PID" or len(rows) > 1025:
+        raise ValueError("Unverified calibration container process inventory")
+    pids = {int(line) for line in rows[1:]}
+    if len(pids) != len(rows) - 1 or init_pid not in pids or not all(1 < pid < 2**31 for pid in pids):
+        raise ValueError("Invalid calibration container process inventory")
+    return pids
+
+
+def calibration_rank_sample(obj, record, gpu_uuids, operation_id=None, diagnostic=None, *, proc=Path("/proc")):
+    status = diagnostic if diagnostic is not None else {}
+    status["reason"] = "container_identity"
     try:
         init_pid = obj["State"]["Pid"]
         init = calibration_process(proc / str(init_pid))
         if init["pid"] != 1 or obj["Id"] != record["container_id"]:
             return None
-        rows = docker(["top", record["container_id"], "-eo", "pid"], timeout=4).stdout.strip().splitlines()
-        if not rows or rows[0].strip() != "PID" or len(rows) > 1025:
-            return None
-        pids = [int(line) for line in rows[1:]]
-        if len(set(pids)) != len(pids) or init_pid not in pids:
-            return None
+        status["reason"] = "container_inventory"
+        pids = calibration_container_pids(record["container_id"], init_pid)
         before = {}
         for pid in pids:
             try:
@@ -893,27 +901,69 @@ def calibration_rank_sample(obj, record, gpu_uuids, *, proc=Path("/proc")):
             except FileNotFoundError:
                 continue
         platform, gpu_ids = record["platform"], record["gpu_ids"]
+        status["reason"] = "device_inventory"
         inventory, memory = calibration_process_memory(platform)
         devices = [[gpu, inventory[gpu]] for gpu in gpu_ids]
         if [uid for _, uid in devices] != gpu_uuids:
             return None
         selected = [(pid, allocations) for pid, allocations in memory.items() if set(allocations).intersection(gpu_uuids)]
-        if len(selected) != len(gpu_ids):
+        status.update(residents=len(selected), reason="resident_count")
+        if not len(gpu_ids) <= len(selected) <= 256:
             return None
-        result = []
+        status["reason"] = "unattributed_resident"
+        if any(pid not in before or before[pid]["pid_ns"] != init["pid_ns"] or not set(allocations) <= set(gpu_uuids) for pid, allocations in selected):
+            return None
+        marked = None
+        if operation_id is not None:
+            status["reason"] = "scheduler_markers"
+            log = docker(["logs", record["container_id"]], merge_streams=True, encoding="utf-8", errors="replace", timeout=4).stdout
+            status["marker_count"] = sum(line.startswith("PILOT_TP_RANK ") for line in log.splitlines())
+            markers = calibration_rank_markers(log, len(gpu_ids), operation_id)
+            if not markers:
+                return None
+            marked = {m["pid"]: m for m in markers}
+        elif len(selected) != len(gpu_ids):
+            return None
+        result, helpers = [], []
         variable = b"MUSA_VISIBLE_DEVICES=" if platform == "musa" else b"CUDA_VISIBLE_DEVICES="
         for pid, allocations in selected:
-            if pid not in before or before[pid]["pid_ns"] != init["pid_ns"] or not set(allocations) <= set(gpu_uuids):
-                return None
             path = proc / str(pid)
+            status["reason"] = "process_generation"
+            if calibration_process(path) != before[pid]:
+                return None
+            if marked is not None:
+                marker = marked.get(before[pid]["pid"])
+                if marker is None:
+                    helpers.append({**before[pid], "memory_mib": allocations})
+                    continue
+                if any(marker[k] != before[pid][k] for k in ("pid", "start_ticks", "pid_ns")):
+                    return None
+            status["reason"] = "process_visibility"
             with (path / "environ").open("rb") as source:
                 env = source.read(65537)
             visible = [v[len(variable):].decode("ascii") for v in env.split(b"\0") if v.startswith(variable)]
             if len(env) > 65536 or len(visible) != 1 or calibration_process(path) != before[pid]:
                 return None
             result.append({**before[pid], "visible_devices": visible[0], "memory_mib": allocations})
-        if calibration_process(proc / str(init_pid)) == init:
-            return {"init": init, "devices": devices, "processes": result}
+        if len(result) != len(gpu_ids):
+            status["reason"] = "scheduler_residency"
+            return None
+        status["reason"] = "process_generation"
+        if calibration_process(proc / str(init_pid)) != init:
+            return None
+        proof = {}
+        if marked is not None:
+            status["reason"] = "container_inventory"
+            final = calibration_container_pids(record["container_id"], init_pid)
+            status["reason"] = "process_generation"
+            if any(pid not in final or calibration_process(proc / str(pid)) != before[pid] for pid, _ in selected):
+                return None
+            proof = {"container_id": record["container_id"], "auxiliary_processes": helpers,
+                     "markers_sha256": digest(sorted(marked.values(), key=lambda m: m["rank"]))}
+        status["reason"] = "sampled"
+        return {"init": init, "devices": devices, "processes": result, **proof}
+    except PermissionError:
+        status["reason"] = "inspection_denied"
     except (OSError, subprocess.SubprocessError, ValueError, LookupError, TypeError):
         pass
     return None
@@ -922,7 +972,8 @@ def calibration_rank_sample(obj, record, gpu_uuids, *, proc=Path("/proc")):
 def calibration_rank_mapping(raw, gpu_ids, gpu_uuids, container_id, operation_id):
     if type(raw) is not dict or set(raw) != {"method", "platform", "operation_id", "container_id", "markers", "samples"}:
         return None
-    if (raw["method"] != "sglang_tp_residency_v1" or raw["container_id"] != container_id or raw["operation_id"] != operation_id
+    auxiliary = raw["method"] == "sglang_tp_residency_v2"
+    if (not auxiliary and raw["method"] != "sglang_tp_residency_v1" or raw["container_id"] != container_id or raw["operation_id"] != operation_id
             or type(gpu_ids) is not list or not 1 <= len(gpu_ids) <= 128 or type(gpu_uuids) is not list
             or len(gpu_uuids) != len(gpu_ids) or raw["platform"] not in ("musa", "cuda")):
         return None
@@ -947,11 +998,15 @@ def calibration_rank_mapping(raw, gpu_ids, gpu_uuids, container_id, operation_id
         markers_by_pid[marker["pid"]] = marker
     if len(markers_by_pid) != count or len({m["rank"] for m in markers}) != count:
         return None
+    marker_digest = digest(sorted(markers, key=lambda m: m["rank"])) if auxiliary else None
     visible = ",".join(str(i) for i in range(count)) if raw["platform"] == "musa" else ",".join(gpu_uuids)
     snapshots = []
+    previous_pids, previous_hosts = {}, {}
     for phase in ("loaded", "warmed"):
         sample = samples[phase]
-        if type(sample) is not dict or set(sample) != {"init", "devices", "processes"}:
+        fields = {"init", "devices", "processes"} | ({"container_id", "auxiliary_processes", "markers_sha256"} if auxiliary else set())
+        if (type(sample) is not dict or set(sample) != fields
+                or auxiliary and (sample["container_id"] != container_id or sample["markers_sha256"] != marker_digest)):
             return None
         init, devices, processes = sample["init"], sample["devices"], sample["processes"]
         if (type(init) is not dict or set(init) != process_keys or not all(type(v) is int and 0 < v < 2**63 for v in init.values())
@@ -961,17 +1016,30 @@ def calibration_rank_mapping(raw, gpu_ids, gpu_uuids, container_id, operation_id
                 or type(processes) is not list or len(processes) != count):
             return None
         observed = {}
-        for row in processes:
-            if (type(row) is not dict or set(row) != process_keys | {"visible_devices", "memory_mib"}
+        helpers = sample.get("auxiliary_processes", [])
+        if type(helpers) is not list or len(processes) + len(helpers) > 256:
+            return None
+        hosts, pids = {}, {}
+        for index, row in enumerate([*processes, *helpers]):
+            scheduler = index < count
+            if (type(row) is not dict or set(row) != process_keys | {"memory_mib"} | ({"visible_devices"} if scheduler else set())
                     or not all(type(row[k]) is int and 0 < row[k] < 2**63 for k in process_keys)
-                    or not 1 < row["host_pid"] < 2**31 or row["host_pid"] == init["host_pid"] or row["host_pid"] in observed
+                    or not 1 < row["host_pid"] < 2**31 or row["host_pid"] in hosts or not 1 <= row["pid"] < 2**31 or row["pid"] in pids
+                    or (row["pid"] == 1 or row["host_pid"] == init["host_pid"]) and any(row[k] != init[k] for k in process_keys)
                     or row["pid_ns"] != init["pid_ns"] or row["start_ticks"] < init["start_ticks"]):
                 return None
+            generation = (row["pid"], row["host_pid"], row["start_ticks"])
+            if (row["pid"] in previous_pids and previous_pids[row["pid"]] != generation
+                    or row["host_pid"] in previous_hosts and previous_hosts[row["host_pid"]] != generation):
+                return None
+            hosts[row["host_pid"]] = pids[row["pid"]] = generation
             marker, memory = markers_by_pid.get(row["pid"]), row["memory_mib"]
-            if (not marker or any(row[k] != marker[k] for k in identity)
-                    or type(memory) is not dict or not set(memory) <= set(gpu_uuids)
+            if (bool(marker) != scheduler or marker and any(row[k] != marker[k] for k in identity)
+                    or type(memory) is not dict or not memory or not set(memory) <= set(gpu_uuids)
                     or not all(type(mib) is int and 0 < mib <= 2**27 for mib in memory.values())):
                 return None
+            if not scheduler:
+                continue
             claimed = gpu_uuids[marker["rank"]]
             group_visible = row["visible_devices"] == visible and marker["local_gpu"] == marker["rank"]
             one_visible = raw["platform"] == "cuda" and row["visible_devices"] == claimed and marker["local_gpu"] == 0
@@ -985,6 +1053,7 @@ def calibration_rank_mapping(raw, gpu_ids, gpu_uuids, container_id, operation_id
         if len(set(observed.values())) != count:
             return None
         snapshots.append((init, observed))
+        previous_pids, previous_hosts = pids, hosts
     if snapshots[0] != snapshots[1]:
         return None
     return [{"rank": rank, "gpu_id": gpu_ids[rank]} for rank in sorted(snapshots[0][1].values())]
@@ -1084,19 +1153,29 @@ def rank_state_pool(evidence, ranks, rank_evidence, gpu_uuids, total_mib):
     return [observed[rank] for rank in sorted(observed)]
 
 
-def calibration_rank_receipt(log, samples, record, gpu_uuids, operation_id):
+def calibration_rank_markers(log, count, operation_id):
     prefix = "PILOT_TP_RANK "
-    ids, container = record["gpu_ids"], record["container_id"]
     lines = [line[len(prefix):] for line in log.splitlines() if line.startswith(prefix)]
-    if len(lines) != len(ids) or any(len(line) > 512 for line in lines):
+    if len(lines) != count or any(len(line) > 512 for line in lines):
         return None
     try:
         markers = [json.loads(line) for line in lines]
-        if any(json.dumps(marker) != line for marker, line in zip(markers, lines, strict=True)):
+        if (any(type(m) is not dict or set(m) != {"pid", "start_ticks", "pid_ns", "rank", "local_gpu", "operation_id"}
+                or m["operation_id"] != operation_id or any(type(m[k]) is not int for k in ("pid", "start_ticks", "pid_ns", "rank", "local_gpu"))
+                or not 1 < m["pid"] < 2**31 or not 0 < m["start_ticks"] < 2**63 or not 0 < m["pid_ns"] < 2**63 or not 0 <= m["local_gpu"] < count
+                or json.dumps(m) != line for m, line in zip(markers, lines, strict=True))
+                or {m["rank"] for m in markers} != set(range(count)) or len({m["pid"] for m in markers}) != count):
             return None
+        return markers
     except (ValueError, RecursionError):
         return None
-    raw = {"method": "sglang_tp_residency_v1", "platform": record["platform"], "operation_id": operation_id,
+
+
+def calibration_rank_receipt(log, samples, record, gpu_uuids, operation_id):
+    ids, container = record["gpu_ids"], record["container_id"]
+    markers = calibration_rank_markers(log, len(ids), operation_id)
+    method = "sglang_tp_residency_v2" if any(s and "auxiliary_processes" in s for s in samples.values()) else "sglang_tp_residency_v1"
+    raw = {"method": method, "platform": record["platform"], "operation_id": operation_id,
            "container_id": container, "markers": markers, "samples": samples}
     return raw if calibration_rank_mapping(raw, ids, gpu_uuids, container, operation_id) else None
 
@@ -4752,6 +4831,7 @@ def observe_calibration(root, request, operation_id, record, samples, memory, be
     accounting = (request.get("calibration_schema"), record["platform"]) == (6, "cuda")
     phases = []
     rank_samples = {}
+    rank_diagnostics = {}
     pool_samples = {}
     allocator = accounting or (request.get("calibration_schema"), record["platform"]) in {(4, "cuda"), (5, "musa")}
     accounting_samples = {}
@@ -4789,9 +4869,12 @@ def observe_calibration(root, request, operation_id, record, samples, memory, be
             reading = calibration_memory(record["platform"], gpu_ids, request["gpu_uuids"])
             samples[phase] = reading[0] if reading else None
             if phase in {"loaded", "warmed"} or allocator:
-                residency = calibration_rank_sample(obj, record, request["gpu_uuids"])
+                diagnostic = {}
+                residency = calibration_rank_sample(obj, record, request["gpu_uuids"], operation_id, diagnostic)
                 if phase in {"loaded", "warmed"}:
                     rank_samples[phase] = residency
+                    if diagnostic:
+                        rank_diagnostics[phase] = diagnostic
                     pool_samples[phase] = calibration_pool_sample(residency, operation_id)
                 else:
                     generated_residency = residency
@@ -4851,7 +4934,12 @@ def observe_calibration(root, request, operation_id, record, samples, memory, be
         except (ValueError, KeyError, TypeError):
             raw = None
         allocator_evidence['accounting_evidence'] = raw
-    return {"passed": True, "cleanup_confirmed": True, "capacity_verified": False,
+    rank_diagnostic = {}
+    if ranks is None and set(rank_diagnostics) == {"loaded", "warmed"}:
+        rank_diagnostic["rank_diagnostic"] = {"checkpoints": rank_diagnostics, "expected_ranks": len(gpu_ids),
+            "marker_count": sum(line.startswith("PILOT_TP_RANK ") for line in log.splitlines()),
+            "markers_match": bool(calibration_rank_markers(log, len(gpu_ids), operation_id))}
+    return {"passed": True, "cleanup_confirmed": True, "capacity_verified": False, **rank_diagnostic,
             "node_operation_id": operation_id, "node_request_sha256": digest(request),
             "task_id": request["task_id"], "candidate_digest": record["candidate_digest"],
             "image_digest": record["image"], "model_manifest_sha256": record["model_manifest"],

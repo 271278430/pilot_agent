@@ -23,7 +23,7 @@ Python 测试脚本：165；Node 测试脚本：24；辅助脚本：11。
 - [test_build_validation.py](test_build_validation.py)：9 个测试定义；False success, candidate changes and cleanup have separate outcome semantics.
 - [test_build_workbench.py](test_build_workbench.py)：29 个测试定义；Safety and recovery behavior; real S5000 builds have separate evidence.
 - [test_business_intent.py](test_business_intent.py)：1 个测试定义；Read-only capability hints shared with the semantic route; no secret paths.
-- [test_capacity_calibration.py](test_capacity_calibration.py)：21 个测试定义；Exercise approved fixed calibration Jobs from planning through cleanup and scoped reuse.
+- [test_capacity_calibration.py](test_capacity_calibration.py)：22 个测试定义；Exercise approved fixed calibration Jobs from planning through cleanup and scoped reuse.
 - [test_cli.py](test_cli.py)：2 个测试定义
 - [test_compaction_policy.py](test_compaction_policy.py)：1 个测试定义；Small models retain headroom; long-history summaries cannot use a fixed 1K cap.
 - [test_composition_settings_scope.py](test_composition_settings_scope.py)：2 个测试定义；Native scripted fixtures must not consume the user's live model catalogue.
@@ -156,7 +156,7 @@ Python 测试脚本：165；Node 测试脚本：24；辅助脚本：11。
 - [test_rdma_topology.py](test_rdma_topology.py)：8 个测试定义
 - [test_recovery.py](test_recovery.py)：5 个测试定义
 - [test_registration_retirement.py](test_registration_retirement.py)：9 个测试定义
-- [test_remote_fleet_lifecycle.py](test_remote_fleet_lifecycle.py)：49 个测试定义；Lifecycle effects are owned, bounded and recoverable; scripted GPU reads.
+- [test_remote_fleet_lifecycle.py](test_remote_fleet_lifecycle.py)：50 个测试定义；Lifecycle effects are owned, bounded and recoverable; scripted GPU reads.
 - [test_request_intent_host.py](test_request_intent_host.py)：3 个测试定义；Adversarial scripted model over the installed native tool admission pipeline.
 - [test_resource_authority.py](test_resource_authority.py)：47 个测试定义；Behavioral authorization and machine decisions, without real GPU effects.
 - [test_resource_official_approval.py](test_resource_official_approval.py)：1 个测试定义；Real installed Harness turn/approval/preset integration; scripted model, no GPU.

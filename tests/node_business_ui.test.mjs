@@ -1971,6 +1971,15 @@ test('calibration tasks distinguish observations from capacity and keep recovery
   for(const key of ['已核实本次容器回收。','分阶段显存峰值','阶段结束时的剩余显存','固定负载测量已完成，部署容量仍待核验。'])assert.ok(content.includes(tr(key)),key)
   assert.match(content,/GPU 2 4096 MiB \/ GPU 4 4097 MiB/);assert.ok(!content.includes(tr('模型容器')))
   button('查看原始结果').props.onClick();assert.deepEqual(inspected,[path])
+  outcome.missing_measurements.push('rank_device_mapping')
+  observation.rank_diagnostic={expected_ranks:2,marker_count:0,markers_match:false,checkpoints:{
+    loaded:{reason:'scheduler_markers',residents:4,marker_count:0},warmed:{reason:'inspection_denied',residents:4}}}
+  assert.ok(text(ui.render()).includes(tr('实收 / 预期标记')+' · 0 / 2')&&text(ui.render()).includes(tr('进程检查权限不足')))
+  Object.assign(observation.rank_diagnostic,{marker_count:2,markers_match:true,checkpoints:Object.fromEntries(['loaded','warmed'].map(p=>[p,{reason:'sampled',marker_count:2,residents:4}]))})
+  assert.ok(text(ui.render()).includes(tr('两个阶段均有采样，调度器身份与物理设备的对应关系未通过交叉核验。')))
+  observation.rank_diagnostic.checkpoints.warmed.reason='unexpected-private-path'
+  assert.ok(!text(ui.render()).includes(tr('调度器身份核验'))&&!text(ui.render()).includes('unexpected-private-path'))
+  delete observation.rank_diagnostic;outcome.missing_measurements.pop()
   observation.gpu_ids=[4,2];assert.ok(!text(ui.render()).includes(tr('阶段结束时的剩余显存')))
   proposal.plan.gpu_ids=[4,2]
   const mapping=[{rank:0,gpu_id:4,pid:984421,uuid:'internal-device-a'},{rank:1,gpu_id:2,pid:984422,uuid:'internal-device-b'}]

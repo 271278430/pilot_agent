@@ -789,7 +789,16 @@ def test_calibration_refuses_measurements_outside_reviewed_hardware(calibration,
 @pytest.mark.parametrize("changed", ["derived", "file"])
 def test_planning_rechecks_original_rank_pool_before_reusing_capacity(calibration, monkeypatch, changed):
     domain, session, task, _ = calibration
-    install_calibration_node(monkeypatch, eligible_calibration_traces)
+    def traces_with_helper(req, result):
+        traces = eligible_calibration_traces(req, result)
+        ranks = traces["rank_evidence"]
+        ranks["method"] = "sglang_tp_residency_v2"
+        for snapshot in ranks["samples"].values():
+            helper = {**snapshot["init"], "pid": 4, "host_pid": 9000, "start_ticks": 238,
+                      "memory_mib": dict.fromkeys(req["gpu_uuids"], 48)}
+            snapshot.update(container_id=ranks["container_id"], markers_sha256=digest(ranks["markers"]), auxiliary_processes=[helper])
+        return traces
+    install_calibration_node(monkeypatch, traces_with_helper)
     job = start(domain.infra, task)["task"]["state"]["active_job"]
     result = worker.run(domain.root, job)
     assert result.get("passed"), result
@@ -808,6 +817,33 @@ def test_planning_rechecks_original_rank_pool_before_reusing_capacity(calibratio
         original["observations"]["rank_state_pool"][0]["slots"] += 1
     else:
         original["measurement_evidence"]["pool_evidence"][0]["fd_samples"]["warmed"]["ino"] += 1
+    path.write_text(json.dumps(original), encoding="utf-8")
+    with domain.store.db() as db:
+        db.execute("UPDATE operations SET data=json_set(data,'$.result.evidence_sha256',?) WHERE id=?",
+                   (hashlib.sha256(path.read_bytes()).hexdigest(), job))
+    assert recalled() is None
+
+
+def test_missing_rank_diagnostics_survive_review_and_original_receipt_checks(calibration, monkeypatch):
+    domain, session, task, _ = calibration
+    diagnostic = {"expected_ranks": 1, "marker_count": 0, "markers_match": False, "checkpoints": {
+        "loaded": {"reason": "scheduler_markers", "marker_count": 0, "residents": 3},
+        "warmed": {"reason": "inspection_denied", "residents": 3}}}
+    calls = install_calibration_node(monkeypatch, lambda *_: {"rank_evidence": None, "pool_evidence": None,
+                                                              "memory_trace": None, "rank_diagnostic": diagnostic})
+    job = start(domain.infra, task)["task"]["state"]["active_job"]
+    result = worker.run(domain.root, job)
+    assert result.get("rank_diagnostic") == diagnostic and result["cleanup_confirmed"] and calls.count("submit") == 1
+    query = {"server_ids": ["node-0"], "model_asset": "model-0", "context_length": 512, "concurrency": 1}
+    def recalled():
+        advice = domain.readiness(query, session_id=session)["deployment_advice"]
+        assert advice["preferred"] is None
+        return advice["calibration"]["targets"][0].get("calibration_observation")
+    prior = recalled()
+    assert prior["rank_diagnostic"] == diagnostic and prior["observations"]["rank_device_mapping"] is None
+    path = domain.store.path(task["id"], f"jobs/{job}/result.json")
+    original = json.loads(path.read_bytes())
+    del original["rank_diagnostic"]
     path.write_text(json.dumps(original), encoding="utf-8")
     with domain.store.db() as db:
         db.execute("UPDATE operations SET data=json_set(data,'$.result.evidence_sha256',?) WHERE id=?",
