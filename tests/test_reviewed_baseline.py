@@ -25,6 +25,71 @@ def launch(service, task, request):
     return service.dispatch(ACTION, task["state"]["session_id"], "owner", request)
 
 
+@pytest.mark.parametrize("timing", ["before_recovery", "at_recovery", "wrong_generation"])
+def test_profiler_stop_recovery_reports_only_verified_service_exit(deployment, timing):
+    from pilot_infra.remote_engine import node_operation_id
+    from pilot_infra.service_profile import ProfileRecoveryRequired
+
+    service, task, request = deployment
+    session = task["state"]["session_id"]
+    launch_job = launch(service, task, request)["job_id"]
+    operation = node_operation_id(launch_job, "launch")
+    started = "2026-12-01T00:00:01.113456789Z"
+    stopped = False
+
+    class Engine(FakeEngine):
+        def verify_identity(self, ready=True):
+            return {"passed": True, "container_id": "a" * 64, "started_at": started, "config_digest": self.candidate["digest"],
+                    "launch_operation": operation, "boot_id": "boot", "machine_identity": "machine"}
+
+        def test(self, adapter, cancelled, plan):
+            raise ProfileRecoveryRequired("Original profiler stop unknown", {"stage": "stop", "code": "control_unconfirmed"})
+
+        def stop(self):
+            nonlocal stopped
+            stopped = True
+
+        def service_exit(self, launch):
+            assert launch == operation
+            if stopped or timing == "before_recovery":
+                return {"task_id": task["id"], "candidate_digest": self.candidate["digest"], "launch_operation": operation,
+                        "boot_id": "boot", "machine_identity": "machine", "container_id": "a" * 64, "state": {
+                            "started_at": started if timing != "wrong_generation" else "2026-12-01T00:00:02.113456789Z",
+                            "finished_at": "2026-12-01T00:10:01Z", "exit_code": 247, "oom_killed": True}}
+
+    service.engine_factory = Engine
+    assert run(service.root, launch_job, Engine)["identity"]["passed"] and not stopped
+    original = service.dispatch("test-current-service", session, "owner", {"candidate_id": "c1", "launch_job_id": launch_job})["job_id"]
+    result = run(service.root, original, Engine, lambda *_: {})
+    assert result["diagnostic"] == {"stage": "stop", "code": "control_unconfirmed"}
+    prior, = service.model_view(service.store.get(task["id"]))["service_exits"]
+    assert prior["status"] == ("verified" if timing == "before_recovery" else "unavailable")
+    path = service.store.path(task["id"], f"jobs/{original}/result.json")
+    previous = path.read_bytes()
+    current = service.store.get(task["id"])
+    view = service.control(task["id"], "recover", {"request_id": "recover-profile-exit", "expected_revision": current["revision"]})
+    item, = view["service_exits"]
+    assert stopped and path.read_bytes() == previous and service.call_tool("status", session, "infra-lead", {})["service_exits"] == [item]
+    archive = f"jobs/{original}/service-exit.json"
+    if timing == "wrong_generation":
+        assert item == {"job_id": original, "status": "unavailable"} and not service.store.path(task["id"], archive).exists()
+    else:
+        assert item["oom_killed"] is True and item["exit_code"] == 247 and item["started_at"] == started
+        raw = service.dispatch("evidence", session, "owner", {"path": archive})
+        assert raw["sha256"] == item["sha256"] and json.loads(raw["text"])["receipt"]["state"]["oom_killed"]
+        if timing == "before_recovery":
+            assert item == prior
+        launch_path = service.store.path(task["id"], f"jobs/{launch_job}/result.json")
+        launch_bytes = launch_path.read_bytes()
+        launch_path.write_bytes(launch_bytes + b" ")
+        assert service.model_view(service.store.get(task["id"]))["service_exits"] == [{"job_id": original, "status": "unavailable"}]
+        launch_path.write_bytes(launch_bytes)
+        service.store.path(task["id"], archive).write_text("{}")
+        assert service.model_view(service.store.get(task["id"]))["service_exits"] == [{"job_id": original, "status": "unavailable"}]
+        with pytest.raises(ValueError, match="evidence_changed"):
+            service.dispatch("evidence", session, "owner", {"path": archive})
+
+
 def test_reviewed_workflow_freezes_one_launch_and_separately_tests_and_stops(deployment, monkeypatch):
     service, task, request = deployment
     session = task["state"]["session_id"]

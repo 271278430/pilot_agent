@@ -1,8 +1,6 @@
 import base64
 import json
-import os
 import re
-import stat
 from itertools import pairwise
 
 from .fleet_worker import (
@@ -16,21 +14,11 @@ from .fleet_worker import (
     rank_state_pool,
 )
 from .pd_container import checked_state_pool_log, parse_state_pool_log
-from .store import digest
+from .store import digest, read_private_archive
 
 
 def read_failure_archive(path):
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= 65536:
-        raise ValueError("Invalid local calibration diagnostic file")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    with os.fdopen(os.open(path, flags), "rb") as stream:
-        if not os.path.samestat(info, os.fstat(stream.fileno())):
-            raise ValueError("Local calibration diagnostic file changed")
-        data = stream.read(65537)
-    if len(data) > 65536:
-        raise ValueError("Local calibration diagnostic file exceeds its limit")
-    return json.loads(data)
+    return json.loads(read_private_archive(path))
 
 
 def traceback_frames(stderr):

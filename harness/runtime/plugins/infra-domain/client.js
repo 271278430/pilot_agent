@@ -4955,6 +4955,16 @@ window.__ModuleLoader__.load({
               Number.isFinite(online?.gpu_seconds_per_success)&&h('p',null,T('每个成功在线请求分摊的任务 GPU·秒')+' · '+measurementNumber(online.gpu_seconds_per_success)),
               h('details',null,h('summary',null,T('实验与作业证据')),h('pre',null,JSON.stringify({diagnostics:data.optimization.diagnostics,allocation},null,2))))))
       }
+      function serviceExitView(row,evidence,busy){
+        if(!jobId(row?.job_id))return null
+        const known=row.status==='verified'&&evidenceSha(row.sha256)&&typeof row.oom_killed==='boolean'&&
+          Number.isInteger(row.exit_code)&&row.exit_code>=0&&row.exit_code<=255&&
+          typeof row.started_at==='string'&&typeof row.finished_at==='string'&&Date.parse(row.started_at)<=Date.parse(row.finished_at)
+        return h('section',{className:'infra-evidence',key:row.job_id},h('strong',null,T('服务容器退出状态')),h('code',null,row.job_id),
+          known?h('div',null,h('p',null,'OOMKilled '+String(row.oom_killed)+' · '+T('容器退出码')+' '+row.exit_code),
+            h('p',null,'StartedAt '+row.started_at+' · FinishedAt '+row.finished_at),btn(T('查看退出回执'),()=>evidence('jobs/'+row.job_id+'/service-exit.json'),busy)):
+            h('p',null,T('该作业的容器退出状态尚未核实。')))
+      }
       function Task({ view, sessionId, busy, run, edit, evidence, openChat,assets={},tasks=[] }) {useLocale();
         const {task:t,candidates,budget}=view,s=t.state,p=t.plan
         const actions=assets.ready===false?view.actions.filter(a=>!['start','resume','edit','test-current-service','launch-reviewed-baseline'].includes(a)):view.actions
@@ -5060,6 +5070,7 @@ window.__ModuleLoader__.load({
           hasExecution&&h('section',{className:'infra-card'},h('h3',null,T('模型容器')),h('p',null,T('新部署统一Docker；模型只读、任务私有网络与授权GPU。')),h('dl',{className:'infra-plan-grid'},line(T('镜像SHA'),servingImage?.digest),line(T('引擎'),servingImage?.engine??'sglang'),line(T('最近容器ID'),containerLoad?.container_id),line(T('验收状态'),recorded?T(verified?'现场核验时实例与回执相符':'已记录验收，实例待核验'):current&&last?.passed?T('当前容器验收通过'):current?T('当前测试未通过'):T('当前无有效验收')))),
           candidates.length>0&&h('details',{className:'infra-card'},h('summary',null,T('部署候选（')+candidates.length+'）'),...candidates.map(c=>h('details',{key:c.id},h('summary',null,c.id+(view.service_candidate===c.id?T(' · 当前服务'):'')),h('pre',null,JSON.stringify(c,null,2))))),
           (settled.length>0||s.hypotheses.length>0)&&h('section',{className:'infra-card'},h('h3',null,T('故障分析与原始证据')),...s.hypotheses.map((v,i)=>h('p',{key:i},T('待证据复核的假设：')+v.cause)),...settled.map(e=>h('div',{className:'infra-evidence',key:e.seq},h('span',null,'#'+e.seq+' · '+e.data.action+' · '+e.data.status),btn(T('查看原始结果'),()=>evidence(e.data.evidence),busy),btn(T('查看引擎日志'),()=>evidence(e.data.evidence.replace('result.json','engine.log')),busy),e.data.result.error&&h('p',{className:'infra-error'},e.data.result.error.slice(0,600))))),
+          s.session_id===sessionId&&view.service_exits?.map(row=>serviceExitView(row,evidence,busy)),
           h('details',{className:'infra-card'},h('summary',null,T('用量与预算')),h('p',null,T('累计预算占用 ')+budget.used_tokens.toLocaleString()+' token · '+budget.requests+T(' 次模型请求 · API费用未计价')),budget.estimated&&h('p',{className:'infra-meta'},T('包含未返回usage请求的保守预留；此部分是预算占用估算，不是已确认的API用量。')),
             budget.last_stop&&h('p',{className:'infra-meta'},T('上次预算停止：')+budget.last_stop.reason),h('label',null,T('累计预算（空值表示无累计上限）'),h('input',{type:'number',min:1000,value:quota,onChange:e=>setQuota(e.target.value)})),btn(T('保存预算'),()=>run('budget',{request_id:crypto.randomUUID(),expected_revision:budget.revision,max_tokens:quota===''?null:Number(quota)}),busy)))
       }

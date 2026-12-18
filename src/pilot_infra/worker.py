@@ -506,6 +506,10 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
                 result["engine_log_sha256"] = hashlib.sha256(content).hexdigest()
         if job["action"] in {"launch", "rollback"} and hasattr(engine, "startup_cgroup_v2"):
             result["startup_cgroup_v2"] = engine.startup_cgroup_v2
+        if state != "completed" or job["action"] == "stop":
+            from .service_exit import save_service_exit
+
+            save_service_exit(store, job, engine, show_unknown=state != "completed")
         if engine is not None and hasattr(engine, "close"):
             engine.close()
         atomic_json(directory / "result.json", result)

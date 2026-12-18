@@ -141,6 +141,9 @@ def recover(service, task, job):
             engine.recover_reviewed_launch()
         else:
             engine.stop()
+        from .service_exit import save_service_exit
+
+        save_service_exit(service.store, job, engine)
     finally:
         if hasattr(engine, "close"):
             engine.close()

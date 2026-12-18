@@ -491,6 +491,14 @@ class RemoteEngine(SGLangEngine):
     def logs(self):
         return self.call("logs", {"task_id": self.task["id"]})["text"]
 
+    def service_exit(self, launch):
+        request = {"task_id": self.task["id"], "launch_operation": launch, "candidate_digest": self.candidate["digest"]}
+        receipt = self.call("service_exit", request).get("receipt")
+        if (isinstance(receipt, dict) and receipt.get("machine_identity") == self.executor["machine_identity"]
+                and receipt.get("boot_id") == (getattr(self, "_launch_request", None) or self.executor["probe"]).get("boot_id")):
+            return receipt
+        return None
+
     def layout_trace(self, nonce, identity):
         return self.call("layout_trace", {"task_id": self.task["id"], "candidate_digest": self.candidate["digest"],
                                          "container_id": identity["container_id"], "request_id": nonce})

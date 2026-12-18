@@ -50,7 +50,7 @@ Python 测试脚本：166；Node 测试脚本：24；辅助脚本：11。
 - [test_environment.py](test_environment.py)：3 个测试定义
 - [test_execution_sandbox.py](test_execution_sandbox.py)：11 个测试定义；Broker contracts and filesystem attacks; real Docker evidence is separate.
 - [test_expert_routing.py](test_expert_routing.py)：7 个测试定义；Routing and model projections; these are mechanism checks, not model scores.
-- [test_failed_engine_logs.py](test_failed_engine_logs.py)：7 个测试定义
+- [test_failed_engine_logs.py](test_failed_engine_logs.py)：9 个测试定义
 - [test_fleet_assets.py](test_fleet_assets.py)：48 个测试定义；Registration never implies execution; node operations retain exact ownership.
 - [test_fleet_worker.py](test_fleet_worker.py)：37 个测试定义；Portable journal/manifest behavior, no actual GPU claims.
 - [test_full_project_check.py](test_full_project_check.py)：18 个测试定义；The complete test entry discovers new scripts and detects a stale catalogue.
@@ -84,7 +84,7 @@ Python 测试脚本：166；Node 测试脚本：24；辅助脚本：11。
 - [test_native_history_isolation.py](test_native_history_isolation.py)：1 个测试定义；Actual native Web, persisted events and compaction; a scripted model only.
 - [test_node_business_management.py](test_node_business_management.py)：13 个测试定义；Permission, frozen checks and recovery failures cannot become business success.
 - [test_node_registration.py](test_node_registration.py)：15 个测试定义；Node storage and remote adapter boundaries, without GPU or real Docker.
-- [test_operator_experiment.py](test_operator_experiment.py)：16 个测试定义
+- [test_operator_experiment.py](test_operator_experiment.py)：17 个测试定义
 - [test_parallel_layout.py](test_parallel_layout.py)：32 个测试定义
 - [test_pd_attention_dp_native.py](test_pd_attention_dp_native.py)：2 个测试定义
 - [test_pd_attention_dp_runtime.py](test_pd_attention_dp_runtime.py)：7 个测试定义
@@ -155,7 +155,7 @@ Python 测试脚本：166；Node 测试脚本：24；辅助脚本：11。
 - [test_ray_site.py](test_ray_site.py)：15 个测试定义
 - [test_rdma_topology.py](test_rdma_topology.py)：8 个测试定义
 - [test_recovery.py](test_recovery.py)：5 个测试定义
-- [test_registration_retirement.py](test_registration_retirement.py)：9 个测试定义
+- [test_registration_retirement.py](test_registration_retirement.py)：11 个测试定义
 - [test_remote_fleet_lifecycle.py](test_remote_fleet_lifecycle.py)：52 个测试定义；Lifecycle effects are owned, bounded and recoverable; scripted GPU reads.
 - [test_request_intent_host.py](test_request_intent_host.py)：3 个测试定义；Adversarial scripted model over the installed native tool admission pipeline.
 - [test_resource_authority.py](test_resource_authority.py)：47 个测试定义；Behavioral authorization and machine decisions, without real GPU effects.
@@ -164,7 +164,7 @@ Python 测试脚本：166；Node 测试脚本：24；辅助脚本：11。
 - [test_resource_pid_headroom.py](test_resource_pid_headroom.py)：6 个测试定义
 - [test_resource_probe_stream.py](test_resource_probe_stream.py)：1 个测试定义；A remote exit status is not a promise that stdout has reached EOF.
 - [test_retrieval.py](test_retrieval.py)：4 个测试定义
-- [test_reviewed_baseline.py](test_reviewed_baseline.py)：9 个测试定义
+- [test_reviewed_baseline.py](test_reviewed_baseline.py)：10 个测试定义
 - [test_runtime_python.py](test_runtime_python.py)：2 个测试定义
 - [test_serving_comparison.py](test_serving_comparison.py)：23 个测试定义
 - [test_serving_control.py](test_serving_control.py)：22 个测试定义

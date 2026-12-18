@@ -2,6 +2,7 @@
 
 import base64
 import csv
+import datetime
 import email.utils
 import hashlib
 import http.client
@@ -4310,7 +4311,8 @@ def service_identity(root, task_id, *, startup_receipt=None, initializing=False)
         return {"passed": False, "error": "Calibration has no service endpoint"}
     obj = inspect(receipt["name"])
     if not obj:
-        return {"passed": False, "error": "Node container absent", "receipt": receipt}
+        return {"passed": False, "error": "Node container absent",
+                "receipt": {k: v for k, v in receipt.items() if k not in {"service_exit", "service_started_at"}}}
     if startup_receipt is not None:
         archive_startup_cgroup(root, obj, startup_receipt)
     expected, host = receipt["labels"], obj["HostConfig"]
@@ -4401,6 +4403,72 @@ def service_identity(root, task_id, *, startup_receipt=None, initializing=False)
     }
 
 
+def docker_state_time(value):
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)", value)
+    if not match:
+        return None
+    try:
+        stamp = datetime.datetime.fromisoformat(match[1] + ("+00:00" if match[3] == "Z" else match[3]))
+        if stamp.year >= 1970:
+            return stamp, int((match[2] or "").ljust(9, "0"))
+    except ValueError:
+        pass
+    return None
+
+
+def checked_exit_state(state):
+    if not isinstance(state, dict) or set(state) != {"started_at", "finished_at", "exit_code", "oom_killed"}:
+        return False
+    start, end = (docker_state_time(state[key]) for key in ("started_at", "finished_at"))
+    return bool(start and end and start <= end and type(state["exit_code"]) is int and 0 <= state["exit_code"] <= 255
+                and type(state["oom_killed"]) is bool)
+
+
+def service_exit_receipt(root, task_id, record, obj):
+    labels = record.get("labels") or {}
+    launch, candidate = labels.get("pilot.infra.launch"), record.get("candidate_digest")
+    if (record.get("kind") == "capacity_calibration" or not re.fullmatch("[a-f0-9]{32}", launch or "")
+            or not re.fullmatch("[a-f0-9]{64}", candidate or "") or labels != launch_labels(root, task_id, candidate, launch)
+            or not re.fullmatch("[a-f0-9]{64}", record.get("container_id") or "") or not record.get("service_started_at")
+            or not record.get("machine_identity") or not record.get("boot_id")
+            or not obj or not owned_container(obj, record) or not record.get("image") or obj.get("Image") != record["image"]):
+        return None
+    state = obj.get("State") or {}
+    if (state.get("Status") not in {"exited", "dead"} or any(state.get(k) is not False for k in ("Running", "Paused", "Restarting"))
+            or state.get("StartedAt") != record["service_started_at"]):
+        return None
+    exit_state = {"started_at": state.get("StartedAt"), "finished_at": state.get("FinishedAt"),
+                  "exit_code": state.get("ExitCode"), "oom_killed": state.get("OOMKilled")}
+    if checked_exit_state(exit_state):
+        return {"task_id": task_id, "candidate_digest": candidate, "launch_operation": launch, "container_id": obj["Id"],
+                "machine_identity": record["machine_identity"], "boot_id": record["boot_id"], "state": exit_state}
+    return None
+
+
+def read_service_exit(root, request):
+    task_id = request["task_id"]
+    path = state_path(root, task_id)
+    if not path.is_file():
+        return None
+    record = json.loads(path.read_text())
+    labels = record.get("labels") or {}
+    if (record.get("kind") == "capacity_calibration" or labels != launch_labels(root, task_id, request["candidate_digest"], request["launch_operation"])
+            or record.get("image_store_sha256") != (_IMAGE_STORE or {}).get("sha256")
+            or record.get("boot_id") != boot() or record.get("machine_identity") != identity()):
+        return None
+    obj = inspect(record["name"])
+    if obj:
+        return service_exit_receipt(root, task_id, record, obj)
+    saved = record.get("service_exit")
+    if (isinstance(saved, dict) and checked_exit_state(saved.get("state")) and saved["state"]["started_at"] == record.get("service_started_at")
+            and all(saved.get(k) == record.get(k) for k in ("container_id", "machine_identity", "boot_id", "candidate_digest"))
+            and saved.get("task_id") == task_id and saved.get("launch_operation") == request["launch_operation"]):
+        return saved
+    return None
+
+
 def stop_service(root, task_id, expected_launch=None):
     p = state_path(root, task_id)
     if not p.is_file():
@@ -4417,6 +4485,11 @@ def stop_service(root, task_id, expected_launch=None):
     if obj:
         if not owned_container(obj, record):
             raise ValueError("Foreign/replaced container; stop denied")
+        if not calibration:
+            captured = service_exit_receipt(root, task_id, record, obj)
+            if captured is not None or "service_exit" in record:
+                record["service_exit"] = captured
+                atomic(p, record)
         if calibration and not record.get("container_id"):
             if (not re.fullmatch(r"[0-9a-f]{64}", str(obj["Id"])) or obj["Image"] != record["image"]
                     or obj["Config"].get("Cmd") != record["command"][1:]):
@@ -5313,6 +5386,12 @@ def wait_for_model(root, request, operation_id, record):
         if (not result["passed"] or result["launch_operation"] != operation_id
                 or result["container_id"] != record["container_id"] or result["config_digest"] != record["candidate_digest"]):
             raise ValueError("Node launch contract failed")
+        started = result.get("started_at")
+        if docker_state_time(started) and "service_started_at" not in record:
+            record["service_started_at"] = started
+            atomic(state_path(root, request["task_id"]), record)
+        if "service_started_at" in record and record["service_started_at"] != started:
+            raise ValueError("Container generation changed during launch")
         expected_pids = request.get("limits", {}).get("pid_limit")
         if not pid_limit_matches(result, expected_pids):
             raise ValueError("Node pid_limit receipt differs from the requested limit")
@@ -5721,6 +5800,8 @@ def dispatch(root, action, request):
                 settle_operator_material(row)
                 atomic(p, row)
         return row
+    if action == "service_exit":
+        return {"receipt": read_service_exit(root, request)}
     if action == "identity":
         return service_identity(root, request["task_id"])
     if action == "manifest":

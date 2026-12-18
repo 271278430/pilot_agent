@@ -350,6 +350,7 @@ print(json.dumps({'ok':True,'value':{'installed':True,'worker_sha256':v['source_
             "status",
             "cancel",
             "identity",
+            "service_exit",
             "layout_trace",
             "service_profile",
             "read_operator_module",

@@ -179,6 +179,7 @@
 | [rmsnorm_bf16_check.py](rmsnorm_bf16_check.py) | 在已分配的 CUDA 或 MUSA 设备上核验 BF16 RMSNorm 的误差与独立计时。 |
 | [routing.py](routing.py) | Evidence admission only; native Sessions own expert execution and history. |
 | [service.py](service.py) | One machine domain service shared by official tools and Web RPC. |
+| [service_exit.py](service_exit.py) | 核对普通作业的服务容器代次，归档和读回 Docker 终止状态。 |
 | [service_profile.py](service_profile.py) | 在受管服务上采集独立请求的算子 trace，核对来源和实际执行模块。 |
 | [serving_comparison.py](serving_comparison.py) | 在同一 Host 对照普通、PD 与受管 Ray 服务的聊天请求，保存预热、计时及每次尝试的原始依据。 |
 | [serving_control.py](serving_control.py) | 管理在线服务的路由版本、扩缩、灰度、回切和退役。 |
