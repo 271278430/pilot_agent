@@ -1844,6 +1844,11 @@ test('calibration proposals stay in the reviewed scope and retry against the sam
   assert.deepEqual(ui.calls.map(c=>c.op),['distributed-readiness'])
   assert.ok(text(ui.render()).includes(tr('授权时限 秒')+' 120'))
   assert.ok(text(ui.render()).includes(tr('逐个加载权重分片'))&&text(ui.render()).includes(failedJob))
+  for(const [status,label] of [['matched','镜像已匹配调度器接口。各 rank 所在的物理卡由作业实测。'],['unmatched','镜像调度器接口与采集器不匹配。本次可测生成和整卡占用，逐 rank 驻卡还需适配。'],['unverified','镜像尚缺调度器接口核验。镜像检查可在加载权重前核对该接口。']]){
+   target.scheduler_hook=status
+   assert.ok(text(ui.render()).includes(tr(label)))
+   assert.ok(button('提交校准申请'))
+  }
   const stale=button('提交校准申请').props.onClick
   input('other');await stale();assert.equal(ui.calls.length,1)
   input('weights')

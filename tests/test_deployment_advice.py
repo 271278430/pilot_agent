@@ -1585,7 +1585,7 @@ def test_hybrid_memory_report_surfaces_only_the_measurable_portion_of_the_reques
     assert calibration["phases"] == ["load", "warmup", "request"]
     assert calibration["targets"] == [{"server_id": "node-0", "model_asset": "model-0", "model_manifest_sha256": manifest["digest"],
         "image_asset": "image-0", "image_digest": images[0]["digest"], "engine": "sglang", "gpu_ids": [0],
-        "observation_digest": "b" * 64, "context_length": 2048, "concurrency": 3, "review_blocker": "verify_calibration_executor"}]
+        "observation_digest": "b" * 64, "context_length": 2048, "concurrency": 3, "scheduler_hook": "unverified", "review_blocker": "verify_calibration_executor"}]
     assert service.readiness(args)["deployment_advice"]["calibration"] == calibration
     with service.store.db() as db:
         assert not db.execute("SELECT resource FROM locks").fetchall()
@@ -1642,6 +1642,22 @@ def test_hybrid_calibration_respects_the_node_memory_fraction_and_dynamic_headro
     assert 0.6 < fraction <= ceiling and (1 - fraction) * observation["gpus"][0]["free_mib"] >= 2048
     review = resources.propose({"request_id": "calibrate-higher-allowance", **proposal}, "calibration-ceiling-session")
     assert review["plan"]["serving"]["mem_fraction_static"] == fraction
+
+
+@pytest.mark.parametrize(("check", "detail", "expected"), [
+    (True, {"status": "ok", "exit_code": 0, "missing_flags": []}, "matched"),
+    (False, {"status": "failed", "exception": "CalibrationHookMismatchError"}, "unmatched"),
+    (False, {"status": "timeout"}, "unverified"), (True, {"status": "failed"}, "unverified"),
+])
+def test_calibration_recommendation_reports_hook_compatibility_before_review(fleet, check, detail, expected):
+    service, _, _, models, images = fleet
+    configure_hybrid(models[0], images[0])
+    env = images[0]["environment"]
+    env["cli_checks"]["sglang_calibration_hook"] = check
+    env.setdefault("cli_diagnostics", {})["sglang_calibration_hook"] = detail
+    target, = service.readiness({"model_asset": "model-0", "server_ids": ["node-0"]})["deployment_advice"]["calibration"]["targets"]
+    assert target["scheduler_hook"] == expected and target["review_blocker"] == "verify_calibration_executor"
+    assert "calibration_observation" not in target and "proposal_template" not in target
 
 
 def test_calibration_selects_the_smallest_supported_group_for_the_known_memory_floor(fleet):

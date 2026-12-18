@@ -351,6 +351,35 @@ TOOLKIT_PROBE = r"""def image_toolkits(cuda_manifest, package_query):
     return versions
 """
 
+CALIBRATION_ENGINE_HOOK = """def calibration_engine(engine):
+    import inspect
+    from sglang.srt.managers.scheduler import run_scheduler_process
+
+    if not isinstance(engine, type):
+        from sglang.utils import LazyImport
+        if (type(engine) is not LazyImport or vars(engine).get('module_name') != 'sglang.srt.entrypoints.engine'
+                or vars(engine).get('class_name') != 'Engine'):
+            return None
+        from sglang.srt.entrypoints.engine import Engine
+        engine = Engine
+    if not isinstance(engine, type) or getattr(engine, 'run_scheduler_process_func', None) is not run_scheduler_process:
+        return None
+    if not {'server_args', 'pipe_writer', 'gpu_id', 'tp_rank'} <= inspect.signature(run_scheduler_process).parameters.keys():
+        return None
+    return engine
+"""
+
+CALIBRATION_HOOK_PROBE = CALIBRATION_ENGINE_HOOK + """import sglang
+
+class CalibrationHookMismatchError(ValueError):
+    pass
+
+if calibration_engine(sglang.Engine) is None:
+    raise CalibrationHookMismatchError('Unsupported scheduler interface')
+print('PILOT_CALIBRATION_HOOK_OK')
+"""
+
+
 IMAGE_PROBE = TOOLKIT_PROBE + """import importlib.metadata as m,importlib.util as u,json,os,platform,pathlib,re,stat,subprocess,sys,tempfile,time
 names=['torch','torch_musa','torch_npu','sglang','vllm','ray','sglang_router','mooncake']
 versions={d.metadata['Name'].lower().replace('-','_'):d.version for d in m.distributions()}
@@ -479,11 +508,14 @@ if versions.get('sglang')=='0.5.17' and server_detail['status']=='ok':
      'from sglang.srt.speculative.spec_info import SpeculativeAlgorithm; '
      'from sglang.srt.speculative.cpp_ngram.ngram_corpus import NgramCorpus; '
      'assert SpeculativeAlgorithm.NGRAM.is_ngram() and callable(NgramCorpus)'],timeout=60)
+if os.environ.get('PILOT_IMAGE_PROBE_PROFILE')=='sglang_pd':
+ details['sglang_calibration_hook']=check_command([sys.executable,'-B','-c',__PILOT_CALIBRATION_HOOK__],
+     ['PILOT_CALIBRATION_HOOK_OK'],timeout=90 if cold_import else 45) if runtime_detail['status']=='ok' else not_checked
 if os.environ.get('PILOT_IMAGE_PROBE_PROFILE')=='vllm_parallel':details['vllm_server_help']=vllm_detail
 print(json.dumps({'architecture':platform.machine(),'packages':{n:versions.get(n) for n in names},'modules':modules,
                   'toolkits':image_toolkits('/usr/local/cuda/version.json','/usr/bin/dpkg-query'),
                   'cli_checks':{k:v['status']=='ok' for k,v in details.items()},'cli_diagnostics':details}))""".replace(
-                      "__PILOT_MODEL_CLASS_PROBE__", repr(MODEL_CLASS_PROBE))
+                      "__PILOT_MODEL_CLASS_PROBE__", repr(MODEL_CLASS_PROBE)).replace("__PILOT_CALIBRATION_HOOK__", repr(CALIBRATION_HOOK_PROBE))
 
 # PID 1 enforces the absolute lease even if SSH/controller/node watchdog dies.
 # All model code stays in the container, with no privileged host supervisor.
@@ -694,28 +726,15 @@ def observed_scheduler(operation, *args, measure_allocator=False, **kwargs):
         for fd in files:
             os.close(fd)
 
+""" + CALIBRATION_ENGINE_HOOK + """
 def observed_engine(engine, operation, measure_allocator=False):
-    if not isinstance(engine, type):
-        try:
-            from sglang.utils import LazyImport
-        except ImportError:
-            return engine
-        if (type(engine) is not LazyImport or vars(engine).get('module_name') != 'sglang.srt.entrypoints.engine'
-                or vars(engine).get('class_name') != 'Engine'):
-            return engine
-        from sglang.srt.entrypoints.engine import Engine as resolved
-        if not isinstance(resolved, type):
-            return engine
-        engine = resolved
-    if not hasattr(engine, 'run_scheduler_process_func'):
-        return engine
     try:
-        from sglang.srt.managers.scheduler import run_scheduler_process
-    except ImportError:
+        observed = calibration_engine(engine)
+    except (ImportError, TypeError, AttributeError, ValueError):
         return engine
-    if engine.run_scheduler_process_func is not run_scheduler_process:
+    if observed is None:
         return engine
-    class Engine(engine):
+    class Engine(observed):
         run_scheduler_process_func = staticmethod(partial(observed_scheduler, operation, measure_allocator=measure_allocator))
     return Engine
 

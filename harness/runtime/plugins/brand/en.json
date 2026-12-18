@@ -1,4 +1,7 @@
 {
+  "镜像已匹配调度器接口。各 rank 所在的物理卡由作业实测。": "The image exposes the supported scheduler interface. The calibration job checks each rank's physical GPU.",
+  "镜像调度器接口与采集器不匹配。本次可测生成和整卡占用，逐 rank 驻卡还需适配。": "The scheduler interface does not match the collector. This job can check generation and sample GPU memory. Per-rank placement needs an adapter.",
+  "镜像尚缺调度器接口核验。镜像检查可在加载权重前核对该接口。": "The scheduler interface is unverified. An image probe can check it before loading weights.",
   "容器身份无法核验": "Container identity could not be verified",
   "容器进程清单无法核验": "Container process inventory could not be verified",
   "设备清单无法核验": "Device inventory could not be verified",
@@ -539,7 +542,7 @@
   "核对负载、设备与权限，列出缺测项": "Check load, devices and access. List missing readings.",
   "用一次固定负载测量混合注意力模型的设备余量和引擎状态池。": "Measure device memory headroom and the engine state pool for a hybrid attention model under a fixed workload.",
   "部署建议 → 容量校准计划 → 提交校准申请": "Deployment advice → Capacity calibration plan → Submit calibration request",
-  "选择可申请的目标，核对卡号、模型与镜像、输入和并发、配额及时限。": "Choose a reviewable target and check its devices, model, image, input, concurrency, limits and deadline.",
+  "选择可申请的目标，核对卡号、模型与镜像、调度器采集接口、输入和并发、配额及时限。": "Select a target and review the GPU IDs, model, image, scheduler hook, input length, concurrency, quotas and deadline.",
   "批准后在原任务点击开始。作业会在无网络容器内加载、预热并生成一个批次。": "After approval, select Start in the original task. The Job loads the model, warms up and generates one batch inside an offline container.",
   "在原任务查看回收结果，也可运行 pilot-harness business --root . deployment calibration-status --task-id TASK 核查回执。": "Check cleanup in the original task, or verify its receipt with pilot-harness business --root . deployment calibration-status --task-id TASK.",
   "例如，核查模型在 512 token 上下文、并发 1 下运行时各阶段的设备余量。": "For example, check device memory at each phase with a 512-token context and one concurrent request.",

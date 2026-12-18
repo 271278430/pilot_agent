@@ -1448,6 +1448,7 @@ window.__ModuleLoader__.load({
         verify_host_limits:'核对主机配额与可用资源',check_context_limit:'核对模型支持的上下文上限',verify_state_pool_collector:'核验引擎的状态池采集能力'})
       const calibrationMeasurements=localizedMap({linear_state_pool:'线性状态池槽数与数据类型',rank_device_mapping:'Rank 与物理设备的对应关系',runtime_peak_memory:'分阶段显存峰值'})
       const calibrationPhases=localizedMap({load:'模型加载',warmup:'预热',request:'请求处理'})
+      const schedulerHooks=localizedMap({matched:'镜像已匹配调度器接口。各 rank 所在的物理卡由作业实测。',unmatched:'镜像调度器接口与采集器不匹配。本次可测生成和整卡占用，逐 rank 驻卡还需适配。',unverified:'镜像尚缺调度器接口核验。镜像检查可在加载权重前核对该接口。'})
       const calibrationBlockers=localizedMap({managed_calibration_sandbox:'受管校准沙箱',phase_peak_collector:'分阶段显存采集器',verify_calibration_executor:'核验节点执行器与校准配方',
         verify_local_asset:'核验本地资产',verify_serving_image:'核验兼容的推理镜像',verify_rank_capacity:'核对所选 TP 组的显存与模型容量',
         verify_rank_state_pool:'核对各 rank 的状态池分配和并发槽数',verify_phase_samples:'补齐加载、预热和请求阶段的显存采样',
@@ -1976,6 +1977,7 @@ window.__ModuleLoader__.load({
             return h('section',{key:JSON.stringify([target.server_id,target.image_asset,target.gpu_ids])},h('h5',null,target.server_id+' · GPU '+target.gpu_ids.join(', ')),
               h('p',null,target.engine+' · '+T('模型资产')+' '+target.model_asset+' · '+T('镜像资产')+' '+target.image_asset),
               h('p',null,target.context_length+' tokens · '+T('目标并发')+' '+target.concurrency),
+              Object.hasOwn(schedulerHooks,target.scheduler_hook)&&h('p',{className:'infra-meta'},schedulerHooks[target.scheduler_hook]),
               !blockers&&target.review_blocker&&Object.hasOwn(calibrationBlockers,target.review_blocker)&&h('p',null,T('执行校准还需准备')+' · '+calibrationBlockers[target.review_blocker]),
               !proposal&&pidFailureScope(target.pid_limit_failure),
               target.pid_limit_review_available===true&&['review_pid_limit','review_pid_headroom'].includes(target.review_blocker)&&

@@ -34,7 +34,7 @@ Python 测试脚本：165；Node 测试脚本：24；辅助脚本：11。
 - [test_delivery_analysis.py](test_delivery_analysis.py)：2 个测试定义；Ensure the evidence report cannot hide failures or overstate certainty.
 - [test_delivery_engine_assets.py](test_delivery_engine_assets.py)：2 个测试定义；Model version evidence covers the tokenizer assets actually used by inference.
 - [test_delivery_terminal.py](test_delivery_terminal.py)：2 个测试定义
-- [test_deployment_advice.py](test_deployment_advice.py)：51 个测试定义；Exercise the normal fleet selection entry point and its hand-off to resource review.
+- [test_deployment_advice.py](test_deployment_advice.py)：52 个测试定义；Exercise the normal fleet selection entry point and its hand-off to resource review.
 - [test_deployment_knowledge.py](test_deployment_knowledge.py)：17 个测试定义
 - [test_deployment_scope.py](test_deployment_scope.py)：10 个测试定义；Release manifests must reject user/model/private paths before SSH access.
 - [test_directory_readmes.py](test_directory_readmes.py)：4 个测试定义；Directory inventories and Git exclusions must follow the published tree.
@@ -52,7 +52,7 @@ Python 测试脚本：165；Node 测试脚本：24；辅助脚本：11。
 - [test_expert_routing.py](test_expert_routing.py)：7 个测试定义；Routing and model projections; these are mechanism checks, not model scores.
 - [test_failed_engine_logs.py](test_failed_engine_logs.py)：7 个测试定义
 - [test_fleet_assets.py](test_fleet_assets.py)：48 个测试定义；Registration never implies execution; node operations retain exact ownership.
-- [test_fleet_worker.py](test_fleet_worker.py)：36 个测试定义；Portable journal/manifest behavior, no actual GPU claims.
+- [test_fleet_worker.py](test_fleet_worker.py)：37 个测试定义；Portable journal/manifest behavior, no actual GPU claims.
 - [test_full_project_check.py](test_full_project_check.py)：18 个测试定义；The complete test entry discovers new scripts and detects a stale catalogue.
 - [test_git_environment.py](test_git_environment.py)：1 个测试定义；Inherited Git config must remain valid after MCP secret filtering.
 - [test_goal_applications.py](test_goal_applications.py)：8 个测试定义

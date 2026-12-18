@@ -256,6 +256,14 @@ def _calibration_target(image, model, asset, observation, capacity, binding, lim
             "image_asset": image["id"], "image_digest": image["digest"], "engine": image["engine"],
             "gpu_ids": ids, "observation_digest": observation["digest"],
             "context_length": capacity["context_length"], "concurrency": capacity["concurrency"], **selection}
+    environment = image.get("environment") or {}
+    check = (environment.get("cli_checks") or {}).get("sglang_calibration_hook")
+    detail = (environment.get("cli_diagnostics") or {}).get("sglang_calibration_hook") or {}
+    target["scheduler_hook"] = "unverified"
+    if check is True and detail.get("status") == "ok" and detail.get("exit_code") == 0 and detail.get("missing_flags") == []:
+        target["scheduler_hook"] = "matched"
+    elif check is False and detail.get("status") == "failed" and detail.get("exception") == "CalibrationHookMismatchError":
+        target["scheduler_hook"] = "unmatched"
     if not binding:
         return {**target, "review_blocker": "verify_calibration_executor"}
     if type(model.get("revision")) is not int or model["revision"] < 1:

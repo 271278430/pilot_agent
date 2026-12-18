@@ -40,6 +40,37 @@ def test_ngram_image_probe_checks_the_pinned_server_cli_and_algorithm_without_pd
     assert environment["cli_diagnostics"]["sglang_rdma_map_import"]["status"] == "not_checked"
 
 
+@pytest.mark.parametrize(("case", "expected"), [("native", "ok"), ("wrapped", "failed"), ("old_signature", "failed"),
+                                                ("runtime_unavailable", "not_checked")])
+def test_sglang_image_checks_the_scheduler_interface_without_loading_weights(tmp_path, case, expected):
+    from pilot_infra.asset_service import AssetService
+
+    package = tmp_path / "sglang"
+    entry = package / "srt/entrypoints"
+    manager = package / "srt/managers"
+    entry.mkdir(parents=True)
+    manager.mkdir(parents=True)
+    (package / "__init__.py").write_text("from .srt.entrypoints.engine import Engine")
+    params = "server_args, gpu_id, tp_rank, pipe_writer" if case != "old_signature" else "server_args"
+    (manager / "scheduler.py").write_text(f"class Scheduler: pass\ndef run_scheduler_process({params}): raise AssertionError('started scheduler')")
+    target = "lambda: None" if case == "wrapped" else "run_scheduler_process"
+    (entry / "engine.py").write_text("from sglang.srt.managers.scheduler import run_scheduler_process\n"
+                                     f"class Engine:\n    run_scheduler_process_func = staticmethod({target})\n"
+                                     "    def __init__(self): raise AssertionError('loaded model')")
+    (entry / "http_server.py").write_text("raise ImportError('unavailable')" if case == "runtime_unavailable" else "def launch_server(): pass")
+    env = {**os.environ, "PYTHONPATH": str(tmp_path), "PILOT_IMAGE_PROBE_PROFILE": "sglang_pd"}
+    result = subprocess.run([sys.executable, "-B", "-c", worker.IMAGE_PROBE], capture_output=True, env=env, check=True, timeout=45)
+    facts = json.loads(result.stdout)
+    detail = facts["cli_diagnostics"]["sglang_calibration_hook"]
+    assert detail["status"] == expected
+    assert facts["cli_checks"]["sglang_runtime_import"] == (case != "runtime_unavailable")
+    assert facts["cli_checks"]["sglang_calibration_hook"] == (case == "native")
+    public = AssetService.agent_prepared({"environment": facts})["environment"]
+    assert public["cli_checks"]["sglang_calibration_hook"] == (case == "native")
+    if expected == "failed":
+        assert public["diagnostics"]["sglang_calibration_hook"]["exception"] == "CalibrationHookMismatchError"
+
+
 @pytest.mark.parametrize("case", ["native", "missing_export", "python_only", "dynamic_export", "untrusted_root", "absent"])
 def test_model_import_reports_only_the_files_loaded_by_its_interpreter(tmp_path, case):
     root = tmp_path / "packages"

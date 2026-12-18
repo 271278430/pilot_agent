@@ -1274,7 +1274,7 @@ class AssetService:
                        "cli_checks": {"sglang_router_help", "sglang_router_engine", "ray_start_help", "vllm_server_help",
                                       "sglang_rdma_map_source", "sglang_rdma_map_import", "sglang_server_help",
                                       "transformers_config_import", "sglang_sampling_import", "xgrammar_import",
-                                      "sglang_runtime_import", "sglang_model_class_import", "sglang_ngram"}}
+                                      "sglang_runtime_import", "sglang_model_class_import", "sglang_calibration_hook", "sglang_ngram"}}
             result["environment"] = {
                 name: {k: v for k, v in environment.get(name, {}).items()
                        if k in allowed[name] and type(v) is bool}
