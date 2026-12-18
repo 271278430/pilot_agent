@@ -262,6 +262,9 @@ class InfraService:
         owner = self.owner(task)
         state = task["state"]
         events = self.store.events(task["id"])[-100:]
+        from .service_exit import service_exits
+
+        exits = service_exits(self.store, task["id"], owner["id"]) if task["plan"]["kind"] != "capacity_calibration" else []
         if task["plan"]["kind"] == "capacity_calibration" and "failure_log" in (state.get("outcome") or {}):
             from .calibration_evidence import verify_calibration_outcome
 
@@ -296,6 +299,7 @@ class InfraService:
             "candidates": [self.compact_candidate(c) for c in owner["state"]["candidates"]],
             "actions": self.actions(task, can_test=bool(test_launch), executable=authority["valid"]),
             "events": events,
+            **({"service_exits": exits} if exits else {}),
             "cwd": str(self.workspace(owner)),
             "budget": {
                 "max_tokens": state["max_tokens"],
@@ -818,6 +822,9 @@ class InfraService:
             # by stop; the next reviewed Resume can perform a new operation.
             identity = engine.verify_identity()
             engine.stop()
+            from .service_exit import save_service_exit
+
+            save_service_exit(self.store, job, engine)
             self.store.operation(job["id"], "failed", recovered=True, observed_identity=identity)
             self.store.update(owner["id"], active_job=None, service_candidate=None)
             self.store.update(
@@ -1153,7 +1160,7 @@ class InfraService:
     def evidence(self, task, args, summary=False, *, download=False):
         name = args.get("path", "")
         if not re.fullmatch(
-            r"jobs/[a-f0-9]{32}/(result.json|engine.log|worker.log|probe.json)", name
+            r"jobs/[a-f0-9]{32}/(result\.json|engine\.log|worker\.log|probe\.json|service-exit\.json)", name
         ):
             raise ValueError("Only registered evidence references can be read")
         events = self.store.events(task["id"])
@@ -1170,13 +1177,21 @@ class InfraService:
             raise ValueError("Evidence not yet available")
         result_file = path.name == "result.json"
         calibration = result_file and task["plan"]["kind"] == "capacity_calibration"
-        with path.open("rb") as stream:
-            size = os.fstat(stream.fileno()).st_size
-            if calibration and size > 2 * 1024**2:
-                raise ValueError("evidence_too_large")
-            if download and size > 512 * 1024**2:
-                raise ValueError("Evidence exceeds the 512 MiB export bound")
-            content = stream.read(size)
+        if path.name == "service-exit.json":
+            from .service_exit import checked_exit_archive
+
+            with self.store.db() as db:
+                content = checked_exit_archive(self.store, db, self.store.operation(job_id), task["id"])
+            if content is None:
+                raise ValueError("evidence_changed")
+        else:
+            with path.open("rb") as stream:
+                size = os.fstat(stream.fileno()).st_size
+                if calibration and size > 2 * 1024**2:
+                    raise ValueError("evidence_too_large")
+                if download and size > 512 * 1024**2:
+                    raise ValueError("Evidence exceeds the 512 MiB export bound")
+                content = stream.read(size)
         sha = hashlib.sha256(content).hexdigest()
         if result_file and any(
             e["kind"] == "job_settled" and e["data"].get("id") == job_id
@@ -2193,6 +2208,8 @@ class InfraService:
             }
             if "baseline_candidate" in view:
                 facts["baseline_candidate"] = view["baseline_candidate"]
+            if "service_exits" in view:
+                facts["service_exits"] = view["service_exits"]
             if task["plan"]["kind"] == "capacity_calibration" and state["outcome"]:
                 facts["calibration_outcome"] = state["outcome"]
             if task["plan"]["kind"] == "capacity_calibration" and state.get("recovery_check"):

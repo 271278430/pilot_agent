@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import sys
 import time
 import uuid
@@ -21,6 +22,20 @@ def digest(value):
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, ensure_ascii=False).encode()
     ).hexdigest()
+
+
+def read_private_archive(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= 65536:
+        raise ValueError("Invalid local diagnostic file")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise ValueError("Local diagnostic file changed")
+        data = stream.read(65537)
+    if len(data) > 65536:
+        raise ValueError("Local diagnostic file exceeds its limit")
+    return data
 
 
 class InfraStore:

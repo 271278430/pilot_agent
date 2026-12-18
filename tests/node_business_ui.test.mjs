@@ -11,7 +11,7 @@ const english=JSON.parse(readFileSync(new URL('../harness/runtime/plugins/brand/
 function fixture(handler,component,props={},language,timing={}){
  const values=[],effects=[],cleanups=[],calls=[],downloads=[],timers=new Set(),storage=new Map();let cursor=0,plugin,components,subscriptions=0,previousSubscriptions
  const React={createElement:(type,props,...children)=>({type,props:props??{},children}),useState:initial=>{const i=cursor++;if(!(i in values))values[i]=initial;return [values[i],v=>{values[i]=typeof v==='function'?v(values[i]):v}]},useRef:initial=>{const i=cursor++;return values[i]??={current:initial}},useEffect:(fn,deps)=>{const i=cursor++;if(!values[i]||deps.some((v,j)=>v!==values[i][j])){values[i]=deps;effects.push(()=>{cleanups[i]?.();cleanups[i]=fn()})}},useSyncExternalStore:(_subscribe,read)=>{subscriptions++;return read()}}
-const code=readFileSync(new URL('../harness/runtime/plugins/infra-domain/client.js',import.meta.url),'utf8').replace('function BuildWorkbench(', 'window.capture({OnlineServiceComparison,DistributedStandbyEnrollment,PairDraftAdoption,OnlineRequest,OrdinaryCandidatePicker,DistributedOnlineOperations,ServiceControlPanel,ServingObservation,ExpertRouting,PcpMeasurement,RankActivity,WorkloadEfficiency,comparisonDetails,SoftwareRecipeForm,ServiceProfileEvidence,DockerControl,AssetWorkbench,NetworkWorkbench,DistributedWorkbench,DistributedPreparation,DistributedLiveProbe,PDSiteCheck,PDRecommendation,SavedLayoutDecisions,PairRetestPreview,ProfileResults,BuildWorkbench,Resources,CalibrationTask,Body});function BuildWorkbench(')
+const code=readFileSync(new URL('../harness/runtime/plugins/infra-domain/client.js',import.meta.url),'utf8').replace('function BuildWorkbench(', 'window.capture({ServiceExit:({row,evidence,busy})=>serviceExitView(row,evidence,busy),OnlineServiceComparison,DistributedStandbyEnrollment,PairDraftAdoption,OnlineRequest,OrdinaryCandidatePicker,DistributedOnlineOperations,ServiceControlPanel,ServingObservation,ExpertRouting,PcpMeasurement,RankActivity,WorkloadEfficiency,comparisonDetails,SoftwareRecipeForm,ServiceProfileEvidence,DockerControl,AssetWorkbench,NetworkWorkbench,DistributedWorkbench,DistributedPreparation,DistributedLiveProbe,PDSiteCheck,PDRecommendation,SavedLayoutDecisions,PairRetestPreview,ProfileResults,BuildWorkbench,Resources,CalibrationTask,Body});function BuildWorkbench(')
  vm.runInNewContext(code,{window:{__pilotEnglish:english,__ModuleLoader__:{load:p=>{plugin=p}},capture:v=>{components=v}},localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},document:{addEventListener(){},removeEventListener(){},createElement:()=>({remove(){},click(){downloads.push({filename:this.download,href:this.href,blob:resolveObjectURL(this.href)})}}),head:{append(){}}},crypto:globalThis.crypto,setInterval:fn=>{timers.add(fn);return fn},clearInterval:fn=>timers.delete(fn),setTimeout:fn=>fn(),clearTimeout(){},atob:globalThis.atob,structuredClone,Uint8Array,Date,Blob,URL,...timing})
  plugin.factory(()=>React).apply({locale:language?{getSnapshot:()=>({active:language}),subscribe:()=>()=>{}}:undefined,effect:fn=>fn(),slots:{inject:(_s,fn)=>fn(),register(){}},sidebarRightTabs:{register(){}},uiConversation:{events:{register(){}}},connection:{rpc:{call:async(_p,op,payload)=>{calls.push({op,payload});return handler(op,payload)}}}})
  return {calls,downloads,tick:()=>{for(const fn of timers)fn()},render:()=>{
@@ -1648,6 +1648,23 @@ function calibrationExample(){
   calibration:{target_count:1,ready_for_execution:false,targets:[target],required_measurements:['rank_device_mapping'],phases:['load','warmup','request'],execution_blockers:[]}}
  return {proposal,target,advice}
 }
+test('service exit evidence localizes verified Docker fields and keeps an unknown cause separate',()=>{
+ for(const language of ['zh','en']){
+  const checked=[],job='a'.repeat(32),row={job_id:job,status:'verified',sha256:'a'.repeat(64),
+   started_at:'2026-12-01T00:00:01.113456789Z',finished_at:'2026-12-01T00:01:20Z',exit_code:247,oom_killed:true}
+  const ui=fixture(()=>{},'ServiceExit',{row,evidence:path=>checked.push(path)},language)
+  const label=language==='en'?'Open exit receipt':'查看退出回执'
+  const unknown=language==='en'?'The container exit state for this job is unknown.':'该作业的容器退出状态尚未核实。'
+  const render=()=>ui.render()
+  assert.ok(text(render()).includes('OOMKilled true')&&text(render()).includes('247')&&text(render()).includes(row.finished_at))
+  nodes(render()).find(n=>n.type==='button'&&text(n)===label).props.onClick()
+  assert.deepEqual(checked,[`jobs/${job}/service-exit.json`])
+  row.oom_killed=false;assert.ok(text(render()).includes('OOMKilled false'))
+  for(const update of [{status:'unavailable'},{status:'verified',oom_killed:null},{oom_killed:true,sha256:'invalid'}]){
+   Object.assign(row,update);assert.ok(text(render()).includes(unknown)&&!text(render()).includes('OOMKilled')&&!text(render()).includes(label))
+  }
+ }
+})
 function calibrationSamples(){
  return {loaded:{sample_count:3,failed_samples:0,window_ms:2400,max_gap_ms:1000,sampled_max_used_mib:[5600,7300]},
   warmed:{sample_count:0,failed_samples:2,window_ms:600,max_gap_ms:600,sampled_max_used_mib:null},

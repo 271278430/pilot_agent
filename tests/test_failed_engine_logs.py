@@ -2,6 +2,7 @@ import copy
 import hashlib
 import json
 import uuid
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -10,6 +11,85 @@ from pilot_infra.remote_engine import RemoteEngine, launch_cgroup_receipt, node_
 from pilot_infra.store import digest
 from pilot_infra.worker import run
 from tests.test_pilot_infra import FakeEngine, create, setup, start
+
+
+@pytest.mark.parametrize("change", ["valid", "not_oom", "running", "restarting", "foreign", "different_id", "different_start",
+                                    "missing_start", "missing_end", "missing_oom", "bad_code", "reversed", "calibration"])
+def test_service_exit_fields_require_one_owned_terminated_generation(tmp_path, change):
+    from pilot_infra.fleet_worker import launch_labels, service_exit_receipt
+
+    task, launch, candidate, cid = "c" * 32, "a" * 32, "e" * 64, "b" * 64
+    start_at, finish_at = "2026-12-01T00:00:00.000000001Z", "2026-12-01T00:00:00.000000002Z"
+    labels = launch_labels(tmp_path, task, candidate, launch)
+    record = {"labels": labels, "container_id": cid, "service_started_at": start_at, "candidate_digest": candidate,
+              "machine_identity": "machine", "boot_id": "boot", "image": "image"}
+    state = {"Running": False, "Paused": False, "Restarting": False, "Status": "exited", "ExitCode": 247,
+             "StartedAt": start_at, "FinishedAt": finish_at, "OOMKilled": change != "not_oom", "Error": "private sentinel"}
+    obj = {"Config": {"Labels": dict(labels)}, "Id": cid, "Image": "image", "State": state}
+    if change == "foreign":
+        obj["Config"]["Labels"]["pilot.infra.task"] = "d" * 32
+    if change == "different_id":
+        obj["Id"] = "d" * 64
+    if change == "missing_start":
+        del record["service_started_at"]
+    if change == "calibration":
+        record["kind"] = "capacity_calibration"
+    state.update({"running": {"Status": "running"}, "restarting": {"Restarting": True}, "different_start": {"StartedAt": finish_at},
+                  "missing_end": {"FinishedAt": None}, "missing_oom": {"OOMKilled": None}, "bad_code": {"ExitCode": True},
+                  "reversed": {"FinishedAt": start_at.replace("001Z", "000Z")}}.get(change, {}))
+    result = service_exit_receipt(tmp_path, task, record, obj)
+    if change in {"valid", "not_oom"}:
+        assert result["state"] == {"started_at": start_at, "finished_at": finish_at, "oom_killed": change == "valid", "exit_code": 247}
+        assert result["launch_operation"] == launch and result["container_id"] == cid and "sentinel" not in json.dumps(result)
+    else:
+        assert result is None
+
+
+@pytest.mark.parametrize("already_exited", [True, False])
+def test_node_exit_evidence_survives_removal_without_collecting_a_cleanup_induced_exit(tmp_path, monkeypatch, already_exited):
+    from pilot_infra import fleet_worker as node
+
+    task, launch, candidate, cid = "c" * 32, "a" * 32, "e" * 64, "b" * 64
+    started, finished = "2026-12-01T01:00:03.723456789Z", "2026-12-01T01:00:07.123456789Z"
+    scope = {"task_id": task, "launch_operation": launch, "candidate_digest": candidate}
+    record = {"name": "test", "candidate_digest": candidate, "labels": node.launch_labels(tmp_path, task, candidate, launch),
+              "resources": [], "container_id": cid, "image": "image", "machine_identity": "machine", "boot_id": "boot"}
+    live = {"container_id": cid, "config_digest": candidate, "launch_operation": launch, "passed": True,
+            "started_at": started, "address": "fixture", "port": 30000}
+    conn = Mock()
+    conn.getresponse.return_value.status = 200
+    conn.getresponse.return_value.read.return_value = b'{"data":[{"id":"model"}]}'
+    monkeypatch.setattr(node, "cancelled", lambda *_: False)
+    monkeypatch.setattr(node, "service_identity", lambda *args, **kwargs: live)
+    monkeypatch.setattr(node.http.client, "HTTPConnection", lambda *args, **kwargs: conn)
+    monkeypatch.setattr(node, "identity", lambda: "machine")
+    monkeypatch.setattr(node, "boot", lambda: "boot")
+    node.atomic(node.state_path(tmp_path, task), record)
+    request = {"task_id": task, "deadline": 1, "model": {"id": "model"}}
+    assert node.wait_for_model(tmp_path, request, launch, record)["passed"]
+    assert json.loads(node.state_path(tmp_path, task).read_bytes())["service_started_at"] == started
+    state = {"Running": not already_exited, "Restarting": False, "Paused": False, "Status": "exited" if already_exited else "running",
+             "StartedAt": started, "FinishedAt": finished, "ExitCode": 247, "OOMKilled": True}
+    obj = {"Id": cid, "Image": "image", "Config": {"Labels": record["labels"]}, "State": state}
+    monkeypatch.setattr(node, "inspect", lambda name: obj or None)
+
+    def docker(args, **kwargs):
+        if args[0] == "stop":
+            state.update(Status="exited", Running=False, ExitCode=137, OOMKilled=False)
+        if args[0] == "rm":
+            obj.clear()
+
+    monkeypatch.setattr(node, "docker", docker)
+    before = node.dispatch(tmp_path, "service_exit", scope)["receipt"]
+    assert node.stop_service(tmp_path, task, expected_launch=launch)["stopped"]
+    assert not obj and node.dispatch(tmp_path, "service_exit", scope)["receipt"] == before
+    if already_exited:
+        assert before["state"] == {"started_at": started, "finished_at": finished, "exit_code": 247, "oom_killed": True}
+        assert node.dispatch(tmp_path, "service_exit", {**scope, "launch_operation": "d" * 32})["receipt"] is None
+        monkeypatch.setattr(node, "boot", lambda: "different")
+        assert node.dispatch(tmp_path, "service_exit", scope)["receipt"] is None
+    else:
+        assert before is None
 
 
 @pytest.mark.parametrize("deep_workspace", [False, True])
@@ -228,6 +308,8 @@ def test_host_omits_unbound_or_invalid_startup_diagnostics(path, value):
 
 @pytest.mark.parametrize("status", ["completed", "failed", "cancelled", "unknown", "late", "legacy"])
 def test_launch_job_archives_bound_startup_counters_visible_to_agent_and_web(tmp_path, monkeypatch, status):
+    from pilot_infra import fleet_worker
+
     service = setup(tmp_path)
     task = start(service, create(service))
     candidate = service.candidate(task, {"request_id": "startup-receipt", "serving": task["plan"]["serving"], "reason": "核对启动限制"})
@@ -237,10 +319,12 @@ def test_launch_job_archives_bound_startup_counters_visible_to_agent_and_web(tmp
 
     class NodeFixture(FakeEngine):
         failure_logs = RemoteEngine.failure_logs
+        check_baseline_executor = RemoteEngine.check_baseline_executor
 
         def __init__(self, registry, owner, frozen):
             self.task, self.candidate = owner, frozen
-            self.executor = {"root": "/runtime", "machine_identity": "node"}
+            self.executor = {"root": "/runtime", "machine_identity": "node",
+                             "probe": {"worker_sha256": hashlib.sha256(Path(fleet_worker.__file__).read_bytes()).hexdigest()}}
             self.image, self.model = {"stack_recipe": {}}, {"id": "model"}
 
         def limits(self):
