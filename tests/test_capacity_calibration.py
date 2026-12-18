@@ -410,6 +410,21 @@ RuntimeError: can't start new thread
 """
 
 
+TP_STREAM_STDERR = """[TP2] Scheduler hit an exception: Traceback (most recent call last):
+  File "/app/sglang/srt/distributed/parallel_state.py", line 15, in initialize_model_parallel
+    _TP = init_model_parallel_group(
+  File "/app/sglang/srt/distributed/parallel_state.py", line 11, in init_model_parallel_group
+    return GroupCoordinator(
+  File "/app/sglang/srt/distributed/parallel_state.py", line 8, in __init__
+    self.pynccl_comm = PyNcclCommunicator(
+  File "/app/sglang/srt/distributed/device_communicators/pynccl.py", line 5, in __init__
+    warmup_stream = torch.cuda.Stream()
+  File "/runtime/torch_musa/core/stream.py", line 4, in __new__
+    return super(Stream, cls).__new__(cls, priority=priority, **kwargs)
+RuntimeError: Resource temporarily unavailable
+"""
+
+
 LINKER_OUTPUT = """FAILED: [code=254] /build/scratch.musa.o
 /tools/bin/mcc -O3 -c /src/scratch.mu -o /build/scratch.musa.o
 terminate called after throwing an instance of 'std::system_error'
@@ -428,6 +443,21 @@ def log_tail(text):
     return {"tail_bytes": len(data), "tail_b64": base64.b64encode(data).decode(), "limited": False}
 
 
+@pytest.mark.parametrize(("before", "after"), [
+    ("_TP = ", "_DP = "), ("init_model_parallel_group", "init_tensor_model_parallel"),
+    ("/app/sglang/srt/distributed/device_communicators", "/other/sglang/srt/distributed/device_communicators"),
+    ("self.pynccl_comm = PyNcclCommunicator(", "self.other = OtherCommunicator("),
+    ("torch.cuda.Stream()", "torch.cuda.synchronize()"), ("torch_musa/core/stream.py", "torch/cuda/streams.py"),
+    ("  File \"/runtime/", "[rank3]:   File \"/runtime/"), ("  File \"/runtime/", "Traceback (most recent call last):\n  File \"/runtime/"),
+    ("Resource temporarily unavailable", "CUDA out of memory"), ("Traceback (most recent call last):", "partial stack"),
+])
+def test_tp_stream_failure_requires_the_same_group_communicator_and_device_traceback(before, after):
+    from pilot_infra.calibration_evidence import musa_tp_stream_trace
+
+    assert musa_tp_stream_trace(TP_STREAM_STDERR)
+    assert not musa_tp_stream_trace(TP_STREAM_STDERR.replace(before, after))
+
+
 def calibration_failure_archive(binding):
     message = "ModuleNotFoundError: private_module_name\n令牌 secret diagnostic marker".encode()
     return {"task_id": binding["task_id"], "node_operation_id": binding["operation_id"], "node_request_sha256": binding["request_sha256"],
@@ -438,7 +468,7 @@ def calibration_failure_archive(binding):
             "stderr": {"tail_bytes": len(message), "tail_b64": base64.b64encode(message).decode(), "limited": False}}
 
 
-@pytest.mark.parametrize("mode", ["captured", "missing", "offline", "changed_digest", "wrong_machine", "unknown_recovery", "transport_timeout", "weight_loader", "musa_linker"])
+@pytest.mark.parametrize("mode", ["captured", "missing", "offline", "changed_digest", "wrong_machine", "unknown_recovery", "transport_timeout", "weight_loader", "musa_linker", "tp_stream"])
 def test_calibration_failure_archive_is_private_bound_and_independent_of_cleanup(calibration, calibration_node, monkeypatch, mode):
     domain, session, task, _ = calibration
     service, tid = domain.infra, task["id"]
@@ -465,9 +495,11 @@ def test_calibration_failure_archive_is_private_bound_and_independent_of_cleanup
             archive.update(exit_code=247, stderr=log_tail(WEIGHT_LOADER_STDERR))
         if mode == "musa_linker":
             archive.update(exit_code=247, stdout=log_tail(LINKER_OUTPUT))
-        if mode in {"musa_linker", "weight_loader"}:
+        if mode == "tp_stream":
+            archive.update(exit_code=247, stderr=log_tail(TP_STREAM_STDERR))
+        if mode in {"musa_linker", "weight_loader", "tp_stream"}:
             container = archive["container_id"]
-            pid_source = "pids.events" if mode == "weight_loader" else "pids.events.local"
+            pid_source = "pids.events.local" if mode == "musa_linker" else "pids.events"
             archive["cgroup_window"] = {
                 "binding": {"container_id": container, "started_at": archive["started_at"], "path": "/docker/" + container,
                             "init_pid": 2, "init_start_ticks": 3, "device": 4, "inode": 5},
@@ -528,7 +560,7 @@ def test_calibration_failure_archive_is_private_bound_and_independent_of_cleanup
     for endpoint in ("evidence", "evidence-download"):
         with pytest.raises(ValueError, match="registered evidence"):
             service.dispatch(endpoint, session, "owner", {"path": f"jobs/{job}/calibration-failure.json"})
-    if mode in {"captured", "unknown_recovery", "transport_timeout", "weight_loader", "musa_linker"}:
+    if mode in {"captured", "unknown_recovery", "transport_timeout", "weight_loader", "musa_linker", "tp_stream"}:
         archive = json.loads(path.read_bytes())
         assert summary["sha256"] == digest(archive) and summary["status"] == "captured"
         if mode in {"captured", "transport_timeout"}:
@@ -544,9 +576,12 @@ def test_calibration_failure_archive_is_private_bound_and_independent_of_cleanup
                 with service.store.db() as db:
                     return verified_weight_loader_failure(service.store, db, tid, service.store.get(tid)["state"])
 
-            old_layer = "unclassified" if mode == "weight_loader" else "compilation"
-            finding = "weight_loader_thread_creation" if mode == "weight_loader" else "musa_linker_resource_unavailable"
+            old_layer = "compilation" if mode == "musa_linker" else "unclassified"
+            finding = {"weight_loader": "weight_loader_thread_creation", "musa_linker": "musa_linker_resource_unavailable",
+                       "tp_stream": "musa_tp_stream_resource_unavailable"}[mode]
             assert summary["failure_layer"] == finding and summary["exit_code"] == 247
+            if mode == "tp_stream":
+                assert summary["next_check"] == "inspect_device_stream_and_pid_events"
             expected = {"task_id": tid, "job_id": job, "evidence_sha256": outcome["evidence_sha256"], "failure_log_sha256": summary["sha256"]}
             assert proof() == (expected if mode == "weight_loader" else None)
             original = service.store.path(tid, f"jobs/{job}/result.json")

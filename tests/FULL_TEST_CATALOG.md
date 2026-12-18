@@ -23,7 +23,7 @@ Python 测试脚本：165；Node 测试脚本：24；辅助脚本：11。
 - [test_build_validation.py](test_build_validation.py)：9 个测试定义；False success, candidate changes and cleanup have separate outcome semantics.
 - [test_build_workbench.py](test_build_workbench.py)：29 个测试定义；Safety and recovery behavior; real S5000 builds have separate evidence.
 - [test_business_intent.py](test_business_intent.py)：1 个测试定义；Read-only capability hints shared with the semantic route; no secret paths.
-- [test_capacity_calibration.py](test_capacity_calibration.py)：23 个测试定义；Exercise approved fixed calibration Jobs from planning through cleanup and scoped reuse.
+- [test_capacity_calibration.py](test_capacity_calibration.py)：24 个测试定义；Exercise approved fixed calibration Jobs from planning through cleanup and scoped reuse.
 - [test_cli.py](test_cli.py)：2 个测试定义
 - [test_compaction_policy.py](test_compaction_policy.py)：1 个测试定义；Small models retain headroom; long-history summaries cannot use a fixed 1K cap.
 - [test_composition_settings_scope.py](test_composition_settings_scope.py)：2 个测试定义；Native scripted fixtures must not consume the user's live model catalogue.

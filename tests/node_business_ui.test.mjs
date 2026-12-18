@@ -2116,6 +2116,15 @@ test('a settled calibration failure shows its verified cause or missing evidence
   const ui=fixture(()=>{},'CalibrationTask',{view,sessionId:'root',assets:{ready:true},evidence:p=>inspected.push(p)},language)
   const render=()=>{const tree=ui.render();assert.ok(!JSON.stringify(tree).includes(raw)&&!JSON.stringify(tree).includes(encoded));return tree}
   const captured=render();assert.ok(text(captured).includes(cause)&&text(captured).includes(exit+' 247')&&!text(captured).includes(missing))
+  const streamLayer='musa_tp_stream_resource_unavailable',streamCheck='inspect_device_stream_and_pid_events'
+  const streamLabel=language==='zh'?'TP 通信器创建 MUSA 设备流时资源暂不可用':'Resources were temporarily unavailable while the TP communicator was creating a MUSA device stream'
+  const guidance=language==='zh'?'核对通信器初始化时的设备流和线程资源':'Check device stream and thread resources'
+  const streamFailure={...failure,failure_layer:streamLayer,next_check:streamCheck}
+  outcome.failure_log=streamFailure;receipt.failure_log={...streamFailure}
+  assert.ok(text(render()).includes(streamLabel)&&text(render()).includes(guidance))
+  delete receipt.failure_log.next_check
+  assert.ok(text(render()).includes(streamLabel)&&!text(render()).includes(guidance))
+  outcome.failure_log=failure;receipt.failure_log={...failure}
   const window={counter:'pids.events.max',first:0,last:1,first_at:20,last_at:35,sample_count:12}
   failure.pid_limit_window=window
   assert.ok(!text(render()).includes('pids.events.max'))

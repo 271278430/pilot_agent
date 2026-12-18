@@ -33,7 +33,7 @@ def read_failure_archive(path):
     return json.loads(data)
 
 
-def weight_loader_thread_trace(stderr):
+def traceback_frames(stderr):
     frames, rank = None, None
     for entry in stderr.splitlines():
         tagged = re.match(r"^\[(rank\d+)\]: ?", entry)
@@ -53,16 +53,39 @@ def weight_loader_thread_trace(stderr):
         elif frames and line.startswith("    "):
             frames[-1][2].append(line.strip())
         else:
-            if line == "RuntimeError: can't start new thread" and len(frames) >= 4:
-                loader, submit, adjust, start = frames[-4:]
-                stdlib = re.fullmatch(r"(.*(?:/lib(?:64)?/python3\.\d+|/Lib))/concurrent/futures/thread\.py", submit[0])
-                if (("/" + loader[0]).endswith("/sglang/srt/model_loader/weight_utils.py")
-                        and loader[1] == "buffered_multi_thread_safetensors_weights_iterator"
-                        and any(re.match(r'''(?:[^#"']*[^\w#"'])?executor\.submit\s*\(''', source) for source in loader[2])
-                        and stdlib and submit[1] == "submit" and (adjust[0], adjust[1]) == (submit[0], "_adjust_thread_count")
-                        and (start[0], start[1]) == (stdlib[1] + "/threading.py", "start")):
-                    return True
+            if frames:
+                yield line, frames
             frames = None
+
+
+def weight_loader_thread_trace(stderr):
+    for error, frames in traceback_frames(stderr):
+        if error != "RuntimeError: can't start new thread" or len(frames) < 4:
+            continue
+        loader, submit, adjust, start = frames[-4:]
+        stdlib = re.fullmatch(r"(.*(?:/lib(?:64)?/python3\.\d+|/Lib))/concurrent/futures/thread\.py", submit[0])
+        if (("/" + loader[0]).endswith("/sglang/srt/model_loader/weight_utils.py")
+                and loader[1] == "buffered_multi_thread_safetensors_weights_iterator"
+                and any(re.match(r'''(?:[^#"']*[^\w#"'])?executor\.submit\s*\(''', source) for source in loader[2])
+                and stdlib and submit[1] == "submit" and (adjust[0], adjust[1]) == (submit[0], "_adjust_thread_count")
+                and (start[0], start[1]) == (stdlib[1] + "/threading.py", "start")):
+            return True
+    return False
+
+
+def musa_tp_stream_trace(stderr):
+    for error, frames in traceback_frames(stderr):
+        if error != "RuntimeError: Resource temporarily unavailable" or len(frames) < 5:
+            continue
+        parallel, group, coordinator, comm, stream = frames[-5:]
+        if (parallel[0].endswith("/sglang/srt/distributed/parallel_state.py") and parallel[1] == "initialize_model_parallel"
+                and "_TP = init_model_parallel_group(" in parallel[2]
+                and group[:2] == (parallel[0], "init_model_parallel_group") and coordinator[:2] == (parallel[0], "__init__")
+                and "self.pynccl_comm = PyNcclCommunicator(" in coordinator[2]
+                and comm[:2] == (parallel[0].rsplit("/", 1)[0] + "/device_communicators/pynccl.py", "__init__")
+                and "warmup_stream = torch.cuda.Stream()" in comm[2]
+                and stream[0].endswith("/torch_musa/core/stream.py") and stream[1] == "__new__"):
+            return True
     return False
 
 
@@ -151,6 +174,9 @@ def failure_log_summary(archive, binding, sha256, *, legacy=False):
             summary["next_check"] = "inspect_linker_threads_and_cgroup_events"
         elif layer in {"unclassified", "dependency_import"} and weight_loader_thread_trace(lines[1]):
             layer = "weight_loader_thread_creation"
+        elif layer in {"unclassified", "dependency_import"} and musa_tp_stream_trace(lines[1]):
+            layer = "musa_tp_stream_resource_unavailable"
+            summary["next_check"] = "inspect_device_stream_and_pid_events"
     window = archive.get("cgroup_window")
     root = binding["scope"].get("root")
     if isinstance(window, dict) and isinstance(root, str) and root:
@@ -231,7 +257,7 @@ def verify_calibration_outcome(store, db, task_id, state):
                 return {k: v for k, v in observed.items() if k != "pid_limit_window" or k in summary} == summary
             if matches(checked):
                 return checked
-            if (checked["failure_layer"] in {"weight_loader_thread_creation", "musa_linker_resource_unavailable"}
+            if (checked["failure_layer"] in {"weight_loader_thread_creation", "musa_linker_resource_unavailable", "musa_tp_stream_resource_unavailable"}
                     and matches(failure_log_summary(archive, binding, summary["sha256"], legacy=True))):
                 return checked
         except (KeyError, TypeError, ValueError, OSError, RecursionError):

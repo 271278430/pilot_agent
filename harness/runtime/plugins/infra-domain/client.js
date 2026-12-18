@@ -5036,7 +5036,7 @@ window.__ModuleLoader__.load({
           ['failed','cancelled'].includes(state.status)&&event.status===state.status&&outcome.failure_log
         const failureLabels=localizedMap({weight_loader_thread_creation:'权重加载器创建线程失败',container_oom:'容器内存耗尽',
           dependency_import:'依赖导入失败',capacity:'内存或显存不足',communication_timeout:'设备通信超时',compilation:'引擎编译失败',
-          musa_linker_resource_unavailable:'MUSA 设备链接器报告资源暂不可用',unclassified:'原因尚未确定'})
+          musa_linker_resource_unavailable:'MUSA 设备链接器报告资源暂不可用',musa_tp_stream_resource_unavailable:'TP 通信器创建 MUSA 设备流时资源暂不可用',unclassified:'原因尚未确定'})
         const checkedFailure=failure?.status==='captured'&&evidenceSha(failure.sha256)&&typeof failure.oom_killed==='boolean'&&
           ['status','sha256','failure_layer','exit_code','oom_killed','container_state'].every(k=>failure[k]===receipt?.failure_log?.[k])
         const events=checkedFailure&&failure.cgroup_events
@@ -5074,6 +5074,8 @@ window.__ModuleLoader__.load({
             (Number.isInteger(failure.exit_code)?' · '+T('容器退出码')+' '+failure.exit_code:'')+' · OOM '+(failure.oom_killed?T('是'):T('否'))),
           checkedFailure&&failure.failure_layer==='musa_linker_resource_unavailable'&&failure.next_check==='inspect_linker_threads_and_cgroup_events'&&
             receipt.failure_log.next_check===failure.next_check&&h('p',null,T('核对该版本工具链的链接线程设置，以及同次容器的 PID 和内存事件。')),
+          checkedFailure&&failure.failure_layer==='musa_tp_stream_resource_unavailable'&&failure.next_check==='inspect_device_stream_and_pid_events'&&
+            receipt.failure_log.next_check===failure.next_check&&h('p',null,T('核对通信器初始化时的设备流和线程资源，并查看同一容器的 PID 与内存事件。')),
           eventWindow&&h('p',null,T('同一容器采样期间的新增事件')+' · '+T('采样次数')+' '+events.sample_count,
             ...['pids.events.local.max','memory.events.local.oom_kill'].filter(k=>Number.isSafeInteger(events[k])&&events[k]>=0)
               .map(k=>' · '+k+' '+events[k])),
