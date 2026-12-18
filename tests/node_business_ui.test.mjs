@@ -2129,8 +2129,22 @@ test('a settled calibration failure shows its verified cause or missing evidence
   const streamFailure={...failure,failure_layer:streamLayer,next_check:streamCheck}
   outcome.failure_log=streamFailure;receipt.failure_log={...streamFailure}
   assert.ok(text(render()).includes(streamLabel)&&text(render()).includes(guidance))
+  const procedure=Object.keys(english).find(key=>key.startsWith('两组各用一个新沙箱'))
+  const interpretation=Object.keys(english).find(key=>key.startsWith('逐 rank 记录失败调用'))
+  assert.ok(procedure&&interpretation)
+  const comparison={tp_ranks:2,procedure,interpretation},header=language==='zh'?'建议的空载对照 · 2 个 rank':'Suggested comparison without model weights · 2 ranks'
+  streamFailure.stream_comparison=comparison;receipt.failure_log.stream_comparison={...comparison}
+  const advice=text(render())
+  assert.ok(advice.includes(header)&&advice.includes(language==='zh'?procedure:english[procedure])&&
+   advice.includes(language==='zh'?interpretation:english[interpretation]))
+  for(const change of [{tp_ranks:4},{interpretation:'stale'},{procedure:'stale'}]){
+   receipt.failure_log.stream_comparison={...comparison,...change}
+   assert.ok(!text(render()).includes(header))
+  }
+  receipt.failure_log.stream_comparison={...comparison}
+  view.task.plan.gpu_ids.push(6);assert.ok(!text(render()).includes(header));view.task.plan.gpu_ids.pop()
   delete receipt.failure_log.next_check
-  assert.ok(text(render()).includes(streamLabel)&&!text(render()).includes(guidance))
+  assert.ok(text(render()).includes(streamLabel)&&!text(render()).includes(guidance)&&!text(render()).includes(header))
   outcome.failure_log=failure;receipt.failure_log={...failure}
   const window={counter:'pids.events.max',first:0,last:1,first_at:20,last_at:35,sample_count:12}
   failure.pid_limit_window=window

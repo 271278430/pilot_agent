@@ -266,7 +266,7 @@ class InfraService:
             from .calibration_evidence import verify_calibration_outcome
 
             with self.store.db() as db:
-                failure_log = verify_calibration_outcome(self.store, db, task["id"], state)
+                failure_log = verify_calibration_outcome(self.store, db, task["id"], state, plan=task["plan"])
             state["outcome"]["failure_log"] = failure_log
             for event in events:
                 if (event["kind"] == "job_settled" and event["data"]["id"] == state["outcome"]["job_id"]
@@ -1208,7 +1208,7 @@ class InfraService:
         outcome = state.get("outcome")
         if outcome:
             with self.store.db() as db:
-                failure_log = verify_calibration_outcome(self.store, db, task_id, state)
+                failure_log = verify_calibration_outcome(self.store, db, task_id, state, plan=task["plan"])
                 if failure_log is not None:
                     outcome = {**outcome, "failure_log": failure_log}
         return {"task_id": task_id, "status": state["status"], "active_job": state["active_job"], "outcome": outcome,

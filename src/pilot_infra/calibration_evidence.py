@@ -202,7 +202,7 @@ def failure_log_summary(archive, binding, sha256, *, legacy=False):
     return {**summary, "failure_layer": layer}
 
 
-def verify_calibration_outcome(store, db, task_id, state):
+def verify_calibration_outcome(store, db, task_id, state, *, plan=None):
     from .deployment_comparison import read_result
     from .remote_engine import node_operation_id
 
@@ -255,11 +255,24 @@ def verify_calibration_outcome(store, db, task_id, state):
             checked = failure_log_summary(archive, binding, summary["sha256"])
             def matches(observed):
                 return {k: v for k, v in observed.items() if k != "pid_limit_window" or k in summary} == summary
-            if matches(checked):
-                return checked
-            if (checked["failure_layer"] in {"weight_loader_thread_creation", "musa_linker_resource_unavailable", "musa_tp_stream_resource_unavailable"}
-                    and matches(failure_log_summary(archive, binding, summary["sha256"], legacy=True))):
-                return checked
+            if not matches(checked):
+                if (checked["failure_layer"] not in {"weight_loader_thread_creation", "musa_linker_resource_unavailable", "musa_tp_stream_resource_unavailable"}
+                        or not matches(failure_log_summary(archive, binding, summary["sha256"], legacy=True))):
+                    return {"status": "unavailable"}
+            if (checked["failure_layer"] == "musa_tp_stream_resource_unavailable" and plan is not None
+                    and checked.get("next_check") == "inspect_device_stream_and_pid_events"
+                    and candidate.get("plan_sha256") == digest(plan)
+                    and candidate["digest"] == digest({k: v for k, v in candidate.items() if k not in {"id", "digest"}})
+                    and len(plan["gpu_ids"]) > 1):
+                checked["stream_comparison"] = {
+                    "tp_ranks": len(plan["gpu_ids"]),
+                    "procedure": ("两组各用一个新沙箱，保持镜像、设备映射、CPU、内存和 PID 配额相同，全程无需加载权重。"
+                                  "各 rank 完成 Gloo 建组后，第一组直接创建 MUSA 流，第二组通过原 TP 通信器创建预热流。"),
+                    "interpretation": ("逐 rank 记录失败调用，并核对宿主线程创建、每用户进程限额及容器 cgroup 的 PID 和内存事件。"
+                                       "宿主线程创建失败且同期达到限额时，先检查对应限额。只有通信器组失败时，检查 TP 初始化。"
+                                       "两组均在建流时失败且宿主线程创建正常时，检查 MUSA 运行时。证据不足或未复现时，根因保留为未知。"),
+                }
+            return checked
         except (KeyError, TypeError, ValueError, OSError, RecursionError):
             pass
         return {"status": "unavailable"}

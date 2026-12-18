@@ -468,7 +468,10 @@ def calibration_failure_archive(binding):
             "stderr": {"tail_bytes": len(message), "tail_b64": base64.b64encode(message).decode(), "limited": False}}
 
 
-@pytest.mark.parametrize("mode", ["captured", "missing", "offline", "changed_digest", "wrong_machine", "unknown_recovery", "transport_timeout", "weight_loader", "musa_linker", "tp_stream"])
+@pytest.mark.parametrize(("mode", "reviewable_calibration"), [
+    pytest.param(mode, [0], id=mode) for mode in ("captured", "missing", "offline", "changed_digest", "wrong_machine",
+                                                  "unknown_recovery", "transport_timeout", "weight_loader", "musa_linker", "tp_stream")
+] + [pytest.param("tp_stream", [3, 1], id="tp_stream_tp2")], indirect=["reviewable_calibration"])
 def test_calibration_failure_archive_is_private_bound_and_independent_of_cleanup(calibration, calibration_node, monkeypatch, mode):
     domain, session, task, _ = calibration
     service, tid = domain.infra, task["id"]
@@ -554,6 +557,7 @@ def test_calibration_failure_archive_is_private_bound_and_independent_of_cleanup
     outcome = status["outcome"]
     assert outcome["cleanup_confirmed"] is True and not outcome["capacity_verified"]
     summary = outcome["failure_log"]
+    assert ("stream_comparison" in summary) == (mode == "tp_stream" and len(task["plan"]["gpu_ids"]) > 1)
     path = service.store.path(tid, f"jobs/{job}/calibration-failure.json")
     with service.store.db() as db:
         assert not db.execute("SELECT 1 FROM locks WHERE task_id=?", (tid,)).fetchone()
@@ -582,10 +586,26 @@ def test_calibration_failure_archive_is_private_bound_and_independent_of_cleanup
             assert summary["failure_layer"] == finding and summary["exit_code"] == 247
             if mode == "tp_stream":
                 assert summary["next_check"] == "inspect_device_stream_and_pid_events"
+            if "stream_comparison" in summary:
+                from pilot_infra.calibration_evidence import verify_calibration_outcome
+                from pilot_infra.localization import english_catalog
+
+                comparison = summary["stream_comparison"]
+                assert comparison["tp_ranks"] == len(task["plan"]["gpu_ids"]) == 2
+                assert all(term in comparison["procedure"] for term in ("Gloo", "直接创建 MUSA 流", "原 TP 通信器", "无需加载权重"))
+                assert all(term in comparison["interpretation"] for term in ("宿主线程", "cgroup", "证据不足或未复现", "未知"))
+                assert "warmup stream" in english_catalog()[comparison["procedure"]]
+                assert "root cause unknown" in english_catalog()[comparison["interpretation"]]
+
+                with service.store.db() as db:
+                    changed = {**task["plan"], "gpu_ids": [0, 1, 2, 3]}
+                    diagnostic = verify_calibration_outcome(service.store, db, tid, service.store.get(tid)["state"], plan=changed)
+                    assert diagnostic["failure_layer"] == finding and "stream_comparison" not in diagnostic
             expected = {"task_id": tid, "job_id": job, "evidence_sha256": outcome["evidence_sha256"], "failure_log_sha256": summary["sha256"]}
             assert proof() == (expected if mode == "weight_loader" else None)
             original = service.store.path(tid, f"jobs/{job}/result.json")
             material = json.loads(original.read_bytes())
+            assert "stream_comparison" not in material["failure_log"]
             material["failure_log"]["failure_layer"] = old_layer
             material["failure_log"].pop("next_check", None)
             material["failure_log"].pop("pid_limit_window", None)
@@ -618,6 +638,7 @@ def test_calibration_failure_archive_is_private_bound_and_independent_of_cleanup
             assert not path.stat().st_mode & 0o077
         view = service.dispatch("view", session, "owner", {})
         agent = service.call_tool("status", session, "infra-lead", {})
+        assert agent["task"]["state"]["outcome"]["failure_log"] == summary
         public = json.dumps([result, outcome, view, agent, json.loads(service.store.path(tid, f"jobs/{job}/result.json").read_bytes())])
         assert "secret diagnostic marker" not in public and archive["stderr"]["tail_b64"] not in public and "tail_b64" not in public
         archive["exit_code"] = 99
