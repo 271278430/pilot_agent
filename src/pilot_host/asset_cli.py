@@ -15,6 +15,8 @@ def main(argv=None):
     sub.add_parser("list")
     p = sub.add_parser("docker")
     p.add_argument("server_id")
+    p = sub.add_parser("propose-registration", help="Submit a registration draft for Owner review in its original session")
+    p.add_argument("--file", type=Path, required=True)
     file_commands = {
         "save": "save", "stack": "save_stack", "executor": "configure_executor", "check-executor": "inspect_executor",
         "prepare": "prepare", "register-proposal": "register_proposal", "retire-registration": "retire_registration",
@@ -58,6 +60,13 @@ def main(argv=None):
     p.add_argument("--member", required=True)
     p.add_argument("--inventory", type=Path, required=True)
     args = parser.parse_args(argv)
+    if args.command == "propose-registration":
+        from .owner_rpc import owner_request
+
+        payload = json.loads(args.file.read_text(encoding="utf-8-sig"))
+        value = owner_request(args.root, "pilot-infra-api", "asset-propose-registration", payload)
+        print(json.dumps(value, ensure_ascii=False, indent=2))
+        return
     if args.command == "inspect-wheel":
         from pilot_infra.wheel_abi import inspect_wheel, load_inventory
 

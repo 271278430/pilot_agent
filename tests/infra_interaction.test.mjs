@@ -152,6 +152,27 @@ test('the original reviewed root launches a fixed baseline without prompting a m
   assert.equal(launches,1)
 })
 
+test('Owner registration drafts keep the original reviewed root and never perform registration',async()=>{
+  const root={id:'root',ctx:{},status:'idle',session:{header:{}}},child={id:'child',status:'idle'}
+  const endpoint='asset-propose-registration',input={kind:'asset',registration:{asset_id:'new'}}
+  let permission='review',mode='workspace-write',preset='infra-lead',calls=0
+  const rpc=rpcFixture(async(op,id,role,args)=>{
+    assert.equal(op,'infra-'+endpoint);assert.equal(id,'root');assert.equal(role,'owner');assert.deepEqual({...args},input)
+    calls++;return {status:'pending'}
+  },{sessionController:{resolveAgent:async()=>({agent:root})},agents:{get:()=>child},subagents:{listChildren:async()=>[child]},
+    agentPresets:{composedPreset:()=>preset},permissionPresets:{current:()=>permission},sandboxPolicy:{resolve:()=>({mode})}})
+  assert.equal((await rpc(endpoint,'root',input,'agent')).ok,false)
+  assert.equal((await rpc(endpoint,'',input)).ok,false)
+  for(const [set,reset] of [
+    [()=>{permission='observe'},()=>{permission='review'}],[()=>{mode='read-only'},()=>{mode='workspace-write'}],
+    [()=>{preset='repo-expert'},()=>{preset='infra-lead'}],[()=>{root.session.header.parentSession='p'},()=>{delete root.session.header.parentSession}],
+    [()=>{root.status='running'},()=>{root.status='idle'}],[()=>{child.status='running'},()=>{child.status='idle'}],
+  ]){
+    set();assert.equal((await rpc(endpoint,'root',input)).ok,false);reset()
+  }
+  assert.equal(calls,0);assert.equal((await rpc(endpoint,'root',input)).value.status,'pending');assert.equal(calls,1)
+})
+
 test('service and optimization controls enforce the actual task Sessions and preserve request concurrency',async()=>{
   const ids=['one','two'],tasks=['a'.repeat(32),'b'.repeat(32)]
   const agents=Object.fromEntries(ids.map(id=>[id,{id,ctx:{},status:'idle',session:{header:{}}}]))

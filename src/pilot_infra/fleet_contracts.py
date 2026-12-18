@@ -308,3 +308,8 @@ class StackRecipe(Contract):
 class StackSave(Contract):
     expected_revision: int = Field(default=0, ge=0)
     recipe: StackRecipe
+
+
+class OwnerRegistrationDraft(Contract):
+    kind: Literal["asset", "stack"]
+    registration: dict

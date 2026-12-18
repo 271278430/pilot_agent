@@ -12,6 +12,49 @@ from tests.test_pilot_infra import plan
 from tests.test_resource_authority import fixture, proposal, target
 
 
+@pytest.mark.parametrize("kind", ["asset", "stack"])
+def test_owner_draft_requires_separate_registration_and_retirement(tmp_path, kind):
+    infra, _, _ = fixture(tmp_path)
+    fleet = AssetService(tmp_path)
+    data = model_request("a100-server") if kind == "asset" else {"recipe":recipe(), "expected_revision":0}
+    request = {"kind":kind, "registration":data}
+    route = "asset-propose-registration"
+    for role, session, body in [("infra-lead","root",request), ("owner","",request), ("owner","root",{**request,"decision":"register"}),
+                                ("owner","root",{**request,"registration":{**data,"expected_revision":1}})]:
+        with pytest.raises(ValueError):
+            infra.dispatch(route, session, role, body)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        a,b = pool.map(lambda _:infra.dispatch(route,"review-root","owner",request), range(2))
+    assert a == b and a["status"] == "pending" and set(a) == {"id","kind","digest","status"}
+    table = "fleet_assets" if kind == "asset" else "fleet_stacks"
+    assert not fleet.rows(table) and not fleet.operation_rows()
+    draft, = fleet.catalog()["proposals"]
+    assert draft["root_session"] == "review-root" and draft["proposed_by"] == "owner"
+    if kind == "asset":
+        with pytest.raises(ValueError, match="冲突"):
+            infra.dispatch(route,"different-root","owner",request)
+    target = {"proposal_id":a["id"], "expected_digest":a["digest"]}
+    registered = infra.dispatch("asset-register-proposal","","owner",{**target,"decision":"register_experiment"})
+    assert registered["experiment"] and fleet.rows(table)[0]["revision"] == 1 and not fleet.operation_rows()
+    duplicate = {**data, "request_id":"different-asset-registration"} if kind == "asset" else {**data,"recipe":{**data["recipe"],"label":"Updated stack"}}
+    with pytest.raises(ValueError, match="新的登记编号"):
+        infra.dispatch(route,"review-root","owner",{"kind":kind,"registration":duplicate})
+    retirement = {**target,"expected_revision":1}
+    infra.dispatch("asset-review-retirement","","owner",retirement)
+    assert infra.dispatch("asset-retire-registration","","owner",retirement)["retired"]
+    assert not fleet.rows(table)
+
+
+def test_owner_draft_cli_uses_the_running_host(tmp_path, monkeypatch):
+    data = {"session_id":"official", "kind":"asset", "registration":model_request("node")}
+    file = tmp_path/"draft.json"
+    file.write_text(json.dumps(data))
+    calls = []
+    monkeypatch.setattr("pilot_host.owner_rpc.owner_request",lambda *args:calls.append(args) or {"status":"pending"})
+    main(["--root",str(tmp_path),"propose-registration","--file",str(file)])
+    assert calls == [(tmp_path,"pilot-infra-api","asset-propose-registration",data)]
+
+
 @pytest.fixture
 def experiment(tmp_path, monkeypatch):
     infra, resources, observation = fixture(tmp_path)
