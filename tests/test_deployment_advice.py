@@ -38,6 +38,25 @@ def test_deployment_comparison_uses_the_same_owner_contract_in_cli_and_domain(tm
         main([*command, "--task-id", "another-task"])
 
 
+def test_cli_pid_review_reads_targeted_headroom_from_the_authenticated_host(tmp_path, monkeypatch, capsys):
+    from pilot_host.business_cli import main
+
+    calls = []
+    source = {"server_id": "node", "pid_limit_failure": {"task_id": "a" * 32}, "pid_limit_review_available": True}
+    def host(root, name, action, payload, **_):
+        assert root == tmp_path and name == "pilot-infra-api"
+        calls.append((action, payload))
+        if action == "resource-observe":
+            return {"ready": True}
+        return {"deployment_advice": {"calibration": {"targets": [source]}}}
+    monkeypatch.setattr("pilot_host.owner_rpc.owner_request", host)
+    main(["--root", str(tmp_path), "distributed", "recommend", "--model-asset", "model", "--server-id", "node", "--calibration-pid-limit", "640"])
+    assert json.loads(capsys.readouterr().out)["deployment_advice"]["calibration"]["targets"] == [source]
+    query = {"model_asset": "model", "server_ids": ["node"]}
+    assert calls == [("distributed-readiness", query), ("resource-observe", {"server_id": "node", "pid_limit_failure_task_id": "a" * 32}),
+                     ("distributed-readiness", {**query, "calibration_pid_limit": 640})]
+
+
 def test_task_tools_and_owner_cli_reuse_the_measured_optimization_after_restart(tmp_path, monkeypatch, capsys):
     from pilot_host.business_cli import main
     from pilot_infra.deployment_history import optimization_history
@@ -1022,6 +1041,165 @@ def test_weight_retry_requires_the_same_verified_runtime(reviewable_calibration)
             parent = parent.setdefault(key, {})
         parent[path[-1]] = value
         assert not _retry_image_matches(original, changed), path
+
+
+@pytest.mark.parametrize("case", ["hierarchical", "local", "headroom_lost", "below_limit", "no_denial", "oom", "wrong_container"])
+def test_sequential_pid_comparison_requires_verified_saturation_and_a_separate_review(reviewable_calibration, monkeypatch, case):
+    from pilot_infra import worker
+    from pilot_infra.fleet_transport import FleetTransport
+    from tests.test_capacity_calibration import (
+        LINKER_OUTPUT,
+        WEIGHT_LOADER_STDERR,
+        calibration_failure_archive,
+        eligible_calibration_traces,
+        install_calibration_node,
+        log_tail,
+        start,
+    )
+
+    domain, server, observation, _, _, resources = reviewable_calibration
+    query = {"model_asset": "model-0", "server_ids": ["node-0"], "context_length": 512, "concurrency": 1}
+    def target(selected=False, **scope):
+        request = {**query, "calibration_pid_limit": 640} if selected else query
+        return domain.readiness(request, **scope)["deployment_advice"]["calibration"]["targets"][0]
+    def fail(template, session, linker):
+        task = activate_review_template(domain, session, template)
+        job = start(domain.infra, task)["task"]["state"]["active_job"]
+        install_calibration_node(monkeypatch)
+        call = FleetTransport.call
+        def failure(transport, node, executor, action, payload):
+            result = call(transport, node, executor, action, payload)
+            if action not in {"status", "recover_calibration"}:
+                return result
+            binding = domain.store.operation(job)["data"]["calibration_binding"]
+            archive = calibration_failure_archive(binding)
+            archive["exit_code"] = 247
+            archive["stderr"] = log_tail(WEIGHT_LOADER_STDERR) if not linker else archive["stderr"]
+            if linker:
+                archive["stdout"] = log_tail(LINKER_OUTPUT)
+                container = "e" * 64 if case == "wrong_container" else archive["container_id"]
+                counter = "pids.events.local" if case == "local" else "pids.events"
+                archive["cgroup_window"] = {
+                    "binding": {"container_id": container, "started_at": archive["started_at"], "path": "/docker/" + container,
+                                "init_pid": 2, "init_start_ticks": 3, "device": 4, "inode": 5},
+                    "labels": {"pilot.node.root": digest(binding["scope"]["root"]), "pilot.infra.task": task["id"],
+                               "pilot.infra.launch": binding["operation_id"], "pilot.infra.candidate": binding["candidate_digest"]},
+                    "boot_id": binding["scope"]["boot_id"], "sample_count": 211,
+                    "first": {"observed_at": 10, "counters": {counter: {"max": 0}, "pids.max": 512, "pids.current": 1,
+                                                             "memory.events.local": {"oom_kill": 0}}},
+                    "latest": {"observed_at": 262, "counters": {counter: {"max": 0 if case == "no_denial" else 2}, "pids.max": 512,
+                               "pids.current": 504 if case == "below_limit" else 512, "memory.events.local": {"oom_kill": int(case == "oom")}}},
+                }
+            return {**result, "status": "failed", "cleanup_confirmed": True, "failure_log": {"status": "captured", "sha256": digest(archive)},
+                    **({"failure_archive": archive} if payload.get("include_failure_log") else {})}
+        monkeypatch.setattr(FleetTransport, "call", failure)
+        settled = worker.run(domain.root, job)
+        assert settled["cleanup_confirmed"] and not settled["passed"]
+        return task["id"], job
+    with domain.registry.db() as db:
+        executor = json.loads(db.execute("SELECT data FROM fleet_executors WHERE server_id='node-0'").fetchone()[0])
+        executor["probe"]["sglang_sequential_weight_load"] = 1
+        db.execute("UPDATE fleet_executors SET data=? WHERE server_id='node-0'", (json.dumps(executor),))
+    base = target(owner=True)["proposal_template"]
+    first, _ = fail(base, "thread-source", False)
+    sequential = target(owner=True)["proposal_template"]
+    second, job = fail(sequential, "linker-source", True)
+    blocked = target(owner=True)
+    assert "proposal_template" not in blocked
+    qualifying = case in {"hierarchical", "local", "headroom_lost"}
+    if qualifying:
+        assert blocked["review_blocker"] == "review_pid_limit" and blocked["pid_limit_failure"]["task_id"] == second
+    else:
+        assert "pid_limit_failure" not in blocked
+    if not qualifying:
+        assert "proposal_template" not in target(selected=True, owner=True)
+        with pytest.raises(ValueError):
+            resources.observe({"server_id": server["id"], "pid_limit_failure_task_id": second}, owner=True)
+        return
+    from pilot_infra.resource_transport import ResourceTransport
+    from tests.test_resource_pid_headroom import headroom_observation
+
+    assert blocked["pid_limit_review_available"] and target(selected=True, owner=True)["review_blocker"] == "review_pid_headroom"
+    with pytest.raises(ValueError, match="Owner"):
+        target(selected=True, session_id="unrelated")
+    probe_request = {"server_id": server["id"], "pid_limit_failure_task_id": second}
+    with pytest.raises(ValueError, match="Owner"):
+        resources.dispatch("resource-observe", "agent", "infra-lead", probe_request)
+    capacity_changed = False
+    def observe(self, server, *, pid_target=None):
+        current = copy.deepcopy(observation)
+        if pid_target:
+            value = headroom_observation({"pid_target": pid_target})["pid_headroom"]
+            if capacity_changed:
+                value["ancestors"][0]["current"] = 600
+                value["available"] = 400
+            current["pid_headroom"] = value
+        return current
+    monkeypatch.setattr(ResourceTransport, "observe", observe)
+    assert resources.dispatch("resource-observe", "", "owner", probe_request)["ready"]
+    assert "proposal_template" not in target(owner=True)
+    def site_cap(limit):
+        current = domain.registry.get(server["id"])
+        updated = domain.registry.policy({"server_id": server["id"], "expected_revision": current["revision"],
+                                          "policy": {**current["policy"], "max_pid_limit": limit}})
+        domain.registry.node_check_result(server["id"], updated["revision"], {**updated["last_node_check"], "server_revision": updated["revision"]})
+        with domain.registry.db() as db:
+            executor.update(server_snapshot=updated, server_revision=updated["revision"])
+            db.execute("UPDATE fleet_executors SET data=? WHERE server_id='node-0'", (json.dumps(executor),))
+        resources.observe(probe_request, owner=True)
+    if case == "hierarchical":
+        reverify_calibration_image(domain, base["plan"]["image_asset"], "pid-review-image")
+    elif case == "local":
+        site_cap(512)
+        assert "proposal_template" not in target(selected=True, owner=True)
+        site_cap(768)
+    review = target(selected=True, owner=True)["proposal_template"]
+    evidence = review["recommendation_evidence"]
+    assert evidence["calibration_failure"]["task_id"] == first and evidence["pid_limit_failure"]["job_id"] == job
+    assert evidence["pid_limit_failure"]["counter"] == ("pids.events.local.max" if case == "local" else "pids.events.max")
+    assert (evidence["pid_limit_failure"]["first"], evidence["pid_limit_failure"]["last"], evidence["pid_limit_failure"]["sample_count"]) == (0, 2, 211)
+    assert review["limits"] == {**sequential["limits"], "pid_limit": 640}
+    assert review["plan"] == {**sequential["plan"], "image_asset": review["plan"]["image_asset"]}
+    unrelated = target(session_id="unrelated")
+    assert "pid_limit_failure" not in unrelated and "pid_limit_failure" not in unrelated["proposal_template"]["recommendation_evidence"]
+    for change in [{"limits": {**review["limits"], "pid_limit": 700}},
+                   {"recommendation_evidence": {**evidence, "pid_limit_failure": {**evidence["pid_limit_failure"], "last": 3}}}]:
+        with pytest.raises(ValueError):
+            resources.propose({**review, **change, "request_id": "wrong-pid-review"}, "other", owner=True)
+    with pytest.raises(ValueError, match="Owner"):
+        resources.propose({**review, "request_id": "agent-pid-proposal"}, "pid-agent")
+    if case == "hierarchical":
+        with pytest.raises(ValueError, match="pid_limit"):
+            resources.within_policy(server, {**review["plan"], "kind": "deploy_verify"}, review["limits"])
+    def pending(session):
+        proposal = resources.propose({**review, "request_id": "request-" + session}, session, owner=True)
+        return {"proposal_id": proposal["id"], "expected_digest": proposal["digest"]}
+    first_review, duplicate = pending("pid-comparison"), pending("pid-duplicate")
+    with pytest.raises(ValueError, match="Owner"):
+        resources.decide({**first_review, "decision": "allowed-once"}, "pid-comparison", source="native-approval")
+    for item in (first_review, duplicate):
+        resources.decide({**item, "decision": "allowed-once"}, owner=True)
+    with pytest.raises(ValueError, match="Owner"):
+        resources.activate(first_review, "pid-comparison")
+    comparison = resources.activate(first_review, owner=True)["task"]
+    with pytest.raises(ValueError, match="原失败作业"):
+        resources.activate(duplicate, owner=True)
+    assert comparison["plan"]["authorization_id"] != domain.store.get(second)["plan"]["authorization_id"]
+    assert "proposal_template" not in target(session_id="pid-comparison")
+    calls = install_calibration_node(monkeypatch, eligible_calibration_traces)
+    current_job = start(domain.infra, comparison)["task"]["state"]["active_job"]
+    saved = domain.store.path(second, f"jobs/{job}/calibration-failure.json")
+    if case == "local":
+        saved.write_bytes(b"{}")
+    capacity_changed = case == "headroom_lost"
+    measured = worker.run(domain.root, current_job)
+    if case in {"local", "headroom_lost"}:
+        assert not measured["passed"] and measured["cleanup_confirmed"] and "submit" not in calls
+    else:
+        assert measured["passed"] and measured["cleanup_confirmed"]
+        archived = target(owner=True)
+        assert archived["calibration_observation"]["job_id"] == current_job and "proposal_template" not in archived
+        assert archived["review_blocker"] == "review_pid_comparison" and domain.readiness(query, owner=True)["deployment_advice"]["preferred"] is None
 
 
 def test_calibrated_trial_fences_changed_resources_protocol_and_evidence(reviewable_calibration, monkeypatch):

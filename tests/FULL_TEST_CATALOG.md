@@ -9,7 +9,7 @@
 下方 Python 数字是静态定义数量，参数化后的实际用例数以 pytest 结果为准。
 自动化测试中的模拟和条件跳过不等于真实模型、GPU 或远端业务验收。
 
-Python 测试脚本：164；Node 测试脚本：24；辅助脚本：11。
+Python 测试脚本：165；Node 测试脚本：24；辅助脚本：11。
 
 ## Python 功能与业务回归
 
@@ -34,7 +34,7 @@ Python 测试脚本：164；Node 测试脚本：24；辅助脚本：11。
 - [test_delivery_analysis.py](test_delivery_analysis.py)：2 个测试定义；Ensure the evidence report cannot hide failures or overstate certainty.
 - [test_delivery_engine_assets.py](test_delivery_engine_assets.py)：2 个测试定义；Model version evidence covers the tokenizer assets actually used by inference.
 - [test_delivery_terminal.py](test_delivery_terminal.py)：2 个测试定义
-- [test_deployment_advice.py](test_deployment_advice.py)：47 个测试定义；Exercise the normal fleet selection entry point and its hand-off to resource review.
+- [test_deployment_advice.py](test_deployment_advice.py)：49 个测试定义；Exercise the normal fleet selection entry point and its hand-off to resource review.
 - [test_deployment_knowledge.py](test_deployment_knowledge.py)：17 个测试定义
 - [test_deployment_scope.py](test_deployment_scope.py)：10 个测试定义；Release manifests must reject user/model/private paths before SSH access.
 - [test_directory_readmes.py](test_directory_readmes.py)：4 个测试定义；Directory inventories and Git exclusions must follow the published tree.
@@ -161,6 +161,7 @@ Python 测试脚本：164；Node 测试脚本：24；辅助脚本：11。
 - [test_resource_authority.py](test_resource_authority.py)：47 个测试定义；Behavioral authorization and machine decisions, without real GPU effects.
 - [test_resource_official_approval.py](test_resource_official_approval.py)：1 个测试定义；Real installed Harness turn/approval/preset integration; scripted model, no GPU.
 - [test_resource_paths.py](test_resource_paths.py)：2 个测试定义
+- [test_resource_pid_headroom.py](test_resource_pid_headroom.py)：5 个测试定义
 - [test_resource_probe_stream.py](test_resource_probe_stream.py)：1 个测试定义；A remote exit status is not a promise that stdout has reached EOF.
 - [test_retrieval.py](test_retrieval.py)：4 个测试定义
 - [test_runtime_python.py](test_runtime_python.py)：2 个测试定义

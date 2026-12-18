@@ -1,5 +1,5 @@
 {
-  "capacity-calibration": ["test_capacity_calibration.py", "test_deployment_advice.py", "test_remote_fleet_lifecycle.py", "test_inference_metrics.py", "node_business_ui.test.mjs", "infra_interaction.test.mjs", "test_infra_official_host.py"],
+  "capacity-calibration": ["test_resource_pid_headroom.py", "test_capacity_calibration.py", "test_deployment_advice.py", "test_remote_fleet_lifecycle.py", "test_inference_metrics.py", "node_business_ui.test.mjs", "infra_interaction.test.mjs", "test_infra_official_host.py"],
   "business_intent": ["business_intent.test.mjs", "request_intent.test.mjs", "test_request_intent_host.py", "test_intent_scope_host.py"],
   "workspace_folders": ["workspace_folders.test.mjs", "workspace_picker.test.mjs", "test_workspace_folders.py"],
   "planning": ["test_pilot_infra.py", "test_plan_revision.py", "test_deployment_advice.py", "test_capacity_calibration.py", "test_deployment_knowledge.py", "test_inference_metrics.py", "node_business_ui.test.mjs", "infra_interaction.test.mjs"],
@@ -8,7 +8,7 @@
   "compare": ["test_inference_controls.py", "test_inference_metrics.py", "test_deployment_advice.py", "node_business_ui.test.mjs", "test_pd_workload.py", "test_pd_baseline_report.py", "test_pd_batch_comparison.py", "test_pd_model_verification.py", "test_pilot_infra.py", "test_inference_optimization.py", "test_serving_comparison.py"],
   "testing": ["test_inference_controls.py", "test_inference_metrics.py", "test_pilot_infra.py", "infra_interaction.test.mjs", "test_infra_official_host.py", "test_inference_rollout_scenario.py"],
   "servers": ["test_node_registration.py", "test_pd_site_check.py", "test_resource_authority.py", "test_publication_check.py", "node_business_ui.test.mjs"],
-  "observation": ["test_gpu_occupancy.py", "test_resource_probe_stream.py", "test_ssh_setup_recovery.py", "test_resource_authority.py"],
+  "observation": ["test_resource_pid_headroom.py", "test_gpu_occupancy.py", "test_resource_probe_stream.py", "test_ssh_setup_recovery.py", "test_resource_authority.py"],
   "authority": ["test_resource_authority.py", "test_ssh_setup_recovery.py", "test_resource_official_approval.py", "domain_authorization.test.mjs", "node_business_ui.test.mjs", "test_dedicated_image_store.py", "test_serving_control.py"],
   "engine-source": ["test_engine_source.py", "test_pd_engine_inventory.py", "test_engine_official_approval.py", "test_build_workbench.py", "test_operator_experiment.py"],
   "manual": ["test_engine_source.py", "test_infra_interaction.py", "infra_interaction.test.mjs"],

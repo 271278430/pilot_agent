@@ -126,6 +126,10 @@ class ObserveRequest(Contract):
     server_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
 
 
+class ResourceObservationRequest(ObserveRequest):
+    pid_limit_failure_task_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+
+
 class AssessRequest(ObserveRequest):
     model_asset: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,80}$")
     context_length: int = Field(default=4096, ge=512, le=32768)
@@ -188,6 +192,14 @@ class CalibrationFailureReference(CalibrationReference):
     failure_log_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
+class CalibrationPidFailure(CalibrationFailureReference):
+    pid_limit: PidLimit
+    counter: Literal["pids.events.max", "pids.events.local.max"]
+    first: int = Field(strict=True, ge=0)
+    last: int = Field(strict=True, ge=1)
+    sample_count: int = Field(strict=True, ge=2)
+
+
 class RecommendationEvidence(Contract):
     model_manifest_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     image_digest: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
@@ -199,6 +211,7 @@ class RecommendationEvidence(Contract):
     executor_binding_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     calibration: CalibrationReference | None = None
     calibration_failure: CalibrationFailureReference | None = None
+    pid_limit_failure: CalibrationPidFailure | None = None
 
 
 class ResourceProposal(Contract):
@@ -221,6 +234,10 @@ class ResourceProposal(Contract):
             raise ValueError("A calibration failure can only authorize a separate calibration review")
         if self.plan.kind == "capacity_calibration" and bool(failure) != (self.plan.serving.weight_load_mode == "sequential"):
             raise ValueError("Sequential weight calibration requires the verified original failure")
+        pid_failure = evidence and evidence.pid_limit_failure
+        if pid_failure and (not failure or pid_failure.task_id == failure.task_id or pid_failure.last <= pid_failure.first
+                            or self.limits.pid_limit != 640 or pid_failure.pid_limit != 512):
+            raise ValueError("A PID comparison requires a separate sequential failure and a larger bounded limit")
         if self.recommendation_evidence and self.recommendation_evidence.calibration:
             if self.plan.kind != "deploy_verify" or not self.recommendation_evidence.executor_binding_sha256:
                 raise ValueError("A calibrated trial requires a separate deployment proposal bound to the measured executor")

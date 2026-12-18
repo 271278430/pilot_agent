@@ -32,6 +32,7 @@ def run(parser, argv):
     parser.add_argument("--objective", choices=["resource_efficiency", "latency", "throughput"])
     parser.add_argument("--comparison-engine", choices=["sglang", "vllm"], help="Compare measured placements using this engine")
     parser.add_argument("--single-node-gpu-count", type=int, choices=range(1, 9), help="Compare single-node layouts with exactly this many GPUs")
+    parser.add_argument("--calibration-pid-limit", type=int, choices=[640], help="Review a one-task PID comparison after a verified MUSA linker failure")
     parser.add_argument("--ttft-slo-ms", type=float, help="First-token latency target for measuring SLO-qualified requests per second")
     parser.add_argument("--pd-transport", choices=["rdma", "ssh_tcp"], help="Filter the PD candidates by transport")
     parser.add_argument("--review-digest", help="Reviewed digest for a distributed start or a saved layout comparison")
@@ -133,7 +134,7 @@ def run(parser, argv):
         ("model_asset", args.model_asset), ("context_length", args.context_length), ("concurrency", args.concurrency),
         ("input_tokens", args.input_tokens), ("output_tokens", args.output_tokens),
         ("objective", args.objective), ("comparison_engine", args.comparison_engine), ("single_node_gpu_count", args.single_node_gpu_count),
-        ("pd_transport", args.pd_transport), ("ttft_slo_ms", args.ttft_slo_ms)) if value is not None}
+        ("calibration_pid_limit", args.calibration_pid_limit), ("pd_transport", args.pd_transport), ("ttft_slo_ms", args.ttft_slo_ms)) if value is not None}
     if filters and not advice:
         parser.error("Deployment advice filters apply to distributed recommend or readiness")
     if advice:
@@ -288,7 +289,22 @@ def run(parser, argv):
                                   target.model_dump(), timeout=180)
         elif advice:
             try:
-                value = InfraService(args.root).dispatch("infra-distributed-readiness", "", "owner", payload if args.file else filters)
+                query = payload if args.file else filters
+                if query.get("calibration_pid_limit") is not None:
+                    from .owner_rpc import owner_request
+
+                    previous = owner_request(args.root, "pilot-infra-api", "distributed-readiness",
+                                             {k: v for k, v in query.items() if k != "calibration_pid_limit"}, timeout=180)
+                    targets = (previous.get("deployment_advice", {}).get("calibration") or {}).get("targets", [])
+                    sources = {(t["server_id"], t["pid_limit_failure"]["task_id"]) for t in targets if t.get("pid_limit_review_available")}
+                    for server_id, task_id in sorted(sources):
+                        observed = owner_request(args.root, "pilot-infra-api", "resource-observe",
+                                                 {"server_id": server_id, "pid_limit_failure_task_id": task_id}, timeout=180)
+                        if observed.get("ready") is not True:
+                            raise ValueError("核验宿主机和原容器各父级的 PID 余量")
+                    value = owner_request(args.root, "pilot-infra-api", "distributed-readiness", query, timeout=180)
+                else:
+                    value = InfraService(args.root).dispatch("infra-distributed-readiness", "", "owner", query)
             except ValueError as exc:
                 parser.error(public_error(exc))
         elif args.action in {"create", "preflight", "adopt"} and args.file and not args.task_id:

@@ -3,9 +3,11 @@
 from functools import cache
 
 from .node_source import node_source
+from .resource_pid import available_pid_slots, pid_ancestor_paths, sample_pid_headroom
+from .resource_pid import pid_headroom as pid_headroom
 
 
-def probe_machine(*, accelerators_only=False):
+def probe_machine(*, accelerators_only=False, pid_target=None):
     import csv
     import hashlib
     import io
@@ -288,7 +290,7 @@ def probe_machine(*, accelerators_only=False):
         if Path("/etc/machine-id").is_file()
         else socket.gethostname()
     )
-    return {
+    observation = {
         "schema_version": 1,
         "observed_at": time.time(),
         "scope": "whole-machine",
@@ -318,10 +320,16 @@ def probe_machine(*, accelerators_only=False):
             "进程摘要按RSS取前256项，命令参数和环境变量不读取",
         ],
     }
+    if pid_target is not None:
+        observation["pid_headroom"] = sample_pid_headroom(pid_target)
+    return observation
 
 
 @cache
-def probe_program():
+def probe_program(*, targeted=False):
+    if targeted:
+        sources = (node_source(fn) for fn in (pid_ancestor_paths, available_pid_slots, sample_pid_headroom, probe_machine))
+        return "\n".join((*sources, "import json,sys", "print(json.dumps(probe_machine(pid_target=json.load(sys.stdin)),ensure_ascii=False))"))
     return (
         node_source(probe_machine)
         + "\nimport json\nprint(json.dumps(probe_machine(),ensure_ascii=False))\n"

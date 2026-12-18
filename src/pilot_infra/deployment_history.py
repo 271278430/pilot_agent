@@ -287,7 +287,9 @@ def _calibration_result(service, db, target, observation, executor, owner, sessi
         if any(not re.fullmatch("[0-9a-f]{32}", s) for s in (task_id, job_id)):
             return
         if row["status"] != "completed":
-            if evidence.get("calibration_failure"):
+            if evidence.get("pid_limit_failure"):
+                target["review_blocker"] = "review_pid_comparison"
+            elif evidence.get("calibration_failure"):
                 target["review_blocker"] = "review_weight_loading_retry"
             return
         assets, _, previous = approved_environment(db, task_id, old, data["ended_epoch"])
@@ -355,8 +357,8 @@ def _retry_image_matches(original, current):
         return False
 
 
-def weight_loading_retry(service, db, target, observation, executor, model, image, owner, session_id):
-    from .calibration_evidence import verified_weight_loader_failure
+def weight_loading_retry(service, db, target, observation, executor, model, image, owner, session_id, pid_limit=None, comparison_task_id=None):
+    from .calibration_evidence import verified_pid_limit_failure, verified_weight_loader_failure
     from .container_runtime import runtime_digest
     from .deployment_advice import calibration_binding
     from .resource_contracts import ResourceProposal
@@ -385,23 +387,31 @@ def weight_loading_retry(service, db, target, observation, executor, model, imag
           AND (? OR (p.root_session=? AND json_extract(t.state,'$.session_id')=p.root_session
                       AND EXISTS (SELECT 1 FROM bindings WHERE task_id=t.id AND session_id=p.root_session))
                OR EXISTS (SELECT 1 FROM resource_proposals retry JOIN resource_grants rg ON rg.proposal_id=retry.id
-                   WHERE json_extract(retry.data,'$.recommendation_evidence.calibration_failure.task_id')=t.id
-                   AND json_extract(retry.data,'$.recommendation_evidence.calibration_failure.job_id')=o.id
-                   AND json_extract(retry.data,'$.recommendation_evidence.calibration_failure.evidence_sha256')=json_extract(o.data,'$.result.evidence_sha256')
+                   JOIN json_each('["calibration_failure","pid_limit_failure"]') ref
+                   WHERE json_extract(retry.data,'$.recommendation_evidence.'||ref.value||'.task_id')=t.id
+                   AND json_extract(retry.data,'$.recommendation_evidence.'||ref.value||'.job_id')=o.id
+                   AND json_extract(retry.data,'$.recommendation_evidence.'||ref.value||'.evidence_sha256')=json_extract(o.data,'$.result.evidence_sha256')
                    AND (rg.task_id IN (SELECT task_id FROM visible)
                         OR rg.task_id IN (SELECT json_extract(proposal,'$.recommendation_evidence.calibration.task_id') FROM visible))))
         ORDER BY o.rowid DESC LIMIT 16
         """, (session_id, plan["machine_id"], plan["model_asset"], image["digest"], json.dumps(ids), owner is True, session_id))
     devices = calibration_devices(observation, ids)
+    ceiling = service.registry.get(plan["machine_id"])["policy"].get("max_pid_limit")
+    pid_reference = weight_reference = None
+    previous_comparison_task = None
     for row in rows:
         old, source, data = (json.loads(row[k]) for k in ("plan", "proposal", "data"))
         original_evidence = source["recommendation_evidence"]
+        if pid_reference and row["task_id"] != weight_reference["task_id"]:
+            continue
         original_image = source["assets"]["image"]
         original_model = source["assets"]["model"]
         mode = old["serving"].get("weight_load_mode")
+        previous_comparison = original_evidence.get("pid_limit_failure")
+        expected_limits = {**limits, "pid_limit": source["limits"].get("pid_limit")} if previous_comparison else limits
         if ({k: v for k, v in old["serving"].items() if k != "weight_load_mode"} != plan["serving"]
                 or any(old.get(k) != plan.get(k) for k in ("workload", "deadline_seconds", "max_tokens", "strategy", "engine_source_profile"))
-                or source["limits"] != limits
+                or source["limits"] != expected_limits
                 or any(original_evidence.get(k) != evidence[k] for k in ("image_digest", "model_manifest_sha256", "model_revision"))
                 or original_model["id"] != plan["model_asset"] or original_model["fleet_asset_revision"] != evidence["model_revision"]
                 or original_model["manifest_digest"] != model["manifest"]["digest"] or original_model["manifest"]["config"] != model["manifest"]["config"]
@@ -409,8 +419,13 @@ def weight_loading_retry(service, db, target, observation, executor, model, imag
                 or image["id"] != plan["image_asset"] or image["fleet_asset_revision"] != evidence["image_revision"]
                 or not _retry_image_matches(original_image, image)):
             continue
-        if (mode == "sequential" and old["image_asset"] == plan["image_asset"]
-                and all(original_evidence.get(k) == evidence[k] for k in ("image_revision", "executor_binding_sha256"))):
+        same_registration = (old["image_asset"] == plan["image_asset"]
+                             and all(original_evidence.get(k) == evidence[k] for k in ("image_revision", "executor_binding_sha256")))
+        if previous_comparison:
+            if same_registration and source["limits"].get("pid_limit") == 640:
+                previous_comparison_task = row["task_id"]
+            continue
+        if mode == "sequential" and same_registration and not previous_comparison and (row["status"] != "failed" or not data.get("calibration_binding")):
             continue
         ended = data.get("ended_epoch")
         started = data.get("started_epoch", ended)
@@ -434,10 +449,10 @@ def weight_loading_retry(service, db, target, observation, executor, model, imag
                 or calibration_binding({**executor, "probe": {**executor["probe"], "executor_epoch": scope["executor_epoch"],
                                                               "worker_sha256": scope["worker_sha256"]}}) != original_evidence["executor_binding_sha256"]):
             continue
-        if mode or row["status"] != "failed":
+        if row["status"] != "failed":
             return
-        if (data["calibration_conditions"] != calibration_conditions(old, limits, original_evidence, observed)
-                or candidate["kind"] != "capacity_calibration" or candidate["serving"] != plan["serving"]
+        if (data["calibration_conditions"] != calibration_conditions(old, source["limits"], original_evidence, observed)
+                or candidate["kind"] != "capacity_calibration" or candidate["serving"] != old["serving"]
                 or candidate["digest"] != digest({k: v for k, v in candidate.items() if k not in {"digest", "id"}})
                 or candidate["plan_sha256"] != digest(old) or candidate["scope_sha256"] != source["digest"]
                 or not candidate["image_digest"] == original["image"]["digest"] == image["digest"] == target["image_digest"]
@@ -446,28 +461,71 @@ def weight_loading_retry(service, db, target, observation, executor, model, imag
                 or not candidate.get("runtime_packages_sha256") == original["image"].get("environment", {}).get("runtime_packages_sha256")
                 == image.get("environment", {}).get("runtime_packages_sha256")):
             return
+        if mode:
+            if mode != "sequential" or not original_evidence.get("calibration_failure"):
+                return
+            current = verified_pid_limit_failure(service.store, db, row["task_id"], state, include_target=True)
+            if not current:
+                if same_registration and pid_reference is None:
+                    continue
+                return
+            if current["job_id"] != row["id"] or current["pid_limit"] != pid_budget(source["limits"].get("pid_limit")):
+                return
+            pid_reference, weight_reference = current, original_evidence["calibration_failure"]
+            continue
         reference = verified_weight_loader_failure(service.store, db, row["task_id"], state)
-        if not reference or reference["job_id"] != row["id"]:
+        if not reference or reference["job_id"] != row["id"] or pid_reference and reference != weight_reference:
             return
-        return {**template, "plan": {**template["plan"], "serving": {**template["plan"]["serving"], "weight_load_mode": "sequential"}},
-                "recommendation_evidence": {**evidence, "calibration_failure": reference},
-                "reason": "The original SGLang safetensors loader failed to start a worker thread. Review a fixed calibration with sequential weight loading."}
+        retry = {**template, "plan": {**template["plan"], "serving": {**template["plan"]["serving"], "weight_load_mode": "sequential"}},
+                 "recommendation_evidence": {**evidence, "calibration_failure": reference},
+                 "reason": "The original SGLang safetensors loader failed to start a worker thread. Review a fixed calibration with sequential weight loading."}
+        if pid_reference:
+            public = {k: v for k, v in pid_reference.items() if k != "pid_target"}
+            target["pid_limit_failure"] = public
+            consumed = db.execute("""SELECT g.task_id FROM resource_proposals p JOIN resource_grants g ON g.proposal_id=p.id
+                WHERE json_extract(p.data,'$.recommendation_evidence.pid_limit_failure.task_id')=?
+                AND json_extract(p.data,'$.recommendation_evidence.pid_limit_failure.job_id')=? LIMIT 1""",
+                                  (pid_reference["task_id"], pid_reference["job_id"])).fetchone()
+            readback = bool(consumed and consumed[0] == previous_comparison_task and consumed[0] != comparison_task_id)
+            if consumed and consumed[0] != comparison_task_id:
+                target["review_blocker"] = "review_pid_comparison"
+                if not readback:
+                    return
+            selected = 640 if readback else pid_limit
+            if pid_reference["pid_limit"] != 512 or ceiling is not None and ceiling < 640:
+                target["review_blocker"] = "review_pid_limit"
+                return
+            if selected != 640:
+                target["review_blocker"] = "review_pid_limit"
+                target["pid_limit_review_available"] = owner is True
+                return
+            if not readback:
+                from .resource_probe import pid_headroom
+
+                if not pid_headroom(observation, pid_reference, selected):
+                    target["review_blocker"] = "review_pid_headroom"
+                    target["pid_limit_review_available"] = owner is True
+                    return
+            retry["limits"] = {**limits, "pid_limit": selected}
+            retry["recommendation_evidence"]["pid_limit_failure"] = public
+            retry["reason"] = "The MUSA device linker failed while the sequential calibration container reached its PID limit and recorded new denials. Review a calibration changing only the container PID limit."
+        return retry
 
 
-def apply_calibration_history(service, db, target, observation, executor, model, image, owner, session_id):
+def apply_calibration_history(service, db, target, observation, executor, model, image, owner, session_id, pid_limit=None, comparison_task_id=None):
     result = _calibration_result(service, db, target, observation, executor, owner, session_id)
     if not result:
-        retry = weight_loading_retry(service, db, target, observation, executor, model, image, owner, session_id)
+        retry = weight_loading_retry(service, db, target, observation, executor, model, image, owner, session_id, pid_limit, comparison_task_id)
         if retry:
             target["proposal_template"] = retry
             result = _calibration_result(service, db, target, observation, executor, owner, session_id)
-            if target.get("review_blocker") == "review_weight_loading_retry":
-                target.pop("proposal_template")
+        if target.get("review_blocker") in {"review_weight_loading_retry", "review_pid_limit", "review_pid_headroom", "review_pid_comparison"}:
+            target.pop("proposal_template", None)
     if result:
         target["calibration_observation"] = result
 
 
-def attach_calibration_observations(service, plan, observations, executors, models, images, *, owner=False, session_id=None):
+def attach_calibration_observations(service, plan, observations, executors, models, images, *, owner=False, session_id=None, pid_limit=None):
     targets = plan["targets"]
     if not targets or owner is not True and not session_id:
         return
@@ -479,7 +537,7 @@ def attach_calibration_observations(service, plan, observations, executors, mode
             node = target["server_id"]
             try:
                 apply_calibration_history(service, db, target, observations[node], executors[node], models[target["model_asset"]],
-                                          images[node, target["image_asset"]], owner, session_id)
+                                          images[node, target["image_asset"]], owner, session_id, pid_limit)
             except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, sqlite3.DatabaseError):
                 continue
     if all(not target.get("proposal_template") for target in targets):

@@ -267,6 +267,8 @@ FILES = {
     "native_build_guest.py": "在断网的非 root 容器中按固定 CMake 配方构建 Mooncake 传输组件并核对输出。",
     "native_build_sources.py": "登记可离线构建的源码仓库、确切提交、归档大小和内容摘要。",
     "resource_transport.py": "按登记的主机指纹连接 SSH 跳板和节点，在原时限内重试瞬时握手故障。",
+    "resource_pid.py": "核对历史校准容器、宿主机和 cgroup 祖先，计算当次可用的 PID 余量。",
+    "test_resource_pid_headroom.py": "复核 PID 余量、内核计数、父组变化和观测不完整时的处理。",
     "test_ssh_setup_recovery.py": "验证 SSH 跳板恢复、主机指纹、认证和总时限，确保已提交命令不会重放。",
     "test_native_build.py": "验证原生依赖的源码校验、离线容器、TCP 头布局、产物导出和任务回收。",
     "pd_container.py": "在任务专属禁网容器中使用冻结配方启动 SGLang 服务、路由并发送一次关联请求。",

@@ -187,6 +187,7 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_resource_authority.py](test_resource_authority.py) | 验证资源 授权相关行为与边界。 |
 | [test_resource_official_approval.py](test_resource_official_approval.py) | 验证资源 官方 审批相关行为与边界。 |
 | [test_resource_paths.py](test_resource_paths.py) | 验证资源 路径相关行为与边界。 |
+| [test_resource_pid_headroom.py](test_resource_pid_headroom.py) | 复核 PID 余量、内核计数、父组变化和观测不完整时的处理。 |
 | [test_resource_probe_stream.py](test_resource_probe_stream.py) | 验证资源 探测 流式输出相关行为与边界。 |
 | [test_retrieval.py](test_retrieval.py) | 验证检索相关行为与边界。 |
 | [test_runtime_python.py](test_runtime_python.py) | 验证运行时 Python相关行为与边界。 |

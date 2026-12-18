@@ -1890,6 +1890,51 @@ test('calibration proposals stay in the reviewed scope and retry against the sam
   assert.ok(!review.calls.some(c=>['resource-execute','start'].includes(c.op)))
  }
 })
+test('PID comparison requires a targeted observation and an explicit Owner selection',async()=>{
+ for(const language of ['zh','en']){
+  const tr=key=>language==='zh'?key:english[key],{target,proposal,advice}=calibrationExample()
+  const failure={task_id:'1'.repeat(32),job_id:'2'.repeat(32),evidence_sha256:'3'.repeat(64),failure_log_sha256:'4'.repeat(64)}
+  const pid={...failure,task_id:'5'.repeat(32),job_id:'6'.repeat(32),pid_limit:512,counter:'pids.events.max',first:0,last:2,sample_count:211}
+  Object.assign(proposal.recommendation_evidence,{calibration_failure:failure,pid_limit_failure:pid})
+  proposal.plan.serving.weight_load_mode='sequential';proposal.limits.pid_limit=640
+  const blocked={...target,proposal_template:undefined,review_blocker:'review_pid_limit',pid_limit_review_available:true,pid_limit_failure:pid}
+  const allowed={...target,pid_limit_failure:pid,proposal_template:proposal}
+  let stale=false,unexpected=false
+  const ui=fixture((op,args)=>{
+   if(op==='resource-observe'){
+    assert.equal(args.server_id,server.id);assert.equal(args.pid_limit_failure_task_id,pid.task_id)
+    return {ok:true,value:{ready:true}}
+   }
+   if(op==='distributed-readiness'){
+    const selected=args.calibration_pid_limit===640||unexpected
+    const row=selected?allowed:blocked
+    return {ok:true,value:{model_asset:'weights',model_manifest_digest:target.model_manifest_sha256,
+     deployment_advice:{...advice,next_experiment:selected?'measure_state_pool':'review_pid_limit',
+      calibration:{...advice.calibration,execution_blockers:selected?[]:['review_pid_limit'],targets:[row]}}}}
+   }
+   if(op==='new-session')return {ok:true,value:{sessionId:'pid-owner'}}
+   if(op==='resource-propose'){
+    assert.equal(args.limits.pid_limit,640);assert.equal(args.recommendation_evidence.pid_limit_failure.job_id,pid.job_id)
+    return {ok:true,value:{...proposal,id:'7'.repeat(32),digest:'8'.repeat(64),root_session:'pid-owner',server_id:server.id,
+     ...(stale?{limits:{...proposal.limits,pid_limit:512}}:{})}}
+   }
+   assert.fail(op)
+  },'PDRecommendation',{tasks:[],models:[{id:'weights'}],servers:[server],openProposal(){}},language)
+  const tree=()=>nodes(ui.render()),button=key=>tree().find(n=>n.type==='button'&&text(n)===tr(key))
+  const compare=()=>button('比较当前条件').props.onClick(),select='核验余量并审阅一次 640 PID 校准'
+  tree().find(n=>n.props.list).props.onChange({target:{value:'weights'}});await compare()
+  assert.ok(button(select)&&!button('提交校准申请'))
+  blocked.pid_limit_review_available=false;await compare();assert.ok(!button(select));blocked.pid_limit_review_available=true
+  blocked.pid_limit_failure={...pid,last:0};await compare();assert.ok(!button(select));blocked.pid_limit_failure=pid
+  unexpected=true;await compare();assert.ok(!button('提交校准申请'));unexpected=false
+  await compare();await button(select).props.onClick()
+  assert.deepEqual(ui.calls.slice(-2).map(c=>c.op),['resource-observe','distributed-readiness'])
+  assert.equal(ui.calls.at(-1).payload.calibration_pid_limit,640)
+  assert.ok(text(ui.render()).includes('PID 512 → 640')&&text(ui.render()).includes(pid.job_id))
+  stale=true;await button('提交校准申请').props.onClick();assert.ok(!button('查看这份校准申请'))
+  stale=false;await button('提交校准申请').props.onClick();assert.ok(button('查看这份校准申请'))
+ }
+})
 test('calibration tasks distinguish observations from capacity and keep recovery on the owning session',()=>{
  for(const language of ['zh','en']){
   const tr=key=>language==='zh'?key:english[key],{target,proposal}=calibrationExample()

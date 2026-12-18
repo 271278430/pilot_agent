@@ -176,6 +176,8 @@ class DistributedService:
         stop an existing service. Stale occupancy is never reported as free.
         """
         request = DistributedReadiness.model_validate(args)
+        if request.calibration_pid_limit is not None and owner is not True:
+            raise ValueError("一次性 PID 配额对照需要 Owner 明确选择")
         servers = ([self.registry.get(server_id) for server_id in request.server_ids]
                    if request.server_ids else self.registry.catalog())
         if request.model_asset is not None:

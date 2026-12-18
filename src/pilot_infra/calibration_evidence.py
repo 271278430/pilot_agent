@@ -253,6 +253,47 @@ def verified_weight_loader_failure(store, db, task_id, state):
     return None
 
 
+def verified_pid_limit_failure(store, db, task_id, state, *, include_target=False):
+    try:
+        if state.get("status") != "failed":
+            return None
+        summary = verify_calibration_outcome(store, db, task_id, state)
+        if (not summary or summary.get("failure_layer") != "musa_linker_resource_unavailable"
+                or summary.get("oom_killed") is not False or summary.get("cgroup_events", {}).get("memory.events.local.oom_kill") != 0):
+            return None
+        outcome = state["outcome"]
+        archive = read_failure_archive(store.path(task_id, f"jobs/{outcome['job_id']}/calibration-failure.json"))
+        if digest(archive) != summary["sha256"]:
+            return None
+        window = archive["cgroup_window"]
+        first, last = (window[k]["counters"] for k in ("first", "latest"))
+        limit = last["pids.max"]
+        if type(limit) is not int or not 64 <= limit <= 1024 or first["pids.max"] != limit or last["pids.current"] != limit:
+            return None
+        local = summary["cgroup_events"].get("pids.events.local.max")
+        if local is not None:
+            counter = "pids.events.local"
+        elif summary.get("pid_limit_window"):
+            counter = "pids.events"
+        else:
+            return None
+        start, end = first[counter]["max"], last[counter]["max"]
+        if end <= start:
+            return None
+        result = {"task_id": task_id, "job_id": outcome["job_id"], "evidence_sha256": outcome["evidence_sha256"],
+                  "failure_log_sha256": summary["sha256"], "pid_limit": limit, "counter": counter + ".max",
+                  "first": start, "last": end, "sample_count": window["sample_count"]}
+        if include_target:
+            binding = window["binding"]
+            result["pid_target"] = {"container_id": archive["container_id"], "cgroup_path": binding["path"],
+                                    "cgroup_device": binding["device"], "boot_id": archive["boot_id"],
+                                    "machine_identity": archive["machine_identity"], "task_id": task_id,
+                                    "job_id": outcome["job_id"], "failure_log_sha256": summary["sha256"]}
+        return result
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError):
+        return None
+
+
 def calibration_scope(executor, probe, *, recovering=False):
     scope = {key: probe.get(key) for key in ("machine_identity", "node_identity", "executor_epoch", "worker_sha256", "root", "boot_id")}
     if (not all(isinstance(v, str) and v for v in scope.values()) or scope["root"] != executor["root"]

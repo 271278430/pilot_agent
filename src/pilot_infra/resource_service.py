@@ -35,6 +35,7 @@ from .resource_contracts import (
     ObserveRequest,
     ProposalTarget,
     ResourceDecision,
+    ResourceObservationRequest,
     ResourceProposal,
     RevokeGrant,
     check_cpu_affinity,
@@ -129,6 +130,8 @@ class ResourceService:
             for server in servers:
                 server["policy"] = {key: value for key, value in server["policy"].items()
                                     if key != "distributed_networks"}
+                if server["observation"]:
+                    server["observation"].pop("pid_headroom", None)
         return {
             "servers": servers,
             "proposals": [json.loads(r[0]) for r in rows],
@@ -177,13 +180,36 @@ class ResourceService:
             for v in [json.loads(row[0])]
         ]
 
-    def observe(self, args):
-        request = ObserveRequest.model_validate(args)
+    def pid_comparison_source(self, server_id, task_id):
+        from .calibration_evidence import verified_pid_limit_failure
+        from .deployment_comparison import approved_environment
+
+        with self.store.db() as db:
+            row = db.execute("""SELECT t.plan,t.state,o.data FROM tasks t JOIN operations o
+                ON o.task_id=t.id AND o.id=json_extract(t.state,'$.outcome.job_id') AND o.action='calibrate'
+                WHERE t.id=? AND json_extract(t.plan,'$.machine_id')=? AND json_extract(t.plan,'$.kind')='capacity_calibration'
+                AND json_extract(t.plan,'$.serving.weight_load_mode')='sequential'""", (task_id, server_id)).fetchone()
+            if row:
+                plan, state, job = (json.loads(v) for v in row)
+                if job.get("started_epoch"):
+                    approved_environment(db, task_id, plan, job["started_epoch"])
+                    source = verified_pid_limit_failure(self.store, db, task_id, state, include_target=True)
+                    if source and source["pid_limit"] == 512:
+                        return source
+        raise ValueError("无法核验此节点原容器的 PID 限额失败记录")
+
+    def observe(self, args, *, owner=False):
+        request = ResourceObservationRequest.model_validate(args)
         server = self.registry.get(request.server_id)
         if not server["enabled"]:
             raise ValueError("该服务器已停用")
+        options = {}
+        if request.pid_limit_failure_task_id:
+            if owner is not True:
+                raise ValueError("原容器父级 PID 观测需要 Owner 明确选择")
+            options["pid_target"] = self.pid_comparison_source(server["id"], request.pid_limit_failure_task_id)["pid_target"]
         try:
-            observation = self.transport.observe(server)
+            observation = self.transport.observe(server, **options)
         except ConnectionFailure as error:
             self.registry.connection_result(server["id"], server["revision"], error.result)
             self.audit(server["id"], "observation_failed", error.result)
@@ -258,7 +284,7 @@ class ResourceService:
         if not 0 <= age <= 600:
             raise ValueError("整机观测已过期，需重新观测和制定方案")
 
-    def within_policy(self, server, plan, limits, observation=None, *, distributed_role=False):
+    def within_policy(self, server, plan, limits, observation=None, *, distributed_role=False, pid_comparison=False):
         from .node_authority import require_operation
 
         require_operation(server, "inference")
@@ -272,7 +298,10 @@ class ResourceService:
             raise ValueError("该服务器仅允许观测或已停用")
         if not distributed_role and plan["serving"]["mem_fraction_static"] > deployment_memory_limit(policy):
             raise ValueError("单机部署显存比例超过节点所有者上限")
-        if pid_budget(limits.get("pid_limit")) > pid_budget(policy.get("max_pid_limit")):
+        quota = policy.get("max_pid_limit")
+        one_off = (pid_comparison and not distributed_role and quota is None and plan.get("kind") == "capacity_calibration"
+                   and plan["serving"].get("weight_load_mode") == "sequential" and limits.get("pid_limit") == 640)
+        if pid_budget(limits.get("pid_limit")) > pid_budget(quota) and not one_off:
             raise ValueError("容器 pid_limit 超过所有者上限，请重新制定资源方案")
         if plan.get("engine_source_profile") and not policy["allow_source_edit"]:
             raise ValueError("所有者未允许引擎源码任务")
@@ -366,13 +395,21 @@ class ResourceService:
                     from .calibration_evidence import verified_weight_loader_failure
 
                     receipt = db.execute("""
-                        SELECT p.data,t.state FROM resource_grants g JOIN resource_proposals p ON p.id=g.proposal_id
-                        JOIN tasks t ON t.id=json_extract(p.data,'$.recommendation_evidence.calibration_failure.task_id')
+                        SELECT p.data FROM resource_grants g JOIN resource_proposals p ON p.id=g.proposal_id
                         WHERE g.id=? AND g.task_id=?
                         """, (plan["authorization_id"], task_id)).fetchone()
-                    reference = json.loads(receipt[0])["recommendation_evidence"]["calibration_failure"] if receipt else None
-                    if not reference or verified_weight_loader_failure(self.store, db, reference["task_id"], json.loads(receipt[1])) != reference:
-                        raise ValueError("原权重加载失败证据已变化，无法提交这次校准")
+                    evidence = json.loads(receipt[0])["recommendation_evidence"] if receipt else {}
+                    weight = evidence.get("calibration_failure")
+                    row = db.execute("SELECT state FROM tasks WHERE id=?", (weight["task_id"],)).fetchone() if weight else None
+                    if not row or verified_weight_loader_failure(self.store, db, weight["task_id"], json.loads(row[0])) != weight:
+                        raise ValueError("原校准失败证据已变化，无法提交这次校准")
+                    pid = evidence.get("pid_limit_failure")
+                    if pid:
+                        from .resource_probe import pid_headroom
+
+                        proof = self.pid_comparison_source(server["id"], pid["task_id"])
+                        if {k: v for k, v in proof.items() if k != "pid_target"} != pid or not pid_headroom(observation, proof, limits["pid_limit"], previous=original):
+                            raise ValueError("执行前无法核验宿主机与原容器父级的 PID 余量")
             if identities != calibration_devices(original, plan["gpu_ids"]):
                 raise ValueError("当前物理 GPU 与批准时的设备身份不同")
         devices = [g for g in observation["gpus"] if g["index"] in plan["gpu_ids"]]
@@ -438,7 +475,8 @@ class ResourceService:
             with self.store.db() as db:
                 db.execute("BEGIN")
                 try:
-                    apply_calibration_history(self, db, target, observation, executor, model, assets["image"], owner, session_id)
+                    apply_calibration_history(self, db, target, observation, executor, model, assets["image"], owner, session_id,
+                                              limits.get("pid_limit") if evidence.get("pid_limit_failure") else None, task_id)
                 except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
                     raise ValueError("校准原件或其授权已变化，请重新生成建议") from error
             template = target.get("proposal_template")
@@ -507,9 +545,12 @@ class ResourceService:
         server = self.registry.get(plan["machine_id"])
         observation = self.latest(server["id"])
         self.fresh(server, observation)
-        self.within_policy(server, plan, limits, observation)
-        frozen = self.snapshot_assets(plan)
         evidence = payload.get("recommendation_evidence")
+        pid_comparison = bool((evidence or {}).get("pid_limit_failure"))
+        if pid_comparison and owner is not True:
+            raise ValueError("一次性 PID 配额对照需要 Owner 明确提交")
+        self.within_policy(server, plan, limits, observation, pid_comparison=pid_comparison)
+        frozen = self.snapshot_assets(plan)
         if evidence:
             current = {"model_manifest_sha256": frozen["model"].get("manifest_digest"),
                        "image_digest": frozen["image"].get("digest"), "observation_digest": observation["digest"],
@@ -640,12 +681,13 @@ class ResourceService:
             raise ValueError("方案审阅已过期，请重新观测和制定方案")
         current = self.latest(server["id"])
         self.fresh(server, current)
-        self.within_policy(server, value["plan"], value["limits"], current)
+        self.within_policy(server, value["plan"], value["limits"], current,
+                           pid_comparison=bool((value.get("recommendation_evidence") or {}).get("pid_limit_failure")))
         if self.snapshot_assets(value["plan"]) != value["assets"]:
             raise ValueError("模型或引擎登记已变化，需重新制定方案")
         if calibration or trial:
             self.calibration_review(server, value["plan"], value["limits"], value["assets"], current,
-                                    value["recommendation_evidence"], owner=True)
+                                    value["recommendation_evidence"], owner=True, task_id=value.get("task_id") if value["status"] == "activated" else None)
         else:
             if current["id"] != value["observation_id"]:
                 with self.store.db() as db:
@@ -674,6 +716,8 @@ class ResourceService:
         with self.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
             value = self.proposal(target, session_id, owner, db)
+            if (value.get("recommendation_evidence") or {}).get("pid_limit_failure") and (owner is not True or source != "owner-web"):
+                raise ValueError("一次性 PID 配额对照需要 Owner 独立审批")
             if value["decision"]:
                 if value["decision"] != request.decision:
                     raise ValueError("此方案已有最终审批结果，不能覆盖")
@@ -712,6 +756,15 @@ class ResourceService:
             else:
                 if value["status"] != "approved" or value["decision"] != "allowed-once":
                     raise ValueError("此方案未获一次性批准")
+                pid_source = (value.get("recommendation_evidence") or {}).get("pid_limit_failure")
+                if pid_source:
+                    if owner is not True or value.get("decision_source") != "owner-web":
+                        raise ValueError("一次性 PID 配额对照需要 Owner 已批准的原方案")
+                    if db.execute("""SELECT 1 FROM resource_proposals p JOIN resource_grants g ON g.proposal_id=p.id
+                        WHERE json_extract(p.data,'$.recommendation_evidence.pid_limit_failure.task_id')=?
+                        AND json_extract(p.data,'$.recommendation_evidence.pid_limit_failure.job_id')=? LIMIT 1""",
+                                  (pid_source["task_id"], pid_source["job_id"])).fetchone():
+                        raise ValueError("原失败作业已经绑定一次 PID 配额对照，请核对该任务")
                 server = self.recheck(value)
                 if db.execute(
                     "SELECT 1 FROM bindings WHERE session_id=?", (value["root_session"],)
@@ -748,6 +801,9 @@ class ResourceService:
                 if "mla_pcp_placement" in value:
                     grant["mla_pcp_placement"] = value["mla_pcp_placement"]
                     grant["mla_pcp_min_instance_mib"] = value["mla_pcp_capacity"]["planning_instance_mib_per_rank"]
+                if pid_source:
+                    grant["pid_limit_failure_sha256"] = digest(pid_source)
+                    grant["pid_limit_failure_task_id"] = pid_source["task_id"]
                 db.execute(
                     "INSERT INTO resource_grants VALUES(?,?,?,?)",
                     (grant_id, value["id"], task_id, json.dumps(grant)),
@@ -839,7 +895,8 @@ class ResourceService:
         with self.store.db() as db:
             row = db.execute(
                 "SELECT g.data, json_extract(p.data,'$.limits'), json_extract(p.data,'$.recommendation_evidence.executor_binding_sha256'), "
-                "json_extract(p.data,'$.recommendation_evidence.calibration') "
+                "json_extract(p.data,'$.recommendation_evidence.calibration'), json_extract(p.data,'$.recommendation_evidence.pid_limit_failure'), "
+                "json_extract(p.data,'$.decision_source') "
                 "FROM resource_grants g "
                 "LEFT JOIN resource_proposals p ON p.id=g.proposal_id WHERE g.id=?", (grant_id,)
             ).fetchone()
@@ -903,7 +960,13 @@ class ResourceService:
                 if consumer_plan and action in {"test", "rollback"} and any(
                         consumer_plan[k] != plan[k] for k in ("workload", "ttft_slo_ms", "performance_required")):
                     raise ValueError("校准试跑仅批准原请求负载")
-        self.within_policy(server, plan, grant["limits"])
+        pid_comparison = row[4] is not None
+        if pid_comparison or grant.get("pid_limit_failure_sha256"):
+            source = json.loads(row[4]) if pid_comparison else {}
+            if (not source or row[5] != "owner-web" or grant.get("pid_limit_failure_sha256") != digest(source)
+                    or grant.get("pid_limit_failure_task_id") != source["task_id"]):
+                raise ValueError("一次性 PID 配额与原授权不匹配")
+        self.within_policy(server, plan, grant["limits"], pid_comparison=pid_comparison)
         if action == "source_write" and not grant["source_edit"]:
             raise ValueError("此授权不允许源码修改")
         if candidate:
@@ -995,7 +1058,7 @@ class ResourceService:
         if endpoint == "resource-catalog":
             return self.catalog(session_id, owner)
         if endpoint == "resource-observe":
-            return self.observe(args)
+            return self.observe(args, owner=owner)
         if endpoint == "resource-assess":
             return self.assessment(args)
         if endpoint == "resource-save":

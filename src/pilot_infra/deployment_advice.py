@@ -63,8 +63,8 @@ def advice_result(request, candidates=(), checks=(), exploratory=(), *, hybrid_c
             else:
                 experiment = next((option["required_checks"][0] for option in exploratory
                                    if option["basis"] == "reviewed_draft" and option.get("required_checks")), experiment)
-        if calibration and calibration.get("execution_blockers") == ["review_weight_loading_retry"]:
-            experiment = "review_weight_loading_retry"
+        if calibration and calibration.get("execution_blockers") in (["review_weight_loading_retry"], ["review_pid_limit"], ["review_pid_headroom"], ["review_pid_comparison"]):
+            experiment = calibration["execution_blockers"][0]
             checks = (set(checks) - {"measure_state_pool"}) | {experiment}
     metric = {"resource_efficiency": "gpu_seconds_per_success",
               "latency": "ttft_p95_ms", "throughput": "ttft_goodput.requests_per_second"}[request.objective]
@@ -286,7 +286,7 @@ def _calibration_target(image, model, asset, observation, capacity, binding, lim
 
 def calibrated_trial(target, model, observation, ttft_slo_ms):
     source = target.get("calibration_observation")
-    if not source:
+    if not source or target.get("review_blocker") == "review_pid_comparison":
         return None, None
     readings = source["observations"]
     ids = target["gpu_ids"]
@@ -327,7 +327,7 @@ def calibrated_trial(target, model, observation, ttft_slo_ms):
              "kind": "deploy_verify", "performance_required": True, "workload": workload}
     if ttft_slo_ms is not None:
         trial["ttft_slo_ms"] = ttft_slo_ms
-    evidence = {k: v for k, v in template["recommendation_evidence"].items() if k != "calibration_failure"}
+    evidence = {k: v for k, v in template["recommendation_evidence"].items() if k not in {"calibration_failure", "pid_limit_failure"}}
     evidence["calibration"] = {k: source[k] for k in ("task_id", "job_id", "evidence_sha256")}
     return {"topology": "single_gpu" if len(ids) == 1 else "single_node_tp", "engine": target["engine"],
             "basis": "calibrated_trial", "nodes": [{**{k: target[k] for k in ("server_id", "gpu_ids", "model_asset", "image_asset")}, "role": "serve"}],

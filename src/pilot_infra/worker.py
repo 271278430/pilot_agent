@@ -292,9 +292,13 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
         action = job["action"]
         image = getattr(engine, "image", {})
         driver_check = action in {"launch", "rollback"} and (image.get("stack_recipe") or {}).get("minimum_driver")
+        probe_options = {}
+        if action == "calibrate" and grant and grant.get("pid_limit_failure_task_id"):
+            source = service.resources.pid_comparison_source(owner["plan"]["machine_id"], grant["pid_limit_failure_task_id"])
+            probe_options["pid_target"] = source["pid_target"]
         probe = (
             service.resources.transport.observe(
-                service.resources.registry.get(owner["plan"]["machine_id"])
+                service.resources.registry.get(owner["plan"]["machine_id"]), **probe_options
             )
             if image.get("server_id") or driver_check
             else machine_probe()

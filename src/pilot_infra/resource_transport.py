@@ -10,6 +10,7 @@ from contextlib import ExitStack, contextmanager
 
 import paramiko
 
+from .resource_pid import pid_ancestor_paths
 from .resource_probe import probe_machine, probe_program
 from .resource_registry import ResourceVault, fingerprint
 
@@ -205,13 +206,26 @@ class ResourceTransport:
         if not transport.is_authenticated():
             raise paramiko.AuthenticationException("No admitted authentication succeeded")
 
-    def observe(self, server):
+    def observe(self, server, *, pid_target=None):
         if server["connection"]["transport"] == "local":
-            return probe_machine()
+            return probe_machine() if pid_target is None else probe_machine(pid_target=pid_target)
         with self.connect(server) as transport:
             channel = transport.open_session(timeout=10)
             try:
-                channel.exec_command("python3 -c " + shlex.quote(probe_program()))
+                if pid_target is None:
+                    channel.exec_command("python3 -c " + shlex.quote(probe_program()))
+                else:
+                    try:
+                        pid_ancestor_paths(pid_target)
+                    except ValueError:
+                        pid_target = {}
+                    channel.exec_command("python3 -c " + shlex.quote(probe_program(targeted=True)))
+                    try:
+                        channel.settimeout(10)
+                        channel.sendall(json.dumps(pid_target).encode("ascii"))
+                        channel.shutdown_write()
+                    except (OSError, EOFError, paramiko.SSHException):
+                        raise ConnectionFailure({"ready": False, "stage": "probe", "message": "无法提交只读 PID 观测范围"}) from None
                 output = bytearray()
                 deadline = time.monotonic() + 100
                 while time.monotonic() < deadline:
@@ -252,6 +266,8 @@ class ResourceTransport:
                     raise ConnectionFailure(
                         {"ready": False, "stage": "probe", "message": "目标返回的观测格式无法验证"}
                     ) from None
+                if pid_target is not None and not isinstance(result.get("pid_headroom"), dict):
+                    result["pid_headroom"] = {"status": "unavailable", "reason": "missing_pid_observation"}
                 return result
             finally:
                 channel.close()

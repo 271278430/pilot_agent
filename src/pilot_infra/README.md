@@ -170,6 +170,7 @@
 | [remote_operator.py](remote_operator.py) | 按登记节点、镜像和依赖锁定 SGLang 算子模块，核对任务制品与原模块。 |
 | [resource_assessment.py](resource_assessment.py) | Evidence-based capacity analysis, never a grant or an installation claim. |
 | [resource_contracts.py](resource_contracts.py) | Server identity, owner authority and reviewable machine decisions. |
+| [resource_pid.py](resource_pid.py) | 核对历史校准容器、宿主机和 cgroup 祖先，计算当次可用的 PID 余量。 |
 | [resource_probe.py](resource_probe.py) | A fixed read-only probe, runnable locally or through an admitted SSH channel. |
 | [resource_registry.py](resource_registry.py) | Owner-controlled access configuration; never includes plaintext secrets in views. |
 | [resource_service.py](resource_service.py) | Resource decisions and bounded task authority shared by native tools and Web. |

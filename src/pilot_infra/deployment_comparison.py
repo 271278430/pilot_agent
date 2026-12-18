@@ -77,6 +77,11 @@ def approved_environment(db, task_id, plan, observed):
             and proposal["observation_digest"] == observation["digest"] == digest({k: v for k, v in observation.items() if k != "digest"})
             and proposal["decided_at"] <= observed < grant["expires_at"]
             and (not grant["revoked"] or observed <= grant["revoked_at"]), "approval_mismatch")
+    pid_source = (proposal.get("recommendation_evidence") or {}).get("pid_limit_failure")
+    if pid_source or grant.get("pid_limit_failure_sha256"):
+        require(pid_source and grant.get("pid_limit_failure_sha256") == digest(pid_source) and proposal.get("decision_source") == "owner-web"
+                and grant.get("pid_limit_failure_task_id") == pid_source["task_id"]
+                and plan["kind"] == "capacity_calibration" and grant["limits"].get("pid_limit") == 640, "approval_mismatch")
     try:
         check_cpu_affinity(grant["limits"], observation.get("cpu"))
         if uses_mla_pcp(assets["image"], plan.get("serving", {})):

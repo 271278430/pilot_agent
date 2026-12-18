@@ -383,6 +383,7 @@ class DistributedReadiness(Contract):
     model_asset: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,80}$")
     comparison_engine: Literal["sglang", "vllm"] | None = None
     single_node_gpu_count: int | None = Field(default=None, strict=True, ge=1, le=8)
+    calibration_pid_limit: Literal[640] | None = None
     pd_transport: Literal["rdma", "ssh_tcp"] | None = None
     context_length: int | None = Field(default=None, strict=True, ge=512, le=262144)
     input_tokens: int | None = Field(default=None, strict=True, ge=16, le=16384)
@@ -405,7 +406,7 @@ class DistributedReadiness(Contract):
 
         if self.model_asset is None and (self.objective != "resource_efficiency"
                 or any(v is not None for v in (self.pd_transport, self.context_length, self.concurrency, self.ttft_slo_ms, self.comparison_engine,
-                                               self.input_tokens, self.output_tokens, self.single_node_gpu_count))):
+                                               self.input_tokens, self.output_tokens, self.single_node_gpu_count, self.calibration_pid_limit))):
             raise ValueError("筛选部署方案需指定模型资产 ID")
         if self.single_node_gpu_count is not None and self.pd_transport is not None:
             raise ValueError("单节点卡数和跨节点 PD 传输不能同时筛选")
