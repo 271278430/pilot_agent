@@ -75,7 +75,7 @@ def test_short_turns_avoid_unnecessary_models_and_keep_business_help(tmp_path):
                 return rpc("session/events", {"request": {"address": {"kind": "session", "sessionId": session_id},
                                                          "maxMessages": 300}})["records"]
 
-            def turn(session_id, prompt):
+            def turn(session_id, prompt, expected_end="completed"):
                 first = len(records(session_id))
                 start = time.monotonic()
                 rpc("session/prompt", {"request": {"sessionId": session_id, "requestId": uuid.uuid4().hex,
@@ -87,8 +87,11 @@ def test_short_turns_avoid_unnecessary_models_and_keep_business_help(tmp_path):
                         break
                 else:
                     raise AssertionError(f'Turn did not complete: {prompt}')
-                assert any(e['type'] == 'turn/end' and e['data']['reason']['kind'] == 'completed' for e in events)
+                assert any(e['type'] == 'turn/end' and e['data']['reason']['kind'] == expected_end for e in events)
                 assert not any(e['type'] == 'tool/call' for e in events)
+                if expected_end == "error":
+                    assert "401" in json.dumps(events)
+                    return
                 message = next(e['data']['message'] for e in reversed(events) if e['type'] == 'assistant/message')
                 answer = ''.join(b['text'] for b in message['content'] if b['type'] == 'text')
                 return answer, time.monotonic() - start
@@ -133,6 +136,15 @@ def test_short_turns_avoid_unnecessary_models_and_keep_business_help(tmp_path):
             assert diagnostics["stages"]["model_stream"]["counts"]["ok"] == 3
             assert diagnostics["stages"]["model_first_text"]["samples"] >= 1
             assert diagnostics["stages"]["model_first_text"]["p95_ms"] is None
+            model.mode = "unauthorized"
+            before = diagnostics["stages"]["model_stream"]
+            requests_before = len(model.requests)
+            turn(sid, "仅根据给定部署规划计算：Prefill 占用 3 张 GPU，Decode 占用 2 张 GPU，共需几张？只输出阿拉伯数字。", "error")
+            after = rpc("runtime-diagnostics", {}, "pilot-infra-api")["stages"]["model_stream"]
+            assert len(model.requests) == requests_before + 1
+            assert after["counts"]["error"] == before["counts"]["error"] + 1
+            assert after["counts"]["ok"] == before["counts"]["ok"]
+            assert after["samples"] == before["samples"]
         finally:
             client.close()
             if os.name == "nt":

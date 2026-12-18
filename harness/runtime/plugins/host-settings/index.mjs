@@ -164,11 +164,17 @@ export class HostSettings extends Service {
       const reader=response.body.getReader(),decoder=new TextDecoder();let text='',bytes=0
       for(;;){const {done,value}=await reader.read();if(done)break;bytes+=value.byteLength;if(bytes>65536){await reader.cancel();throw new Error('bounded response')};text+=decoder.decode(value,{stream:true})}
       text+=decoder.decode()
-      let data;try{data=JSON.parse(text)}catch{if(response.ok)throw new Error('invalid response')}
+      let data;try{data=JSON.parse(text)}catch{}
       if(!response.ok)return {...result,passed:false,...C.probeFailure(input,response.status,data)}
-      const message=data.choices?.[0]?.message,passed=anthropic?Array.isArray(data.content)&&data.content.some(x=>x?.type==='text'&&typeof x.text==='string'):!!message&&(typeof message.content==='string'||typeof message.reasoning_content==='string')
+      const message=data?.choices?.[0]?.message
+      const valid=anthropic?Array.isArray(data?.content):message&&typeof message==='object'&&!Array.isArray(message)
+      if(!valid)return {...result,passed:false,error_category:'protocol',message:'响应格式不符合所选API协议'}
+      const texts=anthropic?data.content.filter(part=>part?.type==='text').map(part=>part.text):[message.content]
+      const passed=texts.some(value=>typeof value==='string'&&value.trim().length>0)
       const count=v=>Number.isSafeInteger(v)&&v>=0&&v<10000000?v:null
-      return {passed,test_kind:args.test_image?'image-request':'text-request',http_status:response.status,latency_ms:Math.round(performance.now()-begin),usage:{input_tokens:count(anthropic?data.usage?.input_tokens:data.usage?.prompt_tokens),output_tokens:count(anthropic?data.usage?.output_tokens:data.usage?.completion_tokens)},message:passed?args.test_image?'图片请求已被接口接受；不代表识图质量已通过评测':'认证与模型请求成功；仅验证基础连接，工具与业务能力由任务验收':'响应格式不符合所选API协议'}
+      const usage={input_tokens:count(anthropic?data.usage?.input_tokens:data.usage?.prompt_tokens),output_tokens:count(anthropic?data.usage?.output_tokens:data.usage?.completion_tokens)}
+      if(!passed)return {...result,usage,passed:false,error_category:'empty-answer',message:'接口已响应，但未返回可显示的回答。'}
+      return {...result,usage,passed:true,message:args.test_image?'图片请求已被接口接受；不代表识图质量已通过评测':'认证与模型请求成功；仅验证基础连接，工具与业务能力由任务验收'}
     }catch{return {passed:false,latency_ms:Math.round(performance.now()-begin),message:'连接或响应解析失败，请检查网络、地址与服务协议'}}
   }
   async discover(args,signal){

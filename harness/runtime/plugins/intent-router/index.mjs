@@ -644,6 +644,32 @@ export class IntentRouter extends Service{
       return '草稿编号与用户明确指定的编号不一致。'
   }
 }
+export async function* measureModelStream(next,meter,signal){
+  const started=meter?.now()
+  let outcome='interrupted',first=true
+  try{
+    for await(const chunk of next()){
+      if(first&&chunk.type==='text-delta'&&chunk.text){
+        first=false
+        meter?.record('model_first_text',started)
+      }
+      if(chunk.type==='finish'){
+        const kind=chunk.reason?.kind
+        if(kind==='error')outcome='error'
+        if(kind==='aborted')outcome='cancelled'
+        if(['stop','max-tokens','tool-calls'].includes(kind))outcome='ok'
+      }
+      yield chunk
+    }
+  }catch(error){
+    outcome=signal?.aborted?'cancelled':'error'
+    throw error
+  }finally{
+    if(outcome==='interrupted'&&signal?.aborted)outcome='cancelled'
+    meter?.record('model_stream',started,outcome)
+  }
+}
+
 export function apply(ctx,config){
   const router=new IntentRouter(ctx,config)
   const managedRoot=agent=>!agent.session.header.parentSession&&ctx.agentPresets.composedPreset(agent.ctx)==='infra-lead'
@@ -678,18 +704,7 @@ export function apply(ctx,config){
     const route=await router.ensure(agent,options.signal,{provider:options.provider,model:options.model,reasoningEffort:options.reasoningEffort})
     const notice=boundaryNotice(route)
     if(notice!==null){yield* fixedReply(notice,options.signal);return}
-    const meter=ctx.pilotWorkspace.diagnostics,started=meter?.now()
-    let outcome='interrupted',first=false
-    try {
-      for await(const chunk of next()) {
-        if(!first&&chunk.type==='text-delta'&&chunk.text){first=true;meter?.record('model_first_text',started)}
-        yield chunk
-      }
-      outcome=options.signal?.aborted?'cancelled':'ok'
-    } catch(error) {
-      outcome=options.signal?.aborted?'cancelled':'error'
-      throw error
-    } finally {meter?.record('model_stream',started,outcome)}
+    yield* measureModelStream(next,ctx.pilotWorkspace.diagnostics,options.signal)
   },{prepend:true})
   return router
 }

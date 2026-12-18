@@ -1489,6 +1489,7 @@
   "图片请求已被接口接受；不代表识图质量已通过评测": "The provider accepted the image request. This test checks image input support.",
   "推理方式无效": "Invalid reasoning mode.",
   "响应格式不符合所选API协议": "The response format does not match the selected API.",
+  "接口已响应，但未返回可显示的回答。": "The provider responded without a visible answer.",
   "新地址需要确认使用旧Key，或填写新的Key": "Confirm use of the saved key for the new address, or enter a new key.",
   "已达到平台使用上限，请在平台查看额度恢复时间。": "Usage limit reached. Check the provider for the quota reset time.",
   "已达到套餐每周或每月使用上限。": "Your weekly or monthly plan limit has been reached.",

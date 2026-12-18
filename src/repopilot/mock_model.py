@@ -25,12 +25,15 @@ class ScriptedModel:
                 tools = body.get("tools", [])
                 last_content = str(body.get("messages", [{}])[-1].get("content", ""))
                 is_summary = not tools or last_content.startswith("You are now acting as a compaction engine")
-                if owner.mode == "rate_limit" and len(owner.requests) == 1:
-                    self.send_response(429)
+                if owner.mode == "unauthorized" or (owner.mode == "rate_limit" and len(owner.requests) == 1):
+                    unauthorized = owner.mode == "unauthorized"
+                    self.send_response(401 if unauthorized else 429)
                     self.send_header("Content-Type", "application/json")
-                    self.send_header("Retry-After", "0")
+                    if not unauthorized:
+                        self.send_header("Retry-After", "0")
                     self.end_headers()
-                    self.wfile.write(b'{"error":{"message":"scripted rate limit","type":"rate_limit"}}')
+                    error = "invalid_api_key" if unauthorized else "rate_limit"
+                    self.wfile.write(json.dumps({"error": {"message": "scripted " + error, "type": error}}).encode())
                     return
                 if responder is not None:
                     action = responder(body)

@@ -13,6 +13,12 @@ window.__ModuleLoader__.load({id:'@pilot/host-settings',factory:require=>{
  const capacity=n=>n>=1000000?Math.round(n/100000)/10+'M':n>=1000?Math.round(n/1000)+'K':String(n)
  const providerName=p=>p.base_url===emptyUrl?T('待配置模型'):p.display_name
  const effortLabel=(level,fallback)=>({off:T('关闭'),minimal:T('最低'),low:T('低'),medium:T('中'),high:T('高'),xhigh:T('最高'),max:T('最高'),ultra:T('最高')})[level]??fallback??level??T('默认')
+ function probeResult(probe){
+  const prefix=probe.error_category==='empty-answer'?'':probe.passed?T('连接通过：'):T('连接未通过：')
+  const status=probe.http_status?' · HTTP '+probe.http_status:''
+  const code=probe.provider_code?T(' · 平台码 ')+probe.provider_code:''
+  return h('p',{role:probe.passed?'status':'alert',className:probe.passed?'pilot-model-note':'pilot-model-error'},prefix+T(probe.message)+status+code)
+ }
  function apply(ctx){locale = ctx.locale;
   const rpc=async(op,payload={})=>{const r=await ctx.connection.rpc.call('/pilot-host-settings-api',op,payload);if(!r.ok)throw new Error(r.error.message);return r.value}
   function ModelPage(){useLocale();
@@ -97,7 +103,7 @@ window.__ModuleLoader__.load({id:'@pilot/host-settings',factory:require=>{
       h('div',{className:'pilot-model-list'},groupModels.length?groupModels.map(m=>h('div',{className:'pilot-model-row',key:m.config_id},
        h('div',{className:'pilot-model-row-name'},h('strong',null,m.display_name??m.model_id),h('span',{className:'pilot-model-badge'},capacity(m.context_window)),m.vision&&h('span',{className:'pilot-model-badge'},T('视觉')),m.config_id===defaultId&&h('span',{className:'pilot-model-badge'},T('默认'))),
        h('div',{className:'pilot-model-row-actions'},h('button',{type:'button','aria-label':T('测试 ')+m.display_name,disabled:busy||!ready||changedProvider||changedModel,onClick:()=>act('test-model',modelPayload(modelDraft(m)))},'↗'),h('button',{type:'button','aria-label':T('编辑 ')+m.display_name,disabled:busy||changedProvider||changedModel,onClick:()=>editModel(m)},'✎'),h('label',{className:'pilot-switch','aria-label':T('启用 ')+m.display_name},h('input',{type:'checkbox',role:'switch',checked:m.enabled,disabled:busy||changedProvider||changedModel||m.config_id===defaultId,onChange:e=>act('save',{section:'model',...modelPayload({...modelDraft(m),enabled:e.target.checked})},'row-model')}),h('span',null))))):h('p',{className:'pilot-empty-models'},T('尚未添加模型。保存连接后可添加或读取模型列表。'))),
-      probe&&!editing&&h('p',{role:probe.passed?'status':'alert',className:probe.passed?'pilot-model-note':'pilot-model-error'},(probe.passed?T('连接通过：'):T('连接未通过：'))+T(probe.message)),
+      probe&&!editing&&probeResult(probe),
       editing&&model&&h('div',{className:'pilot-dialog-backdrop'},h('section',{ref:dialog,tabIndex:-1,className:'pilot-model-dialog',role:'dialog','aria-modal':'true','aria-label':savedModel?.setup_required||!savedModel?T('添加模型'):T('编辑模型')},
        h('div',{className:'pilot-dialog-head'},h('h3',null,savedModel?.setup_required||!savedModel?T('添加模型'):T('编辑模型')),button(T('关闭'),closeEditor)),
        modelField(T('显示名称'),'display_name'),modelField(T('模型 ID'),'model_id'),
@@ -107,7 +113,7 @@ window.__ModuleLoader__.load({id:'@pilot/host-settings',factory:require=>{
        h('label',{className:'pilot-check'},h('input',{type:'checkbox',checked:model.enabled,disabled:busy||model.config_id===defaultId,onChange:e=>setModel({...model,enabled:e.target.checked})}),T('启用模型')),
        h('p',{className:'pilot-model-hint'},T('模型 ID 原样发送给服务商；图片和容量请按模型文档确认。')),
        error&&h('p',{role:'alert',className:'pilot-model-error'},T(error)),
-       probe&&h('p',{role:probe.passed?'status':'alert',className:probe.passed?'pilot-model-note':'pilot-model-error'},(probe.passed?T('连接通过：'):T('连接未通过：'))+T(probe.message)+(probe.http_status?' · HTTP '+probe.http_status:'')+(probe.provider_code?T(' · 平台码 ')+probe.provider_code:'')),
+       probe&&probeResult(probe),
        h('div',{className:'pilot-dialog-actions'},button(T('测试连接'),()=>act('test-model',modelPayload(model)),!ready||changedProvider),button(T('测试图片'),()=>act('test-model',{...modelPayload(model),test_image:true}),!ready||changedProvider||!model.vision),button(T('保存模型'),()=>act('save',{section:'model',...modelPayload(model)},'model'),!ready||changedProvider,'pilot-primary'),
         button(T('设为默认'),()=>act('save',{section:'default-model',config_id:model.config_id}),changedModel||!savedModel||!model.enabled||model.config_id===defaultId),button(T('删除模型'),()=>act('save',{section:'remove-model',config_id:model.config_id},'model'),changedModel||!savedModel||model.config_id===defaultId)))))))
   }

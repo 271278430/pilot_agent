@@ -64,8 +64,24 @@ test('a model row tests, edits and toggles the selected model through the shared
 test('failed probes remain visible and do not save or synchronize settings',async()=>{
  const f=fixture(op=>op==='test-model'?{ok:true,value:{passed:false,http_status:403,provider_code:'1220',message:'此 Key 无权访问当前 API',latency_ms:10}}:{ok:true,value:view()})
  f.render();await settle();let t=f.render();await aria(t,'测试 Alpha').props.onClick();t=f.render();assert.match(text(t),/连接未通过/);assert.match(text(t),/无权访问/)
+ assert.match(text(t),/HTTP 403/);assert.match(text(t),/1220/)
  assert.equal(f.calls.filter(c=>c.op==='save'||c.op==='sync').length,0)
  await aria(t,'编辑 Alpha').props.onClick();t=f.render();assert.doesNotMatch(text(t),/连接未通过/)
+})
+test('a successful HTTP response with no answer is reported from the row and editor',async()=>{
+ const reply={passed:false,http_status:200,error_category:'empty-answer',message:'接口已响应，但未返回可显示的回答。'}
+ const f=fixture(op=>({ok:true,value:op==='test-model'?reply:view()}))
+ f.render();await settle();let tree=f.render()
+ await aria(tree,'测试 Alpha').props.onClick()
+ for(const surface of ['row','editor']){
+  tree=f.render()
+  if(surface==='editor'){
+   await aria(tree,'编辑 Alpha').props.onClick();tree=f.render()
+   await buttons(tree,'测试连接')[0].props.onClick();tree=f.render()
+  }
+  assert.match(text(tree),/未返回可显示的回答。 · HTTP 200/)
+  assert.doesNotMatch(text(tree),/连接通过|连接未通过/)
+ }
 })
 test('new model capacity warns when the native compaction policy needs restart',async()=>{
  const f=fixture(()=>({ok:true,value:{...view(),compaction_restart_required:true}}));f.render();await settle();assert.match(text(f.render()),/重启 Pilot.*上下文压缩预算/)

@@ -146,6 +146,36 @@ test('multiple routes retain independent credentials, Session choice and explici
  }finally{await f.close()}
 })
 
+test('a provider probe requires visible answer text in the selected protocol',async()=>{
+ const f=await fixture(),original=globalThis.fetch
+ try{
+  for(const [protocol,bodies] of [
+   ['openai-completions',[
+    [{choices:[{message:{content:'  ',reasoning_content:'private reasoning'}}]},false],
+    [{choices:[{message:{content:null,reasoning_content:'private reasoning'}}]},false],
+    [{choices:[{message:{content:'OK',reasoning_content:'private reasoning'}}]},true],
+   ]],
+   ['anthropic-messages',[
+    [{content:[{type:'thinking',thinking:'private reasoning'},{type:'text',text:'  '}]},false],
+    [{content:[{type:'text',text:''},{type:'text',text:'OK'}]},true],
+   ]],
+  ]){
+   const view=(await f.call('view')).value
+   const provider={id:'apps',display_name:'Fixture',base_url:'https://fixture.invalid/v1',auth_required:true,confirm_saved_key:true,protocol}
+   const saved=await f.call('save',{section:'provider',provider,expected_revision:view.revision})
+   assert(saved.ok)
+   for(const [body,expected] of bodies){
+    globalThis.fetch=async()=>Response.json(body)
+    const result=(await f.call('test-model',{provider_id:'apps',model:model()})).value
+    assert.equal(result.http_status,200)
+    assert.equal(result.passed,expected)
+    if(!expected)assert.equal(result.error_category,'empty-answer')
+    assert.doesNotMatch(JSON.stringify(result),/private reasoning/)
+   }
+  }
+ }finally{globalThis.fetch=original;await f.close()}
+})
+
 test('legacy migration preserves Key references and has no silent vision assumption',async()=>{
  const f=await fixture();try{
   const m={...model(),credential_ref:'REPOPILOT_API_KEY',credential_file:join(f.root,'.local/.credentials.yaml')}
