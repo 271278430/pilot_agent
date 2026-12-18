@@ -302,7 +302,6 @@ FILES = {
     "deployment_knowledge.py": "按平台、物理节点、模型与镜像查询资料和已结算的导入探测，标出失效条件。",
     "test_deployment_knowledge.py": "覆盖平台隔离、环境变化、反例取代旧证据及未知平台的通用验证流程。",
     "test_deployment_advice.py": "验证登记资源选型、单机资源申请、不同引擎的显存参数与证据不足时的处理。",
-    "test_operator_experiment.py": "验证服务热点、算子候选、独立复测与回滚，覆盖 BF16 RMSNorm 的无权重接口、设备调用归属和远端只读制品。",
     "pd_recommend.py": "核对登记模型、节点身份、镜像和观测，汇总部署建议与已有 PD 实验证据。",
     "pd_sandbox.py": "从节点登记确定容器挂载、写入额度和专属目录，核对远程实际文件系统。",
     "read-pool.mjs": "有界领域读取进程池；操作白名单、取消、超时与异常处理。",

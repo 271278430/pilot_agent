@@ -574,7 +574,13 @@ def validated_operator(db, build_id, task, image):
 
 
 def review_profile(infra, db, task, job, build_id):
-    from .deployment_comparison import Incomparable, approved_environment, read_artifact, read_result, require
+    from .deployment_comparison import (
+        Incomparable,
+        approved_environment,
+        read_artifact,
+        read_result,
+        require,
+    )
     from .remote_engine import node_operation_id
 
     tid = task["id"]
