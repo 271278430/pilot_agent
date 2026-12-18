@@ -507,7 +507,7 @@ window.__ModuleLoader__.load({
           const status=active?T('已登记为实验'):p.status==='retired'?T('实验登记已退役'):assetStates[p.status]??p.status
           return h('section',{key:p.id,className:'infra-card'},h('h3',null,asset?payload.label:payload.recipe.label),
             h('p',null,asset?payload.server_id+' · '+payload.source.location:payload.recipe.platform+' / '+payload.recipe.engine+' · '+payload.recipe.evidence_note),
-            h('p',{className:'infra-meta'},T('状态 '),status),
+            h('p',{className:'infra-meta'},T('状态 '),status,p.proposed_by==='owner'?' · '+T('所有者拟案'):''),
             h('details',null,h('summary',null,T('审阅完整登记条件')),h('pre',null,JSON.stringify(payload,null,2))),
             (pending||registering)&&h('div',{className:'infra-actions'},
               (pending||!experiment)&&btn(T('批准并登记'),()=>approve('register'),busy,true),
@@ -616,7 +616,7 @@ window.__ModuleLoader__.load({
                 a.operation_id&&btn(T('核对原准备操作'),()=>act('refresh',{operation_id:a.operation_id}),busy),a.operation_id&&btn(T('请求取消原操作'),()=>act('cancel',{operation_id:a.operation_id}),busy),
                 a.kind==='model'&&operation?.status==='unknown'&&btn(T('核对已退出的下载任务'),()=>act('reconcile',{operation_id:a.operation_id}),busy),a.kind==='model'&&btn(T('匹配兼容栈'),async()=>{const v=await act('match',{server_id:a.server_id,asset_id:a.asset_id,capabilities:['chat','completions']});if(v)setMatches(v)},busy)))
             })),
-          (data.proposals??[]).length>0&&h('section',{className:'infra-card'},h('h3',null,T('智能体登记提案')),...data.proposals.map(proposalCard)),
+          (data.proposals??[]).length>0&&h('section',{className:'infra-card'},h('h3',null,T('登记提案')),...data.proposals.map(proposalCard)),
           matches&&h('section',{className:'infra-card'},h('h3',null,T('当前节点兼容候选')),...matches.candidates.map(c=>h('section',{key:c.id},h('strong',null,c.label+' · '+(c.matched?T('硬约束匹配'):T('未满足条件'))+' · '+(c.verification==='historical_runtime'?T('同类任务已有验收证据'):T('仅资料声明支持'))),h('p',null,[...c.reasons,...c.unknown,c.note].join('；')),h('a',{href:c.evidence_url,target:'_blank',rel:'noreferrer'},T('支持资料'))))),
           data.stacks.length>0&&h('section',{className:'infra-card'},h('h3',null,T('兼容栈登记')),...data.stacks.map(s=>h('section',{key:s.recipe.id},h('strong',null,s.recipe.label+' · '+s.recipe.platform+' / '+s.recipe.engine),h('p',null,s.recipe.evidence_note),btn(T('编辑兼容栈'),()=>setRecipe({expected_revision:s.revision,recipe:s.recipe}),busy)))),
           data.operations.length>0&&h('section',{className:'infra-card'},h('h3',null,T('下载与核验操作')),...data.operations.map(o=>{

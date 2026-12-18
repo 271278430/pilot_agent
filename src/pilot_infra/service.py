@@ -1922,6 +1922,14 @@ class InfraService:
             from .asset_service import AssetService
 
             fleet = AssetService(self.root)
+            if endpoint == "asset-propose-registration":
+                from .fleet_contracts import OwnerRegistrationDraft
+
+                if not re.fullmatch(r"[a-zA-Z0-9_-]{1,120}", session_id or ""):
+                    raise ValueError("请从已启用审阅执行的原根会话提交登记草案。")
+                request = OwnerRegistrationDraft.model_validate(args)
+                draft = fleet.propose(request.kind, request.registration, session_id, owner_draft=True)
+                return {key: draft[key] for key in ("id", "kind", "digest", "status")}
             handlers = {
                 "asset-catalog": lambda _: fleet.catalog(),
                 "asset-save": fleet.save,

@@ -115,6 +115,11 @@ export function apply(ctx) {
       }
       return bridge(endpoint,id,args,signal)
     }
+    if (endpoint==='asset-propose-registration'){
+      if(typeof id!=='string'||!id||!await canTestCurrentService(await resolveAgent(id),signal))
+        throw new Error('请从已启用审阅执行的原根会话提交登记草案。')
+      return bridge(endpoint,id,args,signal)
+    }
     if (endpoint.startsWith('asset-') || endpoint==='resource-executor') {
       const run=()=>bridge(endpoint,'',args,signal)
       return ['resource-executor','asset-executor-cleanup','asset-prepare'].includes(endpoint)?ctx.pilotHostSettings.withResourceOperation(run):run()

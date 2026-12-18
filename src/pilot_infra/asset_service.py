@@ -1368,8 +1368,8 @@ class AssetService:
             "node_readiness": full["node_readiness"],
         }
 
-    def propose(self, kind, args, root_session):
-        if kind == "asset" and (args.get("source") or {}).get("kind") == "node_model":
+    def propose(self, kind, args, root_session, *, owner_draft=False):
+        if not owner_draft and kind == "asset" and (args.get("source") or {}).get("kind") == "node_model":
             from .fleet_contracts import AssetProposal
 
             selected = AssetProposal.model_validate(args)
@@ -1386,6 +1386,8 @@ class AssetService:
         request_id = value.get("request_id") or digest(
             {"root": root_session, "kind": kind, "value": value}
         )
+        if owner_draft and value["expected_revision"] != 0:
+            raise ValueError("所有者登记草案需要新的登记编号和初始版本。")
         with self.registry.db() as db:
             db.execute("BEGIN IMMEDIATE")
             old = db.execute(
@@ -1396,7 +1398,12 @@ class AssetService:
                 if proposal["root_session"] != root_session or proposal["payload"] != value:
                     raise ValueError("登记提案请求冲突")
                 return proposal
-            self.require_available_registration(db, kind, value["asset_id"] if kind == "asset" else value["recipe"]["id"])
+            identity = value["asset_id"] if kind == "asset" else value["recipe"]["id"]
+            if owner_draft:
+                table = "fleet_assets" if kind == "asset" else "fleet_stacks"
+                if db.execute(f"SELECT 1 FROM {table} WHERE id=?", (identity,)).fetchone():
+                    raise ValueError("所有者登记草案需要新的登记编号和初始版本。")
+            self.require_available_registration(db, kind, identity)
             if kind == "asset" and value.get("stack_id"):
                 self.require_available_registration(db, "stack", value["stack_id"])
             proposal = {
@@ -1406,6 +1413,7 @@ class AssetService:
                 "payload": value,
                 "digest": digest(value),
                 "status": "pending",
+                **({"proposed_by": "owner"} if owner_draft else {}),
             }
             db.execute(
                 "INSERT INTO fleet_proposals VALUES(?,?,?,?)",
