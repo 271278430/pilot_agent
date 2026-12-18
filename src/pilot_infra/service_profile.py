@@ -436,9 +436,11 @@ def profile_service(engine, identity, guard, workload, vocabulary):
     directory = artifact_path(state / name)
     directory.mkdir(mode=0o700)
     receipt = artifact_path(base / (name + ".json"))
+    modules = profiled_modules(engine.candidate)
+    capture = {"record_shapes": True, "with_stack": bool(modules)}
     descriptor = {"job_id": job, "task_id": engine.task["id"], "candidate_id": engine.candidate["id"],
                   "candidate_digest": engine.candidate["digest"], "container_id": identity["container_id"],
-                  "started_at": identity["started_at"], "directory": name}
+                  "started_at": identity["started_at"], "directory": name, "requested_capture": capture}
     scope = None
     if remote:
         scope = {k: descriptor[k] for k in ("job_id", "task_id", "candidate_digest", "container_id", "started_at")}
@@ -448,7 +450,7 @@ def profile_service(engine, identity, guard, workload, vocabulary):
     guard.check()
     length = workload["input_lengths"][0]
     payload = benchmark.payload(engine.performance_payload(length, workload), length, workload, "service-profile", vocabulary)
-    control = {"output_dir": "/pilot-profile/" + job if remote else "/state/" + name, "activities": ["CPU", "GPU"], "record_shapes": True, "with_stack": True}
+    control = {"output_dir": "/pilot-profile/" + job if remote else "/state/" + name, "activities": ["CPU", "GPU"], **capture}
     endpoint = engine.endpoint()
     if engine.verify_identity() != identity:
         raise ValueError("Service changed before profiling")
@@ -489,7 +491,7 @@ def profile_service(engine, identity, guard, workload, vocabulary):
             except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
                 return trace_failure(descriptor, remote, "download", exc)
     try:
-        traces = collect_traces(directory, profiled_modules(engine.candidate), remote=remote)
+        traces = collect_traces(directory, modules, remote=remote)
         if remote and not public_trace_labels(traces):
             raise TraceEvidenceError("unsupported_labels", "Unsupported remote service trace labels")
     except (OSError, ValueError, EOFError, RecursionError, zlib.error) as exc:
@@ -558,6 +560,12 @@ def review_profile(infra, db, task, job, build_id):
     stopped = json.loads(read_artifact(artifact_path(receipt), 16384))
     binding = ("job_id", "task_id", "candidate_id", "candidate_digest", "container_id", "started_at", "directory")
     expected = {**{k: profile[k] for k in binding}, "status": "stopped"}
+    if "requested_capture" in profile:
+        capture = profile["requested_capture"]
+        require(isinstance(capture, dict) and set(capture) == {"record_shapes", "with_stack"}
+                and capture["record_shapes"] is True and capture["with_stack"] is bool(profiled_modules(candidate)),
+                "profile_capture_mismatch")
+        expected["requested_capture"] = capture
     remote = identity["runtime"] == "remote-docker"
     if remote:
         require(not build_id or candidate.get("engine_source", {}).get("profile", {}).get("backend") == "sglang-node-module",
@@ -634,6 +642,8 @@ def review_profile(infra, db, task, job, build_id):
     answer = {"task_id": tid, "job_id": job, "candidate_id": candidate["id"], "status": "verified_service_profile",
               "request_id": sample["client_request_id"], "engine_request_id": ids.pop(), "scope": "service_window", "traces": traces,
               "service_gain": "requires_paired_inference_runs"}
+    if "requested_capture" in profile:
+        answer["requested_capture"] = profile["requested_capture"]
     platform = image.get("platform") or (image.get("stack_recipe") or {}).get("platform")
     if platform in {"cuda", "musa"}:
         templates = [MUSA_BF16_RMS if platform == "musa" else "rmsnorm_bf16_cuda"]

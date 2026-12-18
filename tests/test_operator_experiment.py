@@ -428,6 +428,7 @@ def test_registered_sglang_profile_rechecks_approval_launch_and_private_chunks(t
         patch.setattr(domain.infra.assets, "read", lambda: {})
         assert inspect() == report
     assert report["status"] == "verified_service_profile" and report["traces"][0]["summary"]["top"][0]["name"] == "norm"
+    assert report["requested_capture"] == {"record_shapes": True, "with_stack": False}
     assert report["service_gain"] == "requires_paired_inference_runs" and "/internal" not in json.dumps(report)
     with pytest.raises(ValueError, match="remote_operator_artifact_unavailable"):
         domain.infra.dispatch("optimization-inspect", "", "owner", {**inspection, "operator_build_task_id": "c" * 32})
@@ -436,6 +437,9 @@ def test_registered_sglang_profile_rechecks_approval_launch_and_private_chunks(t
     original = receipt.read_bytes()
     value = json.loads(original)
     assert value["workspace_cleaned"] is True and value["files"] == files
+    receipt.write_text(json.dumps({**value, "requested_capture": {"record_shapes": True, "with_stack": True}}))
+    with pytest.raises(ValueError, match="profile_cleanup_unverified"):
+        inspect()
     receipt.write_text(json.dumps({**value, "workspace_cleaned": False}))
     with pytest.raises(ValueError, match="profile_cleanup_unverified"):
         inspect()
@@ -780,10 +784,11 @@ def test_remote_profile_discards_unverified_bytes_and_preserves_uncertain_contro
         assert "workspace_cleaned" not in json.loads(receipt.read_bytes())
 
 
-@pytest.mark.parametrize(("start_code", "stop_code", "export_delay"), [
-    (200, 200, 0), (200, 200, 5.25), (200, 503, 0), (503, 200, 0), (409, 200, 0),
+@pytest.mark.parametrize(("start_code", "stop_code", "export_delay", "module"), [
+    (200, 200, 0, False), (200, 200, 0, True), (200, 200, 5.25, False), (200, 503, 0, False),
+    (503, 200, 0, False), (409, 200, 0, False),
 ])
-def test_profile_control_request_trace_and_unknown_cleanup(tmp_path, start_code, stop_code, export_delay):
+def test_profile_control_request_trace_and_unknown_cleanup(tmp_path, start_code, stop_code, export_delay, module):
     import time
 
     from pilot_infra.service_profile import ProfileRecoveryRequired, profile_service
@@ -796,6 +801,7 @@ def test_profile_control_request_trace_and_unknown_cleanup(tmp_path, start_code,
             if self.path == "/start_profile":
                 args = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 assert args["record_shapes"] is True
+                assert args["with_stack"] is module and args["activities"] == ["CPU", "GPU"]
                 (tmp_path / args["output_dir"].split("/")[-1] / "rank.json").write_text(json.dumps(trace))
             elif self.path == "/stop_profile":
                 time.sleep(export_delay)
@@ -812,6 +818,8 @@ def test_profile_control_request_trace_and_unknown_cleanup(tmp_path, start_code,
                 paths=lambda: (tmp_path, tmp_path, None), verify_identity=lambda: identity,
                 performance_payload=lambda *args: {}, endpoint=lambda: f"http://127.0.0.1:{server.server_port}",
                 request=lambda *args, **kwargs: {"ok": True, "client_request_id": uuid.uuid4().hex, "input_tokens": 16, "output_tokens": 8})
+        if module:
+            engine.candidate["engine_source"] = {"profile": {"backend": "sglang-node-module", "module": "operators/norm.py"}}
         try:
             workload = {"input_lengths": [16], "max_new_tokens": 8, "timeout_seconds": 10}
             if start_code == 409:
@@ -821,6 +829,7 @@ def test_profile_control_request_trace_and_unknown_cleanup(tmp_path, start_code,
             elif start_code == stop_code == 200:
                 result = profile_service(engine, identity, SimpleNamespace(check=lambda: None), workload, 80)
                 assert result["status"] == "captured" and result["traces"][0]["summary"]["top"][0]["name"] == "actual-kernel"
+                assert result["requested_capture"] == {"record_shapes": True, "with_stack": module}
             else:
                 with pytest.raises(ProfileRecoveryRequired) as failure:
                     profile_service(engine, identity, SimpleNamespace(check=lambda: None), workload, 80)
