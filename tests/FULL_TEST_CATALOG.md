@@ -122,7 +122,7 @@ Python 测试脚本：166；Node 测试脚本：24；辅助脚本：11。
 - [test_pd_site_gateway_enrollment.py](test_pd_site_gateway_enrollment.py)：7 个测试定义；Verify fixed DP gateway enrollment, role source installation and engine startup guards.
 - [test_pd_site_gateway_linux.py](test_pd_site_gateway_linux.py)：1 个测试定义
 - [test_pd_site_gateway_receipt.py](test_pd_site_gateway_receipt.py)：1 个测试定义
-- [test_pd_site_gateway_ssh.py](test_pd_site_gateway_ssh.py)：1 个测试定义
+- [test_pd_site_gateway_ssh.py](test_pd_site_gateway_ssh.py)：2 个测试定义
 - [test_pd_site_lane.py](test_pd_site_lane.py)：4 个测试定义；Bind the CPU echo to a reviewed task, two original carriers and both byte directions.
 - [test_pd_site_model_elf.py](test_pd_site_model_elf.py)：7 个测试定义
 - [test_pd_site_observer.py](test_pd_site_observer.py)：12 个测试定义；Exercise the observer RPC against local enrollments and its original capture.
