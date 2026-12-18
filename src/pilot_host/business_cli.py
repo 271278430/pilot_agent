@@ -110,7 +110,12 @@ def run(parser, argv):
         from pilot_infra.service import InfraService
 
         options = {key for key, value in vars(args).items() if value is not None} - {"root", "category", "action"}
-        if args.action == "register-operator" and options == {"file"}:
+        if args.action == "launch-baseline" and options == {"file"}:
+            from pilot_host.owner_rpc import owner_request
+
+            payload = json.loads(args.file.read_text(encoding="utf-8-sig"))
+            result = owner_request(args.root, "pilot-infra-api", "launch-reviewed-baseline", payload, timeout=180)
+        elif args.action == "register-operator" and options == {"file"}:
             from pilot_infra.remote_operator import register
 
             result = register(InfraService(args.root, spawn_jobs=False), json.loads(args.file.read_text(encoding="utf-8-sig")))
@@ -128,7 +133,7 @@ def run(parser, argv):
         elif args.action == "show-comparison" and options == {"review_digest"}:
             result = InfraService(args.root).dispatch("layout-decision-get", "", "owner", {"id": args.review_digest})
         else:
-            parser.error("Use deployment compare --baseline-job ID --candidate-job ID, calibration-status --task-id ID, "
+            parser.error("Use deployment launch-baseline --file REQUEST, compare --baseline-job ID --candidate-job ID, calibration-status --task-id ID, "
                          "save-comparison --file QUERY --review-digest SHA, saved-comparisons or show-comparison --review-digest SHA")
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return

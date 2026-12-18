@@ -4937,7 +4937,7 @@ window.__ModuleLoader__.load({
       }
       function Task({ view, sessionId, busy, run, edit, evidence, openChat,assets={},tasks=[] }) {useLocale();
         const {task:t,candidates,budget}=view,s=t.state,p=t.plan
-        const actions=assets.ready===false?view.actions.filter(a=>!['start','resume','edit','test-current-service'].includes(a)):view.actions
+        const actions=assets.ready===false?view.actions.filter(a=>!['start','resume','edit','test-current-service','launch-reviewed-baseline'].includes(a)):view.actions
         const [quota,setQuota]=useState(budget.max_tokens??'')
         useEffect(()=>setQuota(budget.max_tokens??''),[budget.max_tokens])
         const binding=acceptanceBinding(view,sessionId),receipt=view.current_acceptance
@@ -4980,6 +4980,7 @@ window.__ModuleLoader__.load({
             h('ol',{className:'infra-journey','aria-label':T('任务交付流程')},...[T('确认方案'),T('执行与诊断'),T('独立验收'),T('交付报告')].map((label,i)=>h('li',{key:label,'aria-current':i===stage?'step':undefined,className:i===stage?'infra-current':''},label))),
             h('p',{className:'infra-meta'},s.status==='draft'?T('下一步：核对下面的方案；需要变更可编辑或回到对话。点击开始后才执行。'):s.status==='cancelled'&&!hasExecution?T('草稿已撤销，保留方案记录。新需求请在新会话或手动表单中创建。'):s.status==='completed'?T('当前任务已交付，可下载报告；用完停止自有服务。'):canTest?T('可按已批准方案验收当前服务，对话保持暂停。'):s.active_job&&s.status==='paused'?T('对话已暂停，可在本任务中查看当前作业的进度和结果。'):s.active_job?T('程序正在执行有界作业，结果结算后会回到任务对话。'):T('查看当前阶段和证据；暂停或失败时核对原因后继续。')),
             h('div',{className:'infra-actions'},...actions.filter(a=>labels[a]).map(a=>btn(a==='cancel'&&s.status==='draft'?T('撤销草稿'):labels[a],()=>run(a,{request_id:crypto.randomUUID(),expected_revision:t.revision}),busy,a==='start'||a==='resume')),
+              actions.includes('launch-reviewed-baseline')&&btn(T('启动已审批基线'),()=>run('launch-reviewed-baseline',{request_id:'baseline-'+t.id+'-'+t.revision,expected_revision:t.revision}),busy),
               canTest&&btn(T('验收当前服务'),()=>run('test-current-service',{candidate_id:view.service_candidate,launch_job_id:view.service_launch_job_id}),busy),
               actions.includes('edit')&&btn(T('编辑方案'),edit,busy),btn(T('回到任务对话'),openChat,busy),actions.includes('report')&&btn(T('下载验收报告'),()=>run('report',{}),busy))),
           view.request_routing?.origin==='human'&&view.request_routing?.source!=='pending'&&h('details',{className:'infra-card'},

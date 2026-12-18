@@ -456,6 +456,23 @@ class RemoteEngine(SGLangEngine):
             self.call("cancel", {"operation_id": original})
         return self.operation("stop", extra={"expected_launch": original or ""})
 
+    def recover_reviewed_launch(self):
+        original = node_operation_id(self.task["_operation_id"], "launch")
+        pinned = self.task.get("_baseline_worker_sha256")
+        if (not pinned or (self.executor.get("probe") or {}).get("worker_sha256") != pinned
+                or self.call("probe", {}).get("worker_sha256") != pinned):
+            raise ValueError("原节点执行器无法按启动代次回收此基线。")
+        row = self.call("lookup", {"operation_id": original})
+        if row:
+            scope = row.get("request") or {}
+            if (scope.get("task_id") != self.task["id"] or scope.get("action") != "launch"
+                    or (scope.get("candidate") or {}).get("digest") != self.candidate["digest"]):
+                raise ValueError("此基线恢复操作必须与原启动作业一致。")
+            self.call("cancel", {"operation_id": original})
+        elif time.time() < self.task["_execution_deadline_epoch"]:
+            raise ValueError("节点尚无原启动记录，请在原租期结束后再次核对。")
+        return self.operation("stop", extra={"expected_launch": original})
+
     def logs(self):
         return self.call("logs", {"task_id": self.task["id"]})["text"]
 

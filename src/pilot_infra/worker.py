@@ -239,7 +239,7 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
         c for c in owner["state"]["candidates"] if c["id"] == job["data"]["candidate_id"]
     )
     engine = None
-    if worker_pid and job["action"] == "calibrate":
+    if worker_pid and (job["action"] == "calibrate" or job["data"].get("owner_baseline_request_id")):
         store.start_operation(operation_id, worker_pid=worker_pid)
     else:
         store.start_operation(operation_id)
