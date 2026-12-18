@@ -192,3 +192,23 @@ def test_two_authenticated_ssh_services_forward_and_fence_the_original_tcp_strea
             with pytest.raises(OSError):
                 socket.create_connection(("127.0.0.1", proxies[role]), timeout=0.5)
         worker.join(5)
+
+
+def test_gateway_releases_the_listener_before_the_observer_receives_the_seal():
+    observed = []
+
+    def observe(event):
+        with socket.socket() as replacement:
+            replacement.bind(endpoint)
+            replacement.listen()
+        observed.append(event)
+
+    ports = {"decode": [{"data": ("127.0.0.1", 0)}]}
+    gateway = SocketGateway("prefill", ports, observe)
+    try:
+        gateway.listen()
+        endpoint = gateway.listeners[0].getsockname()
+        gateway.seal()
+        assert observed == [{"kind": "seal"}]
+    finally:
+        gateway.close()

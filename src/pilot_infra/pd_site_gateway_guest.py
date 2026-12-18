@@ -27,6 +27,7 @@ class SocketGateway:
         self.waiting = {}
         self.ids = set()
         self.listeners = []
+        self.accept_threads = []
         self.closed = threading.Event()
         self.failed = False
         self.lock = threading.RLock()
@@ -46,14 +47,19 @@ class SocketGateway:
 
     def listen(self):
         try:
-            for rank, ports in enumerate(self.ports[self.peer]):
-                for service, endpoint in ports.items():
-                    sock = socket.socket()
-                    self.listeners.append(sock)
-                    sock.bind(tuple(endpoint))
-                    sock.listen(8)
-                    sock.settimeout(0.1)
-                    threading.Thread(target=self.accept, args=(sock, rank, service), daemon=True).start()
+            with self.lock:
+                if self.closed.is_set():
+                    raise ValueError("Gateway is closed")
+                for rank, ports in enumerate(self.ports[self.peer]):
+                    for service, endpoint in ports.items():
+                        sock = socket.socket()
+                        self.listeners.append(sock)
+                        sock.bind(tuple(endpoint))
+                        sock.listen(8)
+                        sock.settimeout(0.1)
+                        thread = threading.Thread(target=self.accept, args=(sock, rank, service), daemon=True)
+                        thread.start()
+                        self.accept_threads.append(thread)
         except Exception:
             self.close()
             raise
@@ -72,7 +78,8 @@ class SocketGateway:
                 self.claim(uuid.uuid4().hex, self.role, rank, service, conn)
             except Exception:
                 conn.close()
-                self.failed = True
+                if not self.closed.is_set():
+                    self.failed = True
                 return
 
     def claim(self, ident, origin, rank, service, conn):
@@ -96,8 +103,8 @@ class SocketGateway:
                 self.waiting[ident] = (conn, claim, True)
                 self.emit({"type": "open", "id": ident, "rank": claim["destination_rank"], "service": claim["service"]})
             else:
-                del self.waiting[ident]
                 self.relay.attach(ident, conn, on_registered=lambda: self.emit({"type": "ready", "id": ident}))
+                del self.waiting[ident]
 
     def incoming(self, frame):
         if type(frame) is not dict or not isinstance(frame.get("id"), str) or not re.fullmatch("[0-9a-f]{32}", frame["id"]):
@@ -116,14 +123,15 @@ class SocketGateway:
                 conn.close()
                 raise
         elif kind == "ready":
-            conn, claim, confirmed = self.waiting[ident]
-            if set(frame) != {"type", "id"} or not confirmed or claim["origin"] != self.role:
-                raise ValueError("Unexpected peer connection admission")
-            del self.waiting[ident]
-            self.relay.attach(ident, conn)
+            with self.lock:
+                conn, claim, confirmed = self.waiting[ident]
+                if set(frame) != {"type", "id"} or not confirmed or claim["origin"] != self.role:
+                    raise ValueError("Unexpected peer connection admission")
+                self.relay.attach(ident, conn)
+                del self.waiting[ident]
         else:
             with self.lock:
-                if ident not in self.relay.used_ids or kind == "close":
+                if self.closed.is_set() or ident not in self.relay.used_ids or kind == "close":
                     raise ValueError("Aborted or unknown gateway stream")
                 self.capture({"kind": "traffic", "outbound": False, "frame": frame})
             self.relay.receive(frame)
@@ -151,17 +159,21 @@ class SocketGateway:
                 conn = info["socket"]
                 if not info["local_eof"] and select.select([conn], [], [], 0)[0]:
                     raise ValueError("Gateway has unobserved TCP data or closure")
-            self.capture({"kind": "seal"})
             self.closed.set()
+        self.close()
+        self.capture({"kind": "seal"})
 
     def close(self):
-        self.closed.set()
-        for sock in self.listeners:
-            sock.close()
-        for sock, _, _ in list(self.waiting.values()):
-            sock.close()
-        self.waiting.clear()
-        self.relay.close()
+        with self.lock:
+            self.closed.set()
+            for sock in self.listeners:
+                sock.close()
+            for sock, _, _ in self.waiting.values():
+                sock.close()
+            self.waiting.clear()
+            self.relay.close()
+        for thread in self.accept_threads:
+            thread.join()
 
 
 def gateway_guest():
