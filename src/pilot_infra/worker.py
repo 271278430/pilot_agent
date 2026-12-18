@@ -17,7 +17,7 @@ from .fleet_worker import ADAPTER_RUNNER, validate_adapter_options
 from .process_engine import engine_for
 from .resource_service import observed_pcp_placement
 from .service import InfraService
-from .service_profile import ProfileRecoveryRequired
+from .service_profile import ProfileRecoveryRequired, record_profiler_diagnostic
 from .stack_catalog import check_selected_devices
 
 
@@ -501,6 +501,8 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
                 store.update(task["id"], status="paused", error="校准容器回收待核对，请恢复原作业。")
         if job["action"] not in {"engine_build", "calibrate"}:
             save_engine_log(directory, engine, job["action"] if state != "completed" else None, final=True)
+        if state == "completed" and job["action"] in {"test", "rollback"}:
+            record_profiler_diagnostic(directory, result, getattr(engine, "image", None))
         if state in {"failed", "unknown"} and job["action"] in {"launch", "rollback", "engine_build"}:
             from .deployment_comparison import read_artifact
             from .inference_optimization import LOG_LIMIT

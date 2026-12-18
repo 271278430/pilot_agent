@@ -43,6 +43,50 @@ from .store import deployment_assets, digest, read_private_archive
 BF16_TRACE_TYPES = {"bfloat16", "torch.bfloat16", "c10::bfloat16", "struct c10::bfloat16"}
 MUSA_RMS = {"musa_csrc_rmsnorm", "musa_csrc_fused_add_rmsnorm"}
 RMS_FORWARD = {"aten::rms_norm", "aten::_fused_rms_norm", "aten.rms_norm.default", "aten._fused_rms_norm.default"}
+PROFILE_LOG_MARKERS = re.compile(
+    rb"^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d[^\]\r\n]{0,48}\] "
+    rb"(?:Profiling starts\. Traces will be saved to: (?P<start>\S+) \(with profile id: \d{1,20}(?:\.\d{1,12})?\)"
+    rb"|(?P<stop>Stop profiling\.\.\.)|Profiling done\. Traces are saved to: (?P<end>\S+))\r?$", re.MULTILINE)
+MT_PERF_ABORT = re.compile(rb"^Aborting MUPTI: MT-Perf not able to establish (km|hw) connection!\r?$", re.MULTILINE)
+
+
+def profiler_connection_errors(path, job, runtime):
+    if runtime not in ("docker", "remote-docker") or not isinstance(job, str) or not re.fullmatch("[a-f0-9]{32}", job):
+        return None
+    try:
+        raw = read_private_archive(path, 2 << 20)
+    except (OSError, ValueError):
+        return None
+    target = ("/pilot-profile/" if runtime == "remote-docker" else "/state/profile-") + job
+    output = target.encode("ascii")
+    markers = list(PROFILE_LOG_MARKERS.finditer(raw))
+    starts = [i for i, item in enumerate(markers) if item["start"] == output]
+    ends = [i for i, item in enumerate(markers) if item["end"] == output]
+    if len(starts) != 1 or ends != [starts[0] + 2] or not markers[starts[0] + 1]["stop"]:
+        return None
+    start, stop = markers[starts[0]:starts[0] + 2]
+    errors = MT_PERF_ABORT.findall(raw, start.end(), stop.start())
+    if errors:
+        return {"code": "musa_mt_perf_connection_failed", "km_errors": errors.count(b"km"), "hw_errors": errors.count(b"hw"),
+                "log_sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def record_profiler_diagnostic(directory, result, image):
+    profile, identity = result.get("operator_profile"), result.get("identity")
+    if not isinstance(profile, dict) or not isinstance(identity, dict) or not isinstance(image, dict):
+        return
+    coverage = profile.get("compute_coverage")
+    recipe = image.get("stack_recipe")
+    platform = image.get("platform") or (recipe.get("platform") if isinstance(recipe, dict) else None)
+    if (not isinstance(coverage, dict) or coverage.get("status") != "compute_kernels_missing" or coverage.get("expected_ranks") != 1
+            or platform != "musa"
+            or profile.get("job_id") != result.get("job_id") or profile.get("job_id") != directory.name
+            or identity.get("passed") is not True or identity.get("engine") != "sglang"
+            or not all(identity.get(k) and profile.get(k) == identity[k] for k in ("container_id", "started_at"))):
+        return
+    diagnostic = profiler_connection_errors(directory / "engine.log", directory.name, identity.get("runtime"))
+    if diagnostic:
+        coverage["profiler_diagnostic"] = diagnostic
 
 
 class ProfileRecoveryRequired(RuntimeError):
@@ -720,6 +764,11 @@ def review_profile(infra, db, task, job, build_id):
     expected = len(task["plan"]["gpu_ids"])
     answer.update(compute_coverage=kernel_coverage(traces, expected), recorded_operator_gate=raw["gates"].get("operator_profile"),
                   operator_gate_qualified=profile_gate({**profile, "traces": traces}, candidate, expected))
+    recorded_diagnostic = (profile.get("compute_coverage") or {}).get("profiler_diagnostic")
+    if recorded_diagnostic and expected == 1 and answer["compute_coverage"]["status"] == "compute_kernels_missing":
+        diagnostic = profiler_connection_errors(infra.store.path(tid, f"jobs/{job}/engine.log"), job, identity["runtime"])
+        if diagnostic and diagnostic == recorded_diagnostic:
+            answer["compute_coverage"]["profiler_diagnostic"] = diagnostic
     if "requested_capture" in profile:
         answer["requested_capture"] = profile["requested_capture"]
     if remote and source:

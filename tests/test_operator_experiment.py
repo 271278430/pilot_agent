@@ -374,6 +374,37 @@ def test_swiglu_service_opt_in_from_profile_to_confirmed_candidate_or_original(t
     assert domain.dispatch("advance", ref, owner=True)["status"] == "restored"
 
 
+def profiler_log_window(job, *, root="/pilot-profile/"):
+    stamp = "[2026-01-01 12:03:04]"
+    return "\n".join([f"{stamp} Profiling starts. Traces will be saved to: {root}{job} (with profile id: 12.34)",
+                      "Aborting MUPTI: MT-Perf not able to establish km connection!",
+                      "Aborting MUPTI: MT-Perf not able to establish hw connection!",
+                      f"{stamp} Stop profiling...", f"{stamp} Profiling done. Traces are saved to: {root}{job}", ""])
+
+
+def test_mt_perf_messages_belong_to_a_single_completed_job_window(tmp_path):
+    from pilot_infra.service_profile import profiler_connection_errors
+
+    job, other = "a" * 32, "b" * 32
+    path = tmp_path / "engine.log"
+    original, adjacent = profiler_log_window(job), profiler_log_window(other)
+    for text in (adjacent, original + original, original.replace("Stop profiling...", "Stopped"),
+                 original.replace("are saved to: /pilot-profile/" + job, "are saved to: /pilot-profile/" + other),
+                 original.replace("Aborting MUPTI:", "text Aborting MUPTI:"),
+                 original.replace("Aborting MUPTI:", adjacent + "Aborting MUPTI:", 1)):
+        path.write_bytes(text.encode())
+        assert profiler_connection_errors(path, job, "remote-docker") is None
+    path.write_bytes((adjacent + original + adjacent).replace("\n", "\r\n").encode())
+    result = profiler_connection_errors(path, job, "remote-docker")
+    assert result == {"code": "musa_mt_perf_connection_failed", "km_errors": 1, "hw_errors": 1,
+                      "log_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    assert profiler_connection_errors(path, job, "docker") is None
+    path.write_bytes(profiler_log_window(job, root="/state/profile-").encode())
+    assert profiler_connection_errors(path, job, "docker")["hw_errors"] == 1
+    path.unlink()
+    assert profiler_connection_errors(path, job, "docker") is None
+
+
 @pytest.mark.parametrize(("large", "compute", "historical"), [(False, True, False), (True, True, False), (True, False, False), (False, False, True)])
 def test_registered_sglang_profile_rechecks_approval_launch_and_private_chunks(tmp_path, monkeypatch, large, compute, historical):
     import base64
@@ -430,6 +461,9 @@ def test_registered_sglang_profile_rechecks_approval_launch_and_private_chunks(t
         worker.run(infra.root, infra.submit(active, "launch", cid)["job_id"])
         job = infra.submit(infra.store.get(active["id"]), "test", cid)["job_id"]
         with monkeypatch.context() as patch:
+            from pilot_infra.remote_engine import RemoteEngine
+
+            patch.setattr(RemoteEngine, "logs", lambda self: profiler_log_window(job))
             if historical:
                 original = service_profile.profile_service
                 def historical_profile(*args):
@@ -449,6 +483,7 @@ def test_registered_sglang_profile_rechecks_approval_launch_and_private_chunks(t
         view = infra.view(infra.store.get(active["id"]), verify_service=False)
         assert view["current_acceptance"]["operator_gate_qualified"] is False
         assert view["recorded_profile_coverage"]["status"] == "compute_kernels_missing"
+        assert ("profiler_diagnostic" in view["recorded_profile_coverage"]) is not historical
         assert infra.current_acceptance(infra.store.get(active["id"]), infra.owner(infra.store.get(active["id"])))["current"] is False
         if historical:
             prior = {"passed": True, "results": infra.store.get(active["id"])["state"]["experiments"]}
@@ -471,6 +506,17 @@ def test_registered_sglang_profile_rechecks_approval_launch_and_private_chunks(t
     assert report["status"] == "verified_service_profile" and report["traces"][0]["summary"]["top"][0]["name"] == ("norm" if compute else "copy")
     assert report["recorded_operator_gate"] is (compute or historical) and report["operator_gate_qualified"] is compute
     assert report["compute_coverage"]["status"] == ("compute_kernels_observed" if compute else "compute_kernels_missing")
+    if not compute and not historical:
+        log = domain.store.path(task["id"], f"jobs/{job}/engine.log")
+        original_log = log.read_bytes()
+        assert report["compute_coverage"]["profiler_diagnostic"] == {
+            "code": "musa_mt_perf_connection_failed", "km_errors": 1, "hw_errors": 1, "log_sha256": hashlib.sha256(original_log).hexdigest()}
+        log.write_bytes(original_log + b"changed")
+        assert "profiler_diagnostic" not in inspect()["compute_coverage"]
+        assert "profiler_diagnostic" not in domain.infra.recorded_profile_coverage(domain.store.get(task["id"]))
+        log.write_bytes(original_log)
+    else:
+        assert "profiler_diagnostic" not in report["compute_coverage"]
     assert report.get("analysis_scope") == (stream_trace.PROTOCOL if large else None)
     if large:
         trace = report["traces"][0]

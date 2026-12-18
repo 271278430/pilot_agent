@@ -374,7 +374,18 @@ class InfraService:
         if not task["plan"]["workload"].get("operator_profile") or profile.get("status") != "captured":
             return None
         if "compute_coverage" in profile:
-            return profile["compute_coverage"]
+            coverage = profile["compute_coverage"]
+            if isinstance(coverage, dict) and "profiler_diagnostic" in coverage:
+                from .service_profile import profiler_connection_errors
+
+                job = last.get("job_id")
+                if isinstance(job, str) and re.fullmatch("[0-9a-f]{32}", job):
+                    runtime = (last.get("identity") or {}).get("runtime")
+                    current = profiler_connection_errors(self.store.path(task["id"], f"jobs/{job}/engine.log"), job, runtime)
+                    if current and current == coverage["profiler_diagnostic"]:
+                        return coverage
+                return {k: v for k, v in coverage.items() if k != "profiler_diagnostic"}
+            return coverage
         traces = []
         job = last.get("job_id")
         if isinstance(job, str) and re.fullmatch(r"[a-f0-9]{32}", job):
