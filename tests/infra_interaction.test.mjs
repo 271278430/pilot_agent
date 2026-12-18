@@ -1395,6 +1395,14 @@ test('performance target is unconfigured without SLO and old missing metrics nev
   assert.match(text(target.taskUi.tree()),/性能目标 · 通过/)
 })
 
+test('trace evidence failures show the observed stage and bound in both languages',async()=>{
+  for(const [language,expected] of [['zh','解析采样文件 · 事件数超过上限'],['en','Parse profile · Event count exceeds the limit']]){
+    const operator_profile={status:'trace_unverified',diagnostic:{stage:'parse',code:'event_limit',limit:100000}}
+    const {taskUi}=await mountEngineView({language,measurements:{operator_profile}})
+    assert.ok(text(taskUi.tree()).includes(expected+' (100000)'))
+  }
+})
+
 test('token count mismatches preserve phase denominators and suppress zero-success token throughput',async()=>{
   const mismatch={input_tokens:464,output_tokens:46,requests:2}
   const c={input_length:464,expected_output_tokens:48,concurrency:1,attempted:4,successful:0,warmup_attempted:2,

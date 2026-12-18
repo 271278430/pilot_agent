@@ -14,7 +14,7 @@ from packaging.version import Version
 
 from agent_checks.test_operator_validation import candidate as operator_benchmark
 from pilot_infra.build_service import BuildService
-from pilot_infra.engine_source import file_manifest
+from pilot_infra.engine_source import artifact_path, file_manifest
 from pilot_infra.inference_optimization import OptimizationService
 from pilot_infra.operator_experiment import LOCAL_CHECKS
 from pilot_infra.service_profile import collect_traces
@@ -113,7 +113,7 @@ def materialize(service, tid, candidate, op, launch, raw, epoch, ttft, defect=No
     store = service.store
     task = store.get(tid)
     cid = candidate["id"]
-    base = store.path(tid, f"candidates/{cid}")
+    base = artifact_path(store.path(tid, f"candidates/{cid}"))
     wheel = json.loads((base / "engine-artifact.json").read_bytes())
     identity = {"config_digest": candidate["digest"], "started_at": launch, "container_id": launch, "passed": True,
                 "image": candidate["image_digest"], "model_manifest": candidate["model_manifest_digest"], "runtime": "docker",
@@ -763,11 +763,13 @@ def test_remote_profile_discards_unverified_bytes_and_preserves_uncertain_contro
     receipt.write_text('{"status":"stopped"}')
     folder = tmp_path / "raw"
     folder.mkdir()
-    with pytest.raises((ValueError, ProfileRecoveryRequired)):
+    with pytest.raises((ValueError, ProfileRecoveryRequired)) as failure:
         with profile_workspace(engine, scope, receipt, {}):
             if change == "unknown_start":
                 raise ProfileRecoveryRequired("original start requires inspection")
             download_profile(engine, scope, folder, SimpleNamespace(check=lambda: None))
+    if change == "oversized":
+        assert failure.value.diagnostic == {"code": "download_byte_limit", "limit": 16 << 20}
     if change == "unknown_start":
         assert calls == ["prepare"]
     else:
@@ -809,13 +811,54 @@ def test_profile_control_request_trace_and_unknown_cleanup(tmp_path, start_code,
             if start_code == 409:
                 result = profile_service(engine, identity, SimpleNamespace(check=lambda: None), workload, 80)
                 assert result["status"] == "busy_or_rejected"
+                assert result["diagnostic"] == {"stage": "start", "code": "http_rejected", "http_status": 409}
             elif start_code == stop_code == 200:
                 result = profile_service(engine, identity, SimpleNamespace(check=lambda: None), workload, 80)
                 assert result["status"] == "captured" and result["traces"][0]["summary"]["top"][0]["name"] == "actual-kernel"
             else:
-                with pytest.raises(ProfileRecoveryRequired):
+                with pytest.raises(ProfileRecoveryRequired) as failure:
                     profile_service(engine, identity, SimpleNamespace(check=lambda: None), workload, 80)
+                assert failure.value.diagnostic == {"stage": "stop" if start_code == 200 else "start",
+                                                    "code": "control_unconfirmed", "http_status": 503}
             assert calls == (["/start_profile", "/stop_profile"] if start_code == 200 else ["/start_profile"])
         finally:
             server.shutdown()
             worker.join()
+
+
+@pytest.mark.parametrize(("data", "code", "limit"), [
+    (b" " * 65, "uncompressed_byte_limit", 64),
+    (b"not-json", "invalid_json", None),
+    (b"{}", "missing_events", None),
+    (b'{"traceEvents":[{},{}]}', "event_limit", 1),
+    (b'{"traceEvents":[]}', "no_gpu_events", None),
+])
+def test_service_trace_parse_diagnostic_identifies_only_the_observed_failure(tmp_path, monkeypatch, data, code, limit):
+    import gzip
+
+    from pilot_infra import operator_trace, service_profile
+
+    monkeypatch.setattr(service_profile, "MAX_TRACE_BYTES", 64)
+    monkeypatch.setattr(operator_trace, "MAX_EVENTS", 1)
+    path = tmp_path / "rank-00.json.gz"
+    path.write_bytes(gzip.compress(data))
+    with pytest.raises(operator_trace.TraceEvidenceError) as failure:
+        service_profile.trace_contents(path, remote=True)
+    result = service_profile.trace_failure({}, True, "parse", failure.value)
+    expected = {"stage": "parse", "code": code}
+    if limit:
+        expected["limit"] = limit
+    assert result == {"status": "trace_unverified", "reason": "remote_trace_unverified", "diagnostic": expected}
+
+
+def test_remote_manifest_rejection_does_not_guess_size_or_publish_the_node_error(tmp_path):
+    from pilot_infra.service_profile import TraceEvidenceError, download_profile, trace_failure
+
+    def rejected(*args):
+        raise ValueError("private node path and request details")
+
+    with pytest.raises(TraceEvidenceError) as failure:
+        download_profile(SimpleNamespace(call=rejected), {}, tmp_path, None)
+    result = trace_failure({}, True, "download", failure.value)
+    assert result["diagnostic"] == {"stage": "download", "code": "node_operation_unconfirmed"}
+    assert "private" not in json.dumps(result)

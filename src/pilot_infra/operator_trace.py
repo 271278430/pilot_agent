@@ -12,6 +12,14 @@ MAX_GROUPS = 4096
 GPU_CATEGORIES = {"kernel", "gpu_memcpy", "gpu_memset"}
 
 
+class TraceEvidenceError(ValueError):
+    def __init__(self, code, message, limit=None):
+        super().__init__(message)
+        self.diagnostic = {"code": code}
+        if limit is not None:
+            self.diagnostic["limit"] = limit
+
+
 def summarize_trace(path, top=20):
     """Return summed event durations, not GPU utilization or critical-path time."""
     if type(top) is not int or not 1 <= top <= 100:
@@ -34,8 +42,10 @@ def summarize_trace(path, top=20):
 
 def summarize_document(document, top):
     events = document.get("traceEvents") if isinstance(document, dict) else None
-    if not isinstance(events, list) or len(events) > MAX_EVENTS:
-        raise ValueError("Trace events are missing or exceed the event limit")
+    if not isinstance(events, list):
+        raise TraceEvidenceError("missing_events", "Trace events are missing")
+    if len(events) > MAX_EVENTS:
+        raise TraceEvidenceError("event_limit", "Trace exceeds the event limit", MAX_EVENTS)
     totals = {}
     skipped = 0
     for event in events:
@@ -51,7 +61,7 @@ def summarize_document(document, top):
         key = (category, name)
         if key not in totals:
             if len(totals) >= MAX_GROUPS:
-                raise ValueError("Trace exceeds the distinct kernel limit")
+                raise TraceEvidenceError("group_limit", "Trace exceeds the distinct kernel limit", MAX_GROUPS)
             totals[key] = {"category": category, "name": name, "count": 0, "total_us": 0.0}
         row = totals[key]
         row["count"] += 1
@@ -59,7 +69,7 @@ def summarize_document(document, top):
         if not math.isfinite(row["total_us"]):
             raise ValueError("Trace duration is out of range")
     if not totals:
-        raise ValueError("No valid GPU duration events in trace")
+        raise TraceEvidenceError("no_gpu_events", "No valid GPU duration events in trace")
     total = math.fsum(row["total_us"] for row in totals.values())
     if not math.isfinite(total):
         raise ValueError("Trace duration is out of range")

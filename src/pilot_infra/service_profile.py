@@ -18,7 +18,12 @@ from repopilot.storage import atomic_json
 from . import benchmark
 from .engine_source import artifact_path
 from .inference_http import GenerationStream
-from .operator_trace import MAX_TRACE_BYTES, observed_operator_shapes, summarize_document
+from .operator_trace import (
+    MAX_TRACE_BYTES,
+    TraceEvidenceError,
+    observed_operator_shapes,
+    summarize_document,
+)
 from .software_templates import (
     BF16_RMS,
     MUSA_BF16_RMS,
@@ -37,7 +42,25 @@ RMS_FORWARD = {"aten::rms_norm", "aten::_fused_rms_norm", "aten.rms_norm.default
 
 
 class ProfileRecoveryRequired(RuntimeError):
-    pass
+    def __init__(self, message, diagnostic=None):
+        super().__init__(message)
+        self.diagnostic = diagnostic
+
+
+def control_failure(phase, error):
+    diagnostic = {"stage": phase, "code": "control_unconfirmed"}
+    if isinstance(error, httpx.HTTPStatusError):
+        diagnostic["http_status"] = error.response.status_code
+    elif isinstance(error, httpx.TimeoutException):
+        diagnostic["code"] = "control_timeout"
+    detail = f"HTTP {diagnostic['http_status']}" if "http_status" in diagnostic else diagnostic["code"]
+    return ProfileRecoveryRequired(f"Reconcile the original profiler {phase} operation ({detail})", diagnostic)
+
+
+def trace_failure(descriptor, remote, stage, error):
+    diagnostic = error.diagnostic if isinstance(error, TraceEvidenceError) else {"code": "unverified"}
+    return {**descriptor, "status": "trace_unverified", "reason": "remote_trace_unverified" if remote else str(error)[:180],
+            "diagnostic": {"stage": stage, **diagnostic}}
 
 
 def swiglu_device_call(events, root):
@@ -181,11 +204,14 @@ def trace_contents(path, module_paths=(), *, remote=False, primary_inputs=False)
             source = stack.enter_context(gzip.GzipFile(fileobj=source))
         try:
             data = source.read(MAX_TRACE_BYTES + 1)
-        except (EOFError, zlib.error) as error:
-            raise ValueError("Invalid compressed service trace") from error
+        except (EOFError, gzip.BadGzipFile, zlib.error) as error:
+            raise TraceEvidenceError("invalid_compression", "Invalid compressed service trace") from error
     if len(data) > MAX_TRACE_BYTES:
-        raise ValueError("Trace exceeds the uncompressed size limit")
-    doc = json.loads(data)
+        raise TraceEvidenceError("uncompressed_byte_limit", "Trace exceeds the uncompressed size limit", MAX_TRACE_BYTES)
+    try:
+        doc = json.loads(data)
+    except (ValueError, RecursionError) as error:
+        raise TraceEvidenceError("invalid_json", "Trace is not valid JSON") from error
     summary = summarize_document(doc, 10)
     linked = {}
     root = "/pilot-packages/" if remote else "/engine/"
@@ -280,9 +306,14 @@ def public_trace_labels(traces):
 
 
 def profile_exchange(engine, scope, op, **options):
-    result = engine.call("service_profile", {"scope": scope, "op": op, **options})
+    try:
+        result = engine.call("service_profile", {"scope": scope, "op": op, **options})
+    except InterruptedError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+        raise TraceEvidenceError("node_operation_unconfirmed", "Remote service profile operation unconfirmed") from error
     if not isinstance(result, dict) or set(result) != {"op", "scope", "value"} or result["scope"] != scope or result["op"] != op:
-        raise ValueError("Remote service profile belongs to a different operation")
+        raise TraceEvidenceError("scope_mismatch", "Remote service profile belongs to a different operation")
     return result["value"]
 
 
@@ -291,10 +322,11 @@ def download_profile(engine, scope, directory, guard):
     if (not isinstance(files, list) or not 1 <= len(files) <= 8 or any(
             not isinstance(item, dict) or set(item) != {"file", "bytes", "sha256"}
             or item["file"] not in (f"rank-{i:02}.json", f"rank-{i:02}.json.gz")
-            or type(item["bytes"]) is not int or not 0 < item["bytes"] <= MAX_TRACE_BYTES
-            or not re.fullmatch(r"[0-9a-f]{64}", str(item["sha256"])) for i, item in enumerate(files))
-            or sum(item["bytes"] for item in files) > MAX_TRACE_BYTES):
-        raise ValueError("Remote service trace exceeds its admitted scope")
+            or type(item["bytes"]) is not int or item["bytes"] <= 0
+            or not re.fullmatch(r"[0-9a-f]{64}", str(item["sha256"])) for i, item in enumerate(files))):
+        raise TraceEvidenceError("invalid_manifest", "Invalid remote service trace manifest")
+    if sum(item["bytes"] for item in files) > MAX_TRACE_BYTES:
+        raise TraceEvidenceError("download_byte_limit", "Remote service trace exceeds its admitted scope", MAX_TRACE_BYTES)
     written = []
     try:
         for index, item in enumerate(files):
@@ -307,18 +339,21 @@ def download_profile(engine, scope, directory, guard):
                     size = min(512 << 10, item["bytes"] - offset)
                     encoded = profile_exchange(engine, scope, "read", index=index, offset=offset)
                     if not isinstance(encoded, str) or len(encoded) != 4 * ((size + 2) // 3):
-                        raise ValueError("Incomplete remote trace transfer")
-                    block = base64.b64decode(encoded, validate=True)
+                        raise TraceEvidenceError("invalid_chunk", "Incomplete remote trace transfer")
+                    try:
+                        block = base64.b64decode(encoded, validate=True)
+                    except ValueError as error:
+                        raise TraceEvidenceError("invalid_chunk", "Remote trace chunk is not valid base64") from error
                     if len(block) != size:
-                        raise ValueError("Remote trace chunk has incorrect size")
+                        raise TraceEvidenceError("invalid_chunk", "Remote trace chunk has incorrect size")
                     hashed.update(block)
                     stream.write(block)
                 stream.flush()
                 os.fsync(stream.fileno())
             if hashed.hexdigest() != item["sha256"]:
-                raise ValueError("Remote service trace changed during transfer")
+                raise TraceEvidenceError("digest_mismatch", "Remote service trace changed during transfer")
         if profile_exchange(engine, scope, "manifest") != files:
-            raise ValueError("Remote trace generation changed")
+            raise TraceEvidenceError("manifest_changed", "Remote trace generation changed")
     except BaseException:
         for path in written:
             path.unlink(missing_ok=True)
@@ -388,11 +423,12 @@ def profile_service(engine, identity, guard, workload, vocabulary):
             with client.stream("POST", endpoint + "/start_profile", json=control) as response:
                 if response.status_code in {400, 404, 405, 409, 422}:
                     status = "busy_or_rejected" if response.status_code in {400, 409} else "unsupported"
-                    atomic_json(receipt, {**descriptor, "status": status})
-                    return {**descriptor, "status": status}
+                    result = {**descriptor, "status": status, "diagnostic": {"stage": "start", "code": "http_rejected", "http_status": response.status_code}}
+                    atomic_json(receipt, result, private=True)
+                    return result
                 response.raise_for_status()
         except httpx.HTTPError as exc:
-            raise ProfileRecoveryRequired("Check whether the original profiler started before changing the service") from exc
+            raise control_failure("start", exc) from exc
         try:
             guard.check()
             sample = engine.request(payload, native=True, timeout=workload["timeout_seconds"], guard=guard)
@@ -404,7 +440,7 @@ def profile_service(engine, identity, guard, workload, vocabulary):
                     response.raise_for_status()
                 atomic_json(receipt, {**descriptor, "status": "stopped"})
             except (OSError, ValueError, RuntimeError, httpx.HTTPError) as exc:
-                raise ProfileRecoveryRequired("Check the original profile operation before further changes") from exc
+                raise control_failure("stop", exc) from exc
         if (not sample.get("ok") or sample.get("input_tokens") != length or sample.get("output_tokens") != workload["max_new_tokens"]
                 or engine.verify_identity() != identity):
             return {**descriptor, "status": "request_or_identity_unverified"}
@@ -414,17 +450,17 @@ def profile_service(engine, identity, guard, workload, vocabulary):
                 atomic_json(receipt, {**descriptor, "status": "stopped", "files": files}, private=True)
             except InterruptedError:
                 raise
-            except (OSError, ValueError, KeyError, TypeError, RuntimeError):
-                return {**descriptor, "status": "trace_unverified", "reason": "remote_trace_unverified"}
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+                return trace_failure(descriptor, remote, "download", exc)
     try:
         traces = collect_traces(directory, profiled_modules(engine.candidate), remote=remote)
         if remote and not public_trace_labels(traces):
-            raise ValueError("Unsupported remote service trace labels")
+            raise TraceEvidenceError("unsupported_labels", "Unsupported remote service trace labels")
     except (OSError, ValueError, EOFError, RecursionError, zlib.error) as exc:
         if remote:
             for item in files:
                 (directory / item["file"]).unlink(missing_ok=True)
-        return {**descriptor, "status": "trace_unverified", "reason": "remote_trace_unverified" if remote else str(exc)[:180]}
+        return trace_failure(descriptor, remote, "parse", exc)
     return {**descriptor, "status": "captured", "sample": sample, "input_length": length, "input_payload_sha256": digest(payload),
             "output_tokens": workload["max_new_tokens"], "traces": traces, "scope": "service_window"}
 

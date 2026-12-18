@@ -408,6 +408,8 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
         state = "completed"
     except ProfileRecoveryRequired as exc:
         state, result = "unknown", {"passed": False, "error": str(exc), "failure_layer": "operator_profile"}
+        if exc.diagnostic:
+            result["diagnostic"] = exc.diagnostic
         store.update(task["id"], status="paused", error=str(exc))
     except InterruptedError as exc:
         if (job["action"] in {"launch", "rollback"} or authority_lost and job["action"] != "calibrate") and engine is not None:

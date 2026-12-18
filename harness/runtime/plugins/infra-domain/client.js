@@ -4746,6 +4746,25 @@ window.__ModuleLoader__.load({
             ...attached.map(s=>h(ServiceControlPanel,{key:s.service_id,service:s,act:operate,busy,disabled})),
             services&&!attached.length&&!eligible&&h('p',null,T('此运行尚未绑定在线服务。'))))
       }
+      function profileFailure(profile){
+        const diagnostic=profile?.diagnostic
+        if(!diagnostic)return null
+        const stages={start:T('启动采样'),stop:T('停止采样'),download:T('下载采样文件'),parse:T('解析采样文件')}
+        if(!Object.hasOwn(stages,diagnostic.stage))return null
+        const messages={
+          node_operation_unconfirmed:T('节点文件操作未获确认'),scope_mismatch:T('回执归属不符'),
+          invalid_manifest:T('文件清单无效'),manifest_changed:T('文件清单发生变化'),invalid_chunk:T('传输分块不完整'),
+          digest_mismatch:T('文件摘要不一致'),download_byte_limit:T('下载大小超过字节上限'),
+          uncompressed_byte_limit:T('解压大小超过字节上限'),invalid_compression:T('压缩文件无效'),
+          invalid_json:T('采样文件无法解析为 JSON'),missing_events:T('缺少事件列表'),event_limit:T('事件数超过上限'),
+          group_limit:T('设备事件分组数超过上限'),no_gpu_events:T('缺少有效 GPU 计时事件'),
+          unsupported_labels:T('采样标签无法公开展示'),http_rejected:T('采样请求被拒绝'),
+        }
+        const detail=Object.hasOwn(messages,diagnostic.code)?messages[diagnostic.code]:T('采样原件未通过核验')
+        const limit=Number.isSafeInteger(diagnostic.limit)&&diagnostic.limit>0?' ('+diagnostic.limit+')':''
+        const status=Number.isInteger(diagnostic.http_status)&&diagnostic.http_status>=100&&diagnostic.http_status<600?' · HTTP '+diagnostic.http_status:''
+        return h('p',{className:'infra-meta'},stages[diagnostic.stage]+' · '+detail+limit+status)
+      }
       function ServiceProfileEvidence({taskId,sessionId,jobs}){
         const [selected,setSelected]=useState(jobs.at(-1).job_id),[build,setBuild]=useState('')
         const [receipt,setReceipt]=useState(null),[error,setError]=useState(''),[busy,setBusy]=useState(false)
@@ -5018,6 +5037,7 @@ window.__ModuleLoader__.load({
             h('p',{className:'infra-meta'},T('候选 ')+last.candidate_id+' · '+(p.workload.quality_cases?.length?T('质量验收样本')+' '+p.workload.quality_cases.length:T('默认四题'))),
             h('div',{className:'infra-table'},h('table',null,h('thead',null,h('tr',null,...[T('输入/并发'),T('成功/总请求'),T('失败率'),'TTFT P95(ms)','E2E P95(ms)',T('TPOT估算 P95(ms)'),T('请求/s'),T('输出 token/s')].map(label=>h('th',{key:label},label)))),h('tbody',null,...(last.cases??[]).map((c,i)=>h('tr',{key:i},h('td',null,c.input_length+' / '+c.concurrency),h('td',null,c.successful+' / '+c.attempted),h('td',null,c.failure_rate==null?'—':(c.failure_rate*100).toFixed(1)+'%'),...['ttft_p95_ms','latency_p95_ms','tpot_estimate_p95_ms','requests_per_second','output_tokens_per_second'].map(key=>h('td',{key},key==='output_tokens_per_second'&&c.successful===0?T('缺测'):Number.isFinite(c[key])?c[key].toFixed(1):'—'))))))),
             tokenCountMismatches(last.cases),
+            profileFailure(last.operator_profile),
             last.parallel_measurement&&h('details',null,h('summary',null,T('并行布局核验')),
               last.parallel_measurement.request_id&&h('p',null,T('请求编号')+' · '+last.parallel_measurement.request_id),
               last.parallel_measurement.reason&&h('p',null,domainDiagnostic(last.parallel_measurement.reason)),
