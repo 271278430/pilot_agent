@@ -139,9 +139,27 @@ def materialize(service, tid, candidate, op, launch, raw, epoch, ttft, defect=No
         module = SWIGLU_MODULE if swiglu else MODULE
         operator = "sgl_kernel::silu_and_mul" if swiglu else "aten::rms_norm"
         gpu_kernel = "silu_and_mul_cuda" if swiglu else "rms_norm_forward_kernel"
-        events = [{"cat": "cpu_op", "ph": "X", "name": operator, "args": {"External id": 123,
-                  "Input Dims": shapes, "Input type": types}},
-                  {"cat": "kernel", "ph": "X", "dur": 44, "name": gpu_kernel, "args": {"External id": 123}}]
+        cpu_args = {"External id": 123, "Input Dims": shapes, "Input type": types}
+        if not swiglu and len(shapes) == 4:
+            cpu_args["Concrete Inputs"] = ["", f"[{shapes[0][-1]}]", "", "1e-06"]
+        if defect == "candidate_weight":
+            cpu_args.update({"Input Dims": [shapes[0], [], [shapes[0][-1]], []], "Input type": [types[0], "ScalarList", types[0], "Scalar"]})
+        events = [{"cat": "cpu_op", "ph": "X", "name": operator, "ts": 105, "dur": 2, "pid": 1, "tid": 2, "args": cpu_args},
+                  {"cat": "kernel", "ph": "X", "ts": 107, "dur": 44, "name": gpu_kernel, "args": {"External id": 123}}]
+        if defect == "unrelated_call":
+            events[0]["tid"] = 3
+        elif defect == "outside_run":
+            events[0]["ts"] = 45
+        elif defect == "ambiguous_cpu":
+            events.append({**events[0], "name": "aten::different_call"})
+        elif defect == "vendor_fused":
+            events[0]["name"] = "sglang::musa_csrc_fused_add_rmsnorm"
+        elif defect == "missing_epsilon":
+            cpu_args.pop("Concrete Inputs", None)
+        elif defect == "mixed_contract":
+            weighted = {**cpu_args, "External id": 124, "Input Dims": [shapes[0], [], [shapes[0][-1]], []],
+                        "Input type": [types[0], "ScalarList", types[0], "Scalar"]}
+            events.extend([{**events[0], "args": weighted}, {**events[1], "args": {"External id": 124}}])
         if defect != "unseen_function":
             events.append({"cat": "python_function", "ph": "X", "dur": 20, "name": "/engine/" + module + "(1): run",
                            "ts": 100, "pid": 1, "tid": 2})
@@ -177,32 +195,89 @@ def materialize(service, tid, candidate, op, launch, raw, epoch, ttft, defect=No
     store.update(tid, active_job=None, service_candidate=cid, experiments=task["state"]["experiments"] + ([saved] if op != launch else []))
 
 
+@pytest.mark.parametrize("name", ["aten::rms_norm", "aten::_fused_rms_norm"])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_torch29_cpu_profiler_arguments_with_a_synthetic_device_link(name, weighted):
+    from pilot_infra.service_profile import rmsnorm_calls
+
+    dtype = "struct c10::BFloat16"
+    args = {"External id": 2, "Input Dims": [[5, 16], [], [16] if weighted else [], []],
+            "Input type": [dtype, "ScalarList", dtype if weighted else "", "Scalar"],
+            "Concrete Inputs": ["", "[16]", "", "9.9999999999999995e-07"]}
+    events = [{"cat": "cpu_op", "ph": "X", "name": name, "ts": 5, "dur": 2, "pid": 1, "tid": 2, "args": args},
+              {"cat": "python_function", "ph": "X", "name": "/engine/" + MODULE + "(1): run", "ts": 4, "dur": 6, "pid": 1, "tid": 2},
+              {"cat": "kernel", "ph": "X", "name": "synthetic_device", "ts": 8, "dur": 5, "args": {"External id": 2}}]
+    hits, incomplete = rmsnorm_calls(events, "/engine/", [MODULE])
+    if weighted:
+        assert not hits and incomplete == {"synthetic_device": "unweighted_bf16_rmsnorm_arguments"}
+    else:
+        assert not incomplete and len(hits) == 1
+        assert hits[0]["input_shapes"][0] == [5, 16] and hits[0]["run_modules"] == [MODULE]
+
+
+@pytest.mark.parametrize("field,index,value", [
+    ("Input type", 0, "Half"), ("Input type", 2, "BFloat16"), ("Input Dims", 2, [896]),
+    ("Concrete Inputs", 1, "[5, 896]"), ("Concrete Inputs", 1, "[2048]"),
+    ("Concrete Inputs", 2, "unknown"), ("Concrete Inputs", 3, "0.125"), ("Concrete Inputs", 3, ""),
+])
+def test_bf16_rmsnorm_rejects_other_service_semantics(field, index, value):
+    from pilot_infra.service_profile import unweighted_bf16_input
+
+    args = {"Input Dims": [[5, 896], [], [], []], "Input type": ["c10::BFloat16", "ScalarList", "", "Scalar"],
+            "Concrete Inputs": ["", "[896]", "", "1e-06"]}
+    assert unweighted_bf16_input(args) == [5, 896]
+    args[field][index] = value
+    assert unweighted_bf16_input(args) is None
+
+
+@pytest.mark.parametrize("name", ["musa_csrc_rmsnorm", "musa_csrc_fused_add_rmsnorm"])
+def test_musa_weighted_and_mutating_custom_ops_require_an_independent_service_recipe(name):
+    from pilot_infra.service_profile import rmsnorm_calls
+
+    args = {"External id": 2, "Input Dims": [[5, 896], [896], [5, 896], [], []],
+            "Input type": ["c10::BFloat16"] * 3 + ["Scalar", "Scalar"]}
+    events = [{"cat": "cpu_op", "ph": "X", "name": "sglang::" + name, "ts": 1, "dur": 5, "pid": 2, "tid": 3, "args": args},
+              {"cat": "kernel", "ph": "X", "name": "device_kernel", "ts": 4, "dur": 2, "args": {"External id": 2}}]
+    assert rmsnorm_calls(events, "/engine/", []) == ([], {"device_kernel": "musa_weighted_rmsnorm"})
+
+
 @pytest.mark.parametrize("bf16_shape,defect", [
     (None, None), (None, "unseen_function"), (None, "reused_request"),
     pytest.param([64, 2048], None, marks=pytest.mark.pilot_scenario("online_optimization")),
     ([64, 2048], "regression"), ([64, 2048], "secondary_argument"), ([64, 2048], "wrong_dtype"),
-    ([64, 2048], "wrong_width")])
+    ([64, 2048], "wrong_width"), ([64, 2048], "weighted_baseline"), ([64, 2048], "missing_epsilon"),
+    ([64, 2048], "vendor_fused"), ([64, 2048], "mixed_contract"), ([64, 2048], "candidate_weight"), ([64, 2048], "outside_run"),
+    ([64, 2048], "unrelated_call"), ([64, 2048], "ambiguous_cpu"), ([64, 2048], "confirm_unrelated_call")])
 def test_service_hotspot_workbench_artifact_and_rollback(tmp_path, bf16_shape, defect):
     service, task, candidates, seed, build = fixture_service(tmp_path, bf16_shape)
     first, changed = candidates
     tid = task["id"]
-    inputs = ([bf16_shape, []], ["c10::BFloat16", ""]) if bf16_shape else ([[2048, 4096]], ["Half"])
+    inputs = ([bf16_shape, [], [], []], ["c10::BFloat16", "ScalarList", "", "Scalar"]) if bf16_shape else ([[2048, 4096]], ["Half"])
     if defect == "secondary_argument":
         inputs = ([[1, 32], bf16_shape], ["Half", "BFloat16"])
     if defect == "wrong_dtype":
         inputs = ([bf16_shape], ["Half"])
     if defect == "wrong_width":
-        inputs = ([[64, 1024]], ["BFloat16"])
+        inputs = ([[64, 1024], [], [], []], ["BFloat16", "ScalarList", "", "Scalar"])
+    if defect == "weighted_baseline":
+        inputs = ([bf16_shape, [], [bf16_shape[-1]], []], ["BFloat16", "ScalarList", "BFloat16", "Scalar"])
     def run(candidate, op, launch, epoch, ttft, fault=None):
         materialize(service, tid, candidate, op, launch, seed, epoch, ttft, fault, inputs)
     launch = service.submit(task, "launch", first["id"])["job_id"]
     run(first, launch, launch, 10, 50)
     baseline = service.submit(task, "test", first["id"])["job_id"]
-    run(first, baseline, launch, 20, 50)
+    run(first, baseline, launch, 20, 50, defect if defect in {"missing_epsilon", "vendor_fused", "mixed_contract"} else None)
     domain = OptimizationService(service)
     request = {"task_id": tid, "baseline_job_id": baseline, "request_id": "operator-test",
                "factor": "operator_build", "value": build, "objective": "ttft_p95_ms", "minimum_gain_pct": 10.0}
-    if defect in ("secondary_argument", "wrong_dtype", "wrong_width"):
+    if defect in ("secondary_argument", "wrong_dtype", "wrong_width", "weighted_baseline", "missing_epsilon", "vendor_fused", "mixed_contract"):
+        review = domain.dispatch("inspect", {"task_id": tid, "profile_job_id": baseline}, owner=True)
+        if defect == "wrong_width":
+            assert review.get("suggested_operator_recipes") == [{"template": "rmsnorm_bf16_cuda", "benchmark_shape": [64, 1024]}]
+        else:
+            assert "suggested_operator_recipes" not in review
+        if defect in ("weighted_baseline", "missing_epsilon", "mixed_contract"):
+            assert "operator_recipe_requirement" in review
         with pytest.raises(ValueError, match="matching_service_hotspot_shape_missing"):
             domain.dispatch("prepare", request, owner=True)
         return
@@ -230,11 +305,15 @@ def test_service_hotspot_workbench_artifact_and_rollback(tmp_path, bf16_shape, d
                 "compute_capability": [8, 0], "max_scaled_error": .003, "tolerance": 1 / 128}
         assert domain.dispatch("inspect", ref, owner=True)["assessment"] == report["assessment"]
     else:
+        if defect == "confirm_unrelated_call":
+            assert domain.dispatch("inspect", ref, owner=True)["status"] == "confirm_required"
+            run(changed, stage("confirm"), launch, 65, 20, "unrelated_call")
         report = domain.dispatch("inspect", ref, owner=True)
         if defect == "regression":
             assert report["status"] == "rollback_required" and not report["initial_assessment"]["accepted"]
         else:
-            assert report["reason"] == ("operator_function_execution_unverified" if defect == "unseen_function" else "profile_request_reused")
+            expected = {"unseen_function": "operator_function_execution_unverified", "reused_request": "profile_request_reused"}
+            assert report["reason"] == expected.get(defect, "operator_device_call_unverified")
         restored = stage("rollback")
         run(first, restored, restored, 70, 50)
         check = stage("rollback_test")
@@ -449,16 +528,17 @@ def test_registered_operator_review_launch_and_rollback_on_missing_execution(tmp
     template["plan"]["workload"]["operator_profile"] = True
     task = activate_review_template(domain, "operator-rollout", template)
     shape = [64, 2048] if bf16 else [2048, 4096]
-    events = [{"cat": "cpu_op", "ph": "X", "name": "aten::rms_norm", "args": {"External id": 3,
-               "Input Dims": [shape], "Input type": ["BFloat16" if bf16 else "Half"]}},
-              {"cat": "kernel", "ph": "X", "dur": 500, "name": "fixture_norm", "args": {"External id": 3}}]
+    cpu_args = {"External id": 3, "Input Dims": [shape, [], [], []], "Input type": ["BFloat16" if bf16 else "Half", "ScalarList", "", "Scalar"],
+                "Concrete Inputs": ["", f"[{shape[-1]}]", "", "1e-06"]}
+    events = [{"cat": "cpu_op", "ph": "X", "name": "aten::rms_norm", "pid": 3, "tid": 4, "ts": 3, "dur": 2, "args": cpu_args},
+              {"cat": "kernel", "ph": "X", "ts": 4, "dur": 500, "name": "fixture_norm", "args": {"External id": 3}}]
     baseline_digest = None
     def trace(args):
         nonlocal baseline_digest
         baseline_digest = baseline_digest or args["scope"]["candidate_digest"]
         observed = list(events)
         if observed_function or args["scope"]["candidate_digest"] == baseline_digest:
-            observed.append({"cat": "python_function", "ph": "X", "name": "/pilot-packages/" + MODULE + "(1): run", "dur": 5})
+            observed.append({"cat": "python_function", "ph": "X", "name": "/pilot-packages/" + MODULE + "(1): run", "ts": 1, "pid": 3, "tid": 4, "dur": 5})
         blob = gzip.compress(json.dumps({"traceEvents": observed}).encode(), mtime=0)
         value = [{"file": "rank-00.json.gz", "bytes": len(blob), "sha256": hashlib.sha256(blob).hexdigest()}]
         if args["op"] != "manifest":

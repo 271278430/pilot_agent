@@ -2908,6 +2908,20 @@ test('reviewed service profile shows primary input shapes only for the lead kern
   assert.doesNotMatch(text(tree),/-1 × 64/)
  }
 })
+test('a BF16 hotspot with incomplete arguments explains the missing evidence in both languages',async()=>{
+ const task='a'.repeat(32),job='b'.repeat(32)
+ const reasons=[
+  ['unweighted_bf16_rmsnorm_arguments',/absent weight and epsilon of 1e-6/,/空权重和 epsilon 1e-6/],
+  ['musa_weighted_rmsnorm',/updates the residual in place/,/原位更新残差/]]
+ for(const lang of ['zh','en'])for(const [reason,en,zh] of reasons){
+  const record={task_id:task,job_id:job,status:'verified_service_profile',request_id:'r',traces:[],operator_recipe_requirement:reason}
+  const ui=fixture(()=>({ok:true,value:record}),'ServiceProfileEvidence',{taskId:task,sessionId:'root',jobs:[{job_id:job,candidate_id:'c1'}]},lang)
+  await nodes(ui.render()).find(n=>n.type==='button').props.onClick()
+  const visible=nodes(ui.render()).filter(n=>n.type==='p').map(text).join(' ')
+  assert.match(visible,lang==='en'?en:zh)
+  assert.doesNotMatch(visible,/Suggested workbench recipe|建议在软件工作区登记/)
+ }
+})
 test('Docker view offers no mutation to an external container',async()=>{
  const ui=fixture(()=>({ok:true,value:{daemon:{version:'1',root:'/data/docker',data_disk:true},image_storage:{scope:'node_docker_daemon',shared_images_preserved:true},management_boundary:'外部仅查看',containers:[{id:'foreign',name:'production',state:'running',owned:false}],images:[]}}),'DockerControl',{server})
  nodes(ui.render()).find(n=>n.type==='button').props.onClick();await settle()

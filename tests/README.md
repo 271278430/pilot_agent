@@ -110,7 +110,7 @@ Python 和 Node 回归测试、夹具与业务覆盖索引。
 | [test_native_history_isolation.py](test_native_history_isolation.py) | 验证原生 历史记录 隔离相关行为与边界。 |
 | [test_node_business_management.py](test_node_business_management.py) | 验证节点 业务 管理相关行为与边界。 |
 | [test_node_registration.py](test_node_registration.py) | 验证节点 登记相关行为与边界。 |
-| [test_operator_experiment.py](test_operator_experiment.py) | 验证算子 experiment相关行为与边界。 |
+| [test_operator_experiment.py](test_operator_experiment.py) | 验证服务热点、算子候选、独立复测与回滚，覆盖 BF16 RMSNorm 的无权重接口、设备调用归属和远端只读制品。 |
 | [test_parallel_layout.py](test_parallel_layout.py) | 验证parallel layout相关行为与边界。 |
 | [test_pd_attention_dp_native.py](test_pd_attention_dp_native.py) | 核对原生传输的 RPC 和数据监听，覆盖错进程、错端口和代次变化。 |
 | [test_pd_attention_dp_runtime.py](test_pd_attention_dp_runtime.py) | 验证双组采集、空闲组归属以及进程或监听套接字发生变化时的拒绝。 |

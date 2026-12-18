@@ -20,14 +20,20 @@ from .engine_source import artifact_path
 from .inference_http import GenerationStream
 from .operator_trace import MAX_TRACE_BYTES, observed_operator_shapes, summarize_document
 from .software_templates import (
+    BF16_RMS,
     MUSA_BF16_RMS,
     SHAPED_OPERATORS,
     SWIGLU,
     SWIGLU_MODULE,
     operator_shape,
     swiglu_image,
+    valid_bf16_shape,
 )
 from .store import deployment_assets, digest
+
+BF16_TRACE_TYPES = {"bfloat16", "torch.bfloat16", "c10::bfloat16", "struct c10::bfloat16"}
+MUSA_RMS = {"musa_csrc_rmsnorm", "musa_csrc_fused_add_rmsnorm"}
+RMS_FORWARD = {"aten::rms_norm", "aten::_fused_rms_norm", "aten.rms_norm.default", "aten._fused_rms_norm.default"}
 
 
 class ProfileRecoveryRequired(RuntimeError):
@@ -43,7 +49,7 @@ def swiglu_device_call(events, root):
         args = event.get("args")
         link = args.get("correlation") if isinstance(args, dict) else None
         begin, duration = event.get("ts"), event.get("dur")
-        timed = all(type(v) in (int, float) and abs(v) <= 2**53 for v in (begin, duration)) and duration > 0 and begin + duration > begin
+        timed = event_window(event)
         correlated = type(link) is int and link > 0
         if kind == "kernel" and correlated:
             if link in kernels:
@@ -53,7 +59,7 @@ def swiglu_device_call(events, root):
         thread = (event.get("pid"), event.get("tid"))
         if any(type(v) is not int for v in thread) or not isinstance(name, str):
             continue
-        if timed and kind == "python_function" and re.fullmatch(re.escape(root + SWIGLU_MODULE) + r"(?:\(\d+\)|:\d+):?\s+(?:\[)?run(?:\])?", name):
+        if timed and kind == "python_function" and module_call(name, root, (SWIGLU_MODULE,)):
             ranges.setdefault(thread, []).append((begin, begin + duration))
         elif kind in {"cuda_driver", "cuda_runtime"} and name in {"cuLaunchKernel", "cuLaunchKernelEx", "cudaLaunchKernel", "cudaLaunchKernelExC"}:
             if correlated:
@@ -70,6 +76,92 @@ def swiglu_device_call(events, root):
             if index >= 0 and begin <= kernel_start and end <= intervals[index][1]:
                 return True
     return False
+
+
+def module_call(name, root, modules):
+    if isinstance(name, str) and name.startswith(root):
+        match = re.fullmatch(r"([^():\s]{1,240})(?:\(\d+\)|:\d+):?\s+(?:run|\[run\])", name[len(root):])
+        if match and match[1] in modules:
+            return match[1]
+
+
+def event_window(event):
+    begin, duration = event.get("ts"), event.get("dur")
+    if all(type(v) in (int, float) and abs(v) <= 2**53 for v in (begin, duration)) and duration > 0 and begin + duration > begin:
+        return begin, begin + duration
+
+
+def unweighted_bf16_input(args):
+    shapes, types, values = (args.get(k) for k in ("Input Dims", "Input type", "Concrete Inputs"))
+    if not all(isinstance(v, list) and len(v) == 4 for v in (shapes, types, values)):
+        return None
+    shape = shapes[0]
+    if (not valid_bf16_shape(shape) or shapes[1:] != [[], [], []]
+            or not isinstance(types[0], str) or types[0].lower() not in BF16_TRACE_TYPES
+            or types[1] != "ScalarList" or types[2] != "" or types[3] not in ("double", "Scalar")
+            or values[0] != "" or values[2] != "" or not isinstance(values[1], str)
+            or not re.fullmatch(r"\[\s*" + str(shape[1]) + r"\s*\]", values[1])
+            or not isinstance(values[3], str) or len(values[3]) > 32):
+        return None
+    try:
+        if float(values[3]) != 1e-6:
+            return None
+    except ValueError:
+        return None
+    return shape
+
+
+def rmsnorm_calls(events, root, modules):
+    calls, repeated, runs = {}, set(), {}
+    for event in events:
+        if not isinstance(event, dict) or event.get("ph") != "X":
+            continue
+        kind, name = event.get("cat"), event.get("name")
+        args = event.get("args")
+        thread = (event.get("pid"), event.get("tid"))
+        if kind == "python_function":
+            module = module_call(name, root, modules)
+            if module and all(type(v) is int for v in thread) and (window := event_window(event)):
+                runs.setdefault(thread, []).append((*window, module))
+        elif kind == "cpu_op" and isinstance(args, dict):
+            link = args.get("External id")
+            if type(link) is int and 0 < link < 2**63:
+                if link in calls:
+                    repeated.add(link)
+                known = isinstance(name, str) and (name in RMS_FORWARD or name.rpartition("::")[2] in MUSA_RMS)
+                calls[link] = (name, args, thread, event_window(event)) if known else None
+    for ranges in runs.values():
+        ranges.sort()
+    found, incomplete = {}, {}
+    for event in events:
+        if not isinstance(event, dict) or event.get("cat") != "kernel" or event.get("ph") != "X" or not isinstance(event.get("args"), dict):
+            continue
+        link, kernel = event["args"].get("External id"), event.get("name")
+        if (type(link) is not int or link in repeated or not calls.get(link) or not isinstance(kernel, str)
+                or not 0 < len(kernel) <= 180 or not kernel.isprintable()):
+            continue
+        name, args, thread, window = calls[link]
+        if name not in RMS_FORWARD:
+            incomplete[kernel] = "musa_weighted_rmsnorm"
+            continue
+        gpu = event_window(event)
+        shape = unweighted_bf16_input(args)
+        if not (gpu and window and window[0] <= gpu[0] and shape and all(type(v) is int for v in thread)):
+            types = args.get("Input type")
+            if isinstance(types, list) and types and isinstance(types[0], str) and types[0].lower() in BF16_TRACE_TYPES:
+                incomplete.setdefault(kernel, "unweighted_bf16_rmsnorm_arguments")
+            continue
+        key = (kernel, name, *shape)
+        if key not in found:
+            if len(found) >= 64:
+                continue
+            found[key] = {"kernel": kernel, "operator": name, "input_shapes": args["Input Dims"],
+                          "input_dtypes": [args["Input type"][0], "ScalarList", "untyped", args["Input type"][3]], "run_modules": []}
+        ranges = runs.get(thread, [])
+        index = bisect_right(ranges, (window[0], math.inf, "")) - 1
+        if index >= 0 and window[1] <= ranges[index][1] and ranges[index][2] not in found[key]["run_modules"]:
+            found[key]["run_modules"].append(ranges[index][2])
+    return list(found.values()), incomplete
 
 
 def trace_contents(path, module_paths=(), *, remote=False, primary_inputs=False):
@@ -96,7 +188,10 @@ def trace_contents(path, module_paths=(), *, remote=False, primary_inputs=False)
     doc = json.loads(data)
     summary = summarize_document(doc, 10)
     linked = {}
+    root = "/pilot-packages/" if remote else "/engine/"
     if primary_inputs:
+        calls, incomplete = rmsnorm_calls(doc["traceEvents"], root, module_paths)
+        linked["rmsnorm_review"] = (calls, incomplete)
         if SWIGLU_MODULE in module_paths:
             linked["swiglu_device_call"] = swiglu_device_call(doc["traceEvents"], "/pilot-packages/" if remote else "/engine/")
         changed = False
@@ -118,10 +213,8 @@ def trace_contents(path, module_paths=(), *, remote=False, primary_inputs=False)
         for event in doc["traceEvents"]:
             if not isinstance(event, dict) or event.get("cat") != "python_function" or event.get("ph") != "X":
                 continue
-            root = "/pilot-packages/" if remote else "/engine/"
-            match = re.fullmatch(root + r"([^():\s]{1,240})(?:\(\d+\)|:\d+):?\s+(?:\[)?run(?:\])?", str(event.get("name", "")))
-            if match and match[1] in module_paths:
-                observed.add(match[1])
+            if module := module_call(event.get("name"), root, module_paths):
+                observed.add(module)
     return {"sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content), "summary": summary, "observed_run_modules": sorted(observed), **linked}
 
 
@@ -148,16 +241,22 @@ def profiled_modules(candidate):
 
 
 def operator_inputs(traces, template):
-    forward = {"aten::rms_norm", "aten::_fused_rms_norm", "aten.rms_norm.default", "aten._fused_rms_norm.default"}
     dtypes = {"half": "torch.float16", "c10::half": "torch.float16", "float16": "torch.float16", "torch.float16": "torch.float16",
               "bfloat16": "torch.bfloat16", "c10::bfloat16": "torch.bfloat16", "torch.bfloat16": "torch.bfloat16"}
     for trace in traces:
         summary = trace["summary"]
         kernel = next((r["name"] for r in summary["top"] if r["category"] == "kernel"), None)
+        if template in BF16_RMS:
+            if trace.get("rmsnorm_hotspot_inconclusive"):
+                continue
+            for hit in trace.get("unweighted_bf16_rmsnorm", []):
+                if hit["kernel"] == kernel:
+                    yield hit, "torch.bfloat16", 0
+            continue
         for hit in summary.get("operator_shapes", []):
             if hit["kernel"] != kernel:
                 continue
-            if template != SWIGLU and hit["operator"] in forward:
+            if template != SWIGLU and hit["operator"] in RMS_FORWARD:
                 dtype = dtypes.get(hit["input_dtypes"][0].lower())
                 if dtype:
                     yield hit, dtype, 0
@@ -172,6 +271,7 @@ def operator_inputs(traces, template):
 def public_trace_labels(traces):
     for item in traces:
         labels = [point["name"] for point in item["summary"]["top"]]
+        labels.extend(hit["kernel"] for hit in item.get("unweighted_bf16_rmsnorm", []))
         for shape in item["summary"].get("operator_shapes", []):
             labels.extend([shape["operator"], shape["kernel"], *shape["input_dtypes"]])
         if any(re.search(r"[/\\]", label) for label in labels):
@@ -440,11 +540,20 @@ def review_profile(infra, db, task, job, build_id):
     directory = infra.store.path(tid, f"candidates/{candidate['id']}/container-state/profile-{job}")
     traces = collect_traces(directory, profiled_modules(candidate), remote=remote, primary_inputs=True)
     swiglu_called = any([trace.pop("swiglu_device_call", False) for trace in traces])
+    rms = [trace.pop("rmsnorm_review") for trace in traces]
     shapes = [trace.pop("service_input_shapes", None) for trace in traces]
     require(traces == profile["traces"], "profile_changed")
     for trace, linked in zip(traces, shapes, strict=True):
         if linked is not None:
             trace["summary"]["operator_shapes"] = linked
+    incomplete_rms = set()
+    for trace, (calls, incomplete) in zip(traces, rms, strict=True):
+        if calls:
+            trace["unweighted_bf16_rmsnorm"] = calls
+        top = next((row["name"] for row in trace["summary"]["top"] if row["category"] == "kernel"), None)
+        if top in incomplete:
+            trace["rmsnorm_hotspot_inconclusive"] = True
+            incomplete_rms.add(incomplete[top])
     if remote:
         require(all(entry["file"] in (f"rank-{i:02}.json", f"rank-{i:02}.json.gz") for i, entry in enumerate(traces))
                 and sum(entry["bytes"] for entry in traces) <= MAX_TRACE_BYTES
@@ -465,6 +574,10 @@ def review_profile(infra, db, task, job, build_id):
             suggestions.extend({"template": template, "benchmark_shape": list(shape)} for shape in sorted(shapes))
         if suggestions:
             answer["suggested_operator_recipes"] = suggestions
+        elif incomplete_rms:
+            answer["operator_recipe_requirement"] = ("musa_weighted_rmsnorm" if platform == "musa" and "musa_weighted_rmsnorm" in incomplete_rms
+                                                    else "unweighted_bf16_rmsnorm_arguments")
+
     if remote and source:
         from .remote_operator import verify_mount
 
@@ -483,6 +596,11 @@ def review_profile(infra, db, task, job, build_id):
                source["files"][name] == wheel["runtime_files"].get(name) == operator["source_sha256"]]
     require(len(matched) == 1, "operator_function_execution_unverified")
     answer["operator"] = {**operator, "module": matched[0], "service_execution": "observed_in_profile"}
+    if operator["template"] in BF16_RMS:
+        calls = [hit for trace in traces for hit in trace.get("unweighted_bf16_rmsnorm", [])
+                 if hit["input_shapes"][0] == operator["benchmark_shape"] and matched[0] in hit["run_modules"]]
+        require(calls, "operator_device_call_unverified")
+        answer["operator"]["device_kernel"] = calls[0]["kernel"]
     if operator["template"] == SWIGLU:
         require(swiglu_image(image) and source["profile"].get("version") == operator["sglang_version"], "operator_environment_mismatch")
         require(matched == [SWIGLU_MODULE] and swiglu_called, "operator_device_call_unverified")

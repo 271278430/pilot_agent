@@ -5,10 +5,11 @@ from pathlib import Path
 
 GPU_PROFILE_TEMPLATES = {"gpu_profile_cuda": "cuda", "gpu_profile_musa": "musa"}
 MUSA_BF16_RMS = "rmsnorm_bf16_musa"
-RMS_TEMPLATES = {"rmsnorm_cuda", "rmsnorm_torch", "rmsnorm_musa", "rmsnorm_bf16_cuda", MUSA_BF16_RMS}
+BF16_RMS = {"rmsnorm_bf16_cuda", MUSA_BF16_RMS}
+RMS_TEMPLATES = {"rmsnorm_cuda", "rmsnorm_torch", "rmsnorm_musa"} | BF16_RMS
 SWIGLU = "swiglu_bf16_cuda"
 SWIGLU_MODULE = "sglang/srt/layers/activation.py"
-SHAPED_OPERATORS = {"rmsnorm_bf16_cuda", MUSA_BF16_RMS, SWIGLU}
+SHAPED_OPERATORS = BF16_RMS | {SWIGLU}
 OPERATOR_TEMPLATES = RMS_TEMPLATES | {SWIGLU}
 
 GPU_PROFILE_SEED = """def run(x):

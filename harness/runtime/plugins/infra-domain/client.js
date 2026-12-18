@@ -4771,6 +4771,8 @@ window.__ModuleLoader__.load({
           btn(T('核对采样原件'),inspect,busy||!jobs.some(job=>job.job_id===selected)||!!build&&!/^[a-f0-9]{32}$/.test(build)),
           error&&h('p',{role:'alert'},domainDiagnostic(error)),receipt&&h('div',null,h('p',null,T('请求编号')+' · '+receipt.request_id),
             primaryInputs.length>0&&h('section',null,h('h4',null,T('首位内核关联的主输入')),h('ul',null,...primaryInputs.map(input=>h('li',{key:input},input)))),
+            receipt.operator_recipe_requirement==='unweighted_bf16_rmsnorm_arguments'&&h('p',null,T('要使用 BF16 无权重配方，服务采样须同时记录设备内核、主输入、单末维归一化、空权重和 epsilon 1e-6。')),
+            receipt.operator_recipe_requirement==='musa_weighted_rmsnorm'&&h('p',null,T('这个 MUSA 热点使用模型权重或原位更新残差，需要与原生实现对照的专用配方。')),
             Array.isArray(receipt.suggested_operator_recipes)&&receipt.suggested_operator_recipes.filter(p=>['rmsnorm_bf16_cuda','rmsnorm_bf16_musa','swiglu_bf16_cuda'].includes(p?.template)&&validOperatorShape(p.template,p.benchmark_shape)).map(p=>
               h('p',{key:p.template+String(p.benchmark_shape)},({swiglu_bf16_cuda:T('建议在软件工作区登记 CUDA BF16 SwiGLU 配方'),
                 rmsnorm_bf16_musa:T('建议在软件工作区登记 MUSA BF16 RMSNorm 配方'),rmsnorm_bf16_cuda:T('建议在软件工作区登记 CUDA BF16 RMSNorm 配方')})[p.template]+' · '+p.benchmark_shape.join(' × '))),
