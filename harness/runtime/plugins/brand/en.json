@@ -2372,6 +2372,7 @@
   "获批基线的资产或审批记录已变化。": "The assets or approval record for this baseline have changed.",
   "此基线恢复操作必须与原启动作业一致。": "Baseline recovery must match the original launch job.",
   "原节点执行器无法按启动代次回收此基线。": "The enrolled executor cannot clean up this specific launch.",
+  "基线所在节点或执行器登记已变化。": "The node or executor registration for this baseline has changed.",
   "节点尚无原启动记录，请在原租期结束后再次核对。": "The node has no record of the original launch yet. Check again after its lease expires.",
   "执行已审批的原始部署方案": "Run the original approved deployment plan",
   "已审批的普通部署可在任务详情选择「启动已审批基线」。原根会话和专家均须空闲并启用审阅执行。Pilot 按获批模型、镜像、GPU、配额、服务参数和默认适配器启动，作业结算后暂停对话。重复提交同一请求可查看原作业。": "For an approved standard deployment, select Launch approved baseline in its task. The original root session and experts must be idle with reviewed execution enabled. Pilot launches the approved model, image, GPUs, limits, serving settings, and default adapter. The conversation stays paused once the job settles. Resubmitting the same request returns the original job.",

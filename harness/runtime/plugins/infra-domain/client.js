@@ -79,6 +79,7 @@ window.__ModuleLoader__.load({
       ['Current service requires a paused task with a valid deadline','验收需要已暂停且仍在时限内的任务。'],
       ['Existing job must settle before testing the current service','请等现有作业结算后再验收当前服务。'],
       ['Original deployment no longer owns all approved devices','原部署已失去部分设备的占用，请核对资源。'],
+      ['Wait for the active operation or return control to the agent before editing','请等待现有作业结算或将任务交还 Agent，再修改适配器。'],
       ['Testing the current service requires its authenticated root Owner','请从原部署的所有者会话发起验收。'],
       ['A task operation is still being settled','请等待当前任务操作结算。'],
       ['Select a measured layout comparison to save','请选择已完成实测的布局比较。'],

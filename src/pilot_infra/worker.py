@@ -285,6 +285,7 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
                 "_resource_limits": service.resources.execution_limits(owner, grant),
                 **({"_bind_calibration": bind_calibration} if job["action"] == "calibrate" else {}),
                 "_operation_id": operation_id,
+                "_baseline_executor_binding": owner["state"].get("baseline_executor_binding"),
                 "_execution_deadline_epoch": task["state"].get("deadline_epoch"),
             },
             candidate,

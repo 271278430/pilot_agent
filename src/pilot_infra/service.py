@@ -13,7 +13,7 @@ import uuid
 from pathlib import Path
 
 from repopilot.environment import process_running
-from repopilot.storage import atomic_json, now
+from repopilot.storage import atomic_json, atomic_temp_path, now, replace_with_retry
 
 from . import benchmark
 from .contracts import (
@@ -420,9 +420,13 @@ class InfraService:
     def workspace(self, task):
         path = self.store.path(task["id"], "workspace")
         path.mkdir(parents=True, exist_ok=True)
-        adapter = path / "adapter.py"
+        adapter = self.store.path(task["id"], "workspace/adapter.py")
         if task["plan"]["kind"] != "capacity_calibration" and not adapter.exists():
-            adapter.write_bytes(DEFAULT_ADAPTER.encode("utf-8"))
+            try:
+                with adapter.open("xb") as stream:
+                    stream.write(DEFAULT_ADAPTER.encode("utf-8"))
+            except FileExistsError:
+                pass
         return path
 
     def model_view(self, task, role="infra-lead"):
@@ -878,6 +882,50 @@ class InfraService:
             "runtime_digest": runtime_digest(image),
         }
 
+    def edit_adapter(self, session_id, role, request):
+        from .routing import decision
+
+        content = request.content.encode("utf-8")
+        after = hashlib.sha256(content).hexdigest()
+        with self.store.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            task = self.task(session_id)
+            owner = self.owner(task)
+            if task["plan"]["kind"] in {"test", "compare"}:
+                raise ValueError("Read-only experiment task")
+            if any(t["state"].get("active_job") or t["state"].get("execution_mode") in {"manual", "owner_baseline"}
+                   for t in (task, owner)):
+                raise ValueError("Wait for the active operation or return control to the agent before editing")
+            self.running(task)
+            self.resources.check_task(owner, "source_write")
+            experts = decision(task, self.store.events(task["id"]))["experts"]
+            if role == "repo-expert" and role not in experts:
+                raise ValueError("This expert is not admitted by the current task strategy")
+            if role != "repo-expert" and "repo-expert" in experts:
+                raise ValueError("Observed adapter failure admits Repo expert repair; consult repo_specialist before freezing the candidate")
+            path = self.workspace(owner) / "adapter.py"
+            original = path.read_bytes()
+            if hashlib.sha256(original).hexdigest() != request.expected_sha256:
+                raise ValueError("Source version conflict")
+            temporary = atomic_temp_path(path)
+            try:
+                with temporary.open("xb") as stream:
+                    stream.write(content)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                db.execute("INSERT INTO events(task_id,kind,data,created) VALUES(?,?,?,?)",
+                           (task["id"], "source_edit", json.dumps({"before":request.expected_sha256, "after":after}), now()))
+                replace_with_retry(temporary, path)
+                try:
+                    db.commit()
+                except Exception:
+                    temporary.write_bytes(original)
+                    replace_with_retry(temporary, path)
+                    raise
+            finally:
+                temporary.unlink(missing_ok=True)
+        return {"path": "adapter.py", "sha256": after, "content": request.content}
+
     def write_candidate(self, task_id, candidate, source):
         directory = "candidates/" + candidate["id"]
         atomic_json(self.store.path(task_id, directory + "/candidate.json"), candidate)
@@ -1299,40 +1347,15 @@ class InfraService:
         if name == "evidence":
             return self.evidence(task, args, summary=True)
         if name == "source_read":
-            source = (self.workspace(self.owner(task)) / "adapter.py").read_text(encoding="utf-8")
+            source = (self.workspace(self.owner(task)) / "adapter.py").read_bytes()
             return {
                 "path": "adapter.py",
-                "sha256": hashlib.sha256(source.encode()).hexdigest(),
-                "content": source,
+                "sha256": hashlib.sha256(source).hexdigest(),
+                "content": source.decode("utf-8"),
             }
-        self.running(task)
         if name == "source_write":
-            self.resources.check_task(self.owner(task), "source_write")
-            if task["plan"]["kind"] in {"test", "compare"}:
-                raise ValueError("Read-only experiment task")
-            decision = self.strategy(task)
-            if (
-                decision["mode"] == "multi"
-                and "repo-expert" in decision["experts"]
-                and role != "repo-expert"
-            ):
-                raise ValueError(
-                    "Observed adapter failure admits Repo expert repair; consult repo_specialist before freezing the candidate"
-                )
-            request = AdapterEdit.model_validate(args)
-            path = self.workspace(self.owner(task)) / "adapter.py"
-            if hashlib.sha256(path.read_bytes()).hexdigest() != request.expected_sha256:
-                raise ValueError("Source version conflict")
-            path.write_bytes(request.content.encode("utf-8"))
-            self.store.event(
-                task["id"],
-                "source_edit",
-                {
-                    "before": request.expected_sha256,
-                    "after": hashlib.sha256(path.read_bytes()).hexdigest(),
-                },
-            )
-            return self.call_tool("source_read", session_id, role, {})
+            return self.edit_adapter(session_id, role, AdapterEdit.model_validate(args))
+        self.running(task)
         if name == "candidate":
             return self.compact_candidate(self.candidate(task, args))
         if name in {"launch", "test", "adapter_check"}:

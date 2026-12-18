@@ -7,6 +7,7 @@ import uuid
 
 from repopilot.storage import atomic_json, now
 
+from .deployment_comparison import read_artifact
 from .service import DEFAULT_ADAPTER
 from .store import digest
 
@@ -30,6 +31,12 @@ def available(service, db, task):
                 or data.get("dispatch_state") != "not_started" or data.get("candidate_id") != candidates[0]["id"]):
             return False
     try:
+        if candidates:
+            frozen = service.store.path(task["id"], "candidates/c1/candidate.json")
+            adapter = service.store.path(task["id"], "candidates/c1/adapter.py")
+            if (json.loads(read_artifact(frozen, 65536)) != candidates[0]
+                    or read_artifact(adapter, len(DEFAULT_ADAPTER)) != DEFAULT_ADAPTER.encode()):
+                return False
         path = service.store.path(task["id"], "workspace/adapter.py")
         if path.exists():
             with path.open("rb") as stream:
@@ -77,9 +84,7 @@ def launch(service, task, request):
         if retry:
             candidate = candidates[0]
             if (candidate["digest"] != candidate_digest or candidate["id"] != "c1" or candidate.get("engine_source")
-                    or any(candidate.get(key) != value for key, value in identity.items())
-                    or json.loads(service.store.path(task_id, "candidates/c1/candidate.json").read_bytes()) != candidate
-                    or service.store.path(task_id, "candidates/c1/adapter.py").read_bytes() != DEFAULT_ADAPTER.encode()):
+                    or any(candidate.get(key) != value for key, value in identity.items())):
                 raise ValueError("获批基线的资产或审批记录已变化。")
         service.store.reserve_devices(db, task)
         if not candidates:
@@ -95,12 +100,18 @@ def launch(service, task, request):
                 "owner_baseline_request_id": request.request_id}
         if assets["image"].get("server_id"):
             from .asset_service import AssetService
+            from .calibration_evidence import calibration_scope
+            from .deployment_advice import calibration_binding
             from .fleet_transport import worker_current
 
             executor = AssetService(service.root).executor(plan["machine_id"])
             if not worker_current(executor):
                 raise ValueError("节点执行器版本需更新；先在空闲状态重新核验并准备")
-            data["owner_baseline_worker_sha256"] = executor["probe"]["worker_sha256"]
+            calibration_scope(executor, executor["probe"])
+            binding = calibration_binding(executor)
+            if not binding or retry and binding != state.get("baseline_executor_binding"):
+                raise ValueError("基线所在节点或执行器登记已变化。")
+            data["baseline_executor_binding"] = state["baseline_executor_binding"] = binding
         state.update(status="running", phase="launch", execution_mode="owner_baseline", active_job=operation, error=None,
                      deadline_epoch=min(deadline, grant["expires_at"]))
         db.execute("INSERT INTO operations VALUES(?,?,?,?,?)", (operation, task_id, "launch", "submitted", json.dumps(data)))
@@ -123,7 +134,7 @@ def recover(service, task, job):
     with service.store.db() as db:
         grant = json.loads(db.execute("SELECT data FROM resource_grants WHERE id=?", (task["plan"]["authorization_id"],)).fetchone()[0])
     scope = {**task, "_operation_id": job["id"], "_execution_deadline_epoch": state["deadline_epoch"], "_cleanup": True,
-             "_resource_limits": grant["limits"], "_baseline_worker_sha256": job["data"].get("owner_baseline_worker_sha256")}
+             "_resource_limits": grant["limits"], "_baseline_executor_binding": job["data"].get("baseline_executor_binding")}
     engine = (service.engine_factory or engine_for)(service.assets, scope, candidate)
     try:
         if hasattr(engine, "recover_reviewed_launch"):

@@ -166,6 +166,7 @@ class RemoteEngine(SGLangEngine):
             self.startup_cgroup_v2 = None
             self._launch_request = None
         probe = self.call("probe", {})
+        self.check_baseline_executor(probe)
         if (action == "launch" and self.candidate.get("serving", {}).get("speculative_algorithm")
                 and (type(probe.get("sglang_ngram")) is not int or probe["sglang_ngram"] != 1)):
             raise ValueError("Node executor lacks the SGLang NGRAM launch recipe")
@@ -446,8 +447,23 @@ class RemoteEngine(SGLangEngine):
             threading.Thread(target=self.tunnel.serve_forever, daemon=True).start()
         return "http://127.0.0.1:" + str(self.tunnel.server_address[1])
 
+    def check_baseline_executor(self, probe):
+        from .calibration_evidence import calibration_scope
+        from .deployment_advice import calibration_binding
+
+        expected = self.task.get("_baseline_executor_binding")
+        if expected:
+            if calibration_binding(self.executor) != expected:
+                raise ValueError("基线所在节点或执行器登记已变化。")
+            try:
+                calibration_scope(self.executor, probe)
+            except ValueError:
+                raise ValueError("基线所在节点或执行器登记已变化。") from None
+
     def stop(self):
-        self.supports_bound_stop(self.call("probe", {}))
+        probe = self.call("probe", {})
+        self.check_baseline_executor(probe)
+        self.supports_bound_stop(probe)
         value = self.call("identity", {"task_id": self.task["id"]})
         original = value.get("launch_operation") or value.get("receipt", {}).get("labels", {}).get(
             "pilot.infra.launch"
@@ -458,10 +474,9 @@ class RemoteEngine(SGLangEngine):
 
     def recover_reviewed_launch(self):
         original = node_operation_id(self.task["_operation_id"], "launch")
-        pinned = self.task.get("_baseline_worker_sha256")
-        if (not pinned or (self.executor.get("probe") or {}).get("worker_sha256") != pinned
-                or self.call("probe", {}).get("worker_sha256") != pinned):
+        if not self.task.get("_baseline_executor_binding"):
             raise ValueError("原节点执行器无法按启动代次回收此基线。")
+        self.check_baseline_executor(self.call("probe", {}))
         row = self.call("lookup", {"operation_id": original})
         if row:
             scope = row.get("request") or {}

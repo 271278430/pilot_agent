@@ -1,6 +1,7 @@
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
 from pydantic import ValidationError
@@ -108,7 +109,8 @@ def test_baseline_retry_preserves_changed_frozen_evidence(deployment):
     service.store.fail_worker_start(job, "spawn")
     path = service.store.path(task["id"], "candidates/c1/adapter.py")
     path.write_bytes(b"changed since the launch was recorded")
-    with pytest.raises(ValueError, match="获批基线"):
+    assert ACTION not in service.actions(service.store.get(task["id"]))
+    with pytest.raises(ValueError, match="默认适配器"):
         launch(service, task, {"request_id": "review-retry", "expected_revision": task["revision"] + 1})
     assert len(service.store.operations(task["id"])) == 1 and path.read_bytes().startswith(b"changed")
 
@@ -150,6 +152,54 @@ def test_baseline_preserves_the_running_agents_deadline(deployment):
     assert service.store.get(task["id"])["state"]["deadline_epoch"] == deadline
 
 
+@pytest.mark.parametrize("first", ["owner", "editor"])
+def test_owner_takeover_serializes_with_inflight_source_edits(deployment, monkeypatch, first):
+    import pilot_infra.service as domain
+
+    service, task, request = deployment
+    service.store.update(task["id"], status="running", execution_mode="agent", deadline_epoch=time.time()+90)
+    sid = task["state"]["session_id"]
+    before = service.call_tool("source_read", sid, "infra-lead", {})
+    edit = {"expected_sha256": before["sha256"], "content": "def build_options():\r\n    return {'x': 1}\r\n"}
+    waiting, release, entering = Event(), Event(), Event()
+    def gate(original):
+        def blocked(*args, **kwargs):
+            waiting.set()
+            assert release.wait(10)
+            return original(*args, **kwargs)
+        return blocked
+
+    if first == "owner":
+        monkeypatch.setattr(service, "edit_adapter", gate(service.edit_adapter))
+    else:
+        monkeypatch.setattr(domain, "replace_with_retry", gate(domain.replace_with_retry))
+    def deploy():
+        entering.set()
+        return launch(service, task, request)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        editor = pool.submit(service.call_tool, "source_write", sid, "infra-lead", edit)
+        try:
+            assert waiting.wait(10)
+            owner = pool.submit(deploy)
+            assert entering.wait(10)
+            if first == "owner":
+                assert owner.result(10)["status"] == "submitted"
+        finally:
+            release.set()
+        if first == "owner":
+            with pytest.raises(ValueError, match="return control"):
+                editor.result(10)
+        else:
+            assert editor.result(10) == service.call_tool("source_read", sid, "infra-lead", {})
+            with pytest.raises(ValueError, match="默认适配器"):
+                owner.result(10)
+    source = (service.workspace(task) / "adapter.py").read_bytes()
+    edited = first == "editor"
+    assert source == (edit["content"] if edited else DEFAULT_ADAPTER).encode()
+    assert sum(e["kind"] == "source_edit" for e in service.store.events(task["id"])) == int(edited)
+    assert len(service.store.operations(task["id"])) == len(service.store.get(task["id"])["state"]["candidates"]) == int(not edited)
+
+
 def test_cli_launches_through_authenticated_host(tmp_path, monkeypatch):
     from pilot_host.business_cli import main
 
@@ -162,20 +212,31 @@ def test_cli_launches_through_authenticated_host(tmp_path, monkeypatch):
     assert calls == [(tmp_path, "pilot-infra-api", ACTION, payload)]
 
 
-@pytest.mark.parametrize("case", ["recorded", "mismatch", "before_expiry", "after_expiry", "changed_worker"])
+@pytest.mark.parametrize("case", ["recorded", "mismatch", "before_expiry", "after_expiry", "changed_worker", "changed_root",
+                                  "changed_epoch", "changed_machine", "changed_boot", "new_registration"])
 def test_remote_recovery_targets_only_the_original_generation(case):
+    from pilot_infra.deployment_advice import calibration_binding
     from pilot_infra.remote_engine import RemoteEngine, node_operation_id
 
     engine = object.__new__(RemoteEngine)
     job, worker = "a" * 32, "b" * 64
-    engine.task = {"id": "original", "_operation_id": job, "_baseline_worker_sha256": worker,
-                   "_execution_deadline_epoch": time.time() + (-30 if case == "after_expiry" else 30)}
-    engine.executor = {"probe": {"worker_sha256": worker}}
+    probe = {"worker_sha256": worker, "root": "/registered/tasks", "executor_epoch": "e"*32,
+             "machine_identity": "c"*64, "node_identity": "d"*64, "boot_id":"01234567-89ab-cdef-0123-456789abcdef"}
+    engine.executor = {**probe, "probe":probe.copy(), "platform":"musa"}
+    engine.task = {"id": "original", "_operation_id": job, "_baseline_executor_binding": calibration_binding(engine.executor),
+                   "_execution_deadline_epoch": time.time() + (30 if case == "before_expiry" else -30)}
     engine.candidate = {"digest": "c" * 64}
+    changes = {"changed_worker":"worker_sha256", "changed_root":"root", "changed_epoch":"executor_epoch",
+               "changed_machine":"machine_identity", "changed_boot":"boot_id"}
+    if case in changes:
+        probe[changes[case]] = "changed"
+    if case == "new_registration":
+        probe["root"] = engine.executor["root"] = "/another/workspace"
+        engine.executor["probe"] = probe.copy()
     operations = []
     def call(action, payload):
         if action == "probe":
-            return {"worker_sha256": "changed" if case == "changed_worker" else worker}
+            return probe
         assert payload == {"operation_id": node_operation_id(job, "launch")}
         operations.append(action)
         if case in {"before_expiry", "after_expiry"}:
@@ -184,10 +245,10 @@ def test_remote_recovery_targets_only_the_original_generation(case):
 
     engine.call = call
     engine.operation = lambda action, extra: operations.append((action, extra))
-    if case in {"mismatch", "before_expiry", "changed_worker"}:
+    if case in changes or case in {"mismatch", "before_expiry", "new_registration"}:
         with pytest.raises(ValueError):
             engine.recover_reviewed_launch()
-        assert operations == ([] if case == "changed_worker" else ["lookup"])
+        assert operations == (["lookup"] if case in {"mismatch", "before_expiry"} else [])
     else:
         engine.recover_reviewed_launch()
         assert operations == (["lookup", "cancel"] if case == "recorded" else ["lookup"]) + [
