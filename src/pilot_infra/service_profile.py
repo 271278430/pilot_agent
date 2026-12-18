@@ -47,6 +47,7 @@ class ProfileRecoveryRequired(RuntimeError):
     def __init__(self, message, diagnostic=None):
         super().__init__(message)
         self.diagnostic = diagnostic
+        self.prior_requests = None
 
 
 def control_failure(phase, error):

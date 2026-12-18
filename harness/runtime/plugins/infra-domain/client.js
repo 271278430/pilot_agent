@@ -4747,6 +4747,18 @@ window.__ModuleLoader__.load({
             ...attached.map(s=>h(ServiceControlPanel,{key:s.service_id,service:s,act:operate,busy,disabled})),
             services&&!attached.length&&!eligible&&h('p',null,T('此运行尚未绑定在线服务。'))))
       }
+      function interruptedProfile(job){
+        const result=job?.result,counts=result?.pre_profile_counts
+        if(result?.failure_layer!=='operator_profile'||result.passed!==false)return null
+        const phases=[['quality',T('质量探针')],['warmup',T('预热请求')],['measured',T('计时请求')]]
+        const valid=phases.every(([key])=>{
+          const item=counts?.[key]
+          return Number.isSafeInteger(item?.successful)&&Number.isSafeInteger(item.attempted)&&
+            item.successful>=0&&item.successful<=item.attempted
+        })
+        return h('div',null,profileFailure(result),valid&&h('p',null,T('采样中断前的请求记录（验收未完成）')+' · '+
+          phases.map(([key,label])=>label+' '+counts[key].successful+'/'+counts[key].attempted).join(' · ')))
+      }
       function profileFailure(profile){
         const diagnostic=profile?.diagnostic
         if(!diagnostic)return null
@@ -5059,7 +5071,7 @@ window.__ModuleLoader__.load({
           p.kind==='compare'&&s.experiments.length>0&&h('section',{className:'infra-card'},h('h3',null,T('候选顺序比较')),...p.candidate_ids.map(id=>{const result=s.experiments.filter(r=>r.candidate_id===id).at(-1);return h('div',{key:id},h('strong',null,id),result?h('pre',null,JSON.stringify({gates:result.gates,cases:result.cases},null,2)):h('p',null,T('此候选尚未测试。')))})),
           hasExecution&&h('section',{className:'infra-card'},h('h3',null,T('模型容器')),h('p',null,T('新部署统一Docker；模型只读、任务私有网络与授权GPU。')),h('dl',{className:'infra-plan-grid'},line(T('镜像SHA'),servingImage?.digest),line(T('引擎'),servingImage?.engine??'sglang'),line(T('最近容器ID'),containerLoad?.container_id),line(T('验收状态'),recorded?T(verified?'现场核验时实例与回执相符':'已记录验收，实例待核验'):current&&last?.passed?T('当前容器验收通过'):current?T('当前测试未通过'):T('当前无有效验收')))),
           candidates.length>0&&h('details',{className:'infra-card'},h('summary',null,T('部署候选（')+candidates.length+'）'),...candidates.map(c=>h('details',{key:c.id},h('summary',null,c.id+(view.service_candidate===c.id?T(' · 当前服务'):'')),h('pre',null,JSON.stringify(c,null,2))))),
-          (settled.length>0||s.hypotheses.length>0)&&h('section',{className:'infra-card'},h('h3',null,T('故障分析与原始证据')),...s.hypotheses.map((v,i)=>h('p',{key:i},T('待证据复核的假设：')+v.cause)),...settled.map(e=>h('div',{className:'infra-evidence',key:e.seq},h('span',null,'#'+e.seq+' · '+e.data.action+' · '+e.data.status),btn(T('查看原始结果'),()=>evidence(e.data.evidence),busy),btn(T('查看引擎日志'),()=>evidence(e.data.evidence.replace('result.json','engine.log')),busy),e.data.result.error&&h('p',{className:'infra-error'},e.data.result.error.slice(0,600))))),
+          (settled.length>0||s.hypotheses.length>0)&&h('section',{className:'infra-card'},h('h3',null,T('故障分析与原始证据')),...s.hypotheses.map((v,i)=>h('p',{key:i},T('待证据复核的假设：')+v.cause)),...settled.map(e=>h('div',{className:'infra-evidence',key:e.seq},h('span',null,'#'+e.seq+' · '+e.data.action+' · '+e.data.status),btn(T('查看原始结果'),()=>evidence(e.data.evidence),busy),btn(T('查看引擎日志'),()=>evidence(e.data.evidence.replace('result.json','engine.log')),busy),e.data.result.error&&h('p',{className:'infra-error'},e.data.result.error.slice(0,600)),interruptedProfile(e.data)))),
           h('details',{className:'infra-card'},h('summary',null,T('用量与预算')),h('p',null,T('累计预算占用 ')+budget.used_tokens.toLocaleString()+' token · '+budget.requests+T(' 次模型请求 · API费用未计价')),budget.estimated&&h('p',{className:'infra-meta'},T('包含未返回usage请求的保守预留；此部分是预算占用估算，不是已确认的API用量。')),
             budget.last_stop&&h('p',{className:'infra-meta'},T('上次预算停止：')+budget.last_stop.reason),h('label',null,T('累计预算（空值表示无累计上限）'),h('input',{type:'number',min:1000,value:quota,onChange:e=>setQuota(e.target.value)})),btn(T('保存预算'),()=>run('budget',{request_id:crypto.randomUUID(),expected_revision:budget.revision,max_tokens:quota===''?null:Number(quota)}),busy)))
       }

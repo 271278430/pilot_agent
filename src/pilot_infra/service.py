@@ -1156,9 +1156,10 @@ class InfraService:
             r"jobs/[a-f0-9]{32}/(result.json|engine.log|worker.log|probe.json)", name
         ):
             raise ValueError("Only registered evidence references can be read")
+        events = self.store.events(task["id"])
         allowed = {
             e["data"].get("id")
-            for e in self.store.events(task["id"])
+            for e in events
             if e["kind"] == "job_submitted"
         }
         job_id = name.split("/")[1]
@@ -1177,6 +1178,12 @@ class InfraService:
                 raise ValueError("Evidence exceeds the 512 MiB export bound")
             content = stream.read(size)
         sha = hashlib.sha256(content).hexdigest()
+        if result_file and any(
+            e["kind"] == "job_settled" and e["data"].get("id") == job_id
+            and "pre_profile_counts" in (e["data"].get("result") or {})
+            and e["data"]["result"].get("evidence_sha256") != sha for e in events
+        ):
+            raise ValueError("evidence_changed")
         if calibration:
             operation = self.store.operation(job_id)
             saved = operation["data"].get("result") or {}

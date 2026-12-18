@@ -746,9 +746,20 @@ class SGLangEngine:
                 pass
         profile = None
         if workload.get("operator_profile"):
-            from .service_profile import profile_service
+            from .service_profile import ProfileRecoveryRequired, profile_service
 
-            profile = profile_service(self, before, guard, workload, vocabulary)
+            try:
+                profile = profile_service(self, before, guard, workload, vocabulary)
+            except ProfileRecoveryRequired as exc:
+                exc.prior_requests = {
+                    "job_id": self.task["_operation_id"], "service_task_id": self.task["id"],
+                    "candidate_id": self.candidate["id"], "candidate_digest": self.candidate["digest"],
+                    "initial_identity": before, "client_clock_id": guard.measurement_id,
+                    "protocol": benchmark.quality_protocol(workload, self.image.get("engine")),
+                    "protocol_digest": benchmark.identity(workload), "quality_set": benchmark.quality_scope(workload),
+                    "adapter_options": adapter, "quality": quality, "cases": cases,
+                }
+                raise
         parallel = None
         if self.candidate["serving"].get("parallel"):
             from .parallel_measurement import measure_layout

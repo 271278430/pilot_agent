@@ -330,6 +330,58 @@ def test_saved_sglang_workload_keeps_its_counts_and_all_failed_samples(tmp_path,
         }
 
 
+def test_interrupted_profile_preserves_prior_requests_after_recovery_without_acceptance(tmp_path, monkeypatch):
+    from pilot_infra.service_profile import ProfileRecoveryRequired
+    from pilot_infra.worker import run
+    from tests.test_pilot_infra import FakeEngine
+
+    service = setup(tmp_path)
+    workload = {"input_lengths": [32], "concurrency": [1], "requests_per_case": 2, "max_new_tokens": 8, "operator_profile": True}
+    task = start(service, create(service, plan=plan(workload=workload)))
+    candidate = service.candidate(task, {"request_id": "profile-interrupted", "serving": task["plan"]["serving"],
+                                         "reason": "Retain measurements when profile export disconnects"})
+    monkeypatch.setattr("pilot_infra.worker.machine_probe", lambda: {"scripted": True})
+    launch = service.submit(task, "launch", candidate["id"])
+    run(tmp_path, launch["job_id"], FakeEngine)
+    job = service.submit(service.store.get(task["id"]), "test", candidate["id"])["job_id"]
+    answers = iter(["A", "wrong", "猫", "wrong"])
+    output_tokens = iter([8, 7, 7, 8])
+
+    def request(self, payload, *, native=False, **kwargs):
+        if native:
+            return {"ok": True, "input_tokens": 32, "output_tokens": next(output_tokens)}
+        return {"ok": True, "output": next(answers)}
+
+    def disconnect(*args):
+        raise ProfileRecoveryRequired("profile export disconnected", {"stage": "stop", "code": "control_unconfirmed"})
+
+    monkeypatch.setattr(SGLangEngine, "verify_identity", lambda self: FakeEngine.identity)
+    monkeypatch.setattr(SGLangEngine, "request", request)
+    monkeypatch.setattr(SGLangEngine, "logs", lambda self: "fixture")
+    monkeypatch.setattr("pilot_infra.service_profile.profile_service", disconnect)
+    result = run(tmp_path, job, SGLangEngine, lambda *args: {})
+    assert result["passed"] is False and "gates" not in result
+    assert service.store.operation(job)["status"] == "unknown"
+    records = result["measurement_evidence"]
+    assert (records["job_id"], records["service_task_id"], records["candidate_digest"]) == (job, task["id"], candidate["digest"])
+    assert records["initial_identity"] == FakeEngine.identity
+    assert [sample["output_tokens"] for sample in records["cases"][0]["rows"]] == [7, 8]
+    assert [sample["output"] for sample in records["quality"]] == ["A", "wrong", "猫", "wrong"]
+    service.control(task["id"], "recover", {"request_id": "settle-original-profile",
+                                            "expected_revision": service.store.get(task["id"])["revision"]})
+    saved = service.store.operation(job)
+    assert saved["status"] == "failed" and "measurement_evidence" not in saved["data"]["result"]
+    path = f"jobs/{job}/result.json"
+    evidence = service.evidence(task, {"path": path}, summary=True)["result"]
+    assert "measurement_evidence" not in evidence and evidence["pre_profile_counts"] == {
+        "quality": {"successful": 2, "attempted": 4}, "warmup": {"successful": 1, "attempted": 2},
+        "measured": {"successful": 1, "attempted": 2}}
+    assert service.store.get(task["id"])["state"]["experiments"] == []
+    service.store.path(task["id"], path).write_bytes(b"{}")
+    with pytest.raises(ValueError, match="evidence_changed"):
+        service.evidence(task, {"path": path}, download=True)
+
+
 def test_comparison_requires_distinct_candidates_at_schema_and_finish(tmp_path, monkeypatch):
     with pytest.raises(ValidationError, match="distinct"):
         plan(kind="compare", target_task_id="a" * 32, candidate_ids=["c1", "c1"])

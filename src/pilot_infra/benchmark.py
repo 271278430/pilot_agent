@@ -78,6 +78,17 @@ def quality_summary(result):
     return [{key: value for key, value in row.items() if key != "events"} for row in result["quality"]]
 
 
+def observed_request_counts(quality, cases):
+    def counts(rows, flag):
+        return {"successful": sum(row.get(flag) is True for row in rows), "attempted": len(rows)}
+
+    return {
+        "quality": counts(quality, "passed"),
+        "warmup": counts([row for case in cases for row in case["warmup"]], "ok"),
+        "measured": counts([row for case in cases for row in case["rows"]], "ok"),
+    }
+
+
 def check_timing(condition, reason="incomplete_measurements"):
     if not condition:
         raise ValueError(reason)

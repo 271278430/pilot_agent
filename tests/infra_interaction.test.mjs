@@ -1443,11 +1443,11 @@ test('the bilingual baseline button submits only the selected session and task r
   }
 })
 
-async function mountEngineView({ current = false, tampered = false, measurements = {}, ttft_slo_ms = null, language='zh' } = {}) {
+async function mountEngineView({ current = false, tampered = false, measurements = {}, ttft_slo_ms = null, language='zh', events=[] } = {}) {
   const last = { candidate_id: 'c1', passed: true, gates: { identity: true, quality: true, test_complete: true, performance: true }, cases: [], ...measurements }
   const view = { task: { ...task, plan: { ...task.plan, kind: 'deploy_verify', machine_id: 'server', gpu_ids: [7],serving:{context_length:4096},workload:{input_lengths:[128],concurrency:[1],requests_per_case:2,max_new_tokens:24} },
     state: { status: 'running', execution_mode: 'manual', active_job: null, experiments: [last], hypotheses: [], repairs: 0,
-      strategy: { mode: 'single', reason: 'fixture' }, strategy_history: [] } }, candidates: [], actions: [], events: [],
+      strategy: { mode: 'single', reason: 'fixture' }, strategy_history: [] } }, candidates: [], actions: [], events,
     budget: { max_tokens: 1000, used_tokens: 0, requests: 0 }, authority: { valid: true }, service_candidate: 'c1',
     current_acceptance: { current }, engine_source: { profile: 'fixture', prepared: true, file_count: 3, manual_mutation: true,
       candidates: [{ candidate_id: 'c1', build: tampered ? 'unverified' : 'passed', changed_files: [], active: true,
@@ -1475,6 +1475,21 @@ test('trace evidence failures show the observed stage and bound in both language
     const operator_profile={status:'trace_unverified',diagnostic:{stage:'parse',code:'event_limit',limit:100000}}
     const {taskUi}=await mountEngineView({language,measurements:{operator_profile}})
     assert.ok(text(taskUi.tree()).includes(expected+' (100000)'))
+  }
+})
+
+test('an interrupted profile shows completed request counts without marking the job accepted',async()=>{
+  const pair=n=>({successful:n,attempted:4})
+  for(const [language,label] of [['zh','采样中断前的请求记录（验收未完成）'],['en','Requests before profiling was interrupted (acceptance incomplete)']]){
+    const result={passed:false,failure_layer:'operator_profile',diagnostic:{stage:'stop',code:'control_unconfirmed'},
+      pre_profile_counts:{quality:pair(2),warmup:pair(3),measured:pair(0)}}
+    const events=[{kind:'job_settled',seq:1,data:{action:'test',status:'unknown',evidence:'jobs/example/result.json',result}}]
+    const {taskUi}=await mountEngineView({language,events})
+    assert.ok(text(taskUi.tree()).includes(label))
+    assert.match(text(taskUi.tree()),/2\/4.*3\/4.*0\/4/)
+    result.pre_profile_counts.measured=pair(5)
+    const invalid=await mountEngineView({language,events})
+    assert.ok(!text(invalid.taskUi.tree()).includes(label))
   }
 })
 

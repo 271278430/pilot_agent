@@ -11,7 +11,7 @@ from contextlib import suppress
 from pilot_core.docker import docker
 from repopilot.storage import atomic_json, atomic_temp_path, replace_with_retry
 
-from .benchmark import quality_summary
+from .benchmark import observed_request_counts, quality_summary
 from .engine import machine_probe
 from .fleet_worker import ADAPTER_RUNNER, validate_adapter_options
 from .process_engine import engine_for
@@ -411,6 +411,10 @@ def run(root, operation_id, engine_factory=engine_for, adapter_loader=adapter_op
         state, result = "unknown", {"passed": False, "error": str(exc), "failure_layer": "operator_profile"}
         if exc.diagnostic:
             result["diagnostic"] = exc.diagnostic
+        if exc.prior_requests is not None:
+            rows = exc.prior_requests
+            result["pre_profile_counts"] = observed_request_counts(rows["quality"], rows["cases"])
+            result["measurement_evidence"] = rows
         store.update(task["id"], status="paused", error=str(exc))
     except InterruptedError as exc:
         if (job["action"] in {"launch", "rollback"} or authority_lost and job["action"] != "calibrate") and engine is not None:

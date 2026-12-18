@@ -61,7 +61,7 @@ Python 测试脚本：166；Node 测试脚本：24；辅助脚本：11。
 - [test_harness_integration.py](test_harness_integration.py)：6 个测试定义
 - [test_host_settings.py](test_host_settings.py)：2 个测试定义；Actual installed Host registry, blank Sessions, CLI and cold restoration.
 - [test_host_settings_contract.py](test_host_settings_contract.py)：10 个测试定义；Applied settings bridge, native profile layering and Owner preflight.
-- [test_inference_controls.py](test_inference_controls.py)：14 个测试定义
+- [test_inference_controls.py](test_inference_controls.py)：15 个测试定义
 - [test_inference_metrics.py](test_inference_metrics.py)：20 个测试定义
 - [test_inference_optimization.py](test_inference_optimization.py)：17 个测试定义
 - [test_inference_rollout_scenario.py](test_inference_rollout_scenario.py)：2 个测试定义
