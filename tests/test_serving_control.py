@@ -174,8 +174,24 @@ def test_old_profile_cannot_admit_new_traffic_or_elastic_scale_but_drains_inflig
             with control.infra.store.db() as db:
                 db.execute("UPDATE serving_services SET last_scale=0 WHERE service_id='chat'")
             require_legacy_profile(control, baseline)
-            upgraded = ServingControl(control.infra)
-            view = call(upgraded, "view")
+            statements = []
+            connect = control.infra.store.db
+            reader = threading.get_ident()
+
+            @contextmanager
+            def traced():
+                with connect() as db:
+                    if threading.get_ident() == reader:
+                        db.set_trace_callback(statements.append)
+                    yield db
+
+            with monkeypatch.context() as tracing:
+                tracing.setattr(control.infra.store, "db", traced)
+                upgraded = ServingControl(control.infra)
+                view = call(upgraded, "view")
+            assert not any(s.lstrip().upper().startswith(("UPDATE ", "INSERT ", "CREATE ", "BEGIN IMMEDIATE")) for s in statements)
+            with connect() as db:
+                assert db.execute("SELECT phase FROM serving_members WHERE task_id=?", (baseline,)).fetchone()[0] == "ready"
             assert view["ready_replicas"] == 0 and view["members"][0]["reason"] == "profile_review_required"
             rejected = call(upgraded, "generate", request_id="after-upgrade", prompt="must not run")
             assert rejected["status"] == "rejected" and rejected.get("attempt_id") is None
@@ -199,7 +215,20 @@ def test_old_profile_canary_waits_for_review_of_its_own_generation(serving, monk
          steps=[50, 100], min_samples=1, min_quality_rate=1.0, max_p95_ms=20000.0)
     original = control.infra.verified_acceptance(control.infra.store.get(candidate))
     require_legacy_profile(control, candidate)
-    upgraded = ServingControl(control.infra)
+    with control.infra.store.db() as db:
+        db.execute("DROP VIEW serving_unreviewed_profiles_v1")
+    migrations = []
+    hold = ServingControl.hold_unreviewed_profiles
+
+    def observe(db, service_id=None):
+        if service_id is None:
+            migrations.append(True)
+        hold(db, service_id)
+
+    monkeypatch.setattr(ServingControl, "hold_unreviewed_profiles", staticmethod(observe))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        upgraded, _ = pool.map(ServingControl, [control.infra, control.infra])
+    assert migrations == [True]
     checked = []
 
     def review(task):

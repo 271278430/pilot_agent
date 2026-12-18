@@ -128,6 +128,9 @@ class ServingControl:
         self.infra, self.replicas = infra, ServingReplicas(infra)
         self.requests = ServingRequests(self)
         with infra.store.db() as db:
+            installed = "SELECT 1 FROM sqlite_master WHERE type='view' AND name='serving_unreviewed_profiles_v1'"
+            if db.execute(installed).fetchone():
+                return
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS serving_services(service_id TEXT PRIMARY KEY, origin TEXT NOT NULL,
                     revision INTEGER NOT NULL, policy TEXT NOT NULL, release TEXT NOT NULL, last_scale REAL NOT NULL,
@@ -157,6 +160,8 @@ class ServingControl:
                     attempt_id TEXT NOT NULL UNIQUE,summary TEXT NOT NULL,collection TEXT NOT NULL,PRIMARY KEY(service_id,request_id));
             """)
             db.execute("BEGIN IMMEDIATE")
+            if db.execute(installed).fetchone():
+                return
             for table, name, definition in (("serving_services", "desired", "TEXT NOT NULL DEFAULT '[]'"),
                                             ("serving_services", "lifecycle", "TEXT NOT NULL DEFAULT 'active'"),
                                             ("serving_members", "gpu_seconds", "REAL NOT NULL DEFAULT 0")):
@@ -164,22 +169,27 @@ class ServingControl:
                     db.execute("ALTER TABLE " + table + " ADD COLUMN " + name + " " + definition)
                     if name == "desired":
                         db.execute("UPDATE serving_services SET desired=json_array(origin)")
-            self.hold_unreviewed_profiles(db)
-
-    @staticmethod
-    def hold_unreviewed_profiles(db, service_id=None):
-        db.execute("""
-            UPDATE serving_members AS m SET phase='unhealthy', reason='profile_review_required'
-            WHERE (? IS NULL OR m.service_id=?) AND m.job_id IS NULL
-              AND (m.phase='ready' OR (m.phase='unhealthy' AND m.reason='health_check_failed'))
-              AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=m.task_id AND json_extract(t.plan,'$.workload.operator_profile')=1
+            db.execute("""
+                CREATE VIEW serving_unreviewed_profiles_v1 AS
+                SELECT m.service_id,m.task_id FROM serving_members m JOIN tasks t ON t.id=m.task_id
+                WHERE m.job_id IS NULL AND (m.phase='ready' OR (m.phase='unhealthy' AND m.reason='health_check_failed'))
+                  AND json_extract(t.plan,'$.workload.operator_profile')=1
                   AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.id=json_extract(m.snapshot,'$.test_id')
                       AND o.task_id=t.id AND o.id=json_extract(t.state,'$.experiments[#-1].job_id')
                       AND o.status='completed' AND o.action IN ('test','rollback')
                       AND json_extract(o.data,'$.candidate_id')=json_extract(m.snapshot,'$.candidate_id')
                       AND json_extract(t.state,'$.experiments[#-1].evidence_sha256')=json_extract(m.snapshot,'$.compute_profile_v1')
-                      AND json_extract(o.data,'$.result.evidence_sha256')=json_extract(m.snapshot,'$.compute_profile_v1')))
-            """, (service_id, service_id))
+                      AND json_extract(o.data,'$.result.evidence_sha256')=json_extract(m.snapshot,'$.compute_profile_v1'))
+                """)
+            self.hold_unreviewed_profiles(db)
+
+    @staticmethod
+    def hold_unreviewed_profiles(db, service_id=None):
+        select = "SELECT service_id,task_id FROM serving_unreviewed_profiles_v1"
+        if service_id is not None:
+            select += " WHERE service_id=?"
+        db.execute("UPDATE serving_members SET phase='unhealthy',reason='profile_review_required' "
+                   f"WHERE (service_id,task_id) IN ({select})", () if service_id is None else (service_id,))
 
     def validate(self, action, args):
         if action not in self.contracts:
@@ -310,6 +320,7 @@ class ServingControl:
                           AND m.phase!='released' AND (m.phase!='ready' OR m.role!='baseline' OR m.elastic=1
                           OR json_extract(m.snapshot,'$.deadline')<=?))
                 OR EXISTS(SELECT 1 FROM serving_requests r WHERE r.service_id=s.service_id AND r.status IN ('queued','running'))
+                OR EXISTS(SELECT 1 FROM serving_unreviewed_profiles_v1 p WHERE p.service_id=s.service_id)
                 ORDER BY s.created
             """, (time.time(),))]
 
@@ -396,6 +407,9 @@ class ServingControl:
                     views.append({"service_id": sid, "receipt": self.requests.receipt(row, db=db, transfer_details=transfer_details) if show else None})
                     continue
                 members = [m for m in members if not request.task_id or m["task_id"] == request.task_id]
+                pending = {r[0] for r in db.execute("SELECT task_id FROM serving_unreviewed_profiles_v1 WHERE service_id=?", (sid,))}
+                members = [{**dict(m), "phase": "unhealthy", "reason": "profile_review_required"}
+                           if m["task_id"] in pending else m for m in members]
                 scoped = visible is not None and not own_groups
                 filter_tasks = [m["task_id"] for m in members] if scoped else request.task_id
                 release = json.loads(group["release"])
