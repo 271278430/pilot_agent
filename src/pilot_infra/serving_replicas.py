@@ -103,6 +103,8 @@ class ServingReplicas:
                 raise ValueError("Live acceptance does not identify this managed container generation")
             frozen = {**self.snapshot(owner, candidate), "launch_id": launch["id"], "test_id": result["job_id"],
                       "container_id": identity["container_id"], "started_at": identity["started_at"]}
+            if task["plan"]["workload"].get("operator_profile"):
+                frozen["compute_profile_v1"] = result["evidence_sha256"]
             return {**frozen, "chat_generation": self.accepted_chat(frozen, engine)}
         finally:
             close(engine)
